@@ -85,11 +85,39 @@ impl RelayConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiConfig {
+    pub bind_ip: IpAddr,
+    pub api_port: u16,
+    pub trusted_proxies: Vec<IpAddr>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            api_port: 21114,
+            trusted_proxies: vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            ],
+        }
+    }
+}
+
+impl ApiConfig {
+    #[must_use]
+    pub fn bind_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind_ip, self.api_port)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub data_dir: PathBuf,
     pub public_host: Option<String>,
     pub signal: SignalConfig,
     pub relay: RelayConfig,
+    pub api: ApiConfig,
 }
 
 impl Default for AppConfig {
@@ -99,6 +127,7 @@ impl Default for AppConfig {
             public_host: None,
             signal: SignalConfig::default(),
             relay: RelayConfig::default(),
+            api: ApiConfig::default(),
         }
     }
 }

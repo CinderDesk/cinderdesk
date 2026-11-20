@@ -13,4 +13,10 @@ pub enum CoreError {
 
     #[error("store error: {0}")]
     Store(String),
+
+    #[error("crypto error: {0}")]
+    Crypto(String),
+
+    #[error("validation error: {0}")]
+    Validation(String),
 }

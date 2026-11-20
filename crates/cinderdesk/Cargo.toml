@@ -8,10 +8,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+cinder-api.workspace = true
 cinder-core.workspace = true
 cinder-proto.workspace = true
 cinder-relay.workspace = true
 cinder-signal.workspace = true
+cinder-store.workspace = true
 clap.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }

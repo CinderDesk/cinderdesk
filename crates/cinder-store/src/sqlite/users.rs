@@ -1,0 +1,369 @@
+use crate::error::StoreError;
+use crate::models::{AuthenticatedClient, CreateTokenInput, CreateUserInput, Page, User};
+use crate::sqlite::{SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms};
+use cinder_core::{hash_password, normalize_identifier, validate_username};
+use sqlx::sqlite::SqliteRow;
+use sqlx::{FromRow, Row};
+use uuid::Uuid;
+
+#[derive(Debug)]
+struct UserRow {
+    id: String,
+    username: String,
+    email: Option<String>,
+    display_name: Option<String>,
+    password_hash: Option<String>,
+    role: String,
+    is_active: i64,
+    totp_enabled: i64,
+    token_version: i64,
+    note: Option<String>,
+    last_login_at: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl<'r> FromRow<'r, SqliteRow> for UserRow {
+    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            username: row.try_get("username")?,
+            email: row.try_get("email")?,
+            display_name: row.try_get("display_name")?,
+            password_hash: row.try_get("password_hash")?,
+            role: row.try_get("role")?,
+            is_active: row.try_get("is_active")?,
+            totp_enabled: row.try_get("totp_enabled")?,
+            token_version: row.try_get("token_version")?,
+            note: row.try_get("note")?,
+            last_login_at: row.try_get("last_login_at")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+}
+
+impl From<UserRow> for User {
+    fn from(r: UserRow) -> Self {
+        Self {
+            id: r.id,
+            username: r.username,
+            email: r.email,
+            display_name: r.display_name,
+            password_hash: r.password_hash,
+            role: r.role,
+            is_active: r.is_active != 0,
+            totp_enabled: r.totp_enabled != 0,
+            token_version: r.token_version,
+            note: r.note,
+            last_login_at: r.last_login_at.map(ms_to_dt),
+            created_at: ms_to_dt(r.created_at),
+            updated_at: ms_to_dt(r.updated_at),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AuthTokenJoinedRow {
+    token_id: String,
+    token_peer_id: Option<String>,
+    id: String,
+    username: String,
+    email: Option<String>,
+    display_name: Option<String>,
+    password_hash: Option<String>,
+    role: String,
+    is_active: i64,
+    totp_enabled: i64,
+    token_version: i64,
+    note: Option<String>,
+    last_login_at: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl<'r> FromRow<'r, SqliteRow> for AuthTokenJoinedRow {
+    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            token_id: row.try_get("token_id")?,
+            token_peer_id: row.try_get("token_peer_id")?,
+            id: row.try_get("id")?,
+            username: row.try_get("username")?,
+            email: row.try_get("email")?,
+            display_name: row.try_get("display_name")?,
+            password_hash: row.try_get("password_hash")?,
+            role: row.try_get("role")?,
+            is_active: row.try_get("is_active")?,
+            totp_enabled: row.try_get("totp_enabled")?,
+            token_version: row.try_get("token_version")?,
+            note: row.try_get("note")?,
+            last_login_at: row.try_get("last_login_at")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+}
+
+impl SqliteStore {
+    pub async fn create_user(&self, input: CreateUserInput) -> Result<User, StoreError> {
+        let username = validate_username(&input.username)?;
+        let username_norm = normalize_identifier(&username);
+        let email = input
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let email_norm = email.as_deref().map(normalize_identifier);
+
+        if !matches!(input.role.as_str(), "admin" | "operator" | "user") {
+            return Err(StoreError::Validation(format!(
+                "invalid role '{}'",
+                input.role
+            )));
+        }
+
+        let id = Uuid::now_v7().to_string();
+        let now = now_ms();
+
+        let mut tx = self.begin_write().await?;
+        let res = sqlx::query(
+            "INSERT INTO users (
+                id, username, username_norm, email, email_norm, display_name,
+                password_hash, role, is_active, totp_enabled, token_version,
+                note, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 1, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&username)
+        .bind(&username_norm)
+        .bind(&email)
+        .bind(&email_norm)
+        .bind(&input.display_name)
+        .bind(&input.password_hash)
+        .bind(&input.role)
+        .bind(&input.note)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(err) = res {
+            if is_unique_violation(&err) {
+                return Err(StoreError::Conflict(
+                    "username or email already exists".to_owned(),
+                ));
+            }
+            return Err(StoreError::Sqlx(err));
+        }
+
+        let row: UserRow = sqlx::query_as(
+            "SELECT id, username, email, display_name, password_hash, role, is_active,
+                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
+             FROM users WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(row.into())
+    }
+
+    pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError> {
+        let norm = normalize_identifier(username);
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, username, email, display_name, password_hash, role, is_active,
+                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
+             FROM users WHERE username_norm = ?",
+        )
+        .bind(&norm)
+        .fetch_optional(&self.read_pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn get_user_by_id(&self, user_id: &str) -> Result<Option<User>, StoreError> {
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, username, email, display_name, password_hash, role, is_active,
+                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
+             FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.read_pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn update_user_last_login(&self, user_id: &str) -> Result<(), StoreError> {
+        let now = now_ms();
+        let mut tx = self.begin_write().await?;
+        sqlx::query("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(now)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Headless idempotent bootstrap of initial admin account (e.g. from `CINDER_BOOTSTRAP_ADMIN_*`).
+    /// Returns `Ok(Some(user))` if created, `Ok(None)` if an account with that username already exists.
+    pub async fn ensure_bootstrap_admin(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<User>, StoreError> {
+        if self.get_user_by_username(username).await?.is_some() {
+            return Ok(None);
+        }
+        let password_hash = hash_password(password)?;
+        match self
+            .create_user(CreateUserInput {
+                username: username.to_owned(),
+                email: None,
+                display_name: Some("Administrator".to_owned()),
+                password_hash: Some(password_hash),
+                role: "admin".to_owned(),
+                note: Some("Bootstrapped admin account".to_owned()),
+            })
+            .await
+        {
+            Ok(user) => Ok(Some(user)),
+            Err(StoreError::Conflict(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn list_accessible_users(
+        &self,
+        requester: &User,
+        current: u64,
+        page_size: u64,
+    ) -> Result<Page<User>, StoreError> {
+        let page = current.max(1);
+        let limit = page_size.clamp(1, 200) as i64;
+        let offset = ((page - 1) * page_size.clamp(1, 200)) as i64;
+
+        if requester.is_admin() {
+            let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE is_active = 1")
+                .fetch_one(&self.read_pool)
+                .await?;
+            let rows: Vec<UserRow> = sqlx::query_as(
+                "SELECT id, username, email, display_name, password_hash, role, is_active,
+                        totp_enabled, token_version, note, last_login_at, created_at, updated_at
+                 FROM users
+                 WHERE is_active = 1
+                 ORDER BY username_norm ASC
+                 LIMIT ? OFFSET ?",
+            )
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.read_pool)
+            .await?;
+            Ok(Page {
+                total: total.max(0) as u64,
+                data: rows.into_iter().map(Into::into).collect(),
+            })
+        } else {
+            let data = if page == 1 {
+                vec![requester.clone()]
+            } else {
+                Vec::new()
+            };
+            Ok(Page { total: 1, data })
+        }
+    }
+
+    pub async fn create_access_token(&self, input: CreateTokenInput) -> Result<String, StoreError> {
+        let id = Uuid::now_v7().to_string();
+        let now = now_ms();
+        let expires_at = dt_to_ms(input.expires_at);
+
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO access_tokens (
+                id, user_id, token_hash, scope, peer_id, device_uuid,
+                device_info_json, created_ip, last_used_at, expires_at, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&input.user_id)
+        .bind(&input.token_hash)
+        .bind(&input.scope)
+        .bind(&input.peer_id)
+        .bind(&input.device_uuid)
+        .bind(&input.device_info_json)
+        .bind(&input.created_ip)
+        .bind(now)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub async fn authenticate_client_token(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<AuthenticatedClient>, StoreError> {
+        let now = now_ms();
+        let row: Option<AuthTokenJoinedRow> = sqlx::query_as(
+            "SELECT t.id AS token_id, t.peer_id AS token_peer_id,
+                    u.id, u.username, u.email, u.display_name, u.password_hash, u.role,
+                    u.is_active, u.totp_enabled, u.token_version, u.note,
+                    u.last_login_at, u.created_at, u.updated_at
+             FROM access_tokens t
+             INNER JOIN users u ON u.id = t.user_id
+             WHERE t.token_hash = ?
+               AND t.scope = 'client'
+               AND t.revoked_at IS NULL
+               AND t.expires_at > ?
+               AND u.is_active = 1",
+        )
+        .bind(token_hash)
+        .bind(now)
+        .fetch_optional(&self.read_pool)
+        .await?;
+
+        let Some(r) = row else {
+            return Ok(None);
+        };
+
+        Ok(Some(AuthenticatedClient {
+            token_id: r.token_id,
+            peer_id: r.token_peer_id,
+            user: User {
+                id: r.id,
+                username: r.username,
+                email: r.email,
+                display_name: r.display_name,
+                password_hash: r.password_hash,
+                role: r.role,
+                is_active: r.is_active != 0,
+                totp_enabled: r.totp_enabled != 0,
+                token_version: r.token_version,
+                note: r.note,
+                last_login_at: r.last_login_at.map(ms_to_dt),
+                created_at: ms_to_dt(r.created_at),
+                updated_at: ms_to_dt(r.updated_at),
+            },
+        }))
+    }
+
+    pub async fn revoke_token_by_hash(&self, token_hash: &str) -> Result<bool, StoreError> {
+        let now = now_ms();
+        let mut tx = self.begin_write().await?;
+        let res = sqlx::query(
+            "UPDATE access_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(token_hash)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+}

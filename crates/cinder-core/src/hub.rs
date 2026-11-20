@@ -156,6 +156,7 @@ pub struct CompletedSession {
 struct LinearizedState {
     seq: u64,
     peers: HashMap<String, PeerPresence>,
+    dirty_peers: std::collections::HashSet<String>,
 }
 
 /// Shared in-process hub connecting `cinder-signal`, `cinder-relay`, and (from M2) `cinder-api`.
@@ -225,6 +226,7 @@ impl RuntimeHub {
                 last_seen_utc: now_utc,
             },
         );
+        guard.dirty_peers.insert(peer_id.to_owned());
         if !was_online {
             guard.seq = guard.seq.saturating_add(1);
             let seq = guard.seq;
@@ -496,6 +498,23 @@ impl RuntimeHub {
             .collect()
     }
 
+    /// Drains coalesced dirty presence snapshots `(peer_id, last_ip, last_seen_utc)`
+    /// for periodic batch persistence (60s cadence + Phase B shutdown).
+    #[must_use]
+    pub fn drain_dirty_presence(&self) -> Vec<(String, String, DateTime<Utc>)> {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let dirty: Vec<String> = guard.dirty_peers.drain().collect();
+        dirty
+            .into_iter()
+            .filter_map(|peer_id| {
+                guard
+                    .peers
+                    .get(&peer_id)
+                    .map(|p| (peer_id, p.socket_addr.ip().to_string(), p.last_seen_utc))
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn completed_sessions(&self) -> Vec<CompletedSession> {
         let guard = self
@@ -503,6 +522,16 @@ impl RuntimeHub {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         guard.iter().cloned().collect()
+    }
+
+    /// Drains completed relay sessions for audit persistence.
+    #[must_use]
+    pub fn drain_completed_sessions(&self) -> Vec<CompletedSession> {
+        let mut guard = self
+            .completed_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.drain(..).collect()
     }
 
     fn emit_event(&self, event: RuntimeEvent) -> u64 {

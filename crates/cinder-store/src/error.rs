@@ -1,0 +1,28 @@
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+
+    #[error("migration error: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+
+    #[error("core error: {0}")]
+    Core(#[from] cinder_core::CoreError),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    #[error("validation error: {0}")]
+    Validation(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
