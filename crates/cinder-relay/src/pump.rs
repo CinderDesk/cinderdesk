@@ -1,0 +1,264 @@
+use bytes::BytesMut;
+use cinder_core::SessionGuard;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio_util::sync::CancellationToken;
+
+const PUMP_BUF_SIZE: usize = 32 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PumpOutcome {
+    Eof,
+    Cancelled,
+    IdleTimeout,
+    IoError,
+}
+
+/// Custom counted, cancellable bidirectional byte pump over generic
+/// `AsyncRead + AsyncWrite + Unpin + Send` streams.
+///
+/// - Drains any already-buffered unread bytes (`leftover_a`, `leftover_b`) left behind
+///   when transitioning from `FramedStream` to raw mode so pipelined traffic is never lost.
+/// - Tracks exact observed byte counts in `SessionGuard`'s `AtomicU64` counters.
+/// - Cancels promptly on `SessionGuard::cancel_token()` (kick or graceful shutdown) or
+///   shared directional idle timeout.
+pub async fn pump_bidirectional<A, B>(
+    mut stream_a: A,
+    leftover_a: BytesMut,
+    mut stream_b: B,
+    leftover_b: BytesMut,
+    guard: &SessionGuard,
+    idle_timeout: Duration,
+) -> PumpOutcome
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send,
+    B: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let cancel = guard.cancel_token().clone();
+    if cancel.is_cancelled() {
+        return PumpOutcome::Cancelled;
+    }
+
+    // Drain pipelined unread bytes before starting steady-state pumping.
+    if !leftover_a.is_empty() {
+        let len = leftover_a.len() as u64;
+        if tokio::select! {
+            biased;
+            () = cancel.cancelled() => return PumpOutcome::Cancelled,
+            res = stream_b.write_all(&leftover_a) => res.is_err(),
+        } {
+            return PumpOutcome::IoError;
+        }
+        guard.add_tx(len);
+    }
+    if !leftover_b.is_empty() {
+        let len = leftover_b.len() as u64;
+        if tokio::select! {
+            biased;
+            () = cancel.cancelled() => return PumpOutcome::Cancelled,
+            res = stream_a.write_all(&leftover_b) => res.is_err(),
+        } {
+            return PumpOutcome::IoError;
+        }
+        guard.add_rx(len);
+    }
+
+    let (mut read_a, mut write_a) = tokio::io::split(stream_a);
+    let (mut read_b, mut write_b) = tokio::io::split(stream_b);
+
+    let origin = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let tx_counter = guard.bytes_tx_counter();
+    let rx_counter = guard.bytes_rx_counter();
+
+    let a_to_b = copy_one_way(
+        &mut read_a,
+        &mut write_b,
+        Arc::clone(&tx_counter),
+        Arc::clone(&last_activity_ms),
+        origin,
+        cancel.clone(),
+    );
+    let b_to_a = copy_one_way(
+        &mut read_b,
+        &mut write_a,
+        Arc::clone(&rx_counter),
+        Arc::clone(&last_activity_ms),
+        origin,
+        cancel.clone(),
+    );
+    let watchdog = idle_watchdog(
+        Arc::clone(&last_activity_ms),
+        origin,
+        idle_timeout,
+        cancel.clone(),
+    );
+
+    tokio::select! {
+        res = a_to_b => res,
+        res = b_to_a => res,
+        res = watchdog => res,
+    }
+}
+
+async fn copy_one_way<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    counter: Arc<AtomicU64>,
+    last_activity_ms: Arc<AtomicU64>,
+    origin: Instant,
+    cancel: CancellationToken,
+) -> PumpOutcome
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; PUMP_BUF_SIZE];
+    loop {
+        let read_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return PumpOutcome::Cancelled,
+            res = reader.read(&mut buf) => res,
+        };
+
+        let n = match read_res {
+            Ok(0) => {
+                let _ = writer.shutdown().await;
+                return PumpOutcome::Eof;
+            }
+            Ok(n) => n,
+            Err(_) => return PumpOutcome::IoError,
+        };
+
+        let write_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return PumpOutcome::Cancelled,
+            res = writer.write_all(&buf[..n]) => res,
+        };
+        if write_res.is_err() {
+            return PumpOutcome::IoError;
+        }
+
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+        last_activity_ms.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+async fn idle_watchdog(
+    last_activity_ms: Arc<AtomicU64>,
+    origin: Instant,
+    idle_timeout: Duration,
+    cancel: CancellationToken,
+) -> PumpOutcome {
+    let check_every = (idle_timeout / 3)
+        .max(Duration::from_millis(25))
+        .min(Duration::from_secs(3));
+    let timeout_ms = idle_timeout.as_millis() as u64;
+    let mut interval = tokio::time::interval(check_every);
+    interval.tick().await; // skip immediate first tick
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return PumpOutcome::Cancelled,
+            _ = interval.tick() => {
+                let now_ms = origin.elapsed().as_millis() as u64;
+                let last_ms = last_activity_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_ms) >= timeout_ms {
+                    return PumpOutcome::IdleTimeout;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cinder_core::{AttemptId, RelayTicket, RuntimeHub};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+    fn dummy_ticket() -> RelayTicket {
+        let now = Instant::now();
+        RelayTicket {
+            relay_uuid: "pump-test".to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: None,
+            source_remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55555)),
+            target_peer_id: "200000001".to_owned(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(30),
+        }
+    }
+
+    #[tokio::test]
+    async fn pumps_leftovers_and_counts_bytes_and_supports_kick_cancellation() {
+        let hub = Arc::new(RuntimeHub::new());
+        let root_cancel = CancellationToken::new();
+        let guard = hub.register_relay_session(&dummy_ticket(), &root_cancel);
+        let session_id = guard.session_id();
+
+        let (mut client_a, server_a) = tokio::io::duplex(1024);
+        let (mut client_b, server_b) = tokio::io::duplex(1024);
+
+        let pump_task = tokio::spawn(async move {
+            let outcome = pump_bidirectional(
+                server_a,
+                BytesMut::from(&b"leftover-a-"[..]),
+                server_b,
+                BytesMut::from(&b"leftover-b-"[..]),
+                &guard,
+                Duration::from_secs(5),
+            )
+            .await;
+            drop(guard);
+            outcome
+        });
+
+        client_a.write_all(b"hello-b").await.unwrap();
+        client_b.write_all(b"hello-a").await.unwrap();
+
+        let mut got_b = vec![0u8; b"leftover-a-hello-b".len()];
+        client_b.read_exact(&mut got_b).await.unwrap();
+        assert_eq!(&got_b, b"leftover-a-hello-b");
+
+        let mut got_a = vec![0u8; b"leftover-b-hello-a".len()];
+        client_a.read_exact(&mut got_a).await.unwrap();
+        assert_eq!(&got_a, b"leftover-b-hello-a");
+
+        // Trigger live kick cancellation
+        assert!(hub.kick_session(session_id));
+        let outcome = pump_task.await.unwrap();
+        assert_eq!(outcome, PumpOutcome::Cancelled);
+
+        assert!(hub.active_sessions().is_empty());
+        let completed = hub.completed_sessions();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].bytes_tx, b"leftover-a-hello-b".len() as u64);
+        assert_eq!(completed[0].bytes_rx, b"leftover-b-hello-a".len() as u64);
+        assert!(completed[0].kicked);
+    }
+
+    #[tokio::test]
+    async fn pump_exits_on_idle_timeout() {
+        let hub = Arc::new(RuntimeHub::new());
+        let root_cancel = CancellationToken::new();
+        let guard = hub.register_relay_session(&dummy_ticket(), &root_cancel);
+
+        let (_client_a, server_a) = tokio::io::duplex(64);
+        let (_client_b, server_b) = tokio::io::duplex(64);
+
+        let outcome = pump_bidirectional(
+            server_a,
+            BytesMut::new(),
+            server_b,
+            BytesMut::new(),
+            &guard,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert_eq!(outcome, PumpOutcome::IdleTimeout);
+    }
+}

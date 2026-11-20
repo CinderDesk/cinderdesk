@@ -1,0 +1,129 @@
+use crate::{AttemptId, CoreError, UserId};
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::net::SocketAddr;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRecord {
+    pub peer_id: String,
+    pub hw_uuid: Vec<u8>,
+    pub pk: Vec<u8>,
+    pub last_ip: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Narrow async persistence port used by `cinder-signal`, keeping `cinder-signal`
+/// decoupled from `cinder-store` and enabling DB-free protocol unit tests.
+pub trait PeerStore: Send + Sync + 'static {
+    fn get_peer(
+        &self,
+        peer_id: &str,
+    ) -> impl Future<Output = Result<Option<PeerRecord>, CoreError>> + Send;
+
+    fn upsert_peer(&self, record: PeerRecord)
+    -> impl Future<Output = Result<(), CoreError>> + Send;
+}
+
+/// Lock-free in-memory `PeerStore` for M0 spike and protocol unit tests.
+#[derive(Debug, Default)]
+pub struct InMemoryPeerStore {
+    peers: DashMap<String, PeerRecord>,
+}
+
+impl InMemoryPeerStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+}
+
+impl PeerStore for InMemoryPeerStore {
+    async fn get_peer(&self, peer_id: &str) -> Result<Option<PeerRecord>, CoreError> {
+        Ok(self.peers.get(peer_id).map(|entry| entry.value().clone()))
+    }
+
+    async fn upsert_peer(&self, record: PeerRecord) -> Result<(), CoreError> {
+        self.peers.insert(record.peer_id.clone(), record);
+        Ok(())
+    }
+}
+
+/// Explicitly distinguishes verified authenticated callers from anonymous callers
+/// whose peer ID is cryptographically unknown on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallerIdentity {
+    Authenticated {
+        user_id: UserId,
+        peer_id: Option<String>,
+        remote_addr: SocketAddr,
+    },
+    Anonymous {
+        remote_addr: SocketAddr,
+    },
+}
+
+impl CallerIdentity {
+    #[must_use]
+    pub fn remote_addr(&self) -> SocketAddr {
+        match self {
+            Self::Authenticated { remote_addr, .. } | Self::Anonymous { remote_addr } => {
+                *remote_addr
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn verified_peer_id(&self) -> Option<&str> {
+        match self {
+            Self::Authenticated { peer_id, .. } => peer_id.as_deref(),
+            Self::Anonymous { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionRequestContext {
+    pub attempt_id: AttemptId,
+    pub caller: CallerIdentity,
+    pub target_peer_id: String,
+    pub conn_type: i32,
+    pub force_relay: bool,
+    pub has_webrtc_offer: bool,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionDecision {
+    Allow,
+    Deny { reason: String },
+}
+
+/// Pluggable connection admission policy seam (`AllowAllHook` in M0/M1;
+/// `PolicyAdmissionHook` in Phase 2).
+pub trait AdmissionHook: Send + Sync + 'static {
+    fn admit(
+        &self,
+        ctx: &ConnectionRequestContext,
+    ) -> impl Future<Output = AdmissionDecision> + Send;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AllowAllHook;
+
+impl AdmissionHook for AllowAllHook {
+    async fn admit(&self, _ctx: &ConnectionRequestContext) -> AdmissionDecision {
+        AdmissionDecision::Allow
+    }
+}

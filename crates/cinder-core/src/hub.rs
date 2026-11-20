@@ -1,0 +1,714 @@
+use crate::ids::{AttemptId, SessionId};
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, broadcast};
+use tokio_util::sync::CancellationToken;
+
+const DEFAULT_EVENT_BUS_CAPACITY: usize = 4096;
+const MAX_RECENT_COMPLETED_SESSIONS: usize = 1024;
+
+/// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 so cross-socket
+/// lookups match regardless of dual-stack listener representation.
+#[must_use]
+pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) if !v6.ip().is_loopback() => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::new(IpAddr::V4(v4), v6.port())
+            } else {
+                addr
+            }
+        }
+        _ => addr,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerPresence {
+    pub peer_id: String,
+    pub socket_addr: SocketAddr,
+    pub via_tcp: bool,
+    pub online: bool,
+    pub last_seen_mono: Instant,
+    pub last_seen_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerPresenceView {
+    pub peer_id: String,
+    pub last_ip: String,
+    pub online: bool,
+    pub last_seen_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresenceSnapshot {
+    pub snapshot_seq: u64,
+    pub items: Vec<PeerPresenceView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RuntimeEvent {
+    PeerOnline {
+        peer_id: String,
+        last_ip: String,
+        observed_at: DateTime<Utc>,
+    },
+    PeerOffline {
+        peer_id: String,
+        observed_at: DateTime<Utc>,
+    },
+    SessionOpened {
+        session_id: SessionId,
+        attempt_id: AttemptId,
+        relay_uuid: String,
+        source_peer_id: Option<String>,
+        source_remote_addr: SocketAddr,
+        target_peer_id: String,
+        can_kick: bool,
+        started_at: DateTime<Utc>,
+    },
+    SessionClosed {
+        session_id: SessionId,
+        attempt_id: AttemptId,
+        relay_uuid: String,
+        source_peer_id: Option<String>,
+        source_remote_addr: SocketAddr,
+        target_peer_id: String,
+        bytes_tx: u64,
+        bytes_rx: u64,
+        kicked: bool,
+        closed_at: DateTime<Utc>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SequencedEvent {
+    pub seq: u64,
+    pub event: RuntimeEvent,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingConnectionIntent {
+    pub attempt_id: AttemptId,
+    pub controller_addr: SocketAddr,
+    pub source_peer_id: Option<String>,
+    pub target_peer_id: String,
+    pub created_at: Instant,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelayTicket {
+    pub relay_uuid: String,
+    pub attempt_id: AttemptId,
+    pub source_peer_id: Option<String>,
+    pub source_remote_addr: SocketAddr,
+    pub target_peer_id: String,
+    pub created_at: Instant,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct RelayTicketEntry {
+    ticket: RelayTicket,
+    claimed_legs: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveSession {
+    pub session_id: SessionId,
+    pub attempt_id: AttemptId,
+    pub relay_uuid: String,
+    pub source_peer_id: Option<String>,
+    pub source_remote_addr: SocketAddr,
+    pub target_peer_id: String,
+    pub started_at: DateTime<Utc>,
+    pub bytes_tx: Arc<AtomicU64>,
+    pub bytes_rx: Arc<AtomicU64>,
+    pub cancel: CancellationToken,
+    pub kicked: Arc<AtomicBool>,
+    pub can_kick: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedSession {
+    pub session_id: SessionId,
+    pub attempt_id: AttemptId,
+    pub relay_uuid: String,
+    pub source_peer_id: Option<String>,
+    pub source_remote_addr: SocketAddr,
+    pub target_peer_id: String,
+    pub started_at: DateTime<Utc>,
+    pub closed_at: DateTime<Utc>,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub kicked: bool,
+}
+
+#[derive(Debug, Default)]
+struct LinearizedState {
+    seq: u64,
+    peers: HashMap<String, PeerPresence>,
+}
+
+/// Shared in-process hub connecting `cinder-signal`, `cinder-relay`, and (from M2) `cinder-api`.
+pub struct RuntimeHub {
+    state: RwLock<LinearizedState>,
+    events_tx: broadcast::Sender<SequencedEvent>,
+    pending_intents: DashMap<SocketAddr, PendingConnectionIntent>,
+    relay_tickets: DashMap<String, RelayTicketEntry>,
+    ticket_waiters: DashMap<String, Arc<Notify>>,
+    active_sessions: DashMap<SessionId, ActiveSession>,
+    completed_sessions: RwLock<VecDeque<CompletedSession>>,
+}
+
+impl std::fmt::Debug for RuntimeHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeHub")
+            .field("active_sessions", &self.active_sessions.len())
+            .field("relay_tickets", &self.relay_tickets.len())
+            .field("pending_intents", &self.pending_intents.len())
+            .finish()
+    }
+}
+
+impl Default for RuntimeHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RuntimeHub {
+    #[must_use]
+    pub fn new() -> Self {
+        let (events_tx, _) = broadcast::channel(DEFAULT_EVENT_BUS_CAPACITY);
+        Self {
+            state: RwLock::new(LinearizedState::default()),
+            events_tx,
+            pending_intents: DashMap::new(),
+            relay_tickets: DashMap::new(),
+            ticket_waiters: DashMap::new(),
+            active_sessions: DashMap::new(),
+            completed_sessions: RwLock::new(VecDeque::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<SequencedEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Atomically updates peer presence, assigns the next monotonic `seq`, and publishes
+    /// the event on `EventBus` under the same write lock so `presence_snapshot()` has a
+    /// strict linearization point with event delivery.
+    pub fn record_peer_seen(&self, peer_id: &str, socket_addr: SocketAddr, via_tcp: bool) -> u64 {
+        let now_mono = Instant::now();
+        let now_utc = Utc::now();
+        let norm_addr = normalize_socket_addr(socket_addr);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let was_online = guard.peers.get(peer_id).is_some_and(|p| p.online);
+        guard.peers.insert(
+            peer_id.to_owned(),
+            PeerPresence {
+                peer_id: peer_id.to_owned(),
+                socket_addr: norm_addr,
+                via_tcp,
+                online: true,
+                last_seen_mono: now_mono,
+                last_seen_utc: now_utc,
+            },
+        );
+        if !was_online {
+            guard.seq = guard.seq.saturating_add(1);
+            let seq = guard.seq;
+            let _ = self.events_tx.send(SequencedEvent {
+                seq,
+                event: RuntimeEvent::PeerOnline {
+                    peer_id: peer_id.to_owned(),
+                    last_ip: norm_addr.ip().to_string(),
+                    observed_at: now_utc,
+                },
+            });
+            seq
+        } else {
+            guard.seq
+        }
+    }
+
+    pub fn mark_peer_offline(&self, peer_id: &str) -> u64 {
+        let now_utc = Utc::now();
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.peers.get_mut(peer_id)
+            && entry.online
+        {
+            entry.online = false;
+            guard.seq = guard.seq.saturating_add(1);
+            let seq = guard.seq;
+            let _ = self.events_tx.send(SequencedEvent {
+                seq,
+                event: RuntimeEvent::PeerOffline {
+                    peer_id: peer_id.to_owned(),
+                    observed_at: now_utc,
+                },
+            });
+            return seq;
+        }
+        guard.seq
+    }
+
+    #[must_use]
+    pub fn get_peer_presence(&self, peer_id: &str) -> Option<PeerPresence> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.peers.get(peer_id).cloned()
+    }
+
+    #[must_use]
+    pub fn is_peer_online(&self, peer_id: &str, ttl: Duration) -> bool {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .peers
+            .get(peer_id)
+            .is_some_and(|p| p.online && p.last_seen_mono.elapsed() < ttl)
+    }
+
+    #[must_use]
+    pub fn presence_snapshot(&self, ttl: Duration) -> PresenceSnapshot {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let items = guard
+            .peers
+            .values()
+            .map(|p| PeerPresenceView {
+                peer_id: p.peer_id.clone(),
+                last_ip: p.socket_addr.ip().to_string(),
+                online: p.online && p.last_seen_mono.elapsed() < ttl,
+                last_seen_utc: p.last_seen_utc,
+            })
+            .collect();
+        PresenceSnapshot {
+            snapshot_seq: guard.seq,
+            items,
+        }
+    }
+
+    pub fn register_intent(&self, mut intent: PendingConnectionIntent) {
+        intent.controller_addr = normalize_socket_addr(intent.controller_addr);
+        self.pending_intents.insert(intent.controller_addr, intent);
+    }
+
+    #[must_use]
+    pub fn match_intent(
+        &self,
+        controller_addr: SocketAddr,
+        expected_target: Option<&str>,
+    ) -> Option<PendingConnectionIntent> {
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let found = self.pending_intents.get(&key).map(|e| e.value().clone())?;
+        if found.expires_at <= now {
+            self.pending_intents.remove(&key);
+            return None;
+        }
+        if let Some(target) = expected_target
+            && !target.is_empty()
+            && found.target_peer_id != target
+        {
+            return None;
+        }
+        Some(found)
+    }
+
+    pub fn remove_intent(&self, controller_addr: SocketAddr) {
+        let key = normalize_socket_addr(controller_addr);
+        self.pending_intents.remove(&key);
+    }
+
+    pub fn mint_relay_ticket(&self, ticket: RelayTicket) {
+        let relay_uuid = ticket.relay_uuid.clone();
+        self.relay_tickets.insert(
+            relay_uuid.clone(),
+            RelayTicketEntry {
+                ticket,
+                claimed_legs: 0,
+            },
+        );
+        if let Some(waiter) = self.ticket_waiters.get(&relay_uuid) {
+            waiter.notify_waiters();
+        }
+    }
+
+    #[must_use]
+    pub fn try_claim_relay_ticket(&self, relay_uuid: &str) -> Option<RelayTicket> {
+        let now = Instant::now();
+        let mut entry = self.relay_tickets.get_mut(relay_uuid)?;
+        if entry.ticket.expires_at <= now {
+            drop(entry);
+            self.relay_tickets.remove(relay_uuid);
+            return None;
+        }
+        if entry.claimed_legs >= 2 {
+            return None;
+        }
+        entry.claimed_legs += 1;
+        Some(entry.ticket.clone())
+    }
+
+    /// Waits up to `grace` for a `RelayTicket` to be minted for `relay_uuid`, absorbing
+    /// TCP cross-connection arrival reordering between `:21116` `RelayResponse` and `:21117`.
+    pub async fn claim_relay_ticket_with_grace(
+        &self,
+        relay_uuid: &str,
+        grace: Duration,
+    ) -> Option<RelayTicket> {
+        if let Some(ticket) = self.try_claim_relay_ticket(relay_uuid) {
+            return Some(ticket);
+        }
+        if grace.is_zero() {
+            return None;
+        }
+
+        let notify = self
+            .ticket_waiters
+            .entry(relay_uuid.to_owned())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone();
+
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            // Register in Notify waiter list BEFORE re-checking the map so no wakeup can be lost.
+            notified.as_mut().enable();
+
+            if let Some(ticket) = self.try_claim_relay_ticket(relay_uuid) {
+                self.cleanup_ticket_waiter(relay_uuid, &notify);
+                return Some(ticket);
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                self.cleanup_ticket_waiter(relay_uuid, &notify);
+                return None;
+            }
+            if tokio::time::timeout(deadline - now, notified)
+                .await
+                .is_err()
+            {
+                let res = self.try_claim_relay_ticket(relay_uuid);
+                self.cleanup_ticket_waiter(relay_uuid, &notify);
+                return res;
+            }
+        }
+    }
+
+    fn cleanup_ticket_waiter(&self, relay_uuid: &str, notify: &Arc<Notify>) {
+        // Remove waiter only if no other task holds a clone besides the map and `notify`.
+        let _ = self.ticket_waiters.remove_if(relay_uuid, |_, v| {
+            Arc::ptr_eq(v, notify) && Arc::strong_count(v) <= 2
+        });
+    }
+
+    pub fn prune_expired(&self) {
+        let now = Instant::now();
+        self.pending_intents.retain(|_, v| v.expires_at > now);
+        self.relay_tickets.retain(|_, v| v.ticket.expires_at > now);
+    }
+
+    /// Registers an active relay session and returns an RAII `SessionGuard` that
+    /// guarantees deregistration, final byte-count capture, and `SessionClosed` emission on drop.
+    #[must_use]
+    pub fn register_relay_session(
+        self: &Arc<Self>,
+        ticket: &RelayTicket,
+        parent_cancel: &CancellationToken,
+    ) -> SessionGuard {
+        let session_id = SessionId::new();
+        let started_at = Utc::now();
+        let bytes_tx = Arc::new(AtomicU64::new(0));
+        let bytes_rx = Arc::new(AtomicU64::new(0));
+        let cancel = parent_cancel.child_token();
+        let kicked = Arc::new(AtomicBool::new(false));
+
+        let session = ActiveSession {
+            session_id,
+            attempt_id: ticket.attempt_id,
+            relay_uuid: ticket.relay_uuid.clone(),
+            source_peer_id: ticket.source_peer_id.clone(),
+            source_remote_addr: ticket.source_remote_addr,
+            target_peer_id: ticket.target_peer_id.clone(),
+            started_at,
+            bytes_tx: Arc::clone(&bytes_tx),
+            bytes_rx: Arc::clone(&bytes_rx),
+            cancel: cancel.clone(),
+            kicked: Arc::clone(&kicked),
+            can_kick: true,
+        };
+        self.active_sessions.insert(session_id, session);
+
+        self.emit_event(RuntimeEvent::SessionOpened {
+            session_id,
+            attempt_id: ticket.attempt_id,
+            relay_uuid: ticket.relay_uuid.clone(),
+            source_peer_id: ticket.source_peer_id.clone(),
+            source_remote_addr: ticket.source_remote_addr,
+            target_peer_id: ticket.target_peer_id.clone(),
+            can_kick: true,
+            started_at,
+        });
+
+        SessionGuard {
+            hub: Arc::clone(self),
+            session_id,
+            attempt_id: ticket.attempt_id,
+            relay_uuid: ticket.relay_uuid.clone(),
+            source_peer_id: ticket.source_peer_id.clone(),
+            source_remote_addr: ticket.source_remote_addr,
+            target_peer_id: ticket.target_peer_id.clone(),
+            started_at,
+            bytes_tx,
+            bytes_rx,
+            cancel,
+            kicked,
+        }
+    }
+
+    pub fn kick_session(&self, session_id: SessionId) -> bool {
+        if let Some(session) = self.active_sessions.get(&session_id) {
+            session.kicked.store(true, Ordering::Release);
+            session.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[must_use]
+    pub fn active_sessions(&self) -> Vec<ActiveSession> {
+        self.active_sessions
+            .iter()
+            .map(|e| e.value().clone())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn completed_sessions(&self) -> Vec<CompletedSession> {
+        let guard = self
+            .completed_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
+    }
+
+    fn emit_event(&self, event: RuntimeEvent) -> u64 {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.seq = guard.seq.saturating_add(1);
+        let seq = guard.seq;
+        let _ = self.events_tx.send(SequencedEvent { seq, event });
+        seq
+    }
+
+    fn finish_session(&self, completed: CompletedSession) {
+        self.active_sessions.remove(&completed.session_id);
+        self.emit_event(RuntimeEvent::SessionClosed {
+            session_id: completed.session_id,
+            attempt_id: completed.attempt_id,
+            relay_uuid: completed.relay_uuid.clone(),
+            source_peer_id: completed.source_peer_id.clone(),
+            source_remote_addr: completed.source_remote_addr,
+            target_peer_id: completed.target_peer_id.clone(),
+            bytes_tx: completed.bytes_tx,
+            bytes_rx: completed.bytes_rx,
+            kicked: completed.kicked,
+            closed_at: completed.closed_at,
+        });
+        let mut guard = self
+            .completed_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_RECENT_COMPLETED_SESSIONS {
+            guard.pop_front();
+        }
+        guard.push_back(completed);
+    }
+}
+
+/// RAII guard for an active relay session. Dropping it automatically deregisters
+/// the session, captures final `AtomicU64` counters, and records `CompletedSession`.
+pub struct SessionGuard {
+    hub: Arc<RuntimeHub>,
+    session_id: SessionId,
+    attempt_id: AttemptId,
+    relay_uuid: String,
+    source_peer_id: Option<String>,
+    source_remote_addr: SocketAddr,
+    target_peer_id: String,
+    started_at: DateTime<Utc>,
+    bytes_tx: Arc<AtomicU64>,
+    bytes_rx: Arc<AtomicU64>,
+    cancel: CancellationToken,
+    kicked: Arc<AtomicBool>,
+}
+
+impl SessionGuard {
+    #[must_use]
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    #[must_use]
+    pub const fn attempt_id(&self) -> AttemptId {
+        self.attempt_id
+    }
+
+    #[must_use]
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    #[must_use]
+    pub fn bytes_tx_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.bytes_tx)
+    }
+
+    #[must_use]
+    pub fn bytes_rx_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.bytes_rx)
+    }
+
+    pub fn add_tx(&self, n: u64) {
+        self.bytes_tx.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn add_rx(&self, n: u64) {
+        self.bytes_rx.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let completed = CompletedSession {
+            session_id: self.session_id,
+            attempt_id: self.attempt_id,
+            relay_uuid: self.relay_uuid.clone(),
+            source_peer_id: self.source_peer_id.clone(),
+            source_remote_addr: self.source_remote_addr,
+            target_peer_id: self.target_peer_id.clone(),
+            started_at: self.started_at,
+            closed_at: Utc::now(),
+            bytes_tx: self.bytes_tx.load(Ordering::Acquire),
+            bytes_rx: self.bytes_rx.load(Ordering::Acquire),
+            kicked: self.kicked.load(Ordering::Acquire),
+        };
+        self.hub.finish_session(completed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[tokio::test]
+    async fn arrival_grace_wakes_when_ticket_minted_late() {
+        let hub = Arc::new(RuntimeHub::new());
+        let hub_writer = Arc::clone(&hub);
+        let uuid = "late-arrival-uuid".to_owned();
+        let uuid_writer = uuid.clone();
+        let attempt_id = AttemptId::new();
+
+        let mint_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let now = Instant::now();
+            hub_writer.mint_relay_ticket(RelayTicket {
+                relay_uuid: uuid_writer,
+                attempt_id,
+                source_peer_id: None,
+                source_remote_addr: SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(198, 51, 100, 10),
+                    50001,
+                )),
+                target_peer_id: "200000001".to_owned(),
+                created_at: now,
+                expires_at: now + Duration::from_secs(30),
+            });
+        });
+
+        let claimed = hub
+            .claim_relay_ticket_with_grace(&uuid, Duration::from_millis(400))
+            .await;
+        mint_task.await.unwrap();
+        let claimed = claimed.expect("ticket should arrive within grace window");
+        assert_eq!(claimed.attempt_id, attempt_id);
+        assert!(claimed.source_peer_id.is_none());
+
+        // Second leg succeeds, third unauthorized leg is rejected.
+        assert!(hub.try_claim_relay_ticket(&uuid).is_some());
+        assert!(hub.try_claim_relay_ticket(&uuid).is_none());
+    }
+
+    #[tokio::test]
+    async fn arrival_grace_times_out_when_ticket_never_arrives() {
+        let hub = RuntimeHub::new();
+        let claimed = hub
+            .claim_relay_ticket_with_grace("missing-uuid", Duration::from_millis(30))
+            .await;
+        assert!(claimed.is_none());
+    }
+
+    #[test]
+    fn linearized_snapshot_matches_monotonic_seq() {
+        let hub = RuntimeHub::new();
+        let mut rx = hub.subscribe();
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345));
+
+        let seq1 = hub.record_peer_seen("100000001", addr, false);
+        let snap = hub.presence_snapshot(Duration::from_secs(90));
+        assert_eq!(snap.snapshot_seq, seq1);
+        assert_eq!(snap.items.len(), 1);
+        assert!(snap.items[0].online);
+
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.seq, seq1);
+    }
+
+    #[test]
+    fn session_guard_records_bytes_and_deregisters_on_drop() {
+        let hub = Arc::new(RuntimeHub::new());
+        let parent = CancellationToken::new();
+        let now = Instant::now();
+        let ticket = RelayTicket {
+            relay_uuid: "sess-1".to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: None,
+            source_remote_addr: SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(198, 51, 100, 10),
+                50001,
+            )),
+            target_peer_id: "200000001".to_owned(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(30),
+        };
+        let sid = {
+            let guard = hub.register_relay_session(&ticket, &parent);
+            guard.add_tx(1024);
+            guard.add_rx(2048);
+            assert_eq!(hub.active_sessions().len(), 1);
+            assert!(hub.kick_session(guard.session_id()));
+            assert!(guard.cancel_token().is_cancelled());
+            guard.session_id()
+        };
+        assert!(hub.active_sessions().is_empty());
+        let completed = hub.completed_sessions();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].session_id, sid);
+        assert_eq!(completed[0].bytes_tx, 1024);
+        assert_eq!(completed[0].bytes_rx, 2048);
+        assert!(completed[0].kicked);
+    }
+}

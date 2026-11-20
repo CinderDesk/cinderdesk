@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cinder-core",
+    "crates/cinder-proto",
+    "crates/cinder-signal",
+    "crates/cinder-relay",
+    "crates/cinderdesk",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+cinder-core = { path = "crates/cinder-core" }
+cinder-proto = { path = "crates/cinder-proto" }
+cinder-signal = { path = "crates/cinder-signal" }
+cinder-relay = { path = "crates/cinder-relay" }
+
+base64 = "0.22"
+blake2 = "0.10"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+crypto_box = { version = "0.9", features = ["salsa20", "std"] }
+crypto_secretbox = { version = "0.1", features = ["std"] }
+dashmap = "6"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+prost = "0.13"
+prost-build = "0.13"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

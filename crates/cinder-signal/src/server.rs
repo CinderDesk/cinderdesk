@@ -1,0 +1,856 @@
+use crate::error::SignalError;
+use crate::nat_online::handle_nat_online_stream;
+use crate::tcp::handle_tcp_signal_stream;
+use crate::udp::run_udp_loop;
+use bytes::Bytes;
+use chrono::Utc;
+use cinder_core::{
+    AdmissionDecision, AdmissionHook, AttemptId, CallerIdentity, ConnectionRequestContext,
+    PeerRecord, PeerStore, PendingConnectionIntent, RelayTicket, RuntimeHub, ServerKeys,
+    SignalConfig,
+};
+use cinder_proto::pb::{
+    ConfigUpdate, FetchLocalAddr, IceCandidate, LocalAddr, NatType, PunchHole, PunchHoleRequest,
+    PunchHoleResponse, PunchHoleSent, RegisterPeer, RegisterPeerResponse, RegisterPk,
+    RegisterPkResponse, RelayResponse, RendezvousMessage, RequestRelay, TestNatRequest,
+    TestNatResponse, punch_hole_response, register_pk_response, relay_response, rendezvous_message,
+};
+use cinder_proto::{AddrMangle, sign_id_pk, try_into_v4};
+use dashmap::DashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+const CHANNEL_CAPACITY: usize = 256;
+const UDP_OUTBOUND_CAPACITY: usize = 4096;
+
+pub struct SignalState<P: PeerStore, A: AdmissionHook> {
+    config: SignalConfig,
+    keys: ServerKeys,
+    hub: Arc<RuntimeHub>,
+    peer_store: Arc<P>,
+    admission: Arc<A>,
+    udp_tx: mpsc::Sender<(RendezvousMessage, SocketAddr)>,
+    tcp_sessions: DashMap<SocketAddr, mpsc::Sender<RendezvousMessage>>,
+    tcp_peers: DashMap<String, mpsc::Sender<RendezvousMessage>>,
+    relay_rotation: AtomicUsize,
+    send_key_exchange: AtomicBool,
+}
+
+impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
+    #[must_use]
+    pub fn new(
+        config: SignalConfig,
+        keys: ServerKeys,
+        hub: Arc<RuntimeHub>,
+        peer_store: Arc<P>,
+        admission: Arc<A>,
+    ) -> (Self, mpsc::Receiver<(RendezvousMessage, SocketAddr)>) {
+        let (udp_tx, udp_rx) = mpsc::channel(UDP_OUTBOUND_CAPACITY);
+        let state = Self {
+            config,
+            keys,
+            hub,
+            peer_store,
+            admission,
+            udp_tx,
+            tcp_sessions: DashMap::new(),
+            tcp_peers: DashMap::new(),
+            relay_rotation: AtomicUsize::new(0),
+            send_key_exchange: AtomicBool::new(true),
+        };
+        (state, udp_rx)
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &SignalConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn keys(&self) -> &ServerKeys {
+        &self.keys
+    }
+
+    #[must_use]
+    pub fn hub(&self) -> &Arc<RuntimeHub> {
+        &self.hub
+    }
+
+    #[must_use]
+    pub fn peer_store(&self) -> &Arc<P> {
+        &self.peer_store
+    }
+
+    #[must_use]
+    pub fn send_key_exchange_enabled(&self) -> bool {
+        self.send_key_exchange.load(Ordering::Acquire)
+    }
+
+    /// Allows tests to disable server-first `KeyExchange` to verify official `1.5.0`
+    /// offer `KeyExchange`-failure fallback behavior.
+    pub fn set_send_key_exchange(&self, enabled: bool) {
+        self.send_key_exchange.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn register_tcp_session(
+        &self,
+        remote_addr: SocketAddr,
+    ) -> (
+        SocketAddr,
+        mpsc::Sender<RendezvousMessage>,
+        mpsc::Receiver<RendezvousMessage>,
+    ) {
+        let norm = try_into_v4(remote_addr);
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        self.tcp_sessions.insert(norm, tx.clone());
+        (norm, tx, rx)
+    }
+
+    pub(crate) fn unregister_tcp_session(
+        &self,
+        norm_addr: SocketAddr,
+        tx: &mpsc::Sender<RendezvousMessage>,
+    ) {
+        let _ = self
+            .tcp_sessions
+            .remove_if(&norm_addr, |_, existing| existing.same_channel(tx));
+        self.hub.remove_intent(norm_addr);
+    }
+
+    pub(crate) fn register_tcp_peer(&self, peer_id: String, tx: mpsc::Sender<RendezvousMessage>) {
+        self.tcp_peers.insert(peer_id, tx);
+    }
+
+    pub(crate) fn unregister_tcp_peer(&self, peer_id: &str, tx: &mpsc::Sender<RendezvousMessage>) {
+        let removed = self
+            .tcp_peers
+            .remove_if(peer_id, |_, existing| existing.same_channel(tx))
+            .is_some();
+        if removed {
+            self.hub.mark_peer_offline(peer_id);
+        }
+    }
+
+    #[must_use]
+    pub fn pick_relay_server(&self) -> String {
+        let list = &self.config.relay_servers;
+        if list.is_empty() {
+            return String::new();
+        }
+        if list.len() == 1 {
+            return list[0].clone();
+        }
+        let idx = self.relay_rotation.fetch_add(1, Ordering::Relaxed) % list.len();
+        list[idx].clone()
+    }
+
+    pub async fn send_udp(&self, msg: RendezvousMessage, addr: SocketAddr) {
+        if self.udp_tx.try_send((msg, addr)).is_err() {
+            warn!(%addr, "dropping outbound UDP signaling message: queue full or closed");
+        }
+    }
+
+    pub async fn send_to_peer(&self, peer_id: &str, msg: RendezvousMessage) -> bool {
+        if let Some(tx) = self.tcp_peers.get(peer_id).map(|e| e.value().clone())
+            && tx.send(msg.clone()).await.is_ok()
+        {
+            return true;
+        }
+        if let Some(presence) = self.hub.get_peer_presence(peer_id)
+            && !presence.via_tcp
+        {
+            self.send_udp(msg, presence.socket_addr).await;
+            return true;
+        }
+        false
+    }
+
+    pub async fn send_to_controller(
+        &self,
+        controller_addr: SocketAddr,
+        msg: RendezvousMessage,
+        prefer_udp: bool,
+    ) -> bool {
+        let norm = try_into_v4(controller_addr);
+        if !prefer_udp && let Some(tx) = self.tcp_sessions.get(&norm).map(|e| e.value().clone()) {
+            return tx.send(msg).await.is_ok();
+        }
+        self.send_udp(msg, norm).await;
+        true
+    }
+
+    pub async fn sign_peer_pk(&self, version: &str, peer_id: &str) -> Bytes {
+        if version.is_empty() || peer_id.is_empty() {
+            return Bytes::new();
+        }
+        match self.peer_store.get_peer(peer_id).await {
+            Ok(Some(record)) if record.pk.len() == 32 => {
+                Bytes::from(sign_id_pk(peer_id, &record.pk, &self.keys))
+            }
+            _ => Bytes::new(),
+        }
+    }
+
+    pub async fn handle_register_peer(
+        &self,
+        rp: RegisterPeer,
+        addr: SocketAddr,
+    ) -> Vec<RendezvousMessage> {
+        let mut replies = Vec::new();
+        if rp.id.is_empty() {
+            return replies;
+        }
+        let norm = try_into_v4(addr);
+        let ip_str = norm.ip().to_string();
+        let existing = self.peer_store.get_peer(&rp.id).await.ok().flatten();
+        let request_pk = match existing {
+            Some(record) => {
+                let ip_changed = !norm.ip().is_loopback() && record.last_ip != ip_str;
+                record.pk.len() != 32 || ip_changed
+            }
+            None => true,
+        };
+
+        if !request_pk {
+            self.hub.record_peer_seen(&rp.id, norm, false);
+        }
+
+        replies.push(RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPeerResponse(
+                RegisterPeerResponse { request_pk },
+            )),
+        });
+
+        if self.config.serial > rp.serial {
+            replies.push(RendezvousMessage {
+                union: Some(rendezvous_message::Union::ConfigureUpdate(ConfigUpdate {
+                    serial: self.config.serial,
+                    rendezvous_servers: self.config.rendezvous_servers.clone(),
+                })),
+            });
+        }
+        replies
+    }
+
+    pub async fn handle_register_pk(
+        &self,
+        rk: RegisterPk,
+        addr: SocketAddr,
+        via_tcp: bool,
+    ) -> (RegisterPkResponse, Option<String>) {
+        if rk.uuid.is_empty() || rk.pk.len() != 32 {
+            return (
+                RegisterPkResponse {
+                    result: register_pk_response::Result::UuidMismatch as i32,
+                    keep_alive: 0,
+                },
+                None,
+            );
+        }
+        if rk.id.len() < 6 || rk.id.len() > 100 {
+            return (
+                RegisterPkResponse {
+                    result: register_pk_response::Result::InvalidIdFormat as i32,
+                    keep_alive: 0,
+                },
+                None,
+            );
+        }
+
+        let norm = try_into_v4(addr);
+        let ip_str = norm.ip().to_string();
+        let existing = match self.peer_store.get_peer(&rk.id).await {
+            Ok(val) => val,
+            Err(err) => {
+                warn!(peer_id = %rk.id, error = %err, "peer_store lookup failed");
+                return (
+                    RegisterPkResponse {
+                        result: register_pk_response::Result::ServerError as i32,
+                        keep_alive: 0,
+                    },
+                    None,
+                );
+            }
+        };
+
+        if let Some(old) = existing
+            && !old.hw_uuid.is_empty()
+        {
+            if old.hw_uuid.as_slice() != rk.uuid.as_ref() {
+                warn!(peer_id = %rk.id, "RegisterPk rejected: hw_uuid mismatch");
+                return (
+                    RegisterPkResponse {
+                        result: register_pk_response::Result::UuidMismatch as i32,
+                        keep_alive: 0,
+                    },
+                    None,
+                );
+            }
+            if old.last_ip != ip_str && old.pk.as_slice() != rk.pk.as_ref() {
+                warn!(peer_id = %rk.id, "RegisterPk rejected: ip and pk both changed");
+                return (
+                    RegisterPkResponse {
+                        result: register_pk_response::Result::UuidMismatch as i32,
+                        keep_alive: 0,
+                    },
+                    None,
+                );
+            }
+        }
+
+        let record = PeerRecord {
+            peer_id: rk.id.clone(),
+            hw_uuid: rk.uuid.to_vec(),
+            pk: rk.pk.to_vec(),
+            last_ip: ip_str,
+            updated_at: Utc::now(),
+        };
+        if let Err(err) = self.peer_store.upsert_peer(record).await {
+            warn!(peer_id = %rk.id, error = %err, "peer_store upsert failed");
+            return (
+                RegisterPkResponse {
+                    result: register_pk_response::Result::ServerError as i32,
+                    keep_alive: 0,
+                },
+                None,
+            );
+        }
+
+        self.hub.record_peer_seen(&rk.id, norm, via_tcp);
+        let keep_alive = if via_tcp { 30_000 } else { 0 };
+        (
+            RegisterPkResponse {
+                result: register_pk_response::Result::Ok as i32,
+                keep_alive,
+            },
+            Some(rk.id),
+        )
+    }
+
+    pub async fn handle_punch_hole_request(
+        &self,
+        ph: PunchHoleRequest,
+        caller_addr: SocketAddr,
+        from_udp: bool,
+    ) -> Option<RendezvousMessage> {
+        let norm_caller = try_into_v4(caller_addr);
+        if self.config.require_key && ph.licence_key != self.keys.public_key_base64() {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleResponse(
+                    PunchHoleResponse {
+                        failure: punch_hole_response::Failure::LicenseMismatch as i32,
+                        ..Default::default()
+                    },
+                )),
+            });
+        }
+
+        let attempt_id = AttemptId::new();
+        let caller = CallerIdentity::Anonymous {
+            remote_addr: norm_caller,
+        };
+        let ctx = ConnectionRequestContext {
+            attempt_id,
+            caller: caller.clone(),
+            target_peer_id: ph.id.clone(),
+            conn_type: ph.conn_type,
+            force_relay: ph.force_relay || self.config.always_use_relay,
+            has_webrtc_offer: !ph.webrtc_sdp_offer.is_empty(),
+            token: if ph.token.is_empty() {
+                None
+            } else {
+                Some(ph.token.clone())
+            },
+        };
+        if let AdmissionDecision::Deny { reason } = self.admission.admit(&ctx).await {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleResponse(
+                    PunchHoleResponse {
+                        other_failure: reason,
+                        ..Default::default()
+                    },
+                )),
+            });
+        }
+
+        let peer_exists = self
+            .peer_store
+            .get_peer(&ph.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if !peer_exists {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleResponse(
+                    PunchHoleResponse {
+                        failure: punch_hole_response::Failure::IdNotExist as i32,
+                        ..Default::default()
+                    },
+                )),
+            });
+        }
+
+        let Some(presence) = self.hub.get_peer_presence(&ph.id) else {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleResponse(
+                    PunchHoleResponse {
+                        failure: punch_hole_response::Failure::Offline as i32,
+                        ..Default::default()
+                    },
+                )),
+            });
+        };
+        if !presence.online || presence.last_seen_mono.elapsed() >= self.config.presence_ttl {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleResponse(
+                    PunchHoleResponse {
+                        failure: punch_hole_response::Failure::Offline as i32,
+                        ..Default::default()
+                    },
+                )),
+            });
+        }
+
+        let now = Instant::now();
+        self.hub.register_intent(PendingConnectionIntent {
+            attempt_id,
+            controller_addr: norm_caller,
+            source_peer_id: caller.verified_peer_id().map(ToOwned::to_owned),
+            target_peer_id: ph.id.clone(),
+            created_at: now,
+            expires_at: now + self.config.intent_ttl,
+        });
+
+        let relay_server = self.pick_relay_server();
+        let force_relay = ph.force_relay || self.config.always_use_relay;
+        let nat_type = if force_relay {
+            NatType::Symmetric as i32
+        } else {
+            ph.nat_type
+        };
+
+        let same_intranet = norm_caller.ip() == presence.socket_addr.ip();
+        let encoded_caller = Bytes::from(AddrMangle::encode(norm_caller));
+
+        let msg_to_peer = if same_intranet && !force_relay && ph.webrtc_sdp_offer.is_empty() {
+            debug!(
+                attempt_id = %attempt_id,
+                target_peer_id = %ph.id,
+                %norm_caller,
+                "forwarding FetchLocalAddr"
+            );
+            RendezvousMessage {
+                union: Some(rendezvous_message::Union::FetchLocalAddr(FetchLocalAddr {
+                    socket_addr: encoded_caller,
+                    relay_server,
+                    socket_addr_v6: ph.socket_addr_v6,
+                    control_permissions: None,
+                    controlled_context: None,
+                })),
+            }
+        } else {
+            debug!(
+                attempt_id = %attempt_id,
+                target_peer_id = %ph.id,
+                %norm_caller,
+                has_offer = !ph.webrtc_sdp_offer.is_empty(),
+                force_relay,
+                "forwarding PunchHole"
+            );
+            RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHole(PunchHole {
+                    socket_addr: encoded_caller,
+                    relay_server,
+                    nat_type,
+                    udp_port: ph.udp_port,
+                    force_relay,
+                    upnp_port: ph.upnp_port,
+                    socket_addr_v6: ph.socket_addr_v6,
+                    control_permissions: None,
+                    controlled_context: None,
+                    webrtc_sdp_offer: ph.webrtc_sdp_offer,
+                })),
+            }
+        };
+
+        if !self.send_to_peer(&ph.id, msg_to_peer).await {
+            if from_udp {
+                self.hub.remove_intent(norm_caller);
+            }
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleResponse(
+                    PunchHoleResponse {
+                        failure: punch_hole_response::Failure::Offline as i32,
+                        ..Default::default()
+                    },
+                )),
+            });
+        }
+
+        None
+    }
+
+    pub async fn handle_request_relay(
+        &self,
+        mut rf: RequestRelay,
+        caller_addr: SocketAddr,
+    ) -> Option<RendezvousMessage> {
+        let norm_caller = try_into_v4(caller_addr);
+        if rf.id.is_empty() || rf.uuid.is_empty() {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
+                    refuse_reason: "Invalid relay request".to_owned(),
+                    ..Default::default()
+                })),
+            });
+        }
+
+        let attempt_id = AttemptId::new();
+        let caller = CallerIdentity::Anonymous {
+            remote_addr: norm_caller,
+        };
+        let ctx = ConnectionRequestContext {
+            attempt_id,
+            caller: caller.clone(),
+            target_peer_id: rf.id.clone(),
+            conn_type: rf.conn_type,
+            force_relay: true,
+            has_webrtc_offer: false,
+            token: if rf.token.is_empty() {
+                None
+            } else {
+                Some(rf.token.clone())
+            },
+        };
+        if let AdmissionDecision::Deny { reason } = self.admission.admit(&ctx).await {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
+                    refuse_reason: reason,
+                    ..Default::default()
+                })),
+            });
+        }
+
+        if !self.hub.is_peer_online(&rf.id, self.config.presence_ttl) {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
+                    refuse_reason: "Remote desktop is offline".to_owned(),
+                    ..Default::default()
+                })),
+            });
+        }
+
+        let now = Instant::now();
+        let intent = PendingConnectionIntent {
+            attempt_id,
+            controller_addr: norm_caller,
+            source_peer_id: caller.verified_peer_id().map(ToOwned::to_owned),
+            target_peer_id: rf.id.clone(),
+            created_at: now,
+            expires_at: now + self.config.intent_ttl,
+        };
+        self.hub.register_intent(intent);
+
+        // Path 1 (Controller-initiated relay): mint RelayTicket immediately before forwarding.
+        self.hub.mint_relay_ticket(RelayTicket {
+            relay_uuid: rf.uuid.clone(),
+            attempt_id,
+            source_peer_id: caller.verified_peer_id().map(ToOwned::to_owned),
+            source_remote_addr: norm_caller,
+            target_peer_id: rf.id.clone(),
+            created_at: now,
+            expires_at: now + self.config.intent_ttl,
+        });
+
+        let target_id = rf.id.clone();
+        rf.socket_addr = Bytes::from(AddrMangle::encode(norm_caller));
+        if rf.relay_server.is_empty() {
+            rf.relay_server = self.pick_relay_server();
+        }
+        let msg_to_peer = RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(rf)),
+        };
+
+        if !self.send_to_peer(&target_id, msg_to_peer).await {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
+                    refuse_reason: "Remote desktop is offline".to_owned(),
+                    ..Default::default()
+                })),
+            });
+        }
+        None
+    }
+
+    pub async fn handle_relay_response(&self, mut rr: RelayResponse, host_addr: SocketAddr) {
+        let controller_addr = try_into_v4(AddrMangle::decode(&rr.socket_addr));
+        rr.socket_addr = Bytes::new();
+
+        let host_id = match &rr.union {
+            Some(relay_response::Union::Id(id)) if !id.is_empty() => Some(id.clone()),
+            _ => None,
+        };
+
+        // Path 2 (Host-initiated relay fallback): host supplies a fresh `rr.uuid`.
+        // Bind it strictly to the matching active PendingConnectionIntent.
+        if !rr.uuid.is_empty() {
+            let Some(intent) = self.hub.match_intent(controller_addr, host_id.as_deref()) else {
+                warn!(
+                    %host_addr,
+                    %controller_addr,
+                    relay_uuid = %rr.uuid,
+                    host_id = ?host_id,
+                    "ignoring unsolicited RelayResponse: no active PendingConnectionIntent"
+                );
+                return;
+            };
+            let now = Instant::now();
+            self.hub.mint_relay_ticket(RelayTicket {
+                relay_uuid: rr.uuid.clone(),
+                attempt_id: intent.attempt_id,
+                source_peer_id: intent.source_peer_id,
+                source_remote_addr: intent.controller_addr,
+                target_peer_id: intent.target_peer_id,
+                created_at: now,
+                expires_at: now + self.config.intent_ttl,
+            });
+        }
+
+        if let Some(id) = host_id {
+            let signed_pk = self.sign_peer_pk(&rr.version, &id).await;
+            rr.union = Some(relay_response::Union::Pk(signed_pk));
+        }
+
+        let msg_out = RendezvousMessage {
+            union: Some(rendezvous_message::Union::RelayResponse(rr)),
+        };
+        let _ = self
+            .send_to_controller(controller_addr, msg_out, false)
+            .await;
+    }
+
+    pub async fn handle_punch_hole_sent(
+        &self,
+        phs: PunchHoleSent,
+        host_addr: SocketAddr,
+        from_udp: bool,
+    ) {
+        let controller_addr = try_into_v4(AddrMangle::decode(&phs.socket_addr));
+        let pk = self.sign_peer_pk(&phs.version, &phs.id).await;
+        let msg_out = RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleResponse(
+                PunchHoleResponse {
+                    socket_addr: Bytes::from(AddrMangle::encode(host_addr)),
+                    pk,
+                    failure: 0,
+                    relay_server: phs.relay_server,
+                    union: Some(punch_hole_response::Union::NatType(phs.nat_type)),
+                    other_failure: String::new(),
+                    feedback: 0,
+                    is_udp: from_udp,
+                    upnp_port: phs.upnp_port,
+                    socket_addr_v6: phs.socket_addr_v6,
+                    webrtc_sdp_answer: phs.webrtc_sdp_answer,
+                },
+            )),
+        };
+        let _ = self
+            .send_to_controller(controller_addr, msg_out, false)
+            .await;
+    }
+
+    pub async fn handle_local_addr(&self, la: LocalAddr, from_udp: bool) {
+        let controller_addr = try_into_v4(AddrMangle::decode(&la.socket_addr));
+        let pk = self.sign_peer_pk(&la.version, &la.id).await;
+        let msg_out = RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleResponse(
+                PunchHoleResponse {
+                    socket_addr: la.local_addr,
+                    pk,
+                    failure: 0,
+                    relay_server: la.relay_server,
+                    union: Some(punch_hole_response::Union::IsLocal(true)),
+                    other_failure: String::new(),
+                    feedback: 0,
+                    is_udp: from_udp,
+                    upnp_port: 0,
+                    socket_addr_v6: la.socket_addr_v6,
+                    webrtc_sdp_answer: String::new(),
+                },
+            )),
+        };
+        let _ = self
+            .send_to_controller(controller_addr, msg_out, false)
+            .await;
+    }
+
+    pub async fn handle_ice_candidate(&self, ice: IceCandidate) {
+        if !ice.id.is_empty() {
+            // Controller -> Host
+            let target_id = ice.id.clone();
+            let msg = RendezvousMessage {
+                union: Some(rendezvous_message::Union::IceCandidate(ice)),
+            };
+            let _ = self.send_to_peer(&target_id, msg).await;
+        } else if !ice.socket_addr.is_empty() {
+            // Host -> Controller (over controller's open :21116 TCP channel)
+            let controller_addr = try_into_v4(AddrMangle::decode(&ice.socket_addr));
+            let msg = RendezvousMessage {
+                union: Some(rendezvous_message::Union::IceCandidate(ice)),
+            };
+            let _ = self.send_to_controller(controller_addr, msg, false).await;
+        }
+    }
+
+    #[must_use]
+    pub fn build_test_nat_response(
+        &self,
+        req: &TestNatRequest,
+        remote_addr: SocketAddr,
+    ) -> RendezvousMessage {
+        let cu = if self.config.serial > req.serial {
+            Some(ConfigUpdate {
+                serial: self.config.serial,
+                rendezvous_servers: self.config.rendezvous_servers.clone(),
+            })
+        } else {
+            None
+        };
+        RendezvousMessage {
+            union: Some(rendezvous_message::Union::TestNatResponse(
+                TestNatResponse {
+                    port: i32::from(remote_addr.port()),
+                    cu,
+                },
+            )),
+        }
+    }
+}
+
+pub struct SignalServer<P: PeerStore, A: AdmissionHook> {
+    state: Arc<SignalState<P, A>>,
+    udp_rx: mpsc::Receiver<(RendezvousMessage, SocketAddr)>,
+    nat_listener: TcpListener,
+    tcp_listener: TcpListener,
+    udp_socket: UdpSocket,
+}
+
+impl<P: PeerStore, A: AdmissionHook> SignalServer<P, A> {
+    pub async fn bind(
+        config: SignalConfig,
+        keys: ServerKeys,
+        hub: Arc<RuntimeHub>,
+        peer_store: Arc<P>,
+        admission: Arc<A>,
+    ) -> Result<Self, SignalError> {
+        let nat_listener = TcpListener::bind(config.nat_bind_addr()).await?;
+        let tcp_listener = TcpListener::bind(config.rendezvous_bind_addr()).await?;
+        let udp_socket = UdpSocket::bind(config.rendezvous_bind_addr()).await?;
+
+        info!(
+            nat_addr = %nat_listener.local_addr()?,
+            tcp_addr = %tcp_listener.local_addr()?,
+            udp_addr = %udp_socket.local_addr()?,
+            "cinder-signal listening"
+        );
+
+        let (state, udp_rx) = SignalState::new(config, keys, hub, peer_store, admission);
+        Ok(Self {
+            state: Arc::new(state),
+            udp_rx,
+            nat_listener,
+            tcp_listener,
+            udp_socket,
+        })
+    }
+
+    pub fn nat_addr(&self) -> Result<SocketAddr, std::io::Error> {
+        self.nat_listener.local_addr()
+    }
+
+    pub fn tcp_addr(&self) -> Result<SocketAddr, std::io::Error> {
+        self.tcp_listener.local_addr()
+    }
+
+    pub fn udp_addr(&self) -> Result<SocketAddr, std::io::Error> {
+        self.udp_socket.local_addr()
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &Arc<SignalState<P, A>> {
+        &self.state
+    }
+
+    pub async fn run(self, shutdown: CancellationToken) -> Result<(), SignalError> {
+        let state_udp = Arc::clone(&self.state);
+        let shutdown_udp = shutdown.clone();
+        let udp_task = tokio::spawn(run_udp_loop(
+            state_udp,
+            self.udp_socket,
+            self.udp_rx,
+            shutdown_udp,
+        ));
+
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut prune_interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        prune_interval.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    info!("cinder-signal stopping accept loops");
+                    break;
+                }
+                _ = prune_interval.tick() => {
+                    self.state.hub().prune_expired();
+                }
+                res = self.nat_listener.accept() => {
+                    match res {
+                        Ok((stream, addr)) => {
+                            let _ = stream.set_nodelay(true);
+                            let st = Arc::clone(&self.state);
+                            let cancel = shutdown.clone();
+                            tasks.spawn(async move {
+                                if let Err(err) = handle_nat_online_stream(st, stream, addr, cancel).await {
+                                    debug!(%addr, error = %err, ":21115 stream error");
+                                }
+                            });
+                        }
+                        Err(err) => warn!(error = %err, ":21115 accept error"),
+                    }
+                }
+                res = self.tcp_listener.accept() => {
+                    match res {
+                        Ok((stream, addr)) => {
+                            let _ = stream.set_nodelay(true);
+                            let st = Arc::clone(&self.state);
+                            let cancel = shutdown.clone();
+                            tasks.spawn(async move {
+                                if let Err(err) = handle_tcp_signal_stream(st, stream, addr, cancel).await {
+                                    debug!(%addr, error = %err, ":21116 tcp stream error");
+                                }
+                            });
+                        }
+                        Err(err) => warn!(error = %err, ":21116 accept error"),
+                    }
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+
+        let _ = udp_task.await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        Ok(())
+    }
+}

@@ -1,0 +1,226 @@
+use crate::error::SignalError;
+use crate::server::SignalState;
+use cinder_core::{AdmissionHook, PeerStore};
+use cinder_proto::pb::{RendezvousMessage, rendezvous_message};
+use cinder_proto::{FramedStream, ServerKeyExchange};
+use prost::Message as _;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+
+struct TcpSessionCleanup<P: PeerStore, A: AdmissionHook> {
+    state: Arc<SignalState<P, A>>,
+    norm_addr: SocketAddr,
+    tx: mpsc::Sender<RendezvousMessage>,
+    registered_peer_id: Option<String>,
+}
+
+impl<P: PeerStore, A: AdmissionHook> Drop for TcpSessionCleanup<P, A> {
+    fn drop(&mut self) {
+        self.state.unregister_tcp_session(self.norm_addr, &self.tx);
+        if let Some(peer_id) = &self.registered_peer_id {
+            self.state.unregister_tcp_peer(peer_id, &self.tx);
+        }
+    }
+}
+
+/// Transport-agnostic `:21116` TCP signaling handler.
+///
+/// Protocol state machine (verified against RustDesk `1.4.1` and `1.5.0+`):
+/// 1. Immediately sends a signed `KeyExchange` (`version = 1`, Bit 255 + signed `KxParams`)
+///    when enabled.
+/// 2. Reads the client's first frame:
+///    - If `KeyExchange`: completes v0 (`1.4.1`) or v1 (`1.5.0+`) encryption on the stream.
+///    - Otherwise (anonymous non-offer `PunchHoleRequest`, anonymous `RequestRelay`,
+///      `TestNatRequest`, non-WebRTC host `PunchHoleSent`/`RelayResponse`): dispatches
+///      immediately in plaintext (all official client readers use
+///      `get_next_nonkeyexchange_msg`, safely skipping our leading `KeyExchange` frame).
+/// 3. Keeps the session registered in `tcp_sessions` until EOF, idle timeout, or shutdown so
+///    bidirectional WebRTC `IceCandidate` trickling and multi-attempt punches work seamlessly.
+pub async fn handle_tcp_signal_stream<S, P, A>(
+    state: Arc<SignalState<P, A>>,
+    stream: S,
+    remote_addr: SocketAddr,
+    shutdown: CancellationToken,
+) -> Result<(), SignalError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    P: PeerStore,
+    A: AdmissionHook,
+{
+    let (norm_addr, tx, mut outbound_rx) = state.register_tcp_session(remote_addr);
+    let mut cleanup = TcpSessionCleanup {
+        state: Arc::clone(&state),
+        norm_addr,
+        tx,
+        registered_peer_id: None,
+    };
+
+    let mut framed = FramedStream::new(stream, state.config().max_packet_length);
+    let idle_timeout = state.config().tcp_idle_timeout;
+
+    let server_kx = if state.send_key_exchange_enabled() {
+        let (kx_state, kx_msg) = ServerKeyExchange::start(state.keys());
+        framed.send_message(&kx_msg).await?;
+        Some(kx_state)
+    } else {
+        None
+    };
+
+    // Read the first client frame to determine whether the client negotiated KeyExchange
+    // or sent an immediate plaintext message (zero timing heuristic).
+    let first_bytes = match tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Ok(()),
+        res = framed.recv_frame_timeout(idle_timeout) => res,
+    } {
+        Ok(Some(Ok(bytes))) => bytes,
+        Ok(Some(Err(err))) => return Err(SignalError::Proto(err)),
+        Ok(None) | Err(_) => return Ok(()),
+    };
+
+    if !first_bytes.is_empty() {
+        let first_msg =
+            RendezvousMessage::decode(first_bytes).map_err(cinder_proto::ProtoError::from)?;
+        match first_msg.union {
+            Some(rendezvous_message::Union::KeyExchange(client_kx)) => {
+                if let Some(kx_state) = server_kx {
+                    let (encrypt, negotiated_version) = kx_state.finish(&client_kx)?;
+                    framed.set_encrypt(encrypt);
+                    debug!(%norm_addr, negotiated_version, ":21116 TCP secured");
+                }
+            }
+            _ => {
+                let keep_open =
+                    dispatch_tcp_message(&state, first_msg, norm_addr, &mut framed, &mut cleanup)
+                        .await?;
+                if !keep_open {
+                    return Ok(());
+                }
+            }
+        }
+    } else {
+        framed.send_heartbeat().await?;
+    }
+
+    // Steady-state loop multiplexing inbound client frames and outbound routed responses
+    // (PunchHoleResponse, RelayResponse, trickled IceCandidate, TCP mediator messages).
+    loop {
+        let idle_sleep = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle_sleep);
+
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            () = &mut idle_sleep => {
+                debug!(%norm_addr, ":21116 TCP idle timeout");
+                break;
+            }
+            maybe_out = outbound_rx.recv() => {
+                let Some(out_msg) = maybe_out else {
+                    break;
+                };
+                framed.send_message(&out_msg).await?;
+            }
+            maybe_in = framed.recv_frame() => {
+                let Some(frame_res) = maybe_in else {
+                    break;
+                };
+                let bytes = frame_res?;
+                if bytes.is_empty() {
+                    framed.send_heartbeat().await?;
+                    continue;
+                }
+                let Ok(msg) = RendezvousMessage::decode(bytes) else {
+                    debug!(%norm_addr, "ignoring malformed protobuf on :21116 TCP");
+                    continue;
+                };
+                let keep_open = dispatch_tcp_message(
+                    &state,
+                    msg,
+                    norm_addr,
+                    &mut framed,
+                    &mut cleanup,
+                )
+                .await?;
+                if !keep_open {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn dispatch_tcp_message<S, P, A>(
+    state: &Arc<SignalState<P, A>>,
+    msg: RendezvousMessage,
+    norm_addr: SocketAddr,
+    framed: &mut FramedStream<S>,
+    cleanup: &mut TcpSessionCleanup<P, A>,
+) -> Result<bool, SignalError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    P: PeerStore,
+    A: AdmissionHook,
+{
+    match msg.union {
+        Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
+            if let Some(immediate_reply) =
+                state.handle_punch_hole_request(ph, norm_addr, false).await
+            {
+                framed.send_message(&immediate_reply).await?;
+            }
+            Ok(true)
+        }
+        Some(rendezvous_message::Union::RequestRelay(rf)) => {
+            if let Some(immediate_reply) = state.handle_request_relay(rf, norm_addr).await {
+                framed.send_message(&immediate_reply).await?;
+            }
+            Ok(true)
+        }
+        Some(rendezvous_message::Union::RelayResponse(rr)) => {
+            state.handle_relay_response(rr, norm_addr).await;
+            Ok(false)
+        }
+        Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
+            state.handle_punch_hole_sent(phs, norm_addr, false).await;
+            Ok(false)
+        }
+        Some(rendezvous_message::Union::LocalAddr(la)) => {
+            state.handle_local_addr(la, false).await;
+            Ok(false)
+        }
+        Some(rendezvous_message::Union::IceCandidate(ice)) => {
+            state.handle_ice_candidate(ice).await;
+            // Keep candidate-carrying TCP connections open so one lazily-opened
+            // connection serves the entire WebRTC trickle (matching 1.5.0 mediator).
+            Ok(true)
+        }
+        Some(rendezvous_message::Union::TestNatRequest(tar)) => {
+            let reply = state.build_test_nat_response(&tar, norm_addr);
+            framed.send_message(&reply).await?;
+            Ok(false)
+        }
+        Some(rendezvous_message::Union::RegisterPk(rk)) => {
+            let (resp, registered_id) = state.handle_register_pk(rk, norm_addr, true).await;
+            if let Some(peer_id) = registered_id {
+                state.register_tcp_peer(peer_id.clone(), cleanup.tx.clone());
+                cleanup.registered_peer_id = Some(peer_id);
+            }
+            let reply = RendezvousMessage {
+                union: Some(rendezvous_message::Union::RegisterPkResponse(resp)),
+            };
+            framed.send_message(&reply).await?;
+            Ok(true)
+        }
+        _ => {
+            debug!(%norm_addr, "ignoring unhandled message on :21116 TCP");
+            Ok(false)
+        }
+    }
+}
