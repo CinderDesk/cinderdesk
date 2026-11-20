@@ -23,8 +23,8 @@ id_ed25519.pub
 .env.*
 !.env.example
 
-# Local audit drafts (never commit)
-docs/*AUDIT*.md
+# Local documentation & audit drafts (kept locally, never synced to Git)
+docs/
 
 # OS / Editors
 .DS_Store

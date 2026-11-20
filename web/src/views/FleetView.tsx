@@ -1,0 +1,551 @@
+import { useEffect, useMemo, useRef } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Laptop,
+  RefreshCw,
+  Search,
+  Server,
+} from "lucide-react";
+import { type AdminDevice, adminApi } from "../lib/api";
+import { formatRelativeTime } from "../lib/format";
+import {
+  AdmissionBadge,
+  ConnectivityBadge,
+} from "../components/StatusBadges";
+import { useAuthStore } from "../store/auth";
+import { useFleetUiStore } from "../store/fleetUi";
+import {
+  resolveConnectivity,
+  usePresenceStore,
+} from "../store/presence";
+
+const FLEET_PAGE_SIZE = 5000;
+
+/**
+ * Compiler-memoized atomic row component: subscribes strictly to its OWN `peer_id` slice
+ * in Zustand (`byPeerId[device.peer_id]`) so every presence update re-renders only 1 row.
+ */
+function FleetRow({
+  device,
+  rowIndex,
+  focused,
+  onSelect,
+  onFocusPeer,
+}: {
+  device: AdminDevice;
+  rowIndex: number;
+  focused: boolean;
+  onSelect: (peerId: string, index: number) => void;
+  onFocusPeer: (peerId: string, index: number) => void;
+}) {
+  const live = usePresenceStore((s) => s.byPeerId[device.peer_id]);
+  const freshness = usePresenceStore((s) => s.freshness);
+  const connectivity = resolveConnectivity(live, freshness);
+  const stale = freshness !== "live";
+  const disconnected = freshness === "disconnected";
+  const displayIp = live?.last_ip || device.last_ip || device.http_last_ip || "—";
+  const lastSeen =
+    live?.observed_at || device.last_seen_at || device.http_last_seen_at;
+
+  return (
+    <button
+      type="button"
+      data-peer-id={device.peer_id}
+      onFocus={() => onFocusPeer(device.peer_id, rowIndex)}
+      onClick={() => onSelect(device.peer_id, rowIndex)}
+      className={`cinder-border flex h-full w-full items-center gap-3 border-b px-4 text-left transition-colors hover:bg-amber-500/5 ${
+        focused ? "bg-amber-500/10" : ""
+      }`}
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-3">
+        <div className="cinder-elevated hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg sm:flex">
+          <Laptop className="cinder-muted h-4 w-4" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-sm font-semibold">
+              {device.alias || device.hostname || device.peer_id}
+            </span>
+            <span className="cinder-muted font-mono text-xs">
+              {device.peer_id}
+            </span>
+          </div>
+          <div className="cinder-muted flex items-center gap-2 truncate text-xs">
+            <span className="truncate">
+              {[
+                device.os || device.platform,
+                device.os_username,
+                device.client_version && `v${device.client_version}`,
+              ]
+                .filter(Boolean)
+                .join(" · ") || "No telemetry yet"}
+            </span>
+            {/* M2-14: Always keep admission state visible on narrow screens */}
+            <span className="shrink-0 lg:hidden">
+              <AdmissionBadge status={device.status} compact />
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="hidden w-32 shrink-0 font-mono text-xs md:block">
+        <div className="truncate">{displayIp}</div>
+        <div className="cinder-muted text-[11px]">
+          {formatRelativeTime(lastSeen)}
+        </div>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2">
+        <ConnectivityBadge
+          state={connectivity}
+          stale={stale}
+          disconnected={disconnected}
+        />
+        <div className="hidden lg:block">
+          <AdmissionBadge status={device.status} />
+        </div>
+        <ChevronRight className="cinder-muted h-4 w-4 shrink-0" />
+      </div>
+    </button>
+  );
+}
+
+/**
+ * Thin `"use no memo"` container isolating TanStack Virtual's `useVirtualizer` per
+ * ARCHITECTURE.md §6.2 Rule 1, while keeping `FleetRow` fully React-Compiler-memoized.
+ *
+ * Also handles deterministic scroll restoration and virtualized DOM focus recovery (M2-06).
+ */
+function VirtualizedFleetList({
+  devices,
+  focusedPeerId,
+  pendingFocusTarget,
+  onClearPendingFocus,
+  initialScrollTop,
+  onScrollTopChange,
+  onSelect,
+  onFocusPeer,
+}: {
+  devices: AdminDevice[];
+  focusedPeerId: string | null;
+  pendingFocusTarget: { peerId: string; index: number } | null;
+  onClearPendingFocus: () => void;
+  initialScrollTop: number;
+  onScrollTopChange: (scrollTop: number) => void;
+  onSelect: (peerId: string, index: number) => void;
+  onFocusPeer: (peerId: string, index: number) => void;
+}) {
+  "use no memo";
+
+  const parentRef = useRef<HTMLDivElement>(null);
+  const restoredScrollRef = useRef(false);
+
+  const virtualizer = useVirtualizer({
+    count: devices.length,
+    getScrollElement: () => parentRef.current,
+    estimateSize: () => 68,
+    overscan: 10,
+  });
+
+  // Restore saved scroll offset when returning from Device Detail (M2-06).
+  useEffect(() => {
+    if (restoredScrollRef.current) return;
+    if (devices.length === 0) return;
+    restoredScrollRef.current = true;
+    if (initialScrollTop > 0) {
+      virtualizer.scrollToOffset(initialScrollTop);
+    }
+  }, [devices.length, initialScrollTop, virtualizer]);
+
+  // Wait until virtual row is scrolled into DOM before focusing (M2-06).
+  useEffect(() => {
+    if (!pendingFocusTarget) return;
+    const { peerId, index } = pendingFocusTarget;
+    if (index >= 0 && index < devices.length) {
+      virtualizer.scrollToIndex(index, { align: "auto" });
+    }
+    let cancelled = false;
+    let attempts = 0;
+    const tryFocus = () => {
+      if (cancelled) return;
+      const el = parentRef.current?.querySelector<HTMLButtonElement>(
+        `button[data-peer-id="${CSS.escape(peerId)}"]`,
+      );
+      if (el) {
+        el.focus();
+        onClearPendingFocus();
+        return;
+      }
+      attempts += 1;
+      if (attempts < 4) {
+        window.requestAnimationFrame(tryFocus);
+      } else {
+        onClearPendingFocus();
+      }
+    };
+    const rafId = window.requestAnimationFrame(tryFocus);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [pendingFocusTarget, devices.length, virtualizer, onClearPendingFocus]);
+
+  return (
+    <div
+      ref={parentRef}
+      onScroll={(e) => onScrollTopChange(e.currentTarget.scrollTop)}
+      className="h-[calc(100vh-20rem)] min-h-72 overflow-y-auto"
+      role="region"
+      aria-label="Fleet device list"
+    >
+      <div
+        style={{
+          height: `${virtualizer.getTotalSize()}px`,
+          width: "100%",
+          position: "relative",
+        }}
+      >
+        {virtualizer.getVirtualItems().map((vRow) => {
+          const device = devices[vRow.index];
+          if (!device) return null;
+          return (
+            <div
+              key={device.peer_id}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: "100%",
+                height: `${vRow.size}px`,
+                transform: `translateY(${vRow.start}px)`,
+              }}
+            >
+              <FleetRow
+                device={device}
+                rowIndex={vRow.index}
+                focused={focusedPeerId === device.peer_id}
+                onSelect={onSelect}
+                onFocusPeer={onFocusPeer}
+              />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export function FleetView({
+  onSelectDevice,
+}: {
+  onSelectDevice: (peerId: string) => void;
+}) {
+  const userId = useAuthStore((s) => s.user?.id ?? "anon");
+
+  // M2-06: Persist Fleet filter, page, scroll position, and focus anchor across routes.
+  const search = useFleetUiStore((s) => s.search);
+  const onlineFilter = useFleetUiStore((s) => s.onlineFilter);
+  const statusFilter = useFleetUiStore((s) => s.statusFilter);
+  const page = useFleetUiStore((s) => s.page);
+  const scrollTop = useFleetUiStore((s) => s.scrollTop);
+  const focusedPeerId = useFleetUiStore((s) => s.focusedPeerId);
+  const lastFocusedIndex = useFleetUiStore((s) => s.lastFocusedIndex);
+  const setSearch = useFleetUiStore((s) => s.setSearch);
+  const setOnlineFilter = useFleetUiStore((s) => s.setOnlineFilter);
+  const setStatusFilter = useFleetUiStore((s) => s.setStatusFilter);
+  const setPage = useFleetUiStore((s) => s.setPage);
+  const setScrollTop = useFleetUiStore((s) => s.setScrollTop);
+  const setFocusedPeer = useFleetUiStore((s) => s.setFocusedPeer);
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const mountedReturnCheckedRef = useRef(false);
+  const pendingFocusRef = useRef<{ peerId: string; index: number } | null>(null);
+
+  const byPeerId = usePresenceStore((s) =>
+    onlineFilter === "all" ? null : s.byPeerId,
+  );
+  const freshness = usePresenceStore((s) =>
+    onlineFilter === "all" ? "live" : s.freshness,
+  );
+  const onlineCount = usePresenceStore((s) => s.onlineCount);
+
+  const devicesQuery = useQuery({
+    queryKey: ["devices", userId, statusFilter, page, search.trim()],
+    queryFn: () =>
+      adminApi.listDevices({
+        search: search.trim() || undefined,
+        status: statusFilter || undefined,
+        current: page,
+        pageSize: FLEET_PAGE_SIZE,
+      }),
+    refetchInterval: 30_000,
+  });
+
+  const overviewQuery = useQuery({
+    queryKey: ["overview", userId],
+    queryFn: () => adminApi.overview(),
+    refetchInterval: 30_000,
+  });
+
+  const filteredDevices = useMemo(() => {
+    const all = devicesQuery.data?.data ?? [];
+    const q = search.trim().toLowerCase();
+    return all.filter((d) => {
+      if (q) {
+        const hay = [
+          d.peer_id,
+          d.alias,
+          d.hostname,
+          d.os_username,
+          d.last_ip,
+          d.http_last_ip,
+          d.os,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (onlineFilter !== "all") {
+        const conn = resolveConnectivity(byPeerId?.[d.peer_id], freshness);
+        if (onlineFilter === "online" && conn !== "online") return false;
+        if (onlineFilter === "offline" && conn !== "offline") return false;
+      }
+      return true;
+    });
+  }, [devicesQuery.data, search, onlineFilter, byPeerId, freshness]);
+
+  // Deterministic keyboard focus fallback across both live filtering AND route return (M2-06):
+  // If focusedPeerId is present in filteredDevices on return, restore DOM focus to it;
+  // if it left the filtered set (e.g., went offline under "Online" filter while on detail view),
+  // focus the adjacent visible row via virtualizer.scrollToIndex or fall back to search input.
+  const focusResolution = useMemo(() => {
+    if (!focusedPeerId) return null;
+    if (devicesQuery.isLoading) return null;
+    const idx = filteredDevices.findIndex((d) => d.peer_id === focusedPeerId);
+    if (idx >= 0) {
+      return { kind: "present" as const, peerId: focusedPeerId, index: idx };
+    }
+    const fallbackIdx = Math.min(
+      Math.max(0, lastFocusedIndex),
+      filteredDevices.length - 1,
+    );
+    const fallbackPeer = filteredDevices[fallbackIdx];
+    if (fallbackPeer) {
+      return {
+        kind: "fallback" as const,
+        peerId: fallbackPeer.peer_id,
+        index: fallbackIdx,
+      };
+    }
+    return { kind: "empty" as const };
+  }, [focusedPeerId, devicesQuery.isLoading, filteredDevices, lastFocusedIndex]);
+
+  useEffect(() => {
+    if (!focusResolution) return;
+    if (focusResolution.kind === "present") {
+      if (focusResolution.index !== lastFocusedIndex) {
+        setFocusedPeer(focusResolution.peerId, focusResolution.index);
+      }
+      if (!mountedReturnCheckedRef.current) {
+        mountedReturnCheckedRef.current = true;
+        pendingFocusRef.current = {
+          peerId: focusResolution.peerId,
+          index: focusResolution.index,
+        };
+      }
+      return;
+    }
+    mountedReturnCheckedRef.current = true;
+    if (focusResolution.kind === "fallback") {
+      pendingFocusRef.current = {
+        peerId: focusResolution.peerId,
+        index: focusResolution.index,
+      };
+      setFocusedPeer(focusResolution.peerId, focusResolution.index);
+    } else {
+      pendingFocusRef.current = null;
+      setFocusedPeer(null, -1);
+      searchInputRef.current?.focus();
+    }
+  }, [focusResolution, lastFocusedIndex, setFocusedPeer]);
+
+  const totalDevices =
+    overviewQuery.data?.devices.total ?? devicesQuery.data?.total ?? 0;
+  const matchedTotal = devicesQuery.data?.total ?? 0;
+  const totalPages = Math.max(1, Math.ceil(matchedTotal / FLEET_PAGE_SIZE));
+  const activeSessions = overviewQuery.data?.active_sessions ?? 0;
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">Fleet</h1>
+          <p className="cinder-muted text-xs">
+            Real-time signaling reachability, hardware telemetry, and managed devices
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            void devicesQuery.refetch();
+            void overviewQuery.refetch();
+          }}
+          className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:border-amber-500/40"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${devicesQuery.isFetching ? "animate-spin" : ""}`}
+          />
+          Refresh
+        </button>
+      </div>
+
+      {/* Summary KPI Row */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="cinder-surface rounded-xl p-3.5">
+          <div className="cinder-muted text-xs">Total Devices</div>
+          <div className="mt-1 text-2xl font-semibold tabular-nums">
+            {totalDevices}
+          </div>
+        </div>
+        <div className="cinder-surface rounded-xl p-3.5">
+          <div className="cinder-muted text-xs">Online Now</div>
+          <div className="mt-1 text-2xl font-semibold text-emerald-500 tabular-nums">
+            {onlineCount}
+          </div>
+        </div>
+        <div className="cinder-surface rounded-xl p-3.5">
+          <div className="cinder-muted text-xs">Active Relays</div>
+          <div className="mt-1 text-2xl font-semibold text-amber-500 tabular-nums">
+            {activeSessions}
+          </div>
+        </div>
+        <div className="cinder-surface rounded-xl p-3.5">
+          <div className="cinder-muted text-xs">Filtered Results</div>
+          <div className="mt-1 text-2xl font-semibold tabular-nums">
+            {filteredDevices.length}
+          </div>
+        </div>
+      </div>
+
+      {/* Filter Bar */}
+      <div className="cinder-surface overflow-hidden rounded-xl">
+        <div className="cinder-border flex flex-wrap items-center gap-2.5 border-b p-3">
+          <div className="cinder-elevated flex min-w-52 flex-1 items-center gap-2 rounded-lg px-3 py-1.5 focus-within:border-amber-500">
+            <Search className="cinder-muted h-4 w-4 shrink-0" />
+            <input
+              ref={searchInputRef}
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter by ID, alias, hostname, OS, or IP..."
+              className="w-full bg-transparent text-sm outline-none"
+            />
+          </div>
+
+          <div
+            className="cinder-elevated inline-flex rounded-lg p-0.5 text-xs"
+            role="group"
+            aria-label="Connectivity filter"
+          >
+            {(["all", "online", "offline"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setOnlineFilter(mode)}
+                className={`rounded-md px-2.5 py-1 font-medium capitalize transition-colors ${
+                  onlineFilter === mode
+                    ? "bg-amber-500 text-slate-950"
+                    : "cinder-muted hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {mode}
+              </button>
+            ))}
+          </div>
+
+          <select
+            aria-label="Admission status filter"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none"
+          >
+            <option value="">All admission states</option>
+            <option value="approved">Approved</option>
+            <option value="pending">Pending</option>
+            <option value="blocked">Blocked</option>
+          </select>
+        </div>
+
+        {devicesQuery.isLoading ? (
+          <div className="cinder-muted p-12 text-center text-sm">
+            Loading fleet devices...
+          </div>
+        ) : devicesQuery.isError ? (
+          <div className="p-12 text-center text-sm text-rose-500">
+            Failed to load devices: {(devicesQuery.error as Error).message}
+          </div>
+        ) : filteredDevices.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 p-12 text-center">
+            <Server className="cinder-muted h-8 w-8 opacity-60" />
+            <div className="text-sm font-medium">No devices match your filters</div>
+            <p className="cinder-muted text-xs">
+              Connect a RustDesk client using the Setup Guide or adjust your search criteria.
+            </p>
+          </div>
+        ) : (
+          <VirtualizedFleetList
+            devices={filteredDevices}
+            focusedPeerId={focusedPeerId}
+            pendingFocusTarget={
+              focusResolution?.kind === "fallback"
+                ? { peerId: focusResolution.peerId, index: focusResolution.index }
+                : pendingFocusRef.current
+            }
+            onClearPendingFocus={() => {
+              pendingFocusRef.current = null;
+            }}
+            initialScrollTop={scrollTop}
+            onScrollTopChange={setScrollTop}
+            onSelect={(peerId, idx) => {
+              setFocusedPeer(peerId, idx);
+              onSelectDevice(peerId);
+            }}
+            onFocusPeer={(peerId, idx) => setFocusedPeer(peerId, idx)}
+          />
+        )}
+
+        {totalPages > 1 && (
+          <div className="cinder-border flex items-center justify-between border-t px-4 py-2.5 text-xs">
+            <span className="cinder-muted">
+              Page {page} of {totalPages} ({matchedTotal} total devices)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => setPage(Math.max(1, page - 1))}
+                className="cinder-elevated inline-flex items-center gap-1 rounded-md px-2.5 py-1 disabled:opacity-40"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                Prev
+              </button>
+              <button
+                type="button"
+                disabled={page >= totalPages}
+                onClick={() => setPage(Math.min(totalPages, page + 1))}
+                className="cinder-elevated inline-flex items-center gap-1 rounded-md px-2.5 py-1 disabled:opacity-40"
+              >
+                Next
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

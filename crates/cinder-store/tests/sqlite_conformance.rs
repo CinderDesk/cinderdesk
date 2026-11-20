@@ -1124,3 +1124,305 @@ async fn f13_f14_and_shared_ab_precedence_user_over_group_over_everyone() {
         .unwrap_err();
     assert!(matches!(write_err, StoreError::Forbidden(_)));
 }
+
+#[tokio::test]
+async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
+    use cinder_core::{PeerRecord, RegisterPkOutcome};
+    use cinder_store::{CreateTokenInput, StoreError, UpdateUserAdminInput};
+
+    // 1. F02 + F03: Pre-0003 legacy DB with leaked password in info_json and unverified HTTP hw_uuid
+    let db_file = NamedTempFile::new().unwrap();
+    let opts = SqliteConnectOptions::new()
+        .filename(db_file.path())
+        .create_if_missing(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+
+    // Apply only 0001 + 0002 to simulate an existing M1 database before upgrading to 0003
+    let m1_migrator = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(vec![
+            sqlx::migrate::Migration::new(
+                1,
+                std::borrow::Cow::Borrowed("initial_schema"),
+                sqlx::migrate::MigrationType::Simple,
+                std::borrow::Cow::Borrowed(include_str!(
+                    "../../../migrations/sqlite/0001_initial_schema.sql"
+                )),
+                false,
+            ),
+            sqlx::migrate::Migration::new(
+                2,
+                std::borrow::Cow::Borrowed("m1_audit_hardening"),
+                sqlx::migrate::MigrationType::Simple,
+                std::borrow::Cow::Borrowed(include_str!(
+                    "../../../migrations/sqlite/0002_m1_audit_hardening.sql"
+                )),
+                false,
+            ),
+        ]),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    m1_migrator.run(&raw_pool).await.unwrap();
+
+    let now = dt_to_ms(Utc::now());
+    // Row A: Legacy HTTP-only row with leaked password in info_json + spoofed hw_uuid (pk IS NULL)
+    sqlx::query(
+        "INSERT INTO devices (id, peer_id, hw_uuid, pk, info_json, created_at, updated_at)
+         VALUES (?, '900000001', ?, NULL, ?, ?, ?)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(&b"spoofed-http-uuid"[..])
+    .bind(r#"{"cpu":"M4","password":"leaked-secret","hash":"leaked-hash","hostname":"mac1"}"#)
+    .bind(now)
+    .bind(now)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+
+    // Row B: Legitimate signaling-verified device with real 32-byte pk (MUST preserve hw_uuid!)
+    sqlx::query(
+        "INSERT INTO devices (id, peer_id, hw_uuid, pk, info_json, created_at, updated_at)
+         VALUES (?, '900000002', ?, ?, ?, ?, ?)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(&b"real-signaling-uuid"[..])
+    .bind(vec![0x55u8; 32])
+    .bind(r#"{"password":"only-secret"}"#)
+    .bind(now)
+    .bind(now)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+    raw_pool.close().await;
+
+    // Upgrade via SqliteStore::migrate() (applies 0003_m2_audit_hardening.sql)
+    let key = MasterKey::generate();
+    let store = SqliteStore::connect_file(db_file.path(), key.db_envelope().unwrap())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+
+    let dev_a = store
+        .get_device_by_peer_id("900000001")
+        .await
+        .unwrap()
+        .unwrap();
+    // F02: secret keys scrubbed while safe allowlisted fields preserved
+    let info_a = dev_a.info_json.unwrap();
+    assert_eq!(info_a["cpu"], "M4");
+    assert_eq!(info_a["hostname"], "mac1");
+    assert!(info_a.get("password").is_none());
+    assert!(info_a.get("hash").is_none());
+    // F03: unverified HTTP hw_uuid cleared so real signaling registration succeeds!
+    assert!(dev_a.hw_uuid.is_none());
+    let reg_a = store
+        .register_peer_pk_atomic(PeerRecord {
+            peer_id: "900000001".to_owned(),
+            hw_uuid: b"real-device-uuid".to_vec(),
+            pk: vec![0x11u8; 32],
+            last_ip: "198.51.100.1".to_owned(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reg_a, RegisterPkOutcome::Ok);
+
+    // Legitimate verified device B kept its hw_uuid and had secret-only info_json scrubbed to NULL
+    let dev_b = store
+        .get_device_by_peer_id("900000002")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dev_b.hw_uuid.as_deref(), Some(&b"real-signaling-uuid"[..]));
+    assert!(dev_b.info_json.is_none());
+    let spoof_b = store
+        .register_peer_pk_atomic(PeerRecord {
+            peer_id: "900000002".to_owned(),
+            hw_uuid: b"attacker-uuid".to_vec(),
+            pk: vec![0x22u8; 32],
+            last_ip: "198.51.100.2".to_owned(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(spoof_b, RegisterPkOutcome::UuidMismatch);
+
+    // 2. F07: Existing peer_id with legacy_guid G1 MUST NOT merge with new incoming legacy_guid G2
+    let src_hbbs = NamedTempFile::new().unwrap();
+    let hbbs_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(src_hbbs.path())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE peer (guid BLOB PRIMARY KEY, id TEXT, uuid BLOB, pk BLOB, user BLOB, status INTEGER, note TEXT, info TEXT)",
+    )
+    .execute(&hbbs_pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, '900000077', ?, ?, 1, 'old', '{\"ip\":\"10.0.0.1\"}')")
+        .bind(&b"guid-original-01"[..])
+        .bind(&b"hw-old"[..])
+        .bind(vec![0x33u8; 32])
+        .execute(&hbbs_pool)
+        .await
+        .unwrap();
+    let first = store
+        .import_hbbs_sqlite(src_hbbs.path(), false)
+        .await
+        .unwrap();
+    assert_eq!(first.inserted, 1);
+
+    // Replace source row with a DIFFERENT guid reusing the exact same peer_id
+    sqlx::query("DELETE FROM peer")
+        .execute(&hbbs_pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, '900000077', ?, ?, 1, 'new', '{\"ip\":\"10.0.0.9\"}')")
+        .bind(&b"guid-different-02"[..])
+        .bind(&b"hw-new"[..])
+        .bind(vec![0x33u8; 32]) // even identical/missing pk must not merge two distinct GUIDs!
+        .execute(&hbbs_pool)
+        .await
+        .unwrap();
+    hbbs_pool.close().await;
+
+    let second = store
+        .import_hbbs_sqlite(src_hbbs.path(), true)
+        .await
+        .unwrap();
+    assert_eq!(second.skipped_identity_conflict, 1);
+    assert_eq!(second.updated, 0);
+    let kept = store
+        .get_device_by_peer_id("900000077")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.legacy_guid.as_deref(), Some(&b"guid-original-01"[..]));
+    assert_eq!(kept.hw_uuid.as_deref(), Some(&b"hw-old"[..]));
+
+    // 3. F13: Close event with reused conn_id when prior row is already closed MUST NOT fabricate duration
+    store
+        .record_conn_audit(ConnAuditInput {
+            target_peer_id: "900000001".to_owned(),
+            target_hw_uuid: None,
+            conn_id: Some("1".to_owned()),
+            session_id: None,
+            client_nonce: Some("n-open-1".to_owned()),
+            conn_type: Some(0),
+            action: Some("new".to_owned()),
+            source_peer_id: Some("111".to_owned()),
+            source_name: None,
+            source_ip: None,
+            info_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .record_conn_audit(ConnAuditInput {
+            target_peer_id: "900000001".to_owned(),
+            target_hw_uuid: None,
+            conn_id: Some("1".to_owned()),
+            session_id: None,
+            client_nonce: Some("n-close-1".to_owned()),
+            conn_type: Some(0),
+            action: Some("close".to_owned()),
+            source_peer_id: Some("111".to_owned()),
+            source_name: None,
+            source_ip: None,
+            info_json: None,
+        })
+        .await
+        .unwrap();
+    // Orphaned close reusing conn_id="1" after restart (no open row exists)
+    store
+        .record_conn_audit(ConnAuditInput {
+            target_peer_id: "900000001".to_owned(),
+            target_hw_uuid: None,
+            conn_id: Some("1".to_owned()),
+            session_id: None,
+            client_nonce: Some("n-close-orphan".to_owned()),
+            conn_type: Some(0),
+            action: Some("close".to_owned()),
+            source_peer_id: Some("222".to_owned()),
+            source_name: None,
+            source_ip: None,
+            info_json: None,
+        })
+        .await
+        .unwrap();
+    let audits = store.list_conn_audits(Some("900000001"), 10).await.unwrap();
+    let orphan = audits
+        .iter()
+        .find(|a| a.client_nonce.as_deref() == Some("n-close-orphan"))
+        .unwrap();
+    assert!(
+        orphan.duration_ms.is_none(),
+        "F13: orphaned close must leave duration_ms NULL rather than matching historical closed row"
+    );
+
+    // 4. M2-02: Stale token_version at token issuance MUST be rejected after password change
+    let user = store
+        .create_user(CreateUserInput {
+            username: "raceuser".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("OldPass!123").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let old_tv = user.token_version;
+    // Concurrent password change bumps token_version
+    let updated = store
+        .update_user_admin(
+            &user.id,
+            UpdateUserAdminInput {
+                password_hash: Some(hash_password("NewPass!456").unwrap()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(updated.token_version > old_tv);
+
+    let admin_err = store
+        .create_admin_refresh_token(
+            &user.id,
+            old_tv,
+            "hash-stale-refresh",
+            None,
+            Utc::now() + chrono::Duration::days(1),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(admin_err, StoreError::Forbidden(_)));
+
+    let client_err = store
+        .create_access_token(CreateTokenInput {
+            user_id: user.id.clone(),
+            expected_token_version: old_tv,
+            token_hash: "hash-stale-client".to_owned(),
+            scope: "client".to_owned(),
+            peer_id: None,
+            device_uuid: None,
+            device_info_json: None,
+            created_ip: None,
+            expires_at: Utc::now() + chrono::Duration::days(1),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(client_err, StoreError::Forbidden(_)));
+
+    store.close().await;
+}

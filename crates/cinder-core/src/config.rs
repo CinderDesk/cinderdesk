@@ -91,6 +91,9 @@ pub struct ApiConfig {
     pub bind_ip: IpAddr,
     pub api_port: u16,
     pub trusted_proxies: Vec<IpAddr>,
+    /// Allows setting non-`Secure` refresh cookies over plain HTTP for local/LAN dev.
+    /// Remote production deployments MUST terminate TLS and keep this `false`.
+    pub allow_insecure_cookies: bool,
 }
 
 impl Default for ApiConfig {
@@ -102,8 +105,22 @@ impl Default for ApiConfig {
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
             ],
+            allow_insecure_cookies: false,
         }
     }
+}
+
+/// Read-only public server setup metadata surfaced to the Admin SPA Setup Guide.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerSetupInfo {
+    pub public_host: Option<String>,
+    pub public_key: String,
+    pub nat_port: u16,
+    pub rendezvous_port: u16,
+    pub relay_port: u16,
+    pub api_port: u16,
+    pub relay_servers: Vec<String>,
+    pub always_use_relay: bool,
 }
 
 impl ApiConfig {

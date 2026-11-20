@@ -9,8 +9,10 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 const DEFAULT_EVENT_BUS_CAPACITY: usize = 4096;
+const DEFAULT_AUTHZ_BUS_CAPACITY: usize = 512;
 const MAX_RECENT_COMPLETED_SESSIONS: usize = 1024;
 
 /// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 so cross-socket
@@ -49,8 +51,25 @@ pub struct PeerPresenceView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceSnapshot {
+    pub boot_id: String,
     pub snapshot_seq: u64,
     pub items: Vec<PeerPresenceView>,
+}
+
+/// Real-time authorization and ownership invalidation events consumed by live SSE streams (M2-01).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AuthzEvent {
+    UserChanged {
+        user_id: String,
+        token_version: i64,
+        is_active: bool,
+        role: String,
+    },
+    DeviceOwnershipChanged {
+        peer_id: String,
+        prev_owner_user_id: Option<String>,
+        next_owner_user_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,8 +180,10 @@ struct LinearizedState {
 
 /// Shared in-process hub connecting `cinder-signal`, `cinder-relay`, and (from M2) `cinder-api`.
 pub struct RuntimeHub {
+    boot_id: String,
     state: RwLock<LinearizedState>,
     events_tx: broadcast::Sender<SequencedEvent>,
+    authz_tx: broadcast::Sender<AuthzEvent>,
     pending_intents: DashMap<SocketAddr, PendingConnectionIntent>,
     relay_tickets: DashMap<String, RelayTicketEntry>,
     ticket_waiters: DashMap<String, Arc<Notify>>,
@@ -175,6 +196,7 @@ pub struct RuntimeHub {
 impl std::fmt::Debug for RuntimeHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeHub")
+            .field("boot_id", &self.boot_id)
             .field("active_sessions", &self.active_sessions.len())
             .field("relay_tickets", &self.relay_tickets.len())
             .field("pending_intents", &self.pending_intents.len())
@@ -192,9 +214,12 @@ impl RuntimeHub {
     #[must_use]
     pub fn new() -> Self {
         let (events_tx, _) = broadcast::channel(DEFAULT_EVENT_BUS_CAPACITY);
+        let (authz_tx, _) = broadcast::channel(DEFAULT_AUTHZ_BUS_CAPACITY);
         Self {
+            boot_id: Uuid::now_v7().to_string(),
             state: RwLock::new(LinearizedState::default()),
             events_tx,
+            authz_tx,
             pending_intents: DashMap::new(),
             relay_tickets: DashMap::new(),
             ticket_waiters: DashMap::new(),
@@ -206,8 +231,22 @@ impl RuntimeHub {
     }
 
     #[must_use]
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<SequencedEvent> {
         self.events_tx.subscribe()
+    }
+
+    #[must_use]
+    pub fn subscribe_authz(&self) -> broadcast::Receiver<AuthzEvent> {
+        self.authz_tx.subscribe()
+    }
+
+    pub fn emit_authz(&self, event: AuthzEvent) {
+        let _ = self.authz_tx.send(event);
     }
 
     /// Atomically updates peer presence, assigns the next monotonic `seq`, and publishes
@@ -284,20 +323,54 @@ impl RuntimeHub {
             .is_some_and(|p| p.online && p.last_seen_mono.elapsed() < ttl)
     }
 
+    /// Advances the presence state machine for any peers whose heartbeat TTL has elapsed:
+    /// atomically flips `online = false`, increments monotonic `seq`, and emits `PeerOffline`
+    /// under the same write lock so live SSE subscribers and `presence_snapshot()` agree (M2-04).
+    pub fn expire_stale_peers(&self, ttl: Duration) -> usize {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        self.expire_stale_peers_locked(&mut guard, ttl)
+    }
+
+    fn expire_stale_peers_locked(&self, guard: &mut LinearizedState, ttl: Duration) -> usize {
+        let now_mono = Instant::now();
+        let now_utc = Utc::now();
+        let mut expired_ids = Vec::new();
+        for (peer_id, entry) in &mut guard.peers {
+            if entry.online && now_mono.saturating_duration_since(entry.last_seen_mono) >= ttl {
+                entry.online = false;
+                expired_ids.push(peer_id.clone());
+            }
+        }
+        for peer_id in &expired_ids {
+            guard.seq = guard.seq.saturating_add(1);
+            let seq = guard.seq;
+            let _ = self.events_tx.send(SequencedEvent {
+                seq,
+                event: RuntimeEvent::PeerOffline {
+                    peer_id: peer_id.clone(),
+                    observed_at: now_utc,
+                },
+            });
+        }
+        expired_ids.len()
+    }
+
     #[must_use]
     pub fn presence_snapshot(&self, ttl: Duration) -> PresenceSnapshot {
-        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let _ = self.expire_stale_peers_locked(&mut guard, ttl);
         let items = guard
             .peers
             .values()
             .map(|p| PeerPresenceView {
                 peer_id: p.peer_id.clone(),
                 last_ip: p.socket_addr.ip().to_string(),
-                online: p.online && p.last_seen_mono.elapsed() < ttl,
+                online: p.online,
                 last_seen_utc: p.last_seen_utc,
             })
             .collect();
         PresenceSnapshot {
+            boot_id: self.boot_id.clone(),
             snapshot_seq: guard.seq,
             items,
         }
@@ -545,6 +618,20 @@ impl RuntimeHub {
                     .map(|p| (peer_id, p.socket_addr.ip().to_string(), p.last_seen_utc))
             })
             .collect()
+    }
+
+    /// Re-queues peer IDs into `dirty_peers` when a periodic DB presence batch flush fails,
+    /// ensuring silent devices are retried on the next flush cycle instead of being lost (F11).
+    pub fn requeue_dirty_presence(&self, peer_ids: &[String]) {
+        if peer_ids.is_empty() {
+            return;
+        }
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        for peer_id in peer_ids {
+            if guard.peers.contains_key(peer_id) {
+                guard.dirty_peers.insert(peer_id.clone());
+            }
+        }
     }
 
     #[must_use]
@@ -812,5 +899,49 @@ mod tests {
         assert_eq!(completed[0].bytes_tx, 1024);
         assert_eq!(completed[0].bytes_rx, 2048);
         assert!(completed[0].kicked);
+    }
+
+    #[test]
+    fn m2_04_udp_ttl_expiry_emits_offline_and_recovery_emits_online() {
+        let hub = RuntimeHub::new();
+        let mut rx = hub.subscribe();
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 21116));
+
+        let seq1 = hub.record_peer_seen("300000001", addr, false);
+        assert_eq!(seq1, 1);
+        let ev1 = rx.try_recv().unwrap();
+        assert_eq!(ev1.seq, 1);
+        assert!(matches!(ev1.event, RuntimeEvent::PeerOnline { .. }));
+
+        // Backdate last_seen_mono past TTL (simulating UDP heartbeat silence)
+        {
+            let mut guard = hub.state.write().unwrap();
+            let entry = guard.peers.get_mut("300000001").unwrap();
+            entry.last_seen_mono = Instant::now()
+                .checked_sub(Duration::from_secs(120))
+                .unwrap_or_else(Instant::now);
+        }
+
+        // Snapshot advances state machine atomically: flips online=false, increments seq, broadcasts PeerOffline
+        let snap = hub.presence_snapshot(Duration::from_secs(90));
+        assert_eq!(snap.snapshot_seq, 2);
+        assert!(!snap.items[0].online);
+        let ev2 = rx.try_recv().unwrap();
+        assert_eq!(ev2.seq, 2);
+        assert!(matches!(ev2.event, RuntimeEvent::PeerOffline { .. }));
+
+        // Next heartbeat MUST observe was_online=false and broadcast PeerOnline at seq 3!
+        let seq3 = hub.record_peer_seen("300000001", addr, false);
+        assert_eq!(seq3, 3);
+        let ev3 = rx.try_recv().unwrap();
+        assert_eq!(ev3.seq, 3);
+        assert!(matches!(ev3.event, RuntimeEvent::PeerOnline { .. }));
+
+        // Requeue dirty presence preserves failed peer IDs (F11)
+        let drained = hub.drain_dirty_presence();
+        assert_eq!(drained.len(), 1);
+        assert!(hub.drain_dirty_presence().is_empty());
+        hub.requeue_dirty_presence(&["300000001".to_owned()]);
+        assert_eq!(hub.drain_dirty_presence().len(), 1);
     }
 }

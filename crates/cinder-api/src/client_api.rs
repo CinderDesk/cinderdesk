@@ -468,10 +468,11 @@ async fn login(
     let device_info_json = req.device_info.as_ref().map(Value::to_string);
     let expires_at = Utc::now() + Duration::days(CLIENT_TOKEN_TTL_DAYS);
 
-    state
+    match state
         .store
         .create_access_token(CreateTokenInput {
             user_id: user.id.clone(),
+            expected_token_version: user.token_version,
             token_hash,
             scope: "client".to_owned(),
             peer_id: req.id.filter(|s| !s.trim().is_empty()),
@@ -480,9 +481,17 @@ async fn login(
             created_ip: client_ip.clone(),
             expires_at,
         })
-        .await?;
+        .await
+    {
+        Ok(_) => {}
+        Err(cinder_store::StoreError::Forbidden(_)) => {
+            return Err(ApiError::Unauthorized(
+                "Account credentials or status changed during login".to_owned(),
+            ));
+        }
+        Err(err) => return Err(ApiError::from(err)),
+    }
 
-    state.store.update_user_last_login(&user.id).await?;
     let _ = state
         .store
         .record_security_audit(SecurityAuditInput {

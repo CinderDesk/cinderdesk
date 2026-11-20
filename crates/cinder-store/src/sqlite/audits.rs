@@ -153,15 +153,17 @@ impl SqliteStore {
         let mut correlated_open_id: Option<String> = None;
 
         if is_close && let Some(cid) = input.conn_id.as_deref() {
-            let prior: Option<(String, i64, Option<i64>)> = sqlx::query_as(
-                "SELECT id, opened_at, closed_at
+            // F13: Strictly match only an open (closed_at IS NULL) prior row so a reused conn_id
+            // or missing opening packet never computes bogus duration from a historical closed row.
+            let prior: Option<(String, i64)> = sqlx::query_as(
+                "SELECT id, opened_at
                  FROM connection_audits
                  WHERE source = 'client_report'
                    AND target_peer_id = ?
                    AND conn_id = ?
                    AND COALESCE(action, '') != 'close'
-                 ORDER BY CASE WHEN closed_at IS NULL THEN 0 ELSE 1 END ASC,
-                          CASE WHEN action = 'new' THEN 0 ELSE 1 END ASC,
+                   AND closed_at IS NULL
+                 ORDER BY CASE WHEN action = 'new' THEN 0 ELSE 1 END ASC,
                           opened_at DESC
                  LIMIT 1",
             )
@@ -170,13 +172,11 @@ impl SqliteStore {
             .fetch_optional(&mut *tx)
             .await?;
 
-            if let Some((orig_id, orig_opened_at, orig_closed_at)) = prior {
+            if let Some((orig_id, orig_opened_at)) = prior {
                 opened_at = orig_opened_at;
                 closed_at = Some(now);
                 duration_ms = Some(now.saturating_sub(orig_opened_at));
-                if orig_closed_at.is_none() {
-                    correlated_open_id = Some(orig_id);
-                }
+                correlated_open_id = Some(orig_id);
             }
         }
 
@@ -324,13 +324,12 @@ impl SqliteStore {
         }
     }
 
-    pub async fn record_security_audit(
-        &self,
+    pub(crate) async fn insert_security_audit_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         input: SecurityAuditInput<'_>,
     ) -> Result<(), StoreError> {
         let id = Uuid::now_v7().to_string();
         let now = now_ms();
-        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO security_audit_logs (
                 id, event_type, actor_user_id, actor_username, actor_ip,
@@ -346,8 +345,17 @@ impl SqliteStore {
         .bind(input.target_id)
         .bind(input.metadata_json)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
+        Ok(())
+    }
+
+    pub async fn record_security_audit(
+        &self,
+        input: SecurityAuditInput<'_>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin_write().await?;
+        Self::insert_security_audit_tx(&mut tx, input).await?;
         tx.commit().await?;
         Ok(())
     }

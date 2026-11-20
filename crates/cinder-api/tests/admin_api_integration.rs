@@ -1,0 +1,782 @@
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use cinder_api::{ApiState, build_router};
+use cinder_core::{ApiConfig, MasterKey, RuntimeHub, ServerSetupInfo, hash_password};
+use cinder_store::{CreateUserInput, SqliteStore, SysinfoTelemetry};
+use serde_json::{Value, json};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::NamedTempFile;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+async fn setup_admin_env() -> (NamedTempFile, SqliteStore, Arc<RuntimeHub>, axum::Router) {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    let key = MasterKey::generate();
+    let store = SqliteStore::connect_file(tmp.path(), key.db_envelope().unwrap())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.verify_or_init_master_key_canary().await.unwrap();
+
+    for (username, role) in [
+        ("admin", "admin"),
+        ("operator1", "operator"),
+        ("alice", "user"),
+    ] {
+        store
+            .create_user(CreateUserInput {
+                username: username.to_owned(),
+                email: Some(format!("{username}@example.com")),
+                display_name: Some(username.to_uppercase()),
+                password_hash: Some(hash_password("Pass!123456").unwrap()),
+                role: role.to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let hub = Arc::new(RuntimeHub::new());
+    let state = ApiState::new(
+        ApiConfig::default(),
+        store.clone(),
+        Arc::clone(&hub),
+        key.admin_jwt_signer().unwrap(),
+        Duration::from_secs(90),
+        ServerSetupInfo {
+            public_host: Some("rd.example.com".to_owned()),
+            public_key: "TEST_PUBLIC_KEY_BASE64".to_owned(),
+            nat_port: 21115,
+            rendezvous_port: 21116,
+            relay_port: 21117,
+            api_port: 21114,
+            relay_servers: vec!["rd.example.com:21117".to_owned()],
+            always_use_relay: false,
+        },
+        CancellationToken::new(),
+    );
+    let router = build_router(state);
+    (tmp, store, hub, router)
+}
+
+async fn req_full(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    bearer: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: String,
+) -> (StatusCode, HeaderMap, String) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    for (k, v) in extra_headers {
+        b = b.header(*k, *v);
+    }
+    let req = b.body(Body::from(body)).unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+    (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+fn extract_cookie_pair(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get(header::SET_COOKIE)
+        .expect("expected Set-Cookie header")
+        .to_str()
+        .unwrap();
+    raw.split(';').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn admin_auth_rotating_refresh_replay_detection_and_token_version_revocation() {
+    let (_tmp, store, _hub, router) = setup_admin_env().await;
+
+    // 1. Login over remote HTTPS domain -> Secure flag MUST be set on refresh cookie
+    let (status, headers, body) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("host", "cudev.ztoy.me")],
+        json!({"username": "admin", "password": "Pass!123456"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    assert!(set_cookie.contains("Secure"));
+
+    let login_json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(login_json["kind"], "authenticated");
+    let jwt1 = login_json["access_token"].as_str().unwrap().to_owned();
+    let cookie1 = extract_cookie_pair(&headers);
+
+    // 2. GET /admin/api/auth/me works with JWT
+    let (status, _, body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/auth/me",
+        Some(&jwt1),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["username"],
+        "admin"
+    );
+
+    // 3. Refresh rotates cookie1 -> cookie2
+    let (status, headers2, body2) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[("host", "cudev.ztoy.me"), ("cookie", &cookie1)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body2).unwrap()["kind"],
+        "authenticated"
+    );
+    let cookie2 = extract_cookie_pair(&headers2);
+    assert_ne!(cookie1, cookie2);
+
+    // 4. Replay of rotated cookie1 MUST trigger family-wide revocation!
+    let (status, _, _) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[("host", "cudev.ztoy.me"), ("cookie", &cookie1)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Now even the newer cookie2 from the same compromised family MUST be rejected!
+    let (status, _, _) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[("host", "cudev.ztoy.me"), ("cookie", &cookie2)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 5. Unknown /admin/api/* route returns JSON 404 (never SPA HTML)
+    let (status, _, body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/does-not-exist",
+        Some(&jwt1),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        "Not found"
+    );
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn admin_rbac_sse_single_use_ticket_snapshot_and_crud_lifecycle() {
+    let (_tmp, store, hub, router) = setup_admin_env().await;
+
+    // Seed two devices and mark one online in RuntimeHub
+    store
+        .update_sysinfo_telemetry(SysinfoTelemetry {
+            peer_id: "100100100".to_owned(),
+            hostname: Some("workstation-a".to_owned()),
+            os_username: Some("alice".to_owned()),
+            platform: Some("macOS".to_owned()),
+            os: Some("macOS 15".to_owned()),
+            cpu: None,
+            memory: None,
+            client_version: Some("1.5.3".to_owned()),
+            http_last_ip: Some("198.51.100.10".to_owned()),
+            info_json: None,
+        })
+        .await
+        .unwrap();
+    let alice = store.get_user_by_username("alice").await.unwrap().unwrap();
+    store
+        .assign_device_admin_metadata(
+            "100100100",
+            Some(&alice.id),
+            None,
+            Some("Alice Mac"),
+            "approved",
+            None,
+        )
+        .await
+        .unwrap();
+    hub.record_peer_seen(
+        "100100100",
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 21116)),
+        false,
+    );
+
+    let login_as = |u: &'static str| {
+        let r = router.clone();
+        async move {
+            let (st, _, body) = req_full(
+                &r,
+                Method::POST,
+                "/admin/api/auth/login",
+                None,
+                &[("host", "localhost:21114")],
+                json!({"username": u, "password": "Pass!123456"}).to_string(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            serde_json::from_str::<Value>(&body).unwrap()["access_token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    let admin_jwt = login_as("admin").await;
+    let op_jwt = login_as("operator1").await;
+    let user_jwt = login_as("alice").await;
+
+    // 1. RBAC enforcement
+    let (st, _, _) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/users",
+        Some(&user_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = req_full(
+        &router,
+        Method::DELETE,
+        "/admin/api/devices/100100100",
+        Some(&op_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Operator CAN edit device metadata
+    let (st, _, body) = req_full(
+        &router,
+        Method::PATCH,
+        "/admin/api/devices/100100100",
+        Some(&op_jwt),
+        &[],
+        json!({"alias": "Alice Studio", "note": "updated by op"}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["alias"],
+        "Alice Studio"
+    );
+
+    // 2. Linearized presence snapshot
+    let (st, _, body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/presence/snapshot",
+        Some(&admin_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap: Value = serde_json::from_str(&body).unwrap();
+    assert!(snap["snapshot_seq"].as_u64().unwrap() >= 1);
+    assert_eq!(snap["items"][0]["peer_id"], "100100100");
+    assert_eq!(snap["items"][0]["online"], true);
+
+    // 3. Single-use SSE ticket: 1st use succeeds with text/event-stream + X-Accel-Buffering: no;
+    //    2nd replay of the exact same ticket returns 401!
+    let (st, _, body) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/events/ticket",
+        Some(&admin_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket = serde_json::from_str::<Value>(&body).unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let sse_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/admin/api/events?ticket={ticket}"))
+        .body(Body::empty())
+        .unwrap();
+    let sse_resp = router.clone().oneshot(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("x-accel-buffering")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no"
+    );
+    assert!(
+        sse_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream")
+    );
+    drop(sse_resp);
+
+    // Replaying the consumed ticket MUST return 401!
+    let (st, _, _) = req_full(
+        &router,
+        Method::GET,
+        &format!("/admin/api/events?ticket={ticket}"),
+        None,
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 4. Setup info & Personal AB & Admin User creation + token_version revocation
+    let (st, _, body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/setup",
+        Some(&user_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["public_key"],
+        "TEST_PUBLIC_KEY_BASE64"
+    );
+
+    let (st, _, _) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/ab/personal/peers",
+        Some(&user_jwt),
+        &[],
+        json!({"peer_id": "100100100", "alias": "MyMac", "tags": ["work"]}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/ab/personal",
+        Some(&user_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ab: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ab["total"], 1);
+    assert_eq!(ab["peers"][0]["alias"], "MyMac");
+
+    // Admin disables alice -> alice's existing JWT is immediately rejected via token_version/is_active!
+    let (st, _, _) = req_full(
+        &router,
+        Method::PATCH,
+        &format!("/admin/api/users/{}", alice.id),
+        Some(&admin_jwt),
+        &[],
+        json!({"is_active": false}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/auth/me",
+        Some(&user_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn embedded_spa_serves_index_fallback_and_preserves_api_json_404() {
+    let (_tmp, store, _hub, router) = setup_admin_env().await;
+
+    // 1. Root `/` serves embedded SPA `index.html` with `Cache-Control: no-cache`
+    let (status, headers, body) =
+        req_full(&router, Method::GET, "/", None, &[], String::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-cache"
+    );
+    assert!(body.contains("<div id=\"root\">"));
+
+    // 2. Client-side SPA route fallback (`/devices/123456789`) serves `index.html`
+    let (status, headers, body) = req_full(
+        &router,
+        Method::GET,
+        "/devices/123456789",
+        None,
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(body.contains("<div id=\"root\">"));
+
+    // 3. Missing hashed asset under `/assets/` returns 404 (never SPA HTML)
+    let (status, _, _) = req_full(
+        &router,
+        Method::GET,
+        "/assets/does-not-exist.js",
+        None,
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 4. Unknown `/api/*` and `/admin/api/*` paths ALWAYS return JSON 404 (never SPA HTML)
+    for path in ["/api/nonexistent", "/admin/api/nonexistent"] {
+        let (status, headers, body) =
+            req_full(&router, Method::GET, path, None, &[], String::new()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "expected 404 for {path}");
+        assert!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("application/json"),
+            "expected JSON content-type for {path}"
+        );
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["error"], "Not found");
+    }
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn m2_audit_sse_authz_revocation_ownership_null_clear_overview_ab_dto_and_tls_guard() {
+    use axum::extract::ConnectInfo;
+    use futures_util::StreamExt;
+
+    let (_tmp, store, hub, router) = setup_admin_env().await;
+
+    // Seed two devices: 100100101 owned by alice, 100100102 unowned
+    let alice = store.get_user_by_username("alice").await.unwrap().unwrap();
+    for pid in ["100100101", "100100102"] {
+        store
+            .update_sysinfo_telemetry(SysinfoTelemetry {
+                peer_id: pid.to_owned(),
+                hostname: Some(format!("host-{pid}")),
+                os_username: None,
+                platform: Some("Linux".to_owned()),
+                os: None,
+                cpu: None,
+                memory: None,
+                client_version: Some("1.5.3".to_owned()),
+                http_last_ip: None,
+                info_json: None,
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .assign_device_admin_metadata(
+            "100100101",
+            Some(&alice.id),
+            None,
+            Some("Alice Box"),
+            "approved",
+            Some("keep this note"),
+        )
+        .await
+        .unwrap();
+
+    // Mark BOTH peers online
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 21116));
+    hub.record_peer_seen("100100101", addr, false);
+    hub.record_peer_seen("100100102", addr, false);
+
+    // 1. M2-07: Non-loopback plaintext remote login MUST be rejected with 403 Forbidden
+    let mut remote_req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/api/auth/login")
+        .header("host", "cudev.ztoy.me")
+        .body(Body::from(
+            json!({"username": "admin", "password": "Pass!123456"}).to_string(),
+        ))
+        .unwrap();
+    remote_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(203, 0, 113, 55),
+            54321,
+        ))));
+    let remote_resp = router.clone().oneshot(remote_req).await.unwrap();
+    assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
+
+    // Loopback login (local dev or same-host TLS reverse proxy) succeeds
+    let login = |u: &'static str| {
+        let r = router.clone();
+        async move {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/admin/api/auth/login")
+                .header("host", "localhost:21114")
+                .body(Body::from(
+                    json!({"username": u, "password": "Pass!123456"}).to_string(),
+                ))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::LOCALHOST,
+                    54322,
+                ))));
+            let resp = r.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["access_token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let admin_jwt = login("admin").await;
+    let alice_jwt = login("alice").await;
+
+    // 2. M2-09: Overview online_devices is scoped to alice's owned devices (1), while admin sees 2
+    let (_, _, admin_ov) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/overview",
+        Some(&admin_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    let (_, _, alice_ov) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/overview",
+        Some(&alice_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&admin_ov).unwrap()["online_devices"],
+        2
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&alice_ov).unwrap()["online_devices"],
+        1
+    );
+
+    // 3. M2-03: Personal AB Admin endpoint strips plaintext password & hash
+    let (st, _, _) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/ab/personal/peers",
+        Some(&alice_jwt),
+        &[],
+        json!({"peer_id": "100100101", "alias": "SecretPeer", "password": "MyClearPassword!"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _, ab_body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/ab/personal",
+        Some(&alice_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ab_json: Value = serde_json::from_str(&ab_body).unwrap();
+    let peer0 = &ab_json["peers"][0];
+    assert_eq!(peer0["has_password"], true);
+    assert!(peer0.get("password").is_none());
+    assert!(peer0.get("hash").is_none());
+    assert!(!ab_body.contains("MyClearPassword!"));
+
+    // 4. M2-10 & M2-13: Explicit JSON `null` clears alias while omitted `note` is preserved,
+    //    and atomic security audit is recorded in the same transaction.
+    let (st, _, patch_body) = req_full(
+        &router,
+        Method::PATCH,
+        "/admin/api/devices/100100101",
+        Some(&admin_jwt),
+        &[],
+        json!({"alias": null}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let patched: Value = serde_json::from_str(&patch_body).unwrap();
+    assert!(patched["alias"].is_null());
+    assert_eq!(patched["note"], "keep this note");
+
+    let (_, _, sec_body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/audits/security?limit=20",
+        Some(&admin_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert!(sec_body.contains("device.updated"));
+
+    // 5. M2-01: Live SSE stream reacts immediately to ownership reassignment AND account deactivation
+    let (_, _, ticket_body) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/events/ticket",
+        Some(&alice_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    let ticket = serde_json::from_str::<Value>(&ticket_body).unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/admin/api/events?ticket={ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut body_stream = sse_resp.into_body().into_data_stream();
+
+    // First frame MUST be `event: hello` with `boot_id`
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_str = String::from_utf8_lossy(&first_chunk);
+    assert!(first_str.contains("event: hello"));
+    assert!(first_str.contains("boot_id"));
+
+    // Admin revokes alice's ownership of 100100101 (`owner_user_id: null`)
+    let (st, _, cleared_owner) = req_full(
+        &router,
+        Method::PATCH,
+        "/admin/api/devices/100100101",
+        Some(&admin_jwt),
+        &[],
+        json!({"owner_user_id": null}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(serde_json::from_str::<Value>(&cleared_owner).unwrap()["owner_user_id"].is_null());
+
+    // Alice's live SSE stream MUST receive `event: resync` (`ownership_changed`)
+    let resync_chunk = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let resync_str = String::from_utf8_lossy(&resync_chunk);
+    assert!(resync_str.contains("event: resync"));
+    assert!(resync_str.contains("ownership_changed"));
+
+    // Subsequent offline event for 100100101 MUST NOT be delivered to alice
+    hub.mark_peer_offline("100100101");
+    let unexpected = tokio::time::timeout(Duration::from_millis(120), body_stream.next()).await;
+    assert!(
+        unexpected.is_err(),
+        "alice must not receive events for a device after ownership removal"
+    );
+
+    // Admin disables alice -> live SSE stream MUST terminate immediately (EOF)
+    let (st, _, _) = req_full(
+        &router,
+        Method::PATCH,
+        &format!("/admin/api/users/{}", alice.id),
+        Some(&admin_jwt),
+        &[],
+        json!({"is_active": false}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let eof = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .unwrap();
+    assert!(
+        eof.is_none(),
+        "deactivated user's live SSE stream must close immediately"
+    );
+
+    store.close().await;
+}

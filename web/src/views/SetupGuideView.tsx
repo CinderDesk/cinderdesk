@@ -1,0 +1,209 @@
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Activity, Check, Copy, KeyRound, ShieldCheck } from "lucide-react";
+import { adminApi } from "../lib/api";
+import {
+  copyToClipboard,
+  formatBytes,
+  formatHostPort,
+  formatRelativeTime,
+  formatRelayEndpoint,
+} from "../lib/format";
+import { useAuthStore } from "../store/auth";
+
+function CopyRow({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="cinder-elevated flex items-center justify-between gap-3 rounded-lg px-3.5 py-2.5">
+      <div className="min-w-0">
+        <div className="cinder-muted text-[11px] font-medium">{label}</div>
+        <div className="mt-0.5 truncate font-mono text-xs">{value}</div>
+      </div>
+      <button
+        type="button"
+        onClick={() => {
+          void copyToClipboard(value).then((ok) => {
+            if (ok) {
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1500);
+            }
+          });
+        }}
+        className="cinder-surface inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium hover:border-amber-500/50"
+      >
+        {copied ? (
+          <>
+            <Check className="h-3.5 w-3.5 text-emerald-500" />
+            Copied
+          </>
+        ) : (
+          <>
+            <Copy className="h-3.5 w-3.5" />
+            Copy
+          </>
+        )}
+      </button>
+    </div>
+  );
+}
+
+export default function SetupGuideView() {
+  const user = useAuthStore((s) => s.user);
+  const userId = user?.id ?? "anon";
+  const canViewOps = user?.role === "admin" || user?.role === "operator";
+
+  const setupQuery = useQuery({
+    queryKey: ["setup", userId],
+    queryFn: () => adminApi.setup(),
+  });
+
+  const sessionsQuery = useQuery({
+    queryKey: ["sessions", userId],
+    queryFn: () => adminApi.listSessions(),
+    enabled: canViewOps,
+    refetchInterval: 10_000,
+  });
+
+  const secAuditsQuery = useQuery({
+    queryKey: ["security-audits", userId],
+    queryFn: () => adminApi.listSecurityAudits(20),
+    enabled: canViewOps,
+  });
+
+  const s = setupQuery.data;
+  const host = s?.public_host || window.location.hostname;
+  const apiUrl = window.location.origin;
+  const idServerValue = s
+    ? formatHostPort(host, s.rendezvous_port, 21116)
+    : host;
+  const relayServerValue = s
+    ? formatRelayEndpoint(s.relay_servers[0], host, s.relay_port, 21117)
+    : host;
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-5">
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight">
+          Client Setup Guide & Activity
+        </h1>
+        <p className="cinder-muted text-xs">
+          Configure official RustDesk 1.4.1+ / 1.5.x clients under Settings → Network → ID/Relay Server
+        </p>
+      </div>
+
+      {/* RustDesk Client Configuration Card */}
+      <div className="cinder-surface space-y-3 rounded-xl p-5">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <KeyRound className="h-4 w-4 text-amber-500" />
+          <span>RustDesk Client Parameters</span>
+        </div>
+
+        {setupQuery.isLoading || !s ? (
+          <div className="cinder-muted py-4 text-xs">Loading setup info...</div>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <CopyRow label="ID Server" value={idServerValue} />
+            <CopyRow label="Relay Server" value={relayServerValue} />
+            <CopyRow label="API Server" value={apiUrl} />
+            <CopyRow label="Key (Ed25519 Public Key)" value={s.public_key} />
+          </div>
+        )}
+      </div>
+
+      {/* Read-Only Active Relay Sessions (M2 strictly read-only) */}
+      {canViewOps && (
+        <div className="cinder-surface overflow-hidden rounded-xl">
+          <div className="cinder-border flex items-center justify-between border-b px-5 py-3">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <Activity className="h-4 w-4 text-emerald-500" />
+              <span>Active Relay Sessions (Read-Only)</span>
+            </div>
+            <span className="cinder-muted text-xs">
+              {sessionsQuery.data?.total ?? 0} active
+            </span>
+          </div>
+          {!sessionsQuery.data || sessionsQuery.data.data.length === 0 ? (
+            <div className="cinder-muted p-6 text-center text-xs">
+              No active relay sessions right now.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="cinder-elevated cinder-muted">
+                  <tr>
+                    <th className="px-4 py-2 font-medium">Target Peer</th>
+                    <th className="px-4 py-2 font-medium">Source IP</th>
+                    <th className="px-4 py-2 font-medium">TX / RX</th>
+                    <th className="px-4 py-2 font-medium">Started</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {sessionsQuery.data.data.map((sess) => (
+                    <tr key={sess.session_id}>
+                      <td className="px-4 py-2.5 font-mono">
+                        {sess.target_peer_id}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono">{sess.source_ip}</td>
+                      <td className="px-4 py-2.5 font-mono">
+                        {formatBytes(sess.bytes_tx)} / {formatBytes(sess.bytes_rx)}
+                      </td>
+                      <td className="cinder-muted px-4 py-2.5">
+                        {formatRelativeTime(sess.started_at)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Read-Only Recent Security Audit Logs */}
+      {canViewOps && (
+        <div className="cinder-surface overflow-hidden rounded-xl">
+          <div className="cinder-border flex items-center gap-2 border-b px-5 py-3 text-sm font-semibold">
+            <ShieldCheck className="h-4 w-4 text-amber-500" />
+            <span>Recent Security Audit Events (Read-Only)</span>
+          </div>
+          {!secAuditsQuery.data || secAuditsQuery.data.data.length === 0 ? (
+            <div className="cinder-muted p-6 text-center text-xs">
+              No security audit events recorded yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="cinder-elevated cinder-muted">
+                  <tr>
+                    <th className="px-4 py-2 font-medium">Event</th>
+                    <th className="px-4 py-2 font-medium">Actor</th>
+                    <th className="px-4 py-2 font-medium">IP</th>
+                    <th className="px-4 py-2 font-medium">Target</th>
+                    <th className="px-4 py-2 font-medium">When</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {secAuditsQuery.data.data.map((ev) => (
+                    <tr key={ev.id}>
+                      <td className="px-4 py-2 font-mono">{ev.event_type}</td>
+                      <td className="px-4 py-2">{ev.actor_username || "—"}</td>
+                      <td className="px-4 py-2 font-mono">
+                        {ev.actor_ip || "—"}
+                      </td>
+                      <td className="px-4 py-2 font-mono">
+                        {ev.target_id || "—"}
+                      </td>
+                      <td className="cinder-muted px-4 py-2">
+                        {formatRelativeTime(ev.created_at)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

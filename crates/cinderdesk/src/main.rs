@@ -1,9 +1,9 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use cinder_api::ApiServer;
+use cinder_api::{ApiServer, ApiState};
 use cinder_core::{
-    AllowAllHook, ApiConfig, MasterKey, RelayConfig, RuntimeHub, ServerKeys, SignalConfig,
-    hash_password,
+    AllowAllHook, ApiConfig, MasterKey, RelayConfig, RuntimeHub, ServerKeys, ServerSetupInfo,
+    SignalConfig, hash_password,
 };
 use cinder_relay::RelayServer;
 use cinder_signal::SignalServer;
@@ -72,9 +72,13 @@ enum Command {
         #[arg(long, env = "CINDER_API_PORT", default_value_t = 21114)]
         api_port: u16,
 
-        /// Comma-separated reverse-proxy IPs trusted to supply X-Forwarded-For / X-Real-IP
+        /// Comma-separated reverse-proxy IPs trusted to supply X-Forwarded-For / X-Real-IP / X-Forwarded-Proto
         #[arg(long, env = "CINDER_TRUSTED_PROXIES", value_delimiter = ',')]
         trusted_proxies: Vec<IpAddr>,
+
+        /// Allow non-Secure admin refresh cookies over plain HTTP (LAN/dev only; never use on public internet)
+        #[arg(long, env = "CINDER_ALLOW_INSECURE_COOKIES", default_value_t = false)]
+        allow_insecure_cookies: bool,
 
         /// NAT test & online query TCP port
         #[arg(long, env = "CINDER_NAT_PORT", default_value_t = 21115)]
@@ -193,7 +197,7 @@ fn init_tracing() {
 
 async fn open_and_migrate_store(
     storage: &StorageArgs,
-) -> Result<SqliteStore, Box<dyn std::error::Error>> {
+) -> Result<(SqliteStore, MasterKey), Box<dyn std::error::Error>> {
     let db_path = storage.resolved_db_path();
     // F06: Refuse to silently generate a fresh master key if an existing non-empty DB already exists.
     let existing_db = std::fs::metadata(&db_path)
@@ -219,7 +223,7 @@ async fn open_and_migrate_store(
     // F06: Fail fast if the supplied MasterKey does not match the existing database's canary/ciphertexts.
     store.verify_or_init_master_key_canary().await?;
     info!(db_path = %db_path.display(), "SQLite store initialized and master key verified");
-    Ok(store)
+    Ok((store, master_key))
 }
 
 async fn flush_completed_sessions(hub: &RuntimeHub, store: &SqliteStore) -> Result<usize, String> {
@@ -271,7 +275,15 @@ async fn flush_runtime_state(hub: &RuntimeHub, store: &SqliteStore) -> Result<()
                 );
             }
             Err(err) => {
-                warn!(error = %err, count = dirty_presence.len(), "failed to flush peer presence batch");
+                // F11: Re-queue failed peer IDs so silent devices are retried on the next flush.
+                let failed_ids: Vec<String> =
+                    dirty_presence.iter().map(|(id, _, _)| id.clone()).collect();
+                hub.requeue_dirty_presence(&failed_ids);
+                warn!(
+                    error = %err,
+                    count = dirty_presence.len(),
+                    "failed to flush peer presence batch; requeued for next cycle"
+                );
             }
         }
     }
@@ -292,7 +304,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::Migrate { storage } => {
-            let store = open_and_migrate_store(&storage).await?;
+            let (store, _) = open_and_migrate_store(&storage).await?;
             let db_path = storage.resolved_db_path();
             store.close().await;
             println!("Migrations complete: {}", db_path.display());
@@ -307,7 +319,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 email,
                 display_name,
             } => {
-                let store = open_and_migrate_store(&storage).await?;
+                let (store, _) = open_and_migrate_store(&storage).await?;
                 let password_hash = hash_password(&password)?;
                 let user = store
                     .create_user(CreateUserInput {
@@ -333,7 +345,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overwrite_pk,
         } => {
             verify_readable_file(&source)?;
-            let store = open_and_migrate_store(&storage).await?;
+            let (store, _) = open_and_migrate_store(&storage).await?;
             let summary = store.import_hbbs_sqlite(&source, overwrite_pk).await?;
             store.close().await;
             println!(
@@ -361,6 +373,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             api_bind_ip,
             api_port,
             trusted_proxies,
+            allow_insecure_cookies,
             nat_port,
             rendezvous_port,
             relay_port,
@@ -379,7 +392,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "loaded server identity key"
             );
 
-            let store = open_and_migrate_store(&storage).await?;
+            let (store, master_key) = open_and_migrate_store(&storage).await?;
+            let jwt_signer = master_key.admin_jwt_signer()?;
 
             if let (Some(admin_user), Some(admin_pass)) = (
                 bootstrap_admin_user.as_deref(),
@@ -399,10 +413,21 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let effective_relays = if !relay_servers.is_empty() {
                 relay_servers
-            } else if let Some(host) = public_host {
+            } else if let Some(ref host) = public_host {
                 vec![format!("{host}:{relay_port}")]
             } else {
                 Vec::new()
+            };
+
+            let setup_info = ServerSetupInfo {
+                public_host: public_host.clone(),
+                public_key: keys.public_key_base64().to_owned(),
+                nat_port,
+                rendezvous_port,
+                relay_port,
+                api_port,
+                relay_servers: effective_relays.clone(),
+                always_use_relay,
             };
 
             let signal_cfg = SignalConfig {
@@ -413,6 +438,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 always_use_relay,
                 ..SignalConfig::default()
             };
+            let presence_ttl = signal_cfg.presence_ttl;
             let relay_cfg = RelayConfig {
                 bind_ip,
                 relay_port,
@@ -423,6 +449,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 bind_ip: api_bind_ip,
                 api_port,
                 trusted_proxies,
+                allow_insecure_cookies,
             };
             if !api_bind_ip.is_loopback() {
                 warn!(
@@ -430,10 +457,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     "HTTP account API is bound to a non-loopback address in plaintext; terminate TLS via reverse proxy (Caddy/Nginx) in production"
                 );
             }
+            if allow_insecure_cookies {
+                warn!(
+                    "CINDER_ALLOW_INSECURE_COOKIES is enabled — admin refresh cookies omit the Secure flag; restrict to local/LAN dev"
+                );
+            }
 
             let hub = Arc::new(RuntimeHub::new());
             let peer_store = Arc::new(store.clone());
             let admission = Arc::new(AllowAllHook);
+            let shutdown = CancellationToken::new();
 
             let signal_server = SignalServer::bind(
                 signal_cfg,
@@ -444,9 +477,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
             let relay_server = RelayServer::bind(relay_cfg, keys, Arc::clone(&hub)).await?;
-            let api_server = ApiServer::bind(api_cfg, store.clone(), Arc::clone(&hub)).await?;
+            let api_state = ApiState::new(
+                api_cfg,
+                store.clone(),
+                Arc::clone(&hub),
+                jwt_signer,
+                presence_ttl,
+                setup_info,
+                shutdown.clone(),
+            );
+            let api_server = ApiServer::bind(api_state).await?;
 
-            let shutdown = CancellationToken::new();
             let sig_handle = tokio::spawn(signal_server.run(shutdown.clone()));
             let rel_handle = tokio::spawn(relay_server.run(shutdown.clone()));
             let api_handle = tokio::spawn(api_server.run(shutdown.clone()));
@@ -456,16 +497,26 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let flush_shutdown = shutdown.clone();
             let audit_notify = hub.audit_notify();
             let flush_handle = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(PRESENCE_FLUSH_INTERVAL);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                ticker.tick().await; // consume initial immediate tick
+                let mut flush_ticker = tokio::time::interval(PRESENCE_FLUSH_INTERVAL);
+                flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                flush_ticker.tick().await; // consume initial immediate tick
+
+                // M2-04: Drive UDP presence TTL expiry transitions continuously so live SSE
+                // subscribers receive PeerOffline promptly without waiting for a snapshot poll.
+                let mut ttl_ticker = tokio::time::interval(Duration::from_secs(5));
+                ttl_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ttl_ticker.tick().await;
+
                 loop {
                     tokio::select! {
                         () = flush_shutdown.cancelled() => break,
                         () = audit_notify.notified() => {
                             let _ = flush_completed_sessions(&flush_hub, &flush_store).await;
                         }
-                        _ = ticker.tick() => {
+                        _ = ttl_ticker.tick() => {
+                            let _ = flush_hub.expire_stale_peers(presence_ttl);
+                        }
+                        _ = flush_ticker.tick() => {
                             let _ = flush_runtime_state(&flush_hub, &flush_store).await;
                         }
                     }
@@ -479,23 +530,50 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             info!("shutdown signal received: Phase A stopping ingress and aborting active relays");
             shutdown.cancel();
 
-            let phase_a_timed_out = tokio::time::timeout(Duration::from_secs(3), async {
-                let _ = sig_handle.await;
-                let _ = rel_handle.await;
-                let _ = api_handle.await;
-                let _ = flush_handle.await;
+            let mut phase_a_incomplete = false;
+            match tokio::time::timeout(Duration::from_secs(3), async {
+                let sig = sig_handle.await;
+                let rel = rel_handle.await;
+                let api = api_handle.await;
+                let fl = flush_handle.await;
+                (sig, rel, api, fl)
             })
             .await
-            .is_err();
-
-            if phase_a_timed_out {
-                warn!("Phase A shutdown exceeded 3s budget before all ingress/relay tasks exited");
+            {
+                Err(_) => {
+                    phase_a_incomplete = true;
+                    warn!(
+                        "Phase A shutdown exceeded 3s budget before all ingress/relay tasks exited"
+                    );
+                }
+                Ok((sig, rel, api, fl)) => {
+                    if !matches!(sig, Ok(Ok(()))) {
+                        phase_a_incomplete = true;
+                        warn!(result = ?sig, "cinder-signal exited abnormally during shutdown");
+                    }
+                    if !matches!(rel, Ok(Ok(()))) {
+                        phase_a_incomplete = true;
+                        warn!(result = ?rel, "cinder-relay did not drain cleanly during shutdown");
+                    }
+                    if !matches!(api, Ok(Ok(()))) {
+                        phase_a_incomplete = true;
+                        warn!(result = ?api, "cinder-api exited abnormally during shutdown");
+                    }
+                    if fl.is_err() {
+                        phase_a_incomplete = true;
+                        warn!(result = ?fl, "background flush task panicked during shutdown");
+                    }
+                }
             }
 
-            // Phase B: Final persistence flush & WAL checkpoint (bounded <= 5s)
+            // Phase B: Final persistence flush (3s budget) separated from WAL checkpoint & close (2s budget)
+            // so committed audits are never misreported as unpersisted if checkpoint/close is slow (F05).
             info!("Phase B flushing pending presence & relay audits and running WAL checkpoint");
-            let phase_b_res = tokio::time::timeout(Duration::from_secs(5), async {
-                let flush_res = flush_runtime_state(&hub, &store).await;
+            let flush_outcome =
+                tokio::time::timeout(Duration::from_secs(3), flush_runtime_state(&hub, &store))
+                    .await;
+
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
                 match store.wal_checkpoint_truncate().await {
                     Ok(report) => {
                         if report.busy != 0 || report.checkpointed_frames < report.log_frames {
@@ -518,12 +596,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 store.close().await;
-                flush_res
             })
             .await;
 
             let remaining_audits = hub.pending_completed_sessions().len();
-            match phase_b_res {
+            match flush_outcome {
                 Err(_) => Err(format!(
                     "Phase B persistence flush timed out ({remaining_audits} unpersisted relay audits remaining)"
                 )
@@ -532,8 +609,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     "Phase B persistence flush failed ({remaining_audits} unpersisted relay audits remaining): {err}"
                 )
                 .into()),
-                Ok(Ok(())) if remaining_audits > 0 || phase_a_timed_out => Err(format!(
-                    "shutdown finished with incomplete drain (phase_a_timed_out={phase_a_timed_out}, remaining_audits={remaining_audits})"
+                Ok(Ok(())) if remaining_audits > 0 || phase_a_incomplete => Err(format!(
+                    "shutdown finished with incomplete drain (phase_a_incomplete={phase_a_incomplete}, remaining_audits={remaining_audits})"
                 )
                 .into()),
                 Ok(Ok(())) => {

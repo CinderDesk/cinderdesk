@@ -12,6 +12,7 @@ use uuid::Uuid;
 #[derive(Debug)]
 struct PeerCoreRow {
     peer_id: String,
+    legacy_guid: Option<Vec<u8>>,
     hw_uuid: Option<Vec<u8>>,
     pk: Option<Vec<u8>>,
     last_ip: Option<String>,
@@ -22,6 +23,7 @@ impl<'r> FromRow<'r, SqliteRow> for PeerCoreRow {
     fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
             peer_id: row.try_get("peer_id")?,
+            legacy_guid: row.try_get("legacy_guid")?,
             hw_uuid: row.try_get("hw_uuid")?,
             pk: row.try_get("pk")?,
             last_ip: row.try_get("last_ip")?,
@@ -202,7 +204,7 @@ impl<'r> FromRow<'r, SqliteRow> for ExistingImportRow {
 impl SqliteStore {
     pub async fn get_peer_record(&self, peer_id: &str) -> Result<Option<PeerRecord>, StoreError> {
         let row: Option<PeerCoreRow> = sqlx::query_as(
-            "SELECT peer_id, hw_uuid, pk, last_ip, updated_at
+            "SELECT peer_id, legacy_guid, hw_uuid, pk, last_ip, updated_at
              FROM devices WHERE peer_id = ?",
         )
         .bind(peer_id)
@@ -289,7 +291,7 @@ impl SqliteStore {
 
         let mut tx = self.begin_write().await?;
         let existing: Option<PeerCoreRow> = sqlx::query_as(
-            "SELECT peer_id, hw_uuid, pk, last_ip, updated_at
+            "SELECT peer_id, legacy_guid, hw_uuid, pk, last_ip, updated_at
              FROM devices WHERE peer_id = ?",
         )
         .bind(&record.peer_id)
@@ -300,17 +302,23 @@ impl SqliteStore {
             && let Some(old_uuid) = old.hw_uuid.as_deref()
             && !old_uuid.is_empty()
         {
-            if old_uuid != record.hw_uuid.as_slice() {
-                tx.rollback().await?;
-                return Ok(RegisterPkOutcome::UuidMismatch);
-            }
-            if let Some(old_pk) = old.pk.as_deref()
-                && old_pk.len() == 32
-                && old.last_ip.as_deref() != Some(record.last_ip.as_str())
-                && old_pk != record.pk.as_slice()
-            {
-                tx.rollback().await?;
-                return Ok(RegisterPkOutcome::UuidMismatch);
+            // F03: Only enforce hw_uuid binding for signaling-verified rows (valid 32B pk)
+            // or imported hbbs rows (legacy_guid present), never unverified legacy HTTP-only rows.
+            let verified_binding =
+                old.pk.as_deref().is_some_and(|p| p.len() == 32) || old.legacy_guid.is_some();
+            if verified_binding {
+                if old_uuid != record.hw_uuid.as_slice() {
+                    tx.rollback().await?;
+                    return Ok(RegisterPkOutcome::UuidMismatch);
+                }
+                if let Some(old_pk) = old.pk.as_deref()
+                    && old_pk.len() == 32
+                    && old.last_ip.as_deref() != Some(record.last_ip.as_str())
+                    && old_pk != record.pk.as_slice()
+                {
+                    tx.rollback().await?;
+                    return Ok(RegisterPkOutcome::UuidMismatch);
+                }
             }
         }
 
@@ -385,7 +393,7 @@ impl SqliteStore {
                 client_version = COALESCE(excluded.client_version, devices.client_version),
                 http_last_ip = COALESCE(excluded.http_last_ip, devices.http_last_ip),
                 http_last_seen_at = MAX(COALESCE(devices.http_last_seen_at, 0), excluded.http_last_seen_at),
-                info_json = COALESCE(excluded.info_json, devices.info_json),
+                info_json = excluded.info_json,
                 updated_at = MAX(devices.updated_at, excluded.updated_at)",
         )
         .bind(&new_id)
@@ -797,6 +805,16 @@ impl SqliteStore {
                 (None, None) => (None, false),
                 (Some(a), Some(b)) if a.id != b.id => {
                     // GUID and peer_id point to two distinct devices — skip without aborting batch.
+                    summary.skipped_identity_conflict += 1;
+                    summary.conflict_peer_ids.push(row.id);
+                    continue;
+                }
+                (Some(a), None)
+                    if a.legacy_guid.is_some()
+                        && legacy_guid.is_some()
+                        && a.legacy_guid != legacy_guid =>
+                {
+                    // F07: Existing peer_id already belongs to a different hbbs GUID — never merge two identities.
                     summary.skipped_identity_conflict += 1;
                     summary.conflict_peer_ids.push(row.id);
                     continue;

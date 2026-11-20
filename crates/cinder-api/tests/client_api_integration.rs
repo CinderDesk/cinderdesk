@@ -1,11 +1,13 @@
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use cinder_api::{ApiState, build_router};
-use cinder_core::{ApiConfig, MasterKey, RuntimeHub, hash_password};
+use cinder_core::{ApiConfig, MasterKey, RuntimeHub, ServerSetupInfo, hash_password};
 use cinder_store::{CreateUserInput, SqliteStore};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::NamedTempFile;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 async fn open_store(path: &std::path::Path, key: &MasterKey) -> SqliteStore {
@@ -14,6 +16,18 @@ async fn open_store(path: &std::path::Path, key: &MasterKey) -> SqliteStore {
         .expect("connect sqlite");
     store.migrate().await.expect("migrate sqlite");
     store
+}
+
+fn test_api_state(store: SqliteStore, key: &MasterKey) -> ApiState {
+    ApiState::new(
+        ApiConfig::default(),
+        store,
+        Arc::new(RuntimeHub::new()),
+        key.admin_jwt_signer().expect("jwt signer"),
+        Duration::from_secs(90),
+        ServerSetupInfo::default(),
+        CancellationToken::new(),
+    )
 }
 
 async fn send_req(
@@ -45,11 +59,7 @@ async fn health_ready_and_api_404_contract() {
     let tmp = NamedTempFile::new().expect("tempfile");
     let key = MasterKey::generate();
     let store = open_store(tmp.path(), &key).await;
-    let router = build_router(ApiState {
-        config: ApiConfig::default(),
-        store: store.clone(),
-        hub: Arc::new(RuntimeHub::new()),
-    });
+    let router = build_router(test_api_state(store.clone(), &key));
 
     let (status, body) =
         send_req(&router, Method::GET, "/healthz", None, None, String::new()).await;
@@ -115,11 +125,7 @@ async fn client_auth_ab_101_pagination_sysinfo_and_audit_restart_persistence() {
         .await
         .expect("create admin");
 
-    let router = build_router(ApiState {
-        config: ApiConfig::default(),
-        store: store.clone(),
-        hub: Arc::new(RuntimeHub::new()),
-    });
+    let router = build_router(test_api_state(store.clone(), &key));
 
     // 1. Login WITHOUT Content-Type: application/json (official Flutter user_model.dart sends text/plain!)
     let (status, body) = send_req(
@@ -464,11 +470,7 @@ async fn client_auth_ab_101_pagination_sysinfo_and_audit_restart_persistence() {
     // 7. Reopen SQLite DB (simulating full server restart) and verify persistence + nonce dedup!
     store.close().await;
     let store2 = open_store(tmp.path(), &key).await;
-    let router2 = build_router(ApiState {
-        config: ApiConfig::default(),
-        store: store2.clone(),
-        hub: Arc::new(RuntimeHub::new()),
-    });
+    let router2 = build_router(test_api_state(store2.clone(), &key));
 
     // Replay same audit/conn nonce after restart -> 200 empty body, ZERO duplicate rows
     let (status, body) = send_req(
@@ -554,11 +556,7 @@ async fn f02_f12_f15_sysinfo_secret_scrub_peers_status_filter_and_file_audit_ip(
         .await
         .expect("create admin");
 
-    let router = build_router(ApiState {
-        config: ApiConfig::default(),
-        store: store.clone(),
-        hub: Arc::new(RuntimeHub::new()),
-    });
+    let router = build_router(test_api_state(store.clone(), &key));
 
     // Login
     let (status, body) = send_req(

@@ -1,5 +1,7 @@
 use crate::error::StoreError;
-use crate::models::{AuthenticatedClient, CreateTokenInput, CreateUserInput, Page, User};
+use crate::models::{
+    AuthenticatedClient, CreateTokenInput, CreateUserInput, Page, SecurityAuditInput, User,
+};
 use crate::sqlite::{SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms};
 use cinder_core::{hash_password, normalize_identifier, validate_username};
 use sqlx::sqlite::SqliteRow;
@@ -106,6 +108,14 @@ impl<'r> FromRow<'r, SqliteRow> for AuthTokenJoinedRow {
 
 impl SqliteStore {
     pub async fn create_user(&self, input: CreateUserInput) -> Result<User, StoreError> {
+        self.create_user_with_audit(input, None).await
+    }
+
+    pub async fn create_user_with_audit(
+        &self,
+        input: CreateUserInput,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<User, StoreError> {
         let username = validate_username(&input.username)?;
         let username_norm = normalize_identifier(&username);
         let email = input
@@ -155,6 +165,13 @@ impl SqliteStore {
                 ));
             }
             return Err(StoreError::Sqlx(err));
+        }
+
+        if let Some(mut audit_input) = audit {
+            if audit_input.target_id.is_none() {
+                audit_input.target_id = Some(&id);
+            }
+            Self::insert_security_audit_tx(&mut tx, audit_input).await?;
         }
 
         let row: UserRow = sqlx::query_as(
@@ -282,6 +299,23 @@ impl SqliteStore {
         let expires_at = dt_to_ms(input.expires_at);
 
         let mut tx = self.begin_write().await?;
+        // M2-02: Atomically verify account is still active and token_version has not changed
+        // since password verification started (closes password-change/deactivation login race).
+        let state: Option<(i64, i64)> =
+            sqlx::query_as("SELECT is_active, token_version FROM users WHERE id = ?")
+                .bind(&input.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match state {
+            Some((is_active, tv)) if is_active != 0 && tv == input.expected_token_version => {}
+            _ => {
+                tx.rollback().await?;
+                return Err(StoreError::Forbidden(
+                    "user credentials or status changed during login".to_owned(),
+                ));
+            }
+        }
+
         sqlx::query(
             "INSERT INTO access_tokens (
                 id, user_id, token_hash, scope, peer_id, device_uuid,
@@ -301,6 +335,16 @@ impl SqliteStore {
         .bind(now)
         .execute(&mut *tx)
         .await?;
+
+        sqlx::query(
+            "UPDATE users SET last_login_at = ?, updated_at = MAX(updated_at, ?) WHERE id = ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(&input.user_id)
+        .execute(&mut *tx)
+        .await?;
+
         tx.commit().await?;
         Ok(id)
     }

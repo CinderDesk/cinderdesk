@@ -52,6 +52,7 @@ pub struct AuthenticatedClient {
 #[derive(Debug, Clone)]
 pub struct CreateTokenInput {
     pub user_id: String,
+    pub expected_token_version: i64,
     pub token_hash: String,
     pub scope: String,
     pub peer_id: Option<String>,
@@ -271,4 +272,44 @@ pub struct WalCheckpointReport {
     pub busy: i64,
     pub log_frames: i64,
     pub checkpointed_frames: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateUserAdminInput {
+    pub email: Option<Option<String>>,
+    pub display_name: Option<Option<String>>,
+    pub role: Option<String>,
+    pub is_active: Option<bool>,
+    pub note: Option<Option<String>>,
+    pub password_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateDeviceAdminInput {
+    pub alias: Option<Option<String>>,
+    pub owner_user_id: Option<Option<String>>,
+    pub device_group_id: Option<Option<String>>,
+    pub status: Option<String>,
+    pub note: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct DeviceSummaryCounts {
+    pub total: u64,
+    pub approved: u64,
+    pub pending: u64,
+    pub blocked: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityAuditRecord {
+    pub id: String,
+    pub event_type: String,
+    pub actor_user_id: Option<String>,
+    pub actor_username: Option<String>,
+    pub actor_ip: Option<String>,
+    pub target_type: Option<String>,
+    pub target_id: Option<String>,
+    pub metadata_json: Option<Value>,
+    pub created_at: DateTime<Utc>,
 }

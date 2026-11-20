@@ -1,4 +1,5 @@
 pub mod address_books;
+pub mod admin;
 pub mod audits;
 pub mod devices;
 pub mod users;
@@ -36,6 +37,15 @@ fn sqlite_migrator() -> Migrator {
                 MigrationType::Simple,
                 Cow::Borrowed(include_str!(
                     "../../../../migrations/sqlite/0002_m1_audit_hardening.sql"
+                )),
+                false,
+            ),
+            Migration::new(
+                3,
+                Cow::Borrowed("m2_audit_hardening"),
+                MigrationType::Simple,
+                Cow::Borrowed(include_str!(
+                    "../../../../migrations/sqlite/0003_m2_audit_hardening.sql"
                 )),
                 false,
             ),

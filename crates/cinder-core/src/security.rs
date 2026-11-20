@@ -5,9 +5,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use chrono::Utc;
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac as _};
 use rand::RngCore as _;
 use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::fs;
 use std::path::Path;
@@ -132,6 +135,90 @@ impl MasterKey {
 
     pub fn jwt_signing_key(&self) -> Result<Zeroizing<[u8; 32]>, CoreError> {
         self.derive_subkey(HKDF_INFO_JWT_SIGNING)
+    }
+
+    pub fn admin_jwt_signer(&self) -> Result<AdminJwtSigner, CoreError> {
+        Ok(AdminJwtSigner {
+            key: self.jwt_signing_key()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminJwtClaims {
+    pub sub: String,
+    pub username: String,
+    pub role: String,
+    pub tv: i64,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+#[derive(Clone)]
+pub struct AdminJwtSigner {
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for AdminJwtSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminJwtSigner").finish_non_exhaustive()
+    }
+}
+
+const JWT_HS256_HEADER_B64: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+
+impl AdminJwtSigner {
+    pub fn sign(&self, claims: &AdminJwtClaims) -> Result<String, CoreError> {
+        let payload_json = serde_json::to_vec(claims)
+            .map_err(|e| CoreError::Crypto(format!("jwt payload encode failed: {e}")))?;
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
+        let signing_input = format!("{JWT_HS256_HEADER_B64}.{payload_b64}");
+
+        let mut mac = <Hmac<Sha256> as hmac::Mac>::new_from_slice(&*self.key)
+            .map_err(|_| CoreError::Crypto("jwt hmac init failed".to_owned()))?;
+        mac.update(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        Ok(format!("{signing_input}.{sig_b64}"))
+    }
+
+    pub fn verify(&self, token: &str) -> Result<AdminJwtClaims, CoreError> {
+        let mut parts = token.split('.');
+        let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(CoreError::Crypto("malformed JWT structure".to_owned()));
+        };
+
+        let header_bytes = URL_SAFE_NO_PAD
+            .decode(header_b64)
+            .map_err(|_| CoreError::Crypto("invalid JWT header base64".to_owned()))?;
+        let header: serde_json::Value = serde_json::from_slice(&header_bytes)
+            .map_err(|_| CoreError::Crypto("invalid JWT header JSON".to_owned()))?;
+        if header.get("alg").and_then(serde_json::Value::as_str) != Some("HS256") {
+            return Err(CoreError::Crypto("unsupported JWT algorithm".to_owned()));
+        }
+
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|_| CoreError::Crypto("invalid JWT signature base64".to_owned()))?;
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let mut mac = <Hmac<Sha256> as hmac::Mac>::new_from_slice(&*self.key)
+            .map_err(|_| CoreError::Crypto("jwt hmac init failed".to_owned()))?;
+        mac.update(signing_input.as_bytes());
+        mac.verify_slice(&sig_bytes)
+            .map_err(|_| CoreError::Crypto("invalid JWT signature".to_owned()))?;
+
+        let payload_bytes = URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .map_err(|_| CoreError::Crypto("invalid JWT payload base64".to_owned()))?;
+        let claims: AdminJwtClaims = serde_json::from_slice(&payload_bytes)
+            .map_err(|_| CoreError::Crypto("invalid JWT claims JSON".to_owned()))?;
+
+        let now = Utc::now().timestamp();
+        if claims.exp <= now {
+            return Err(CoreError::Crypto("JWT token expired".to_owned()));
+        }
+        Ok(claims)
     }
 }
 

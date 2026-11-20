@@ -1,0 +1,242 @@
+import { useEffect, useState, type ReactNode } from "react";
+import {
+  BookUser,
+  Command,
+  Flame,
+  LogOut,
+  Menu,
+  Monitor,
+  Moon,
+  Sun,
+  Terminal,
+  Users,
+  X,
+} from "lucide-react";
+import { adminApi } from "../lib/api";
+import { useAuthStore } from "../store/auth";
+import { usePresenceStore } from "../store/presence";
+import { CommandPalette } from "./CommandPalette";
+import { StreamFreshnessPill } from "./StatusBadges";
+
+interface NavLink {
+  path: string;
+  label: string;
+  icon: typeof Monitor;
+  adminOnly?: boolean;
+}
+
+const NAV_LINKS: NavLink[] = [
+  { path: "/devices", label: "Fleet", icon: Monitor },
+  { path: "/address-book", label: "Address Book", icon: BookUser },
+  { path: "/users", label: "Users", icon: Users, adminOnly: true },
+  { path: "/setup", label: "Setup & Activity", icon: Terminal },
+];
+
+export function Layout({
+  currentPath,
+  navigate,
+  children,
+}: {
+  currentPath: string;
+  navigate: (path: string) => void;
+  children: ReactNode;
+}) {
+  const user = useAuthStore((s) => s.user);
+  const theme = useAuthStore((s) => s.theme);
+  const toggleTheme = useAuthStore((s) => s.toggleTheme);
+  const clearSession = useAuthStore((s) => s.clearSession);
+  const freshness = usePresenceStore((s) => s.freshness);
+  const onlineCount = usePresenceStore((s) => s.onlineCount);
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const handleLogout = async () => {
+    try {
+      await adminApi.logout();
+    } catch {
+      // Ignore transport errors on sign-out
+    } finally {
+      usePresenceStore.getState().reset();
+      clearSession();
+      navigate("/login");
+    }
+  };
+
+  const visibleLinks = NAV_LINKS.filter(
+    (l) => !l.adminOnly || user?.role === "admin",
+  );
+
+  return (
+    <div className="flex h-full min-h-screen flex-col md:flex-row">
+      {/* Desktop Sidebar */}
+      <aside className="cinder-surface hidden w-60 shrink-0 flex-col border-y-0 border-l-0 md:flex">
+        <div className="cinder-border flex h-14 items-center gap-2.5 border-b px-5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/15 text-amber-500">
+            <Flame className="h-5 w-5" />
+          </div>
+          <div className="leading-tight">
+            <div className="text-sm font-semibold tracking-tight">
+              CinderDesk
+            </div>
+            <div className="cinder-muted text-[11px]">Control Plane</div>
+          </div>
+        </div>
+
+        <nav className="flex-1 space-y-1 p-3" aria-label="Main navigation">
+          {visibleLinks.map((item) => {
+            const Icon = item.icon;
+            const active =
+              currentPath === item.path ||
+              (item.path === "/devices" &&
+                (currentPath === "/" || currentPath.startsWith("/devices/")));
+            return (
+              <button
+                key={item.path}
+                type="button"
+                onClick={() => navigate(item.path)}
+                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                  active
+                    ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                    : "cinder-muted hover:bg-black/5 hover:text-[var(--text-primary)] dark:hover:bg-white/5"
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="cinder-border border-t p-3">
+          <div className="cinder-elevated mb-2.5 rounded-lg px-3 py-2">
+            <div className="truncate text-xs font-semibold">
+              {user?.display_name || user?.username}
+            </div>
+            <div className="cinder-muted flex items-center justify-between text-[11px]">
+              <span>@{user?.username}</span>
+              <span className="uppercase">{user?.role}</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="cinder-muted flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            <span>Sign out</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Shell */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="cinder-surface flex h-14 shrink-0 items-center justify-between border-x-0 border-t-0 px-4 md:px-6">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              className="cinder-elevated rounded-lg p-1.5 md:hidden"
+              aria-label="Toggle navigation menu"
+            >
+              {mobileMenuOpen ? (
+                <X className="h-4 w-4" />
+              ) : (
+                <Menu className="h-4 w-4" />
+              )}
+            </button>
+            <span className="flex items-center gap-1.5 text-sm font-semibold md:hidden">
+              <Flame className="h-4 w-4 text-amber-500" />
+              CinderDesk
+            </span>
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              className="cinder-elevated cinder-muted hidden items-center gap-2 rounded-lg px-3 py-1.5 text-xs hover:text-[var(--text-primary)] sm:flex"
+            >
+              <Command className="h-3.5 w-3.5" />
+              <span>Quick jump...</span>
+              <kbd className="cinder-surface rounded px-1.5 py-0.5 text-[10px]">
+                ⌘K
+              </kbd>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <span className="cinder-muted hidden text-xs sm:inline">
+              {onlineCount} online
+            </span>
+            <StreamFreshnessPill freshness={freshness} />
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="cinder-elevated rounded-lg p-1.5 transition-colors hover:border-amber-500/40"
+              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+              title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+            >
+              {theme === "dark" ? (
+                <Sun className="h-4 w-4 text-amber-400" />
+              ) : (
+                <Moon className="h-4 w-4 text-slate-700" />
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Mobile Nav Drawer */}
+        {mobileMenuOpen && (
+          <div className="cinder-surface border-x-0 border-t-0 p-3 md:hidden">
+            <div className="space-y-1">
+              {visibleLinks.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.path}
+                    type="button"
+                    onClick={() => {
+                      navigate(item.path);
+                      setMobileMenuOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium hover:bg-amber-500/10"
+                  >
+                    <Icon className="h-4 w-4" />
+                    {item.label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium text-rose-500"
+              >
+                <LogOut className="h-4 w-4" />
+                Sign out
+              </button>
+            </div>
+          </div>
+        )}
+
+        <main className="min-h-0 flex-1 overflow-y-auto p-4 md:p-6">
+          {children}
+        </main>
+      </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        navigate={navigate}
+      />
+    </div>
+  );
+}

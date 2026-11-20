@@ -1,14 +1,20 @@
+use crate::admin_api::admin_api_router;
 use crate::client_api::client_api_router;
 use crate::error::ApiError;
+use crate::spa::serve_spa;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
-use cinder_core::{ApiConfig, RuntimeHub};
+use cinder_core::{
+    AdminJwtSigner, ApiConfig, Authorizer, DefaultAuthorizer, Role, RuntimeHub, ServerSetupInfo,
+};
 use cinder_store::SqliteStore;
+use dashmap::DashMap;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -17,11 +23,50 @@ use tracing::info;
 
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+#[derive(Debug, Clone)]
+pub struct SseTicket {
+    pub user_id: String,
+    pub role: Role,
+    pub token_version: i64,
+    pub expires_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     pub config: ApiConfig,
     pub store: SqliteStore,
     pub hub: Arc<RuntimeHub>,
+    pub jwt_signer: AdminJwtSigner,
+    pub authorizer: Arc<dyn Authorizer>,
+    pub sse_tickets: Arc<DashMap<String, SseTicket>>,
+    pub presence_ttl: Duration,
+    pub setup_info: ServerSetupInfo,
+    pub shutdown: CancellationToken,
+}
+
+impl ApiState {
+    #[must_use]
+    pub fn new(
+        config: ApiConfig,
+        store: SqliteStore,
+        hub: Arc<RuntimeHub>,
+        jwt_signer: AdminJwtSigner,
+        presence_ttl: Duration,
+        setup_info: ServerSetupInfo,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self {
+            config,
+            store,
+            hub,
+            jwt_signer,
+            authorizer: Arc::new(DefaultAuthorizer),
+            sse_tickets: Arc::new(DashMap::new()),
+            presence_ttl,
+            setup_info,
+            shutdown,
+        }
+    }
 }
 
 pub fn build_router(state: ApiState) -> Router {
@@ -29,6 +74,8 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .nest("/api", client_api_router())
+        .nest("/admin/api", admin_api_router())
+        .fallback(serve_spa)
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -53,15 +100,11 @@ pub struct ApiServer {
 }
 
 impl ApiServer {
-    pub async fn bind(
-        config: ApiConfig,
-        store: SqliteStore,
-        hub: Arc<RuntimeHub>,
-    ) -> Result<Self, std::io::Error> {
-        let listener = TcpListener::bind(config.bind_addr()).await?;
+    pub async fn bind(state: ApiState) -> Result<Self, std::io::Error> {
+        let listener = TcpListener::bind(state.config.bind_addr()).await?;
         let local_addr = listener.local_addr()?;
         info!(%local_addr, "cinder-api listening on HTTP");
-        let router = build_router(ApiState { config, store, hub });
+        let router = build_router(state);
         Ok(Self { listener, router })
     }
 
