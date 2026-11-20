@@ -173,6 +173,28 @@ async fn live_tcp_udp_sockets_end_to_end_lan_and_relay_and_uuid_mismatch() {
     };
     assert_eq!(tnr.port, expected_port);
 
+    // 2b. Real UDP :21116 TestNatRequest (used by RustDesk 1.5.x for UDP hole-punch port discovery)
+    let udp_nat_probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let expected_udp_port = i32::from(udp_nat_probe.local_addr().unwrap().port());
+    let udp_nat_req = RendezvousMessage {
+        union: Some(rendezvous_message::Union::TestNatRequest(TestNatRequest {
+            serial: 0,
+        })),
+    };
+    udp_nat_probe
+        .send_to(&udp_nat_req.encode_to_vec(), sig_udp_addr)
+        .await
+        .unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), udp_nat_probe.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let udp_nat_resp = RendezvousMessage::decode(&buf[..n]).unwrap();
+    let Some(rendezvous_message::Union::TestNatResponse(udp_tnr)) = udp_nat_resp.union else {
+        panic!("expected UDP TestNatResponse");
+    };
+    assert_eq!(udp_tnr.port, expected_udp_port);
+
     // 3. Same-intranet PunchHoleRequest over real TCP :21116 with v1 KeyExchange -> FetchLocalAddr -> LocalAddr
     let mut ctrl_tcp =
         FramedStream::new(TcpStream::connect(sig_tcp_addr).await.unwrap(), 1024 * 1024);

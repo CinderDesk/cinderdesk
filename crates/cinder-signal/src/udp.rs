@@ -92,6 +92,11 @@ async fn handle_udp_message<P, A>(
         Some(rendezvous_message::Union::IceCandidate(ice)) => {
             state.handle_ice_candidate(ice).await;
         }
+        Some(rendezvous_message::Union::TestNatRequest(tar)) => {
+            let reply = state.build_test_nat_response(&tar, from_addr);
+            let bytes = reply.encode_to_vec();
+            let _ = socket.send_to(&bytes, from_addr).await;
+        }
         _ => {
             debug!(%from_addr, "ignoring unhandled UDP message");
         }

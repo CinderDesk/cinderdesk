@@ -695,6 +695,11 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         if !ice.id.is_empty() {
             // Controller -> Host
             let target_id = ice.id.clone();
+            debug!(
+                target_peer_id = %target_id,
+                session_key = %ice.session_key,
+                "forwarding IceCandidate controller -> host"
+            );
             let msg = RendezvousMessage {
                 union: Some(rendezvous_message::Union::IceCandidate(ice)),
             };
@@ -702,6 +707,11 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         } else if !ice.socket_addr.is_empty() {
             // Host -> Controller (over controller's open :21116 TCP channel)
             let controller_addr = try_into_v4(AddrMangle::decode(&ice.socket_addr));
+            debug!(
+                %controller_addr,
+                session_key = %ice.session_key,
+                "forwarding IceCandidate host -> controller"
+            );
             let msg = RendezvousMessage {
                 union: Some(rendezvous_message::Union::IceCandidate(ice)),
             };

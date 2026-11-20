@@ -191,10 +191,18 @@ impl RelayState {
         )
         .await;
 
+        let bytes_tx = guard
+            .bytes_tx_counter()
+            .load(std::sync::atomic::Ordering::Acquire);
+        let bytes_rx = guard
+            .bytes_rx_counter()
+            .load(std::sync::atomic::Ordering::Acquire);
         info!(
             session_id = %guard.session_id(),
             attempt_id = %ticket.attempt_id,
             %relay_uuid,
+            bytes_tx,
+            bytes_rx,
             ?outcome,
             "relay session closed"
         );
