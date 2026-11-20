@@ -1,0 +1,31 @@
+# Rust
+/target
+Cargo.lock.bak
+**/*.rs.bk
+
+# Frontend
+web/node_modules
+web/dist
+web/.vite
+*.tsbuildinfo
+
+# Local data & keys (NEVER commit private keys or DBs)
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.db
+id_ed25519
+id_ed25519.pub
+*.key
+*.pem
+.env
+.env.*
+!.env.example
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
