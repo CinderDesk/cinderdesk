@@ -16,6 +16,7 @@ pub struct SignalConfig {
     pub presence_ttl: Duration,
     pub intent_ttl: Duration,
     pub tcp_idle_timeout: Duration,
+    pub tcp_keep_alive_secs: u32,
     pub max_packet_length: usize,
 }
 
@@ -33,6 +34,7 @@ impl Default for SignalConfig {
             presence_ttl: Duration::from_secs(90),
             intent_ttl: Duration::from_secs(30),
             tcp_idle_timeout: Duration::from_secs(30),
+            tcp_keep_alive_secs: 30,
             max_packet_length: 1024 * 1024,
         }
     }
@@ -94,7 +96,7 @@ pub struct ApiConfig {
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
-            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             api_port: 21114,
             trusted_proxies: vec![
                 IpAddr::V4(Ipv4Addr::LOCALHOST),

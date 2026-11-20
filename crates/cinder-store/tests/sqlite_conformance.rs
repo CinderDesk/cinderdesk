@@ -235,11 +235,10 @@ async fn unattended_sysinfo_never_overwrites_admin_ownership_or_status() {
     .await
     .unwrap();
 
-    // Initial telemetry creates device row
+    // Initial telemetry creates device row without setting signaling identity (`hw_uuid`/`last_ip`)
     store
         .update_sysinfo_telemetry(SysinfoTelemetry {
             peer_id: "500000001".to_owned(),
-            hw_uuid: Some(b"hw-1".to_vec()),
             hostname: Some("old-host".to_owned()),
             os_username: Some("root".to_owned()),
             platform: Some("Linux".to_owned()),
@@ -247,7 +246,7 @@ async fn unattended_sysinfo_never_overwrites_admin_ownership_or_status() {
             cpu: Some("x86_64".to_owned()),
             memory: Some("1GB".to_owned()),
             client_version: Some("1.5.0".to_owned()),
-            last_ip: Some("198.51.100.1".to_owned()),
+            http_last_ip: Some("198.51.100.1".to_owned()),
             info_json: Some("{\"hostname\":\"old-host\"}".to_owned()),
         })
         .await
@@ -266,11 +265,24 @@ async fn unattended_sysinfo_never_overwrites_admin_ownership_or_status() {
         .await
         .unwrap();
 
-    // Subsequent unauthenticated sysinfo updates hardware/version/IP ONLY
+    // Signaling registers verified hw_uuid, pk, and signaling last_ip from a different egress IP (F03)
+    let pk = vec![0xAB; 32];
+    let reg = store
+        .register_peer_pk_atomic(cinder_core::PeerRecord {
+            peer_id: "500000001".to_owned(),
+            hw_uuid: b"hw-1".to_vec(),
+            pk: pk.clone(),
+            last_ip: "203.0.113.50".to_owned(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reg, cinder_core::RegisterPkOutcome::Ok);
+
+    // Subsequent unauthenticated sysinfo updates hardware/version/http_last_ip ONLY
     store
         .update_sysinfo_telemetry(SysinfoTelemetry {
             peer_id: "500000001".to_owned(),
-            hw_uuid: Some(b"spoofed-hw".to_vec()),
             hostname: Some("new-host".to_owned()),
             os_username: Some("unattended".to_owned()),
             platform: Some("Linux".to_owned()),
@@ -278,7 +290,7 @@ async fn unattended_sysinfo_never_overwrites_admin_ownership_or_status() {
             cpu: Some("x86_64".to_owned()),
             memory: Some("2GB".to_owned()),
             client_version: Some("1.5.3".to_owned()),
-            last_ip: Some("198.51.100.2".to_owned()),
+            http_last_ip: Some("198.51.100.2".to_owned()),
             info_json: Some("{\"hostname\":\"new-host\"}".to_owned()),
         })
         .await
@@ -291,14 +303,16 @@ async fn unattended_sysinfo_never_overwrites_admin_ownership_or_status() {
         .unwrap();
     assert_eq!(dev.hostname.as_deref(), Some("new-host"));
     assert_eq!(dev.client_version.as_deref(), Some("1.5.3"));
-    assert_eq!(dev.last_ip.as_deref(), Some("198.51.100.2"));
-    // Admin-controlled fields and original hw_uuid MUST remain untouched
+    assert_eq!(dev.http_last_ip.as_deref(), Some("198.51.100.2"));
+    assert_eq!(dev.last_ip.as_deref(), Some("203.0.113.50"));
+    // Admin-controlled fields and signaling hw_uuid/pk MUST remain untouched
     assert_eq!(dev.owner_user_id.as_deref(), Some(owner.id.as_str()));
     assert_eq!(dev.device_group_id.as_deref(), Some(group_id.as_str()));
     assert_eq!(dev.alias.as_deref(), Some("Prod Bastion"));
     assert_eq!(dev.status, "approved");
     assert_eq!(dev.note.as_deref(), Some("Managed by SecOps"));
     assert_eq!(dev.hw_uuid.as_deref(), Some(&b"hw-1"[..]));
+    assert_eq!(dev.pk.as_deref(), Some(pk.as_slice()));
 }
 
 #[tokio::test]
@@ -543,4 +557,570 @@ async fn import_hbbs_sqlite_is_idempotent_and_protects_conflicting_pk() {
         Some(pk_new.as_slice())
     );
     legacy_pool.close().await;
+}
+
+#[tokio::test]
+async fn f05_server_relay_audit_is_idempotent_by_session_id() {
+    use cinder_core::{AttemptId, CompletedSession, SessionId};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+    let (_file, store) = temp_store().await;
+
+    let session_1 = CompletedSession {
+        session_id: SessionId::new(),
+        attempt_id: AttemptId::new(),
+        relay_uuid: "relay-f05-1".to_owned(),
+        source_peer_id: Some("111000111".to_owned()),
+        source_remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 50000)),
+        target_peer_id: "222000222".to_owned(),
+        started_at: Utc::now() - chrono::Duration::seconds(10),
+        closed_at: Utc::now(),
+        bytes_tx: 1024,
+        bytes_rx: 512,
+        kicked: false,
+    };
+
+    // Duplicate DB writes of the exact same session_id are strictly idempotent
+    store
+        .record_completed_relay_session(&session_1)
+        .await
+        .unwrap();
+    store
+        .record_completed_relay_session(&session_1)
+        .await
+        .unwrap();
+    let rows = store.list_conn_audits(Some("222000222"), 20).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].bytes_tx, Some(1024));
+    assert_eq!(rows[0].bytes_rx, Some(512));
+
+    // Distinct session_id inserts cleanly and is also idempotent on retry
+    let synthetic = CompletedSession {
+        session_id: SessionId::new(),
+        attempt_id: AttemptId::new(),
+        relay_uuid: "relay-f05-2".to_owned(),
+        source_peer_id: None,
+        source_remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 2), 50001)),
+        target_peer_id: "222000222".to_owned(),
+        started_at: Utc::now() - chrono::Duration::seconds(5),
+        closed_at: Utc::now(),
+        bytes_tx: 4096,
+        bytes_rx: 2048,
+        kicked: false,
+    };
+    store
+        .record_completed_relay_session(&synthetic)
+        .await
+        .unwrap();
+    store
+        .record_completed_relay_session(&synthetic)
+        .await
+        .unwrap();
+    let rows2 = store.list_conn_audits(Some("222000222"), 20).await.unwrap();
+    assert_eq!(rows2.len(), 2);
+}
+
+#[tokio::test]
+async fn f06_wrong_master_key_fails_loud_and_concurrent_key_creation_converges() {
+    use cinder_core::ServerKeys;
+    use cinder_store::{AddAbPeerInput, StoreError};
+
+    let file = NamedTempFile::new().unwrap();
+    let key_a = MasterKey::generate();
+    let key_b = MasterKey::generate();
+
+    // 1. Initialize DB with Key A, verify canary, write encrypted AB password
+    let store_a = SqliteStore::connect_file(file.path(), key_a.db_envelope().unwrap())
+        .await
+        .unwrap();
+    store_a.migrate().await.unwrap();
+    store_a.verify_or_init_master_key_canary().await.unwrap();
+
+    let user = store_a
+        .create_user(CreateUserInput {
+            username: "f06user".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: None,
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let ab_guid = store_a.get_or_create_personal_ab(&user).await.unwrap();
+    store_a
+        .add_ab_peer(
+            &user,
+            &ab_guid,
+            AddAbPeerInput {
+                peer_id: "600000001".to_owned(),
+                alias: Some("SecretBox".to_owned()),
+                username: None,
+                hostname: None,
+                platform: None,
+                password_hash: None,
+                password_plain: Some("ultra-secret-pw".to_owned()),
+                force_always_relay: false,
+                rdp_port: None,
+                rdp_username: None,
+                note: None,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    store_a.close().await;
+
+    // 2. Reopen with WRONG Key B -> canary verification MUST fail AND list_ab_peers MUST fail (never return "")
+    let store_b = SqliteStore::connect_file(file.path(), key_b.db_envelope().unwrap())
+        .await
+        .unwrap();
+    let canary_err = store_b
+        .verify_or_init_master_key_canary()
+        .await
+        .unwrap_err();
+    assert!(matches!(canary_err, StoreError::Crypto(_)));
+
+    let list_err = store_b
+        .list_ab_peers(&user, &ab_guid, 1, 50)
+        .await
+        .unwrap_err();
+    assert!(matches!(list_err, StoreError::Core(_)));
+    store_b.close().await;
+
+    // 3. Reopen with ORIGINAL Key A -> canary passes and original password decrypts intact
+    let store_a2 = SqliteStore::connect_file(file.path(), key_a.db_envelope().unwrap())
+        .await
+        .unwrap();
+    store_a2.verify_or_init_master_key_canary().await.unwrap();
+    let peers = store_a2
+        .list_ab_peers(&user, &ab_guid, 1, 50)
+        .await
+        .unwrap();
+    assert_eq!(peers.data[0].password, "ultra-secret-pw");
+    store_a2.close().await;
+
+    // 4. Missing master.key on existing DB refuses auto-generation
+    let tmp_dir = tempfile::tempdir().unwrap();
+    assert!(MasterKey::load_or_generate_checked(None, tmp_dir.path(), false).is_err());
+
+    // 5. Concurrent first-start key generation converges on one single MasterKey & ServerKeys
+    let conc_dir = tempfile::tempdir().unwrap();
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let p = conc_dir.path().to_path_buf();
+        handles.push(std::thread::spawn(move || {
+            let (mk, _) = MasterKey::load_or_generate(None, &p).unwrap();
+            let (sk, _) = ServerKeys::load_or_generate(&p).unwrap();
+            (mk.db_envelope().unwrap(), sk.public_key_base64().to_owned())
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let first_pub = &results[0].1;
+    let ct = results[0].0.encrypt("t", "1", "c", b"converged").unwrap();
+    for (env, pub_key) in &results {
+        assert_eq!(pub_key, first_pub);
+        let pt = env.decrypt("t", "1", "c", &ct).unwrap();
+        assert_eq!(pt.as_slice(), b"converged");
+    }
+}
+
+#[tokio::test]
+async fn f07_import_hbbs_supports_guid_peer_rename_and_isolates_identity_conflicts() {
+    let (_target_file, store) = temp_store().await;
+    let owner = store
+        .create_user(CreateUserInput {
+            username: "f07owner".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: None,
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    // Snapshot 1: peer_1 (GUID G1) and peer_2 (GUID G2)
+    let src_file = NamedTempFile::new().unwrap();
+    let src_opts = SqliteConnectOptions::new()
+        .filename(src_file.path())
+        .create_if_missing(true);
+    let src_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(src_opts)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE peer (
+            guid blob primary key not null,
+            id varchar(100) not null,
+            uuid blob not null,
+            pk blob not null,
+            created_at datetime not null default(current_timestamp),
+            user blob,
+            status tinyint,
+            note varchar(300),
+            info text not null
+        )",
+    )
+    .execute(&src_pool)
+    .await
+    .unwrap();
+
+    let g1 = vec![0xA1u8; 16];
+    let g2 = vec![0xA2u8; 16];
+    let pk1 = vec![0x11u8; 32];
+    let pk2 = vec![0x22u8; 32];
+
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, 'initial-note', '{\"ip\":\"10.0.0.1\"}')")
+        .bind(&g1).bind("700000001").bind(&b"u1"[..]).bind(&pk1)
+        .execute(&src_pool).await.unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, '', '{\"ip\":\"10.0.0.2\"}')")
+        .bind(&g2).bind("700000002").bind(&b"u2"[..]).bind(&pk2)
+        .execute(&src_pool).await.unwrap();
+
+    let s1 = store
+        .import_hbbs_sqlite(src_file.path(), false)
+        .await
+        .unwrap();
+    assert_eq!(s1.inserted, 2);
+
+    // Admin attaches metadata to 700000001
+    let before = store
+        .get_device_by_peer_id("700000001")
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .assign_device_admin_metadata(
+            "700000001",
+            Some(&owner.id),
+            None,
+            Some("KeepMyAlias"),
+            "approved",
+            Some("AdminNote"),
+        )
+        .await
+        .unwrap();
+
+    // Snapshot 2:
+    // - G1 is renamed in upstream from 700000001 -> 799999999
+    // - Add a third peer G3 = 700000003
+    // - Add a conflicting row whose guid=G2 but peer_id=700000003? Let's test real identity conflict:
+    //   insert 700000004 (G4) into target, then in source have guid=G2 with id=700000004 (two different target rows!)
+    sqlx::query("UPDATE peer SET id = '799999999' WHERE guid = ?")
+        .bind(&g1)
+        .execute(&src_pool)
+        .await
+        .unwrap();
+    let g3 = vec![0xA3u8; 16];
+    let pk3 = vec![0x33u8; 32];
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, 'third', '{\"ip\":\"10.0.0.3\"}')")
+        .bind(&g3).bind("700000003").bind(&b"u3"[..]).bind(&pk3)
+        .execute(&src_pool).await.unwrap();
+
+    // Create device 700000004 in target with distinct guid G4, then point G2 at 700000004 in source
+    let g4 = vec![0xA4u8; 16];
+    let now_i64 = dt_to_ms(Utc::now());
+    sqlx::query("INSERT INTO devices (id, legacy_guid, peer_id, created_at, updated_at) VALUES (?, ?, '700000004', ?, ?)")
+        .bind(Uuid::now_v7().to_string()).bind(&g4).bind(now_i64).bind(now_i64)
+        .execute(store.write_pool()).await.unwrap();
+    sqlx::query("UPDATE peer SET id = '700000004' WHERE guid = ?")
+        .bind(&g2)
+        .execute(&src_pool)
+        .await
+        .unwrap();
+
+    let s2 = store
+        .import_hbbs_sqlite(src_file.path(), false)
+        .await
+        .unwrap();
+    assert_eq!(s2.renamed, 1, "F07: G1 rename must succeed cleanly");
+    assert_eq!(
+        s2.inserted, 1,
+        "F07: G3 must still be imported without batch rollback"
+    );
+    assert_eq!(
+        s2.skipped_identity_conflict, 1,
+        "F07: G2/700000004 split conflict reported"
+    );
+    assert_eq!(s2.conflict_peer_ids, vec!["700000004".to_owned()]);
+
+    // Renamed peer preserves internal ID, owner, alias, and admin note
+    assert!(
+        store
+            .get_device_by_peer_id("700000001")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let after = store
+        .get_device_by_peer_id("799999999")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.owner_user_id.as_deref(), Some(owner.id.as_str()));
+    assert_eq!(after.alias.as_deref(), Some("KeepMyAlias"));
+    assert_eq!(after.note.as_deref(), Some("AdminNote"));
+
+    // Re-importing identical snapshot 2 is stable (zero renames, zero updates)
+    let s3 = store
+        .import_hbbs_sqlite(src_file.path(), false)
+        .await
+        .unwrap();
+    assert_eq!(s3.renamed, 0);
+    assert_eq!(s3.updated, 0);
+    assert_eq!(s3.inserted, 0);
+    assert_eq!(s3.skipped_unchanged, 2);
+    assert_eq!(s3.skipped_identity_conflict, 1);
+
+    src_pool.close().await;
+}
+
+#[tokio::test]
+async fn f09_concurrent_first_register_pk_allows_at_most_one_binding() {
+    use cinder_core::{PeerRecord, RegisterPkOutcome};
+
+    let (_file, store) = temp_store().await;
+    let s1 = store.clone();
+    let s2 = store.clone();
+
+    let r1 = PeerRecord {
+        peer_id: "800000001".to_owned(),
+        hw_uuid: b"hw-alpha".to_vec(),
+        pk: vec![0xAA; 32],
+        last_ip: "198.51.100.1".to_owned(),
+        updated_at: Utc::now(),
+    };
+    let r2 = PeerRecord {
+        peer_id: "800000001".to_owned(),
+        hw_uuid: b"hw-beta".to_vec(),
+        pk: vec![0xBB; 32],
+        last_ip: "198.51.100.2".to_owned(),
+        updated_at: Utc::now(),
+    };
+
+    let (res1, res2) = tokio::join!(
+        s1.register_peer_pk_atomic(r1.clone()),
+        s2.register_peer_pk_atomic(r2.clone())
+    );
+    let o1 = res1.unwrap();
+    let o2 = res2.unwrap();
+    assert_ne!(
+        o1, o2,
+        "F09: strictly one conflicting concurrent binding may succeed"
+    );
+    assert!(o1 == RegisterPkOutcome::Ok || o2 == RegisterPkOutcome::Ok);
+
+    let stored = store
+        .get_device_by_peer_id("800000001")
+        .await
+        .unwrap()
+        .unwrap();
+    if o1 == RegisterPkOutcome::Ok {
+        assert_eq!(stored.hw_uuid.as_deref(), Some(&b"hw-alpha"[..]));
+    } else {
+        assert_eq!(stored.hw_uuid.as_deref(), Some(&b"hw-beta"[..]));
+    }
+}
+
+#[tokio::test]
+async fn f11_stale_presence_batch_never_regresses_timestamps_or_ip() {
+    use cinder_core::PeerRecord;
+
+    let (_file, store) = temp_store().await;
+    let t_new = Utc::now();
+    let t_old = t_new - chrono::Duration::seconds(30);
+
+    store
+        .register_peer_pk_atomic(PeerRecord {
+            peer_id: "810000001".to_owned(),
+            hw_uuid: b"hw-f11".to_vec(),
+            pk: vec![0xCC; 32],
+            last_ip: "203.0.113.99".to_owned(),
+            updated_at: t_new,
+        })
+        .await
+        .unwrap();
+
+    // Delayed presence batch with older timestamp and older IP MUST NOT overwrite fresher state
+    let affected = store
+        .flush_presence_batch(&[("810000001".to_owned(), "198.51.100.1".to_owned(), t_old)])
+        .await
+        .unwrap();
+    assert_eq!(affected, 0);
+
+    let dev = store
+        .get_device_by_peer_id("810000001")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dev.last_ip.as_deref(), Some("203.0.113.99"));
+    assert_eq!(dt_to_ms(dev.last_seen_at.unwrap()), dt_to_ms(t_new));
+}
+
+#[tokio::test]
+async fn f13_f14_and_shared_ab_precedence_user_over_group_over_everyone() {
+    use cinder_store::{AddAbPeerInput, StoreError};
+
+    let (_file, store) = temp_store().await;
+
+    // F13: client_report new -> close correlates opened_at & duration_ms
+    store
+        .record_conn_audit(ConnAuditInput {
+            target_peer_id: "820000001".to_owned(),
+            target_hw_uuid: None,
+            conn_id: Some("conn-77".to_owned()),
+            session_id: Some("sess-77".to_owned()),
+            client_nonce: Some("nonce-open-77".to_owned()),
+            conn_type: None,
+            action: Some("new".to_owned()),
+            source_peer_id: None,
+            source_name: None,
+            source_ip: Some("203.0.113.7".to_owned()),
+            info_json: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    store
+        .record_conn_audit(ConnAuditInput {
+            target_peer_id: "820000001".to_owned(),
+            target_hw_uuid: None,
+            conn_id: Some("conn-77".to_owned()),
+            session_id: Some("sess-77".to_owned()),
+            client_nonce: Some("nonce-close-77".to_owned()),
+            conn_type: None,
+            action: Some("close".to_owned()),
+            source_peer_id: None,
+            source_name: None,
+            source_ip: None,
+            info_json: None,
+        })
+        .await
+        .unwrap();
+
+    let audits = store.list_conn_audits(Some("820000001"), 10).await.unwrap();
+    assert_eq!(audits.len(), 2);
+    let close_row = audits
+        .iter()
+        .find(|a| a.action.as_deref() == Some("close"))
+        .unwrap();
+    assert!(close_row.closed_at.is_some());
+    assert!(
+        close_row.duration_ms.unwrap() >= 10,
+        "F13: close audit must compute non-zero duration_ms from correlated open event"
+    );
+
+    // F14: Same-server AB peer reflects fresh device telemetry while preserving user alias/note
+    let user = store
+        .create_user(CreateUserInput {
+            username: "f14user".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: None,
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let ab_guid = store.get_or_create_personal_ab(&user).await.unwrap();
+    store
+        .add_ab_peer(
+            &user,
+            &ab_guid,
+            AddAbPeerInput {
+                peer_id: "830000001".to_owned(),
+                alias: Some("MyCustomAlias".to_owned()),
+                username: Some("stale-user".to_owned()),
+                hostname: Some("stale-host".to_owned()),
+                platform: Some("Linux".to_owned()),
+                password_hash: None,
+                password_plain: None,
+                force_always_relay: false,
+                rdp_port: None,
+                rdp_username: None,
+                note: Some("MyNote".to_owned()),
+                tags: vec!["ops".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+
+    store
+        .update_sysinfo_telemetry(SysinfoTelemetry {
+            peer_id: "830000001".to_owned(),
+            hostname: Some("fresh-mac-studio".to_owned()),
+            os_username: Some("fresh-alice".to_owned()),
+            platform: Some("macOS".to_owned()),
+            os: Some("macOS 15".to_owned()),
+            cpu: None,
+            memory: None,
+            client_version: Some("1.5.3".to_owned()),
+            http_last_ip: None,
+            info_json: None,
+        })
+        .await
+        .unwrap();
+
+    let page = store.list_ab_peers(&user, &ab_guid, 1, 50).await.unwrap();
+    assert!(page.data[0].same_server);
+    assert_eq!(page.data[0].hostname, "fresh-mac-studio");
+    assert_eq!(page.data[0].username, "fresh-alice");
+    assert_eq!(page.data[0].platform, "macOS");
+    assert_eq!(page.data[0].alias, "MyCustomAlias");
+    assert_eq!(page.data[0].note, "MyNote");
+    assert_eq!(page.data[0].tags, vec!["ops".to_owned()]);
+
+    // Shared AB authorization precedence: User (1=RO) overrides UserGroup (2=RW) and Everyone (2=RW)
+    let now_ms_val = dt_to_ms(Utc::now());
+    let shared_ab = Uuid::now_v7().to_string();
+    let ug_id = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO user_groups (id, name, name_norm, created_at, updated_at) VALUES (?, 'Ops', 'ops', ?, ?)")
+        .bind(&ug_id).bind(now_ms_val).bind(now_ms_val)
+        .execute(store.write_pool()).await.unwrap();
+    sqlx::query("INSERT INTO user_group_members (user_group_id, user_id) VALUES (?, ?)")
+        .bind(&ug_id)
+        .bind(&user.id)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO address_books (id, kind, name, created_at, updated_at) VALUES (?, 'shared', 'SharedOps', ?, ?)")
+        .bind(&shared_ab).bind(now_ms_val).bind(now_ms_val)
+        .execute(store.write_pool()).await.unwrap();
+    // Everyone = 2 (RW), Group = 2 (RW), explicit User = 1 (RO)
+    sqlx::query("INSERT INTO address_book_rules (id, ab_id, principal_type, principal_id, rule) VALUES (?, ?, 'everyone', NULL, 2)")
+        .bind(Uuid::now_v7().to_string())
+        .bind(&shared_ab)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO address_book_rules (id, ab_id, principal_type, principal_id, rule) VALUES (?, ?, 'user_group', ?, 2)")
+        .bind(Uuid::now_v7().to_string())
+        .bind(&shared_ab)
+        .bind(&ug_id)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO address_book_rules (id, ab_id, principal_type, principal_id, rule) VALUES (?, ?, 'user', ?, 1)")
+        .bind(Uuid::now_v7().to_string())
+        .bind(&shared_ab)
+        .bind(&user.id)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.authorize_ab_access(&user, &shared_ab).await.unwrap(),
+        1
+    );
+    let shared_profiles = store.list_shared_ab_profiles(&user, 1, 50).await.unwrap();
+    assert_eq!(shared_profiles.total, 1);
+    assert_eq!(shared_profiles.data[0].rule, 1);
+    let write_err = store
+        .add_ab_tag(&user, &shared_ab, "forbidden-write", 4_280_391_411)
+        .await
+        .unwrap_err();
+    assert!(matches!(write_err, StoreError::Forbidden(_)));
 }

@@ -23,6 +23,9 @@ pub enum StoreError {
     #[error("validation error: {0}")]
     Validation(String),
 
+    #[error("crypto error: {0}")]
+    Crypto(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

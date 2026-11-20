@@ -6,7 +6,7 @@ pub mod users;
 use crate::error::StoreError;
 use crate::models::WalCheckpointReport;
 use chrono::{DateTime, Utc};
-use cinder_core::{CoreError, CryptoEnvelope, PeerRecord, PeerStore};
+use cinder_core::{CoreError, CryptoEnvelope, PeerRecord, PeerStore, RegisterPkOutcome};
 use sqlx::SqlitePool;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -15,17 +15,31 @@ use std::path::Path;
 use std::time::Duration;
 use tracing::info;
 
+const MASTER_KEY_CANARY_KEY: &str = "security.master_key_canary";
+const MASTER_KEY_CANARY_PLAINTEXT: &[u8] = b"cinderdesk-master-key-check-v1";
+
 fn sqlite_migrator() -> Migrator {
     Migrator {
-        migrations: Cow::Owned(vec![Migration::new(
-            1,
-            Cow::Borrowed("initial_schema"),
-            MigrationType::Simple,
-            Cow::Borrowed(include_str!(
-                "../../../../migrations/sqlite/0001_initial_schema.sql"
-            )),
-            false,
-        )]),
+        migrations: Cow::Owned(vec![
+            Migration::new(
+                1,
+                Cow::Borrowed("initial_schema"),
+                MigrationType::Simple,
+                Cow::Borrowed(include_str!(
+                    "../../../../migrations/sqlite/0001_initial_schema.sql"
+                )),
+                false,
+            ),
+            Migration::new(
+                2,
+                Cow::Borrowed("m1_audit_hardening"),
+                MigrationType::Simple,
+                Cow::Borrowed(include_str!(
+                    "../../../../migrations/sqlite/0002_m1_audit_hardening.sql"
+                )),
+                false,
+            ),
+        ]),
         ..Migrator::DEFAULT
     }
 }
@@ -114,6 +128,83 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Verifies that the active `MasterKey` matches the database's encrypted canary (F06).
+    ///
+    /// - If `security.master_key_canary` exists in `system_settings`, decrypts and checks it;
+    ///   returns `Err(StoreError::Crypto)` immediately on mismatch to prevent mixed-key corruption.
+    /// - If no canary exists yet (fresh DB or upgrade from pre-canary M1 DB), validates any
+    ///   existing encrypted `address_book_peers.password_enc` rows before initializing the canary.
+    pub async fn verify_or_init_master_key_canary(&self) -> Result<(), StoreError> {
+        let mut tx = self.begin_write().await?;
+        let existing: Option<(String,)> =
+            sqlx::query_as("SELECT value_json FROM system_settings WHERE key = ?")
+                .bind(MASTER_KEY_CANARY_KEY)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+        if let Some((raw_json,)) = existing {
+            let parsed: serde_json::Value = serde_json::from_str(&raw_json)
+                .map_err(|e| StoreError::Crypto(format!("invalid master key canary JSON: {e}")))?;
+            let enc = parsed
+                .get("ct")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    StoreError::Crypto("missing ciphertext in master key canary".to_owned())
+                })?;
+            let pt = self
+                .envelope
+                .decrypt("system_settings", MASTER_KEY_CANARY_KEY, "value_json", enc)
+                .map_err(|e| {
+                    StoreError::Crypto(format!(
+                        "master key does not match existing database canary: {e}"
+                    ))
+                })?;
+            if pt.as_slice() != MASTER_KEY_CANARY_PLAINTEXT {
+                return Err(StoreError::Crypto(
+                    "master key canary verification failed".to_owned(),
+                ));
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
+
+        // Pre-canary DB upgrade safety check: verify any existing encrypted peer passwords first.
+        let sample_peer: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, password_enc FROM address_book_peers
+             WHERE password_enc IS NOT NULL AND password_enc != ''
+             LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some((row_id, enc)) = sample_peer {
+            self.envelope
+                .decrypt("address_book_peers", &row_id, "password_enc", &enc)
+                .map_err(|e| {
+                    StoreError::Crypto(format!(
+                        "master key cannot decrypt existing address book credentials: {e}"
+                    ))
+                })?;
+        }
+
+        let canary_enc = self.envelope.encrypt(
+            "system_settings",
+            MASTER_KEY_CANARY_KEY,
+            "value_json",
+            MASTER_KEY_CANARY_PLAINTEXT,
+        )?;
+        let canary_json = serde_json::json!({ "v": 1, "ct": canary_enc }).to_string();
+        let now = now_ms();
+        sqlx::query("INSERT INTO system_settings (key, value_json, updated_at) VALUES (?, ?, ?)")
+            .bind(MASTER_KEY_CANARY_KEY)
+            .bind(&canary_json)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Starts an immediate write transaction (`BEGIN IMMEDIATE`) on the single-writer pool,
     /// preventing mid-transaction lock upgrade deadlocks (`SQLITE_BUSY_SNAPSHOT`).
     pub async fn begin_write(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, StoreError> {
@@ -184,6 +275,12 @@ impl PeerStore for SqliteStore {
 
     async fn upsert_peer(&self, record: PeerRecord) -> Result<(), CoreError> {
         self.upsert_peer_record(record)
+            .await
+            .map_err(|e| CoreError::Store(e.to_string()))
+    }
+
+    async fn register_peer_pk(&self, record: PeerRecord) -> Result<RegisterPkOutcome, CoreError> {
+        self.register_peer_pk_atomic(record)
             .await
             .map_err(|e| CoreError::Store(e.to_string()))
     }

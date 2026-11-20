@@ -2,7 +2,7 @@ use crate::error::StoreError;
 use crate::models::{Device, DeviceGroupItem, ImportHbbsSummary, Page, SysinfoTelemetry, User};
 use crate::sqlite::{SqliteStore, dt_to_ms, ms_to_dt, now_ms};
 use chrono::{DateTime, Utc};
-use cinder_core::PeerRecord;
+use cinder_core::{PeerRecord, RegisterPkOutcome};
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{FromRow, Row};
@@ -50,11 +50,13 @@ struct DeviceJoinedRow {
     memory: Option<String>,
     client_version: Option<String>,
     last_ip: Option<String>,
+    http_last_ip: Option<String>,
     mac_address: Option<String>,
     info_json: Option<String>,
     status: String,
     note: Option<String>,
     last_seen_at: Option<i64>,
+    http_last_seen_at: Option<i64>,
     created_at: i64,
     updated_at: i64,
 }
@@ -80,11 +82,13 @@ impl<'r> FromRow<'r, SqliteRow> for DeviceJoinedRow {
             memory: row.try_get("memory")?,
             client_version: row.try_get("client_version")?,
             last_ip: row.try_get("last_ip")?,
+            http_last_ip: row.try_get("http_last_ip")?,
             mac_address: row.try_get("mac_address")?,
             info_json: row.try_get("info_json")?,
             status: row.try_get("status")?,
             note: row.try_get("note")?,
             last_seen_at: row.try_get("last_seen_at")?,
+            http_last_seen_at: row.try_get("http_last_seen_at")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })
@@ -112,6 +116,7 @@ impl From<DeviceJoinedRow> for Device {
             memory: r.memory,
             client_version: r.client_version,
             last_ip: r.last_ip,
+            http_last_ip: r.http_last_ip,
             mac_address: r.mac_address,
             info_json: r
                 .info_json
@@ -120,6 +125,7 @@ impl From<DeviceJoinedRow> for Device {
             status: r.status,
             note: r.note,
             last_seen_at: r.last_seen_at.map(ms_to_dt),
+            http_last_seen_at: r.http_last_seen_at.map(ms_to_dt),
             created_at: ms_to_dt(r.created_at),
             updated_at: ms_to_dt(r.updated_at),
         }
@@ -161,6 +167,33 @@ impl<'r> FromRow<'r, SqliteRow> for LegacyHbbsPeerRow {
             pk: row.try_get("pk")?,
             info: row.try_get("info")?,
             status: row.try_get("status")?,
+            note: row.try_get("note")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ExistingImportRow {
+    id: String,
+    peer_id: String,
+    legacy_guid: Option<Vec<u8>>,
+    hw_uuid: Option<Vec<u8>>,
+    pk: Option<Vec<u8>>,
+    last_ip: Option<String>,
+    info_json: Option<String>,
+    note: Option<String>,
+}
+
+impl<'r> FromRow<'r, SqliteRow> for ExistingImportRow {
+    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            peer_id: row.try_get("peer_id")?,
+            legacy_guid: row.try_get("legacy_guid")?,
+            hw_uuid: row.try_get("hw_uuid")?,
+            pk: row.try_get("pk")?,
+            last_ip: row.try_get("last_ip")?,
+            info_json: row.try_get("info_json")?,
             note: row.try_get("note")?,
         })
     }
@@ -213,8 +246,8 @@ impl SqliteStore {
                 hw_uuid = COALESCE(excluded.hw_uuid, devices.hw_uuid),
                 pk = COALESCE(excluded.pk, devices.pk),
                 last_ip = COALESCE(excluded.last_ip, devices.last_ip),
-                last_seen_at = excluded.last_seen_at,
-                updated_at = excluded.updated_at",
+                last_seen_at = MAX(COALESCE(devices.last_seen_at, 0), excluded.last_seen_at),
+                updated_at = MAX(devices.updated_at, excluded.updated_at)",
         )
         .bind(&new_id)
         .bind(&record.peer_id)
@@ -230,14 +263,91 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Atomically validates `hw_uuid` / `(last_ip, pk)` invariants and binds a signaling peer
+    /// inside a single `BEGIN IMMEDIATE` transaction (fixes F03 & F09 TOCTOU races).
+    pub async fn register_peer_pk_atomic(
+        &self,
+        record: PeerRecord,
+    ) -> Result<RegisterPkOutcome, StoreError> {
+        let now = dt_to_ms(record.updated_at);
+        let new_id = Uuid::now_v7().to_string();
+        let hw_uuid = if record.hw_uuid.is_empty() {
+            None
+        } else {
+            Some(record.hw_uuid.clone())
+        };
+        let pk = if record.pk.len() == 32 {
+            Some(record.pk.clone())
+        } else {
+            None
+        };
+        let last_ip = if record.last_ip.is_empty() {
+            None
+        } else {
+            Some(record.last_ip.clone())
+        };
+
+        let mut tx = self.begin_write().await?;
+        let existing: Option<PeerCoreRow> = sqlx::query_as(
+            "SELECT peer_id, hw_uuid, pk, last_ip, updated_at
+             FROM devices WHERE peer_id = ?",
+        )
+        .bind(&record.peer_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(old) = existing
+            && let Some(old_uuid) = old.hw_uuid.as_deref()
+            && !old_uuid.is_empty()
+        {
+            if old_uuid != record.hw_uuid.as_slice() {
+                tx.rollback().await?;
+                return Ok(RegisterPkOutcome::UuidMismatch);
+            }
+            if let Some(old_pk) = old.pk.as_deref()
+                && old_pk.len() == 32
+                && old.last_ip.as_deref() != Some(record.last_ip.as_str())
+                && old_pk != record.pk.as_slice()
+            {
+                tx.rollback().await?;
+                return Ok(RegisterPkOutcome::UuidMismatch);
+            }
+        }
+
+        sqlx::query(
+            "INSERT INTO devices (
+                id, peer_id, hw_uuid, pk, last_ip, last_seen_at, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(peer_id) DO UPDATE SET
+                hw_uuid = COALESCE(excluded.hw_uuid, devices.hw_uuid),
+                pk = COALESCE(excluded.pk, devices.pk),
+                last_ip = COALESCE(excluded.last_ip, devices.last_ip),
+                last_seen_at = MAX(COALESCE(devices.last_seen_at, 0), excluded.last_seen_at),
+                updated_at = MAX(devices.updated_at, excluded.updated_at)",
+        )
+        .bind(&new_id)
+        .bind(&record.peer_id)
+        .bind(&hw_uuid)
+        .bind(&pk)
+        .bind(&last_ip)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(RegisterPkOutcome::Ok)
+    }
+
     pub async fn get_device_by_peer_id(&self, peer_id: &str) -> Result<Option<Device>, StoreError> {
         let row: Option<DeviceJoinedRow> = sqlx::query_as(
             "SELECT d.id, d.legacy_guid, d.peer_id, d.hw_uuid, d.pk,
                     d.owner_user_id, u.username AS owner_username,
                     d.device_group_id, dg.name AS device_group_name,
                     d.alias, d.hostname, d.os_username, d.platform, d.os, d.cpu, d.memory,
-                    d.client_version, d.last_ip, d.mac_address, d.info_json,
-                    d.status, d.note, d.last_seen_at, d.created_at, d.updated_at
+                    d.client_version, d.last_ip, d.http_last_ip, d.mac_address, d.info_json,
+                    d.status, d.note, d.last_seen_at, d.http_last_seen_at, d.created_at, d.updated_at
              FROM devices d
              LEFT JOIN users u ON u.id = d.owner_user_id
              LEFT JOIN device_groups dg ON dg.id = d.device_group_id
@@ -251,8 +361,10 @@ impl SqliteStore {
 
     /// Updates hardware/OS telemetry from unauthenticated `/api/sysinfo`.
     ///
-    /// Security invariant: NEVER overwrites admin-assigned `owner_user_id`,
-    /// `device_group_id`, `alias`, `status`, `note`, or existing `pk`.
+    /// Security invariants (F02, F03):
+    /// - NEVER writes or modifies signaling-authoritative `hw_uuid`, `pk`, or `last_ip`.
+    /// - NEVER overwrites admin-assigned `owner_user_id`, `device_group_id`, `alias`, `status`, or `note`.
+    /// - Records HTTP observation strictly in `http_last_ip` / `http_last_seen_at`.
     pub async fn update_sysinfo_telemetry(&self, t: SysinfoTelemetry) -> Result<(), StoreError> {
         let now = now_ms();
         let new_id = Uuid::now_v7().to_string();
@@ -260,11 +372,10 @@ impl SqliteStore {
         let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO devices (
-                id, peer_id, hw_uuid, hostname, os_username, platform, os, cpu, memory,
-                client_version, last_ip, info_json, last_seen_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, peer_id, hostname, os_username, platform, os, cpu, memory,
+                client_version, http_last_ip, http_last_seen_at, info_json, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(peer_id) DO UPDATE SET
-                hw_uuid = COALESCE(devices.hw_uuid, excluded.hw_uuid),
                 hostname = COALESCE(excluded.hostname, devices.hostname),
                 os_username = COALESCE(excluded.os_username, devices.os_username),
                 platform = COALESCE(excluded.platform, devices.platform),
@@ -272,14 +383,13 @@ impl SqliteStore {
                 cpu = COALESCE(excluded.cpu, devices.cpu),
                 memory = COALESCE(excluded.memory, devices.memory),
                 client_version = COALESCE(excluded.client_version, devices.client_version),
-                last_ip = COALESCE(excluded.last_ip, devices.last_ip),
+                http_last_ip = COALESCE(excluded.http_last_ip, devices.http_last_ip),
+                http_last_seen_at = MAX(COALESCE(devices.http_last_seen_at, 0), excluded.http_last_seen_at),
                 info_json = COALESCE(excluded.info_json, devices.info_json),
-                last_seen_at = excluded.last_seen_at,
-                updated_at = excluded.updated_at",
+                updated_at = MAX(devices.updated_at, excluded.updated_at)",
         )
         .bind(&new_id)
         .bind(&t.peer_id)
-        .bind(&t.hw_uuid)
         .bind(&t.hostname)
         .bind(&t.os_username)
         .bind(&t.platform)
@@ -287,9 +397,9 @@ impl SqliteStore {
         .bind(&t.cpu)
         .bind(&t.memory)
         .bind(&t.client_version)
-        .bind(&t.last_ip)
-        .bind(&t.info_json)
+        .bind(&t.http_last_ip)
         .bind(now)
+        .bind(&t.info_json)
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
@@ -298,30 +408,28 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Updates `last_seen_at` / `last_ip` from `/api/heartbeat` without touching ownership or policy.
+    /// Updates HTTP telemetry observation from `/api/heartbeat` without touching signaling
+    /// identity (`hw_uuid`/`pk`/`last_ip`) or admin metadata (F03).
     pub async fn update_heartbeat_telemetry(
         &self,
         peer_id: &str,
-        hw_uuid: Option<&[u8]>,
-        last_ip: Option<&str>,
+        http_last_ip: Option<&str>,
     ) -> Result<(), StoreError> {
         let now = now_ms();
         let new_id = Uuid::now_v7().to_string();
         let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO devices (
-                id, peer_id, hw_uuid, last_ip, last_seen_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                id, peer_id, http_last_ip, http_last_seen_at, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(peer_id) DO UPDATE SET
-                hw_uuid = COALESCE(devices.hw_uuid, excluded.hw_uuid),
-                last_ip = COALESCE(excluded.last_ip, devices.last_ip),
-                last_seen_at = excluded.last_seen_at,
-                updated_at = excluded.updated_at",
+                http_last_ip = COALESCE(excluded.http_last_ip, devices.http_last_ip),
+                http_last_seen_at = MAX(COALESCE(devices.http_last_seen_at, 0), excluded.http_last_seen_at),
+                updated_at = MAX(devices.updated_at, excluded.updated_at)",
         )
         .bind(&new_id)
         .bind(peer_id)
-        .bind(hw_uuid)
-        .bind(last_ip)
+        .bind(http_last_ip)
         .bind(now)
         .bind(now)
         .bind(now)
@@ -331,7 +439,11 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Coalesced batch flush of dirty in-memory `RuntimeHub` presence records (60s cadence + Phase B shutdown).
+    /// Coalesced batch flush of dirty in-memory `RuntimeHub` signaling presence records
+    /// (60s cadence + Phase B shutdown).
+    ///
+    /// Monotonicity invariant (F11): never regresses `last_seen_at`, `last_ip`, or `updated_at`
+    /// when a delayed batch arrives after a fresher observation or admin edit.
     pub async fn flush_presence_batch(
         &self,
         updates: &[(String, String, DateTime<Utc>)],
@@ -345,13 +457,17 @@ impl SqliteStore {
             let ms = dt_to_ms(*last_seen);
             let res = sqlx::query(
                 "UPDATE devices
-                 SET last_ip = ?, last_seen_at = ?, updated_at = ?
-                 WHERE peer_id = ?",
+                 SET last_ip = ?,
+                     last_seen_at = ?,
+                     updated_at = MAX(updated_at, ?)
+                 WHERE peer_id = ?
+                   AND (last_seen_at IS NULL OR last_seen_at <= ?)",
             )
             .bind(last_ip)
             .bind(ms)
             .bind(ms)
             .bind(peer_id)
+            .bind(ms)
             .execute(&mut *tx)
             .await?;
             count += res.rows_affected() as usize;
@@ -373,7 +489,8 @@ impl SqliteStore {
         let mut tx = self.begin_write().await?;
         let res = sqlx::query(
             "UPDATE devices
-             SET owner_user_id = ?, device_group_id = ?, alias = ?, status = ?, note = ?, updated_at = ?
+             SET owner_user_id = ?, device_group_id = ?, alias = ?, status = ?, note = ?,
+                 updated_at = MAX(updated_at, ?)
              WHERE peer_id = ?",
         )
         .bind(owner_user_id)
@@ -392,88 +509,111 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Lists peers accessible to `requester`, honoring optional client `status` filter (F12):
+    /// - `Some(1)` -> non-blocked devices (`status != 'blocked'`)
+    /// - `Some(0)` -> blocked devices (`status = 'blocked'`)
+    /// - `None` -> all accessible devices
     pub async fn list_accessible_peers(
         &self,
         requester: &User,
         current: u64,
         page_size: u64,
+        status_filter: Option<i32>,
     ) -> Result<Page<Device>, StoreError> {
         let page = current.max(1);
         let clamped_size = page_size.clamp(1, 200);
         let limit = clamped_size as i64;
         let offset = ((page - 1) * clamped_size) as i64;
 
+        let status_clause = match status_filter {
+            Some(1) => "d.status != 'blocked'",
+            Some(0) => "d.status = 'blocked'",
+            _ => "1 = 1",
+        };
+
         if requester.is_admin() {
-            let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM devices")
+            let count_sql = format!("SELECT COUNT(*) FROM devices d WHERE {status_clause}");
+            let (total,): (i64,) = sqlx::query_as(&count_sql)
                 .fetch_one(&self.read_pool)
                 .await?;
-            let rows: Vec<DeviceJoinedRow> = sqlx::query_as(
+
+            let list_sql = format!(
                 "SELECT d.id, d.legacy_guid, d.peer_id, d.hw_uuid, d.pk,
                         d.owner_user_id, u.username AS owner_username,
                         d.device_group_id, dg.name AS device_group_name,
                         d.alias, d.hostname, d.os_username, d.platform, d.os, d.cpu, d.memory,
-                        d.client_version, d.last_ip, d.mac_address, d.info_json,
-                        d.status, d.note, d.last_seen_at, d.created_at, d.updated_at
+                        d.client_version, d.last_ip, d.http_last_ip, d.mac_address, d.info_json,
+                        d.status, d.note, d.last_seen_at, d.http_last_seen_at, d.created_at, d.updated_at
                  FROM devices d
                  LEFT JOIN users u ON u.id = d.owner_user_id
                  LEFT JOIN device_groups dg ON dg.id = d.device_group_id
+                 WHERE {status_clause}
                  ORDER BY d.peer_id ASC
-                 LIMIT ? OFFSET ?",
-            )
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.read_pool)
-            .await?;
+                 LIMIT ? OFFSET ?"
+            );
+            let rows: Vec<DeviceJoinedRow> = sqlx::query_as(&list_sql)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.read_pool)
+                .await?;
             Ok(Page {
                 total: total.max(0) as u64,
                 data: rows.into_iter().map(Into::into).collect(),
             })
         } else {
-            let (total,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM devices
-                 WHERE owner_user_id = ?
-                    OR device_group_id IN (
-                        SELECT a.device_group_id FROM device_group_acls a
-                        WHERE (a.principal_type = 'user' AND a.principal_id = ?)
-                           OR (a.principal_type = 'user_group' AND a.principal_id IN (
-                               SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
-                           ))
-                    )",
-            )
-            .bind(&requester.id)
-            .bind(&requester.id)
-            .bind(&requester.id)
-            .fetch_one(&self.read_pool)
-            .await?;
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM devices d
+                 WHERE ({status_clause})
+                   AND (
+                       d.owner_user_id = ?
+                       OR d.device_group_id IN (
+                           SELECT a.device_group_id FROM device_group_acls a
+                           WHERE (a.principal_type = 'user' AND a.principal_id = ?)
+                              OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                                  SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
+                              ))
+                       )
+                   )"
+            );
+            let (total,): (i64,) = sqlx::query_as(&count_sql)
+                .bind(&requester.id)
+                .bind(&requester.id)
+                .bind(&requester.id)
+                .fetch_one(&self.read_pool)
+                .await?;
 
-            let rows: Vec<DeviceJoinedRow> = sqlx::query_as(
+            let list_sql = format!(
                 "SELECT d.id, d.legacy_guid, d.peer_id, d.hw_uuid, d.pk,
                         d.owner_user_id, u.username AS owner_username,
                         d.device_group_id, dg.name AS device_group_name,
                         d.alias, d.hostname, d.os_username, d.platform, d.os, d.cpu, d.memory,
-                        d.client_version, d.last_ip, d.mac_address, d.info_json,
-                        d.status, d.note, d.last_seen_at, d.created_at, d.updated_at
+                        d.client_version, d.last_ip, d.http_last_ip, d.mac_address, d.info_json,
+                        d.status, d.note, d.last_seen_at, d.http_last_seen_at, d.created_at, d.updated_at
                  FROM devices d
                  LEFT JOIN users u ON u.id = d.owner_user_id
                  LEFT JOIN device_groups dg ON dg.id = d.device_group_id
-                 WHERE d.owner_user_id = ?
-                    OR d.device_group_id IN (
-                        SELECT a.device_group_id FROM device_group_acls a
-                        WHERE (a.principal_type = 'user' AND a.principal_id = ?)
-                           OR (a.principal_type = 'user_group' AND a.principal_id IN (
-                               SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
-                           ))
-                    )
+                 WHERE ({status_clause})
+                   AND (
+                       d.owner_user_id = ?
+                       OR d.device_group_id IN (
+                           SELECT a.device_group_id FROM device_group_acls a
+                           WHERE (a.principal_type = 'user' AND a.principal_id = ?)
+                              OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                                  SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
+                              ))
+                       )
+                   )
                  ORDER BY d.peer_id ASC
-                 LIMIT ? OFFSET ?",
-            )
-            .bind(&requester.id)
-            .bind(&requester.id)
-            .bind(&requester.id)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.read_pool)
-            .await?;
+                 LIMIT ? OFFSET ?"
+            );
+            let rows: Vec<DeviceJoinedRow> = sqlx::query_as(&list_sql)
+                .bind(&requester.id)
+                .bind(&requester.id)
+                .bind(&requester.id)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.read_pool)
+                .await?;
 
             Ok(Page {
                 total: total.max(0) as u64,
@@ -562,11 +702,14 @@ impl SqliteStore {
         }
     }
 
-    /// Idempotently imports peers from an upstream `rustdesk-server` `db_v2.sqlite3` database.
+    /// Idempotently imports peers from an upstream `rustdesk-server` `db_v2.sqlite3` database (F07).
     ///
-    /// Preserves the original 16-byte `guid` in `devices.legacy_guid` while assigning a
-    /// new internal UUIDv7 `devices.id`. If an existing `peer_id` has a conflicting `pk`,
-    /// the row is skipped and reported unless `overwrite_pk` is explicitly `true`.
+    /// - Resolves existing devices by BOTH `peer_id` and `legacy_guid` so upstream peer renames
+    ///   (same 16-byte `guid`, new public `peer_id`) smoothly update `peer_id` on the existing row
+    ///   while preserving internal `devices.id`, `owner_user_id`, `device_group_id`, `alias`, and `status`.
+    /// - If `legacy_guid` and `peer_id` match two DIFFERENT existing devices, skips the conflicting row
+    ///   and records it in `conflict_peer_ids` without rolling back the rest of the batch.
+    /// - Existing non-empty admin `note` values are preserved (only backfilled when NULL/empty).
     pub async fn import_hbbs_sqlite(
         &self,
         source_path: &Path,
@@ -619,17 +762,48 @@ impl SqliteStore {
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
                 .and_then(|v| v.get("ip").and_then(Value::as_str).map(ToOwned::to_owned));
+            let note = row
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             let status = match row.status {
                 Some(0) => "blocked",
                 _ => "approved",
             };
 
-            type ExistingPeerKeys = (String, Option<Vec<u8>>, Option<Vec<u8>>);
-            let existing: Option<ExistingPeerKeys> =
-                sqlx::query_as("SELECT id, legacy_guid, pk FROM devices WHERE peer_id = ?")
-                    .bind(&row.id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let by_peer_id: Option<ExistingImportRow> = sqlx::query_as(
+                "SELECT id, peer_id, legacy_guid, hw_uuid, pk, last_ip, info_json, note
+                 FROM devices WHERE peer_id = ?",
+            )
+            .bind(&row.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let by_guid: Option<ExistingImportRow> = if let Some(guid) = &legacy_guid {
+                sqlx::query_as(
+                    "SELECT id, peer_id, legacy_guid, hw_uuid, pk, last_ip, info_json, note
+                     FROM devices WHERE legacy_guid = ?",
+                )
+                .bind(guid)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else {
+                None
+            };
+
+            let (existing, is_rename) = match (by_peer_id, by_guid) {
+                (None, None) => (None, false),
+                (Some(a), Some(b)) if a.id != b.id => {
+                    // GUID and peer_id point to two distinct devices — skip without aborting batch.
+                    summary.skipped_identity_conflict += 1;
+                    summary.conflict_peer_ids.push(row.id);
+                    continue;
+                }
+                (None, Some(b)) => (Some(b), true),
+                (Some(a), _) => (Some(a), false),
+            };
 
             match existing {
                 None => {
@@ -648,15 +822,15 @@ impl SqliteStore {
                     .bind(&last_ip)
                     .bind(&info_json)
                     .bind(status)
-                    .bind(&row.note)
+                    .bind(&note)
                     .bind(now)
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
                     summary.inserted += 1;
                 }
-                Some((existing_id, existing_guid, existing_pk)) => {
-                    let pk_differs = match (&existing_pk, &pk) {
+                Some(ex) => {
+                    let pk_differs = match (&ex.pk, &pk) {
                         (Some(a), Some(b)) => a != b,
                         _ => false,
                     };
@@ -665,32 +839,72 @@ impl SqliteStore {
                         summary.conflict_peer_ids.push(row.id);
                         continue;
                     }
-                    if !pk_differs && existing_guid == legacy_guid && existing_pk == pk {
+
+                    // Compute exact effective values so `updated` vs `skipped_unchanged` is accurate.
+                    let next_peer_id = if is_rename {
+                        row.id.clone()
+                    } else {
+                        ex.peer_id.clone()
+                    };
+                    let next_legacy_guid = ex.legacy_guid.clone().or(legacy_guid);
+                    let next_hw_uuid = hw_uuid.or_else(|| ex.hw_uuid.clone());
+                    let next_pk = if pk_differs {
+                        pk
+                    } else {
+                        pk.or_else(|| ex.pk.clone())
+                    };
+                    let next_last_ip = last_ip.or_else(|| ex.last_ip.clone());
+                    let next_info_json = info_json.or_else(|| ex.info_json.clone());
+                    // Preserve non-empty admin-managed notes; only backfill if currently absent.
+                    let next_note = ex
+                        .note
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                        .or(note);
+
+                    let changed = next_peer_id != ex.peer_id
+                        || next_legacy_guid != ex.legacy_guid
+                        || next_hw_uuid != ex.hw_uuid
+                        || next_pk != ex.pk
+                        || next_last_ip != ex.last_ip
+                        || next_info_json != ex.info_json
+                        || next_note != ex.note;
+
+                    if !changed {
                         summary.skipped_unchanged += 1;
                         continue;
                     }
+
                     sqlx::query(
                         "UPDATE devices
-                         SET legacy_guid = COALESCE(devices.legacy_guid, ?),
-                             hw_uuid = COALESCE(?, devices.hw_uuid),
-                             pk = COALESCE(?, devices.pk),
-                             last_ip = COALESCE(?, devices.last_ip),
-                             info_json = COALESCE(?, devices.info_json),
-                             note = COALESCE(?, devices.note),
-                             updated_at = ?
+                         SET peer_id = ?,
+                             legacy_guid = ?,
+                             hw_uuid = ?,
+                             pk = ?,
+                             last_ip = ?,
+                             info_json = ?,
+                             note = ?,
+                             updated_at = MAX(updated_at, ?)
                          WHERE id = ?",
                     )
-                    .bind(&legacy_guid)
-                    .bind(&hw_uuid)
-                    .bind(&pk)
-                    .bind(&last_ip)
-                    .bind(&info_json)
-                    .bind(&row.note)
+                    .bind(&next_peer_id)
+                    .bind(&next_legacy_guid)
+                    .bind(&next_hw_uuid)
+                    .bind(&next_pk)
+                    .bind(&next_last_ip)
+                    .bind(&next_info_json)
+                    .bind(&next_note)
                     .bind(now)
-                    .bind(&existing_id)
+                    .bind(&ex.id)
                     .execute(&mut *tx)
                     .await?;
-                    summary.updated += 1;
+
+                    if is_rename {
+                        summary.renamed += 1;
+                    } else {
+                        summary.updated += 1;
+                    }
                 }
             }
         }

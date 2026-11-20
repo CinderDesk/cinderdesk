@@ -106,18 +106,31 @@ where
         framed.send_heartbeat().await?;
     }
 
-    // Steady-state loop multiplexing inbound client frames and outbound routed responses
-    // (PunchHoleResponse, RelayResponse, trickled IceCandidate, TCP mediator messages).
+    // Steady-state loop multiplexing inbound client frames, outbound routed responses
+    // (PunchHoleResponse, RelayResponse, trickled IceCandidate, TCP mediator messages),
+    // and proactive server heartbeats for registered TCP-only hosts (F04).
+    let heartbeat_interval = (idle_timeout / 2).max(std::time::Duration::from_millis(50));
+    let mut heartbeat_tick = tokio::time::interval(heartbeat_interval);
+    heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat_tick.tick().await; // consume immediate first tick
+
+    let mut last_inbound_at = tokio::time::Instant::now();
+
     loop {
-        let idle_sleep = tokio::time::sleep(idle_timeout);
+        let idle_deadline = last_inbound_at + idle_timeout;
+        let idle_sleep = tokio::time::sleep_until(idle_deadline);
         tokio::pin!(idle_sleep);
 
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
             () = &mut idle_sleep => {
-                debug!(%norm_addr, ":21116 TCP idle timeout");
+                debug!(%norm_addr, peer_id = ?cleanup.registered_peer_id, ":21116 TCP idle timeout");
                 break;
+            }
+            _ = heartbeat_tick.tick(), if cleanup.registered_peer_id.is_some() => {
+                // Official TCP-only hosts wait for server empty-frame heartbeats and echo them back.
+                framed.send_heartbeat().await?;
             }
             maybe_out = outbound_rx.recv() => {
                 let Some(out_msg) = maybe_out else {
@@ -130,8 +143,15 @@ where
                     break;
                 };
                 let bytes = frame_res?;
+                last_inbound_at = tokio::time::Instant::now();
                 if bytes.is_empty() {
-                    framed.send_heartbeat().await?;
+                    if let Some(peer_id) = &cleanup.registered_peer_id {
+                        // Refresh online TTL upon receiving host heartbeat reply without
+                        // echoing back (prevents ping-pong loop).
+                        state.hub().record_peer_seen(peer_id, norm_addr, true);
+                    } else {
+                        framed.send_heartbeat().await?;
+                    }
                     continue;
                 }
                 let Ok(msg) = RendezvousMessage::decode(bytes) else {

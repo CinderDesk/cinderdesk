@@ -64,8 +64,8 @@ enum Command {
         #[arg(long, env = "CINDER_BIND_IP", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
         bind_ip: IpAddr,
 
-        /// Bind IP address for the HTTP API server (use 127.0.0.1 behind Caddy/Nginx)
-        #[arg(long, env = "CINDER_API_BIND_IP", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+        /// Bind IP address for the HTTP API server (defaults to 127.0.0.1 for TLS reverse-proxy safety)
+        #[arg(long, env = "CINDER_API_BIND_IP", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
         api_bind_ip: IpAddr,
 
         /// HTTP Client & Control Plane API port
@@ -194,8 +194,17 @@ fn init_tracing() {
 async fn open_and_migrate_store(
     storage: &StorageArgs,
 ) -> Result<SqliteStore, Box<dyn std::error::Error>> {
-    let (master_key, generated) =
-        MasterKey::load_or_generate(storage.master_key.as_deref(), &storage.data_dir)?;
+    let db_path = storage.resolved_db_path();
+    // F06: Refuse to silently generate a fresh master key if an existing non-empty DB already exists.
+    let existing_db = std::fs::metadata(&db_path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+
+    let (master_key, generated) = MasterKey::load_or_generate_checked(
+        storage.master_key.as_deref(),
+        &storage.data_dir,
+        !existing_db,
+    )?;
     if generated {
         let key_path = storage.data_dir.join("master.key");
         warn!(
@@ -205,14 +214,53 @@ async fn open_and_migrate_store(
     }
 
     let envelope = master_key.db_envelope()?;
-    let db_path = storage.resolved_db_path();
     let store = SqliteStore::connect_file(&db_path, envelope).await?;
     store.migrate().await?;
-    info!(db_path = %db_path.display(), "SQLite store initialized");
+    // F06: Fail fast if the supplied MasterKey does not match the existing database's canary/ciphertexts.
+    store.verify_or_init_master_key_canary().await?;
+    info!(db_path = %db_path.display(), "SQLite store initialized and master key verified");
     Ok(store)
 }
 
-async fn flush_runtime_state(hub: &RuntimeHub, store: &SqliteStore) {
+async fn flush_completed_sessions(hub: &RuntimeHub, store: &SqliteStore) -> Result<usize, String> {
+    let pending = hub.pending_completed_sessions();
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let mut persisted = 0usize;
+    let mut first_err: Option<String> = None;
+    for session in &pending {
+        match store.record_completed_relay_session(session).await {
+            Ok(()) => {
+                // F05: Only dequeue after durable DB commit succeeds.
+                hub.ack_completed_session(session.session_id);
+                persisted += 1;
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    session_id = %session.session_id,
+                    "failed to persist completed relay session audit (retaining in queue for retry)"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err.to_string());
+                }
+            }
+        }
+    }
+    if persisted > 0 {
+        info!(
+            total = pending.len(),
+            persisted, "persisted completed relay session audits"
+        );
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(persisted),
+    }
+}
+
+async fn flush_runtime_state(hub: &RuntimeHub, store: &SqliteStore) -> Result<(), String> {
     let dirty_presence = hub.drain_dirty_presence();
     if !dirty_presence.is_empty() {
         match store.flush_presence_batch(&dirty_presence).await {
@@ -228,26 +276,7 @@ async fn flush_runtime_state(hub: &RuntimeHub, store: &SqliteStore) {
         }
     }
 
-    let completed_sessions = hub.drain_completed_sessions();
-    if !completed_sessions.is_empty() {
-        let mut persisted = 0usize;
-        for session in &completed_sessions {
-            match store.record_completed_relay_session(session).await {
-                Ok(()) => persisted += 1,
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        session_id = %session.session_id,
-                        "failed to persist completed relay session audit"
-                    );
-                }
-            }
-        }
-        info!(
-            total = completed_sessions.len(),
-            persisted, "persisted completed relay session audits"
-        );
-    }
+    flush_completed_sessions(hub, store).await.map(|_| ())
 }
 
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
@@ -308,13 +337,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let summary = store.import_hbbs_sqlite(&source, overwrite_pk).await?;
             store.close().await;
             println!(
-                "Import complete from {}: total={}, inserted={}, updated={}, skipped_unchanged={}, skipped_pk_conflict={}",
+                "Import complete from {}: total={}, inserted={}, updated={}, renamed={}, skipped_unchanged={}, skipped_pk_conflict={}, skipped_identity_conflict={}",
                 source.display(),
                 summary.total_rows,
                 summary.inserted,
                 summary.updated,
+                summary.renamed,
                 summary.skipped_unchanged,
-                summary.skipped_pk_conflict
+                summary.skipped_pk_conflict,
+                summary.skipped_identity_conflict
             );
             if !summary.conflict_peer_ids.is_empty() {
                 println!(
@@ -393,6 +424,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 api_port,
                 trusted_proxies,
             };
+            if !api_bind_ip.is_loopback() {
+                warn!(
+                    api_bind = %api_cfg.bind_addr(),
+                    "HTTP account API is bound to a non-loopback address in plaintext; terminate TLS via reverse proxy (Caddy/Nginx) in production"
+                );
+            }
 
             let hub = Arc::new(RuntimeHub::new());
             let peer_store = Arc::new(store.clone());
@@ -417,6 +454,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let flush_hub = Arc::clone(&hub);
             let flush_store = store.clone();
             let flush_shutdown = shutdown.clone();
+            let audit_notify = hub.audit_notify();
             let flush_handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(PRESENCE_FLUSH_INTERVAL);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -424,8 +462,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 loop {
                     tokio::select! {
                         () = flush_shutdown.cancelled() => break,
+                        () = audit_notify.notified() => {
+                            let _ = flush_completed_sessions(&flush_hub, &flush_store).await;
+                        }
                         _ = ticker.tick() => {
-                            flush_runtime_state(&flush_hub, &flush_store).await;
+                            let _ = flush_runtime_state(&flush_hub, &flush_store).await;
                         }
                     }
                 }
@@ -433,22 +474,28 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             wait_for_shutdown_signal().await;
 
-            // Phase A: Ingress stop & active relay abort (bounded <= 2s)
+            // Phase A: Ingress stop & active relay abort (bounded <= 3s so RelayServer's 2s
+            // SessionGuard drain finishes before Phase B final persistence flush).
             info!("shutdown signal received: Phase A stopping ingress and aborting active relays");
             shutdown.cancel();
 
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let phase_a_timed_out = tokio::time::timeout(Duration::from_secs(3), async {
                 let _ = sig_handle.await;
                 let _ = rel_handle.await;
                 let _ = api_handle.await;
                 let _ = flush_handle.await;
             })
-            .await;
+            .await
+            .is_err();
+
+            if phase_a_timed_out {
+                warn!("Phase A shutdown exceeded 3s budget before all ingress/relay tasks exited");
+            }
 
             // Phase B: Final persistence flush & WAL checkpoint (bounded <= 5s)
             info!("Phase B flushing pending presence & relay audits and running WAL checkpoint");
-            let phase_b = tokio::time::timeout(Duration::from_secs(5), async {
-                flush_runtime_state(&hub, &store).await;
+            let phase_b_res = tokio::time::timeout(Duration::from_secs(5), async {
+                let flush_res = flush_runtime_state(&hub, &store).await;
                 match store.wal_checkpoint_truncate().await {
                     Ok(report) => {
                         if report.busy != 0 || report.checkpointed_frames < report.log_frames {
@@ -471,14 +518,29 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 store.close().await;
+                flush_res
             })
             .await;
 
-            if phase_b.is_err() {
-                warn!("Phase B persistence flush exceeded 5s shutdown budget");
+            let remaining_audits = hub.pending_completed_sessions().len();
+            match phase_b_res {
+                Err(_) => Err(format!(
+                    "Phase B persistence flush timed out ({remaining_audits} unpersisted relay audits remaining)"
+                )
+                .into()),
+                Ok(Err(err)) => Err(format!(
+                    "Phase B persistence flush failed ({remaining_audits} unpersisted relay audits remaining): {err}"
+                )
+                .into()),
+                Ok(Ok(())) if remaining_audits > 0 || phase_a_timed_out => Err(format!(
+                    "shutdown finished with incomplete drain (phase_a_timed_out={phase_a_timed_out}, remaining_audits={remaining_audits})"
+                )
+                .into()),
+                Ok(Ok(())) => {
+                    info!("Phase B shutdown complete");
+                    Ok(())
+                }
             }
-            info!("Phase B shutdown complete");
-            Ok(())
         }
     }
 }

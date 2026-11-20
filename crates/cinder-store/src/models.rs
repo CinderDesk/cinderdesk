@@ -81,11 +81,13 @@ pub struct Device {
     pub memory: Option<String>,
     pub client_version: Option<String>,
     pub last_ip: Option<String>,
+    pub http_last_ip: Option<String>,
     pub mac_address: Option<String>,
     pub info_json: Option<Value>,
     pub status: String,
     pub note: Option<String>,
     pub last_seen_at: Option<DateTime<Utc>>,
+    pub http_last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -93,7 +95,6 @@ pub struct Device {
 #[derive(Debug, Clone)]
 pub struct SysinfoTelemetry {
     pub peer_id: String,
-    pub hw_uuid: Option<Vec<u8>>,
     pub hostname: Option<String>,
     pub os_username: Option<String>,
     pub platform: Option<String>,
@@ -101,7 +102,7 @@ pub struct SysinfoTelemetry {
     pub cpu: Option<String>,
     pub memory: Option<String>,
     pub client_version: Option<String>,
-    pub last_ip: Option<String>,
+    pub http_last_ip: Option<String>,
     pub info_json: Option<String>,
 }
 
@@ -258,8 +259,10 @@ pub struct ImportHbbsSummary {
     pub total_rows: usize,
     pub inserted: usize,
     pub updated: usize,
+    pub renamed: usize,
     pub skipped_unchanged: usize,
     pub skipped_pk_conflict: usize,
+    pub skipped_identity_conflict: usize,
     pub conflict_peer_ids: Vec<String>,
 }
 

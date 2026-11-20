@@ -22,5 +22,5 @@ pub use security::{
 };
 pub use traits::{
     AdmissionDecision, AdmissionHook, AllowAllHook, CallerIdentity, ConnectionRequestContext,
-    InMemoryPeerStore, PeerRecord, PeerStore,
+    InMemoryPeerStore, PeerRecord, PeerStore, RegisterPkOutcome,
 };

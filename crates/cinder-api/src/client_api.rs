@@ -110,15 +110,11 @@ struct LoginResponse {
 #[derive(Debug, Deserialize)]
 struct HeartbeatRequest {
     id: String,
-    #[serde(default)]
-    uuid: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SysinfoRequest {
     id: String,
-    #[serde(default)]
-    uuid: Option<String>,
     #[serde(default)]
     hostname: Option<String>,
     #[serde(default)]
@@ -133,6 +129,8 @@ struct SysinfoRequest {
     version: Option<String>,
     #[serde(default)]
     platform: Option<String>,
+    #[serde(default)]
+    mac: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +143,20 @@ struct PageQuery {
         alias = "page_size"
     )]
     page_size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PeersQuery {
+    #[serde(default = "default_current")]
+    current: u64,
+    #[serde(
+        default = "default_page_size",
+        rename = "pageSize",
+        alias = "page_size"
+    )]
+    page_size: u64,
+    #[serde(default)]
+    status: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -532,12 +544,13 @@ async fn heartbeat(
     if peer_id.is_empty() || peer_id.len() > 100 {
         return Err(ApiError::BadRequest("invalid peer id".to_owned()));
     }
-    let hw_uuid = decode_optional_uuid(req.uuid.as_deref());
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
 
+    // F03: Record HTTP telemetry only (`http_last_ip` / `http_last_seen_at`),
+    // never touching signaling identity (`hw_uuid`, `pk`, `last_ip`) or RuntimeHub online status.
     state
         .store
-        .update_heartbeat_telemetry(peer_id, hw_uuid.as_deref(), client_ip.as_deref())
+        .update_heartbeat_telemetry(peer_id, client_ip.as_deref())
         .await?;
     debug!(peer_id, "processed HTTP /api/heartbeat");
     Ok(Json(json!({})))
@@ -547,37 +560,69 @@ async fn sysinfo(
     State(state): State<ApiState>,
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
-    LenientJson(raw): LenientJson<Value>,
+    LenientJson(req): LenientJson<SysinfoRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
-    let req: SysinfoRequest = serde_json::from_value(raw.clone())
-        .map_err(|e| ApiError::BadRequest(format!("invalid sysinfo payload: {e}")))?;
-
     let peer_id = req.id.trim().to_owned();
     if peer_id.is_empty() || peer_id.len() > 100 {
         return Err(ApiError::BadRequest("invalid peer id".to_owned()));
     }
 
-    let hw_uuid = decode_optional_uuid(req.uuid.as_deref());
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
-    let platform = req
-        .platform
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| req.os.as_deref().and_then(infer_platform));
+    let hostname = clean_opt(req.hostname);
+    let os_username = clean_opt(req.username);
+    let os = clean_opt(req.os);
+    let cpu = clean_opt(req.cpu);
+    let memory = clean_opt(req.memory);
+    let client_version = clean_opt(req.version);
+    let mac = clean_opt(req.mac);
+    let platform = clean_opt(req.platform).or_else(|| os.as_deref().and_then(infer_platform));
+
+    // F02: Persist ONLY an explicit allowlist of non-sensitive telemetry fields into `info_json`.
+    // Never serialize raw request JSON (which may carry `preset-address-book-password`).
+    let mut sanitized_info = serde_json::Map::new();
+    if let Some(v) = &hostname {
+        sanitized_info.insert("hostname".to_owned(), json!(v));
+    }
+    if let Some(v) = &os_username {
+        sanitized_info.insert("username".to_owned(), json!(v));
+    }
+    if let Some(v) = &platform {
+        sanitized_info.insert("platform".to_owned(), json!(v));
+    }
+    if let Some(v) = &os {
+        sanitized_info.insert("os".to_owned(), json!(v));
+    }
+    if let Some(v) = &cpu {
+        sanitized_info.insert("cpu".to_owned(), json!(v));
+    }
+    if let Some(v) = &memory {
+        sanitized_info.insert("memory".to_owned(), json!(v));
+    }
+    if let Some(v) = &client_version {
+        sanitized_info.insert("version".to_owned(), json!(v));
+    }
+    if let Some(v) = &mac {
+        sanitized_info.insert("mac".to_owned(), json!(v));
+    }
+    let info_json = if sanitized_info.is_empty() {
+        None
+    } else {
+        Some(Value::Object(sanitized_info).to_string())
+    };
 
     state
         .store
         .update_sysinfo_telemetry(SysinfoTelemetry {
             peer_id,
-            hw_uuid,
-            hostname: clean_opt(req.hostname),
-            os_username: clean_opt(req.username),
+            hostname,
+            os_username,
             platform,
-            os: clean_opt(req.os),
-            cpu: clean_opt(req.cpu),
-            memory: clean_opt(req.memory),
-            client_version: clean_opt(req.version),
-            last_ip: client_ip,
-            info_json: Some(raw.to_string()),
+            os,
+            cpu,
+            memory,
+            client_version,
+            http_last_ip: client_ip,
+            info_json,
         })
         .await?;
 
@@ -630,11 +675,16 @@ async fn list_users(
 async fn list_peers(
     State(state): State<ApiState>,
     auth: ClientAuth,
-    Query(query): Query<PageQuery>,
+    Query(query): Query<PeersQuery>,
 ) -> Result<Json<PagedResponse<FleetPeerResponse>>, ApiError> {
     let page = state
         .store
-        .list_accessible_peers(&auth.auth.user, query.current, query.page_size)
+        .list_accessible_peers(
+            &auth.auth.user,
+            query.current,
+            query.page_size,
+            query.status,
+        )
         .await?;
     Ok(Json(PagedResponse {
         total: page.total,
@@ -842,8 +892,6 @@ async fn ab_tag_delete(
 
 async fn audit_conn(
     State(state): State<ApiState>,
-    headers: HeaderMap,
-    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     LenientJson(req): LenientJson<ConnAuditRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
     let target_peer_id = req.id.trim().to_owned();
@@ -858,10 +906,9 @@ async fn audit_conn(
         ),
         None => (None, None),
     };
-    let source_ip = req
-        .ip
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies));
+    // Strictly preserve the connecting peer IP reported by the host (never substitute
+    // the reporting host's own HTTP egress address).
+    let source_ip = clean_opt(req.ip);
 
     state
         .store
@@ -886,18 +933,15 @@ async fn audit_conn(
 
 async fn audit_file(
     State(state): State<ApiState>,
-    headers: HeaderMap,
-    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     LenientJson(req): LenientJson<FileAuditRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
     let target_peer_id = req.id.trim().to_owned();
     if target_peer_id.is_empty() || target_peer_id.len() > 100 {
         return Err(ApiError::BadRequest("invalid peer id".to_owned()));
     }
-    let source_ip = req
-        .ip
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies));
+    // F15: Official RustDesk `connection.rs:1598` embeds the connecting peer IP inside
+    // `info` (JSON string or object) under `"ip"`. Never fall back to the reporting host's HTTP IP.
+    let source_ip = clean_opt(req.ip).or_else(|| extract_ip_from_audit_info(req.info.as_ref()));
 
     state
         .store
@@ -1008,6 +1052,25 @@ fn value_to_opt_json_string(value: Option<Value>) -> Option<String> {
             }
         }
         other => Some(other.to_string()),
+    }
+}
+
+fn extract_ip_from_audit_info(info: Option<&Value>) -> Option<String> {
+    match info? {
+        Value::Object(map) => map
+            .get("ip")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        Value::String(raw) => serde_json::from_str::<Value>(raw).ok().and_then(|v| {
+            v.get("ip")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        }),
+        _ => None,
     }
 }
 

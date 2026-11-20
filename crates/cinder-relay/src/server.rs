@@ -1,7 +1,7 @@
 use crate::error::RelayError;
 use crate::pump::pump_bidirectional;
 use bytes::BytesMut;
-use cinder_core::{RelayConfig, RuntimeHub, ServerKeys};
+use cinder_core::{AttemptId, RelayConfig, RuntimeHub, ServerKeys};
 use cinder_proto::FramedStream;
 use cinder_proto::pb::{RendezvousMessage, rendezvous_message};
 use dashmap::DashMap;
@@ -29,7 +29,7 @@ pub struct RelayState {
     config: RelayConfig,
     keys: ServerKeys,
     hub: Arc<RuntimeHub>,
-    pending_legs: DashMap<String, oneshot::Sender<PairedLeg>>,
+    pending_legs: DashMap<(String, AttemptId), oneshot::Sender<PairedLeg>>,
 }
 
 impl RelayState {
@@ -106,9 +106,11 @@ impl RelayState {
 
         let (raw_stream, leftover) = framed.into_raw_parts();
         let relay_uuid = rf.uuid;
+        let pair_key = (relay_uuid.clone(), ticket.attempt_id);
 
-        // Atomic pairing: if the first leg is already waiting, hand off our stream and return.
-        if let Some((_, tx)) = self.pending_legs.remove(&relay_uuid) {
+        // Atomic pairing scoped strictly to `(relay_uuid, attempt_id)` so distinct attempts
+        // can never cross-pair waiting relay legs (F10).
+        if let Some((_, tx)) = self.pending_legs.remove(&pair_key) {
             debug!(
                 %remote_addr,
                 %relay_uuid,
@@ -128,7 +130,7 @@ impl RelayState {
         // Handle narrow race where both legs missed `remove` simultaneously:
         let existing = {
             use dashmap::mapref::entry::Entry;
-            match self.pending_legs.entry(relay_uuid.clone()) {
+            match self.pending_legs.entry(pair_key.clone()) {
                 Entry::Occupied(occ) => Some(occ.remove()),
                 Entry::Vacant(vac) => {
                     vac.insert(tx);
@@ -155,14 +157,14 @@ impl RelayState {
         let peer_leg = tokio::select! {
             biased;
             () = shutdown.cancelled() => {
-                self.pending_legs.remove(&relay_uuid);
+                self.pending_legs.remove(&pair_key);
                 return Ok(());
             }
             res = tokio::time::timeout(self.config.pair_timeout, rx) => {
                 match res {
                     Ok(Ok(leg)) => leg,
                     Ok(Err(_)) | Err(_) => {
-                        self.pending_legs.remove(&relay_uuid);
+                        self.pending_legs.remove(&pair_key);
                         return Err(RelayError::PairTimeout(relay_uuid));
                     }
                 }

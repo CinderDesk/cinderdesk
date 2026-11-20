@@ -534,3 +534,185 @@ async fn client_auth_ab_101_pagination_sysinfo_and_audit_restart_persistence() {
 
     store2.close().await;
 }
+
+#[tokio::test]
+async fn f02_f12_f15_sysinfo_secret_scrub_peers_status_filter_and_file_audit_ip() {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    let key = MasterKey::generate();
+    let store = open_store(tmp.path(), &key).await;
+
+    let admin_pw_hash = hash_password("Audit!Pass123").expect("hash");
+    store
+        .create_user(CreateUserInput {
+            username: "admin".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(admin_pw_hash),
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .expect("create admin");
+
+    let router = build_router(ApiState {
+        config: ApiConfig::default(),
+        store: store.clone(),
+        hub: Arc::new(RuntimeHub::new()),
+    });
+
+    // Login
+    let (status, body) = send_req(
+        &router,
+        Method::POST,
+        "/api/login",
+        None,
+        Some("text/plain"),
+        json!({"username": "admin", "password": "Audit!Pass123"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = serde_json::from_str::<Value>(&body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // F02: POST /api/sysinfo with preset-address-book-password MUST NOT store the secret in info_json
+    let (status, body) = send_req(
+        &router,
+        Method::POST,
+        "/api/sysinfo",
+        None,
+        Some("application/json"),
+        json!({
+            "id": "910000001",
+            "hostname": "prod-node-1",
+            "username": "ops",
+            "os": "Linux / Debian 13",
+            "version": "1.5.3",
+            "preset-address-book-password": "SUPER_SECRET_PRESET_PW_DO_NOT_STORE",
+            "unknown-secret-field": "ALSO_SCRUBBED"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "SYSINFO_UPDATED");
+
+    let dev = store
+        .get_device_by_peer_id("910000001")
+        .await
+        .unwrap()
+        .unwrap();
+    let info_str = dev.info_json.unwrap().to_string();
+    assert!(!info_str.contains("SUPER_SECRET_PRESET_PW_DO_NOT_STORE"));
+    assert!(!info_str.contains("preset-address-book-password"));
+    assert!(!info_str.contains("ALSO_SCRUBBED"));
+    assert!(info_str.contains("prod-node-1"));
+
+    // F12: Create a second device and mark it blocked; verify /api/peers?status=1 excludes it
+    let (status, _) = send_req(
+        &router,
+        Method::POST,
+        "/api/sysinfo",
+        None,
+        Some("application/json"),
+        json!({"id": "910000002", "hostname": "blocked-node"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    store
+        .assign_device_admin_metadata("910000002", None, None, None, "blocked", None)
+        .await
+        .unwrap();
+
+    let (status, body) = send_req(
+        &router,
+        Method::GET,
+        "/api/peers?current=1&pageSize=100&status=1",
+        Some(&token),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let active_peers: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(active_peers["total"], 1);
+    assert_eq!(active_peers["data"].as_array().unwrap().len(), 1);
+    assert_eq!(active_peers["data"][0]["id"], "910000001");
+
+    let (status, body) = send_req(
+        &router,
+        Method::GET,
+        "/api/peers?current=1&pageSize=100&status=0",
+        Some(&token),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let blocked_peers: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(blocked_peers["total"], 1);
+    assert_eq!(blocked_peers["data"][0]["id"], "910000002");
+
+    // F15: POST /api/audit/file extracts connecting peer IP from `info.ip`, NEVER reporter HTTP IP
+    let (status, body) = send_req(
+        &router,
+        Method::POST,
+        "/api/audit/file",
+        None,
+        Some("application/json"),
+        json!({
+            "id": "910000001",
+            "peer_id": "185669937",
+            "conn_id": 99,
+            "type": 1,
+            "is_file": true,
+            "path": "/etc/hosts",
+            "info": json!({"ip": "198.51.100.77", "name": "ctrl", "num": 1, "files": []}).to_string(),
+            "nonce": "nonce-f15-1"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+
+    // Without info.ip -> source_ip MUST be None (never polluted by reporter HTTP IP)
+    let (status, body) = send_req(
+        &router,
+        Method::POST,
+        "/api/audit/file",
+        None,
+        Some("application/json"),
+        json!({
+            "id": "910000001",
+            "peer_id": "185669937",
+            "conn_id": 100,
+            "type": 0,
+            "is_file": true,
+            "path": "/tmp/a.txt",
+            "info": json!({"name": "ctrl", "num": 1, "files": []}).to_string(),
+            "nonce": "nonce-f15-2"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+
+    let file_audits = store.list_file_audits(Some("910000001"), 10).await.unwrap();
+    assert_eq!(file_audits.len(), 2);
+    let with_ip = file_audits
+        .iter()
+        .find(|f| f.client_nonce.as_deref() == Some("nonce-f15-1"))
+        .unwrap();
+    assert_eq!(with_ip.source_ip.as_deref(), Some("198.51.100.77"));
+
+    let without_ip = file_audits
+        .iter()
+        .find(|f| f.client_nonce.as_deref() == Some("nonce-f15-2"))
+        .unwrap();
+    assert_eq!(without_ip.source_ip, None);
+
+    store.close().await;
+}

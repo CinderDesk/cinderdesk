@@ -73,11 +73,21 @@ impl MasterKey {
         })
     }
 
-    /// Loads `CINDER_MASTER_KEY` if provided, otherwise reads or auto-generates
+    /// Loads `CINDER_MASTER_KEY` if provided, otherwise reads or atomically auto-generates
     /// `${data_dir}/master.key` (`0600`). Returns `(key, was_auto_generated)`.
     pub fn load_or_generate(
         env_val: Option<&str>,
         data_dir: &Path,
+    ) -> Result<(Self, bool), CoreError> {
+        Self::load_or_generate_checked(env_val, data_dir, true)
+    }
+
+    /// Like [`Self::load_or_generate`], but refuses to auto-generate a brand-new key when
+    /// `allow_create` is `false` (e.g. when an existing non-empty database is already present).
+    pub fn load_or_generate_checked(
+        env_val: Option<&str>,
+        data_dir: &Path,
+        allow_create: bool,
     ) -> Result<(Self, bool), CoreError> {
         if let Some(val) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
             return Ok((Self::parse(val)?, false));
@@ -89,11 +99,22 @@ impl MasterKey {
             return Ok((Self::parse(&content)?, false));
         }
 
+        if !allow_create {
+            return Err(CoreError::Crypto(format!(
+                "refusing to auto-generate a new master key because an existing database is present; restore {} or set CINDER_MASTER_KEY",
+                key_path.display()
+            )));
+        }
+
         fs::create_dir_all(data_dir)?;
         let key = Self::generate();
         let encoded = Zeroizing::new(hex::encode(*key.raw));
-        write_secret_file(&key_path, encoded.as_bytes())?;
-        Ok((key, true))
+        if publish_secret_file_atomic(&key_path, encoded.as_bytes())? {
+            Ok((key, true))
+        } else {
+            let content = Zeroizing::new(fs::read_to_string(&key_path)?);
+            Ok((Self::parse(&content)?, false))
+        }
     }
 
     fn derive_subkey(&self, info: &[u8]) -> Result<Zeroizing<[u8; 32]>, CoreError> {
@@ -255,25 +276,54 @@ pub fn validate_username(raw: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_owned())
 }
 
-fn write_secret_file(path: &Path, content: &[u8]) -> Result<(), std::io::Error> {
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
+/// Atomically publishes a secret file with `0600` permissions using a temp file + `hard_link`.
+///
+/// Returns `Ok(true)` if this caller published the file, or `Ok(false)` if a concurrent
+/// caller created `path` first (leaving the existing file untouched).
+pub(crate) fn publish_secret_file_atomic(
+    path: &Path,
+    content: &[u8],
+) -> Result<bool, std::io::Error> {
+    use std::io::Write as _;
 
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut suffix = [0u8; 8];
+    OsRng.fill_bytes(&mut suffix);
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("secret"),
+        hex::encode(suffix)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(content)?;
         file.sync_all()?;
         Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, content)
+
+    let link_res = fs::hard_link(&tmp_path, path);
+    let _ = fs::remove_file(&tmp_path);
+
+    match link_res {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
     }
 }
 

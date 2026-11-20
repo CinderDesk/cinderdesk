@@ -168,6 +168,8 @@ pub struct RuntimeHub {
     ticket_waiters: DashMap<String, Arc<Notify>>,
     active_sessions: DashMap<SessionId, ActiveSession>,
     completed_sessions: RwLock<VecDeque<CompletedSession>>,
+    pending_audits: RwLock<VecDeque<CompletedSession>>,
+    audit_notify: Arc<Notify>,
 }
 
 impl std::fmt::Debug for RuntimeHub {
@@ -198,6 +200,8 @@ impl RuntimeHub {
             ticket_waiters: DashMap::new(),
             active_sessions: DashMap::new(),
             completed_sessions: RwLock::new(VecDeque::new()),
+            pending_audits: RwLock::new(VecDeque::new()),
+            audit_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -331,18 +335,46 @@ impl RuntimeHub {
         self.pending_intents.remove(&key);
     }
 
-    pub fn mint_relay_ticket(&self, ticket: RelayTicket) {
+    /// Mints a relay ticket for `ticket.relay_uuid`.
+    ///
+    /// Security invariant (F10):
+    /// - Re-minting for the SAME `attempt_id` preserves `claimed_legs` (never resets quota).
+    /// - Re-minting an active (unexpired) `relay_uuid` for a DIFFERENT `attempt_id` is
+    ///   rejected (`false`) so duplicate UUIDs cannot reset quota or cross-pair legs.
+    pub fn mint_relay_ticket(&self, ticket: RelayTicket) -> bool {
+        use dashmap::mapref::entry::Entry;
+
+        let now = Instant::now();
         let relay_uuid = ticket.relay_uuid.clone();
-        self.relay_tickets.insert(
-            relay_uuid.clone(),
-            RelayTicketEntry {
-                ticket,
-                claimed_legs: 0,
-            },
-        );
-        if let Some(waiter) = self.ticket_waiters.get(&relay_uuid) {
+        let accepted = match self.relay_tickets.entry(relay_uuid.clone()) {
+            Entry::Vacant(vac) => {
+                vac.insert(RelayTicketEntry {
+                    ticket,
+                    claimed_legs: 0,
+                });
+                true
+            }
+            Entry::Occupied(mut occ) => {
+                let existing = occ.get();
+                if existing.ticket.expires_at <= now {
+                    occ.insert(RelayTicketEntry {
+                        ticket,
+                        claimed_legs: 0,
+                    });
+                    true
+                } else if existing.ticket.attempt_id == ticket.attempt_id {
+                    // Same attempt idempotent re-mint: preserve existing claimed_legs.
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if accepted && let Some(waiter) = self.ticket_waiters.get(&relay_uuid) {
             waiter.notify_waiters();
         }
+        accepted
     }
 
     #[must_use]
@@ -524,11 +556,42 @@ impl RuntimeHub {
         guard.iter().cloned().collect()
     }
 
-    /// Drains completed relay sessions for audit persistence.
+    /// Returns a wakeup handle signaled whenever a relay session finishes and awaits audit persistence.
+    #[must_use]
+    pub fn audit_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.audit_notify)
+    }
+
+    /// Peeks all completed relay sessions that have NOT yet been acknowledged as persisted.
+    /// Sessions remain queued until explicitly acknowledged via [`Self::ack_completed_session`].
+    #[must_use]
+    pub fn pending_completed_sessions(&self) -> Vec<CompletedSession> {
+        let guard = self
+            .pending_audits
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
+    }
+
+    /// Removes a completed session from the unpersisted audit queue ONLY after durable DB commit.
+    pub fn ack_completed_session(&self, session_id: SessionId) -> bool {
+        let mut guard = self
+            .pending_audits
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|s| s.session_id == session_id) {
+            guard.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drains completed relay sessions for audit persistence (test/legacy convenience).
     #[must_use]
     pub fn drain_completed_sessions(&self) -> Vec<CompletedSession> {
         let mut guard = self
-            .completed_sessions
+            .pending_audits
             .write()
             .unwrap_or_else(|e| e.into_inner());
         guard.drain(..).collect()
@@ -556,14 +619,24 @@ impl RuntimeHub {
             kicked: completed.kicked,
             closed_at: completed.closed_at,
         });
-        let mut guard = self
-            .completed_sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_RECENT_COMPLETED_SESSIONS {
-            guard.pop_front();
+        {
+            let mut pending = self
+                .pending_audits
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.push_back(completed.clone());
         }
-        guard.push_back(completed);
+        {
+            let mut guard = self
+                .completed_sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_RECENT_COMPLETED_SESSIONS {
+                guard.pop_front();
+            }
+            guard.push_back(completed);
+        }
+        self.audit_notify.notify_one();
     }
 }
 

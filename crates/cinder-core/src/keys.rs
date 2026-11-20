@@ -108,8 +108,8 @@ impl ServerKeys {
         &self.public_key_b64
     }
 
-    /// Loads `id_ed25519` from `dir`, or generates and persists both `id_ed25519` (`0600`)
-    /// and `id_ed25519.pub` if absent.
+    /// Loads `id_ed25519` from `dir`, or atomically generates and persists both
+    /// `id_ed25519` (`0600`) and `id_ed25519.pub` if absent.
     pub fn load_or_generate(dir: &Path) -> Result<(Self, bool), CoreError> {
         let sk_path = dir.join("id_ed25519");
         let pub_path = dir.join("id_ed25519.pub");
@@ -117,15 +117,27 @@ impl ServerKeys {
             let contents = Zeroizing::new(fs::read_to_string(&sk_path)?);
             let keys = Self::from_libsodium_base64(&contents)?;
             if !pub_path.exists() {
-                fs::write(&pub_path, keys.public_key_base64())?;
+                let _ = publish_public_file_atomic(&pub_path, keys.public_key_base64().as_bytes());
             }
             return Ok((keys, false));
         }
 
         fs::create_dir_all(dir)?;
         let keys = Self::generate();
-        keys.save_to_dir(dir)?;
-        Ok((keys, true))
+        let sk_b64 = keys.to_libsodium_base64();
+        if crate::security::publish_secret_file_atomic(&sk_path, sk_b64.as_bytes())? {
+            let _ = publish_public_file_atomic(&pub_path, keys.public_key_base64().as_bytes());
+            Ok((keys, true))
+        } else {
+            // Concurrent process won key creation — load the winning keypair.
+            let contents = Zeroizing::new(fs::read_to_string(&sk_path)?);
+            let winner = Self::from_libsodium_base64(&contents)?;
+            if !pub_path.exists() {
+                let _ =
+                    publish_public_file_atomic(&pub_path, winner.public_key_base64().as_bytes());
+            }
+            Ok((winner, false))
+        }
     }
 
     /// Writes `id_ed25519` (mode `0600` on Unix) and `id_ed25519.pub` to `dir`.
@@ -135,9 +147,41 @@ impl ServerKeys {
         let pub_path = dir.join("id_ed25519.pub");
 
         let sk_b64 = self.to_libsodium_base64();
-        write_secret_file(&sk_path, sk_b64.as_bytes())?;
+        if !crate::security::publish_secret_file_atomic(&sk_path, sk_b64.as_bytes())? {
+            write_secret_file(&sk_path, sk_b64.as_bytes())?;
+        }
         fs::write(&pub_path, self.public_key_base64())?;
         Ok(())
+    }
+}
+
+fn publish_public_file_atomic(path: &Path, content: &[u8]) -> Result<bool, std::io::Error> {
+    use rand::RngCore as _;
+    use std::io::Write as _;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut suffix = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut suffix);
+    let tmp_path = parent.join(format!(".id_ed25519.pub.{}.tmp", hex::encode(suffix)));
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    let link_res = fs::hard_link(&tmp_path, path);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
     }
 }
 

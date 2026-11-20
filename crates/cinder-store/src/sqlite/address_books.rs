@@ -171,7 +171,11 @@ impl SqliteStore {
 
         let rows: Vec<AbProfileRow> = sqlx::query_as(
             "SELECT ab.id AS guid, ab.name, COALESCE(u.username, '') AS owner, ab.note,
-                    MAX(r.rule) AS rule
+                    COALESCE(
+                        MAX(CASE WHEN r.principal_type = 'user' THEN r.rule END),
+                        MAX(CASE WHEN r.principal_type = 'user_group' THEN r.rule END),
+                        MAX(CASE WHEN r.principal_type = 'everyone' THEN r.rule END)
+                    ) AS rule
              FROM address_books ab
              INNER JOIN address_book_rules r ON r.ab_id = ab.id
              LEFT JOIN users u ON u.id = ab.owner_user_id
@@ -234,8 +238,14 @@ impl SqliteStore {
             return Ok(3);
         }
 
+        // RustDesk shared address book authorization precedence: User > UserGroup > Everyone.
         let rule: Option<(Option<i64>,)> = sqlx::query_as(
-            "SELECT MAX(rule) FROM address_book_rules
+            "SELECT COALESCE(
+                 MAX(CASE WHEN principal_type = 'user' THEN rule END),
+                 MAX(CASE WHEN principal_type = 'user_group' THEN rule END),
+                 MAX(CASE WHEN principal_type = 'everyone' THEN rule END)
+             )
+             FROM address_book_rules
              WHERE ab_id = ?
                AND (
                    principal_type = 'everyone'
@@ -279,12 +289,19 @@ impl SqliteStore {
                 .fetch_one(&self.read_pool)
                 .await?;
 
+        // F14: For same-server peers, prefer fresh device telemetry (`devices.os_username`,
+        // `devices.hostname`, `devices.platform`) while falling back to the AB copy when absent;
+        // user-managed `alias`, `note`, and `tags` always remain authoritative in the AB.
         let rows: Vec<AbPeerRow> = sqlx::query_as(
-            "SELECT p.id, p.peer_id, p.alias, p.username, p.hostname, p.platform,
+            "SELECT p.id, p.peer_id, p.alias,
+                    COALESCE(NULLIF(d.os_username, ''), p.username) AS username,
+                    COALESCE(NULLIF(d.hostname, ''), p.hostname) AS hostname,
+                    COALESCE(NULLIF(d.platform, ''), p.platform) AS platform,
                     p.password_hash, p.password_enc, p.force_always_relay,
                     p.rdp_port, p.rdp_username, p.note,
-                    EXISTS(SELECT 1 FROM devices d WHERE d.peer_id = p.peer_id) AS same_server
+                    (d.id IS NOT NULL) AS same_server
              FROM address_book_peers p
+             LEFT JOIN devices d ON d.peer_id = p.peer_id
              WHERE p.ab_id = ?
              ORDER BY p.created_at ASC, p.peer_id ASC
              LIMIT ? OFFSET ?",
@@ -316,13 +333,16 @@ impl SqliteStore {
 
         let mut data = Vec::with_capacity(rows.len());
         for r in rows {
+            // F06: Surface decryption or UTF-8 corruption explicitly instead of silently returning "".
             let password = match r.password_enc.as_deref() {
-                Some(enc) if !enc.is_empty() => self
-                    .envelope
-                    .decrypt("address_book_peers", &r.id, "password_enc", enc)
-                    .ok()
-                    .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
-                    .unwrap_or_default(),
+                Some(enc) if !enc.is_empty() => {
+                    let bytes =
+                        self.envelope
+                            .decrypt("address_book_peers", &r.id, "password_enc", enc)?;
+                    String::from_utf8(bytes.to_vec()).map_err(|e| {
+                        StoreError::Crypto(format!("decrypted AB password is not UTF-8: {e}"))
+                    })?
+                }
                 _ => String::new(),
             };
             let tags = tags_by_peer.remove(&r.id).unwrap_or_default();

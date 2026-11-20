@@ -265,10 +265,27 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
 
         let norm = try_into_v4(addr);
         let ip_str = norm.ip().to_string();
-        let existing = match self.peer_store.get_peer(&rk.id).await {
-            Ok(val) => val,
+        let record = PeerRecord {
+            peer_id: rk.id.clone(),
+            hw_uuid: rk.uuid.to_vec(),
+            pk: rk.pk.to_vec(),
+            last_ip: ip_str,
+            updated_at: Utc::now(),
+        };
+        match self.peer_store.register_peer_pk(record).await {
+            Ok(cinder_core::RegisterPkOutcome::Ok) => {}
+            Ok(cinder_core::RegisterPkOutcome::UuidMismatch) => {
+                warn!(peer_id = %rk.id, "RegisterPk rejected: hw_uuid or (ip, pk) mismatch");
+                return (
+                    RegisterPkResponse {
+                        result: register_pk_response::Result::UuidMismatch as i32,
+                        keep_alive: 0,
+                    },
+                    None,
+                );
+            }
             Err(err) => {
-                warn!(peer_id = %rk.id, error = %err, "peer_store lookup failed");
+                warn!(peer_id = %rk.id, error = %err, "peer_store register_peer_pk failed");
                 return (
                     RegisterPkResponse {
                         result: register_pk_response::Result::ServerError as i32,
@@ -277,53 +294,15 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     None,
                 );
             }
-        };
-
-        if let Some(old) = existing
-            && !old.hw_uuid.is_empty()
-        {
-            if old.hw_uuid.as_slice() != rk.uuid.as_ref() {
-                warn!(peer_id = %rk.id, "RegisterPk rejected: hw_uuid mismatch");
-                return (
-                    RegisterPkResponse {
-                        result: register_pk_response::Result::UuidMismatch as i32,
-                        keep_alive: 0,
-                    },
-                    None,
-                );
-            }
-            if old.last_ip != ip_str && old.pk.as_slice() != rk.pk.as_ref() {
-                warn!(peer_id = %rk.id, "RegisterPk rejected: ip and pk both changed");
-                return (
-                    RegisterPkResponse {
-                        result: register_pk_response::Result::UuidMismatch as i32,
-                        keep_alive: 0,
-                    },
-                    None,
-                );
-            }
-        }
-
-        let record = PeerRecord {
-            peer_id: rk.id.clone(),
-            hw_uuid: rk.uuid.to_vec(),
-            pk: rk.pk.to_vec(),
-            last_ip: ip_str,
-            updated_at: Utc::now(),
-        };
-        if let Err(err) = self.peer_store.upsert_peer(record).await {
-            warn!(peer_id = %rk.id, error = %err, "peer_store upsert failed");
-            return (
-                RegisterPkResponse {
-                    result: register_pk_response::Result::ServerError as i32,
-                    keep_alive: 0,
-                },
-                None,
-            );
         }
 
         self.hub.record_peer_seen(&rk.id, norm, via_tcp);
-        let keep_alive = if via_tcp { 30_000 } else { 0 };
+        // Official RustDesk `rendezvous_mediator.rs` multiplies `keep_alive` by 1000 (seconds -> ms).
+        let keep_alive = if via_tcp {
+            self.config.tcp_keep_alive_secs as i32
+        } else {
+            0
+        };
         (
             RegisterPkResponse {
                 result: register_pk_response::Result::Ok as i32,
@@ -438,8 +417,15 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
 
         let same_intranet = norm_caller.ip() == presence.socket_addr.ip();
         let encoded_caller = Bytes::from(AddrMangle::encode(norm_caller));
+        // F08: When relay is forced (server policy or caller flag), strip any WebRTC SDP offer
+        // so official 1.5.x hosts cannot negotiate a direct non-relay P2P DataChannel.
+        let outbound_webrtc_offer = if force_relay {
+            String::new()
+        } else {
+            ph.webrtc_sdp_offer
+        };
 
-        let msg_to_peer = if same_intranet && !force_relay && ph.webrtc_sdp_offer.is_empty() {
+        let msg_to_peer = if same_intranet && !force_relay && outbound_webrtc_offer.is_empty() {
             debug!(
                 attempt_id = %attempt_id,
                 target_peer_id = %ph.id,
@@ -460,7 +446,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 attempt_id = %attempt_id,
                 target_peer_id = %ph.id,
                 %norm_caller,
-                has_offer = !ph.webrtc_sdp_offer.is_empty(),
+                has_offer = !outbound_webrtc_offer.is_empty(),
                 force_relay,
                 "forwarding PunchHole"
             );
@@ -475,7 +461,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     socket_addr_v6: ph.socket_addr_v6,
                     control_permissions: None,
                     controlled_context: None,
-                    webrtc_sdp_offer: ph.webrtc_sdp_offer,
+                    webrtc_sdp_offer: outbound_webrtc_offer,
                 })),
             }
         };
@@ -499,7 +485,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
 
     pub async fn handle_request_relay(
         &self,
-        mut rf: RequestRelay,
+        rf: RequestRelay,
         caller_addr: SocketAddr,
     ) -> Option<RendezvousMessage> {
         let norm_caller = try_into_v4(caller_addr);
@@ -559,7 +545,8 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         self.hub.register_intent(intent);
 
         // Path 1 (Controller-initiated relay): mint RelayTicket immediately before forwarding.
-        self.hub.mint_relay_ticket(RelayTicket {
+        // Reject duplicate active relay_uuid reuse from distinct attempts (F10).
+        if !self.hub.mint_relay_ticket(RelayTicket {
             relay_uuid: rf.uuid.clone(),
             attempt_id,
             source_peer_id: caller.verified_peer_id().map(ToOwned::to_owned),
@@ -567,15 +554,45 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             target_peer_id: rf.id.clone(),
             created_at: now,
             expires_at: now + self.config.intent_ttl,
-        });
-
-        let target_id = rf.id.clone();
-        rf.socket_addr = Bytes::from(AddrMangle::encode(norm_caller));
-        if rf.relay_server.is_empty() {
-            rf.relay_server = self.pick_relay_server();
+        }) {
+            warn!(
+                attempt_id = %attempt_id,
+                relay_uuid = %rf.uuid,
+                target_peer_id = %rf.id,
+                "rejecting RequestRelay: duplicate active relay_uuid"
+            );
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
+                    refuse_reason: "Duplicate relay request".to_owned(),
+                    ..Default::default()
+                })),
+            });
         }
+
+        // F01: Reconstruct outbound RequestRelay using a strict field allowlist.
+        // NEVER forward caller `token` (Client API bearer credential), `licence_key`,
+        // or caller-forged `control_permissions` / `controlled_context` to the host.
+        let target_id = rf.id;
+        let relay_server = if rf.relay_server.is_empty() {
+            self.pick_relay_server()
+        } else {
+            rf.relay_server
+        };
+        let outbound_rf = RequestRelay {
+            id: target_id.clone(),
+            relay_server,
+            socket_addr: Bytes::from(AddrMangle::encode(norm_caller)),
+            uuid: rf.uuid,
+            secure: rf.secure,
+            conn_type: rf.conn_type,
+            licence_key: String::new(),
+            token: String::new(),
+            control_permissions: None,
+            controlled_context: None,
+            switch_code: String::new(),
+        };
         let msg_to_peer = RendezvousMessage {
-            union: Some(rendezvous_message::Union::RequestRelay(rf)),
+            union: Some(rendezvous_message::Union::RequestRelay(outbound_rf)),
         };
 
         if !self.send_to_peer(&target_id, msg_to_peer).await {
@@ -612,7 +629,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 return;
             };
             let now = Instant::now();
-            self.hub.mint_relay_ticket(RelayTicket {
+            if !self.hub.mint_relay_ticket(RelayTicket {
                 relay_uuid: rr.uuid.clone(),
                 attempt_id: intent.attempt_id,
                 source_peer_id: intent.source_peer_id,
@@ -620,7 +637,15 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 target_peer_id: intent.target_peer_id,
                 created_at: now,
                 expires_at: now + self.config.intent_ttl,
-            });
+            }) {
+                warn!(
+                    %host_addr,
+                    %controller_addr,
+                    relay_uuid = %rr.uuid,
+                    "ignoring RelayResponse: duplicate active relay_uuid"
+                );
+                return;
+            }
         }
 
         if let Some(id) = host_id {

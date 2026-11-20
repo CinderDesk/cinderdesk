@@ -14,6 +14,12 @@ pub struct PeerRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterPkOutcome {
+    Ok,
+    UuidMismatch,
+}
+
 /// Narrow async persistence port used by `cinder-signal`, keeping `cinder-signal`
 /// decoupled from `cinder-store` and enabling DB-free protocol unit tests.
 pub trait PeerStore: Send + Sync + 'static {
@@ -24,6 +30,12 @@ pub trait PeerStore: Send + Sync + 'static {
 
     fn upsert_peer(&self, record: PeerRecord)
     -> impl Future<Output = Result<(), CoreError>> + Send;
+
+    /// Atomically validates `hw_uuid` / `(last_ip, pk)` invariants and registers or updates a peer.
+    fn register_peer_pk(
+        &self,
+        record: PeerRecord,
+    ) -> impl Future<Output = Result<RegisterPkOutcome, CoreError>> + Send;
 }
 
 /// Lock-free in-memory `PeerStore` for M0 spike and protocol unit tests.
@@ -57,6 +69,29 @@ impl PeerStore for InMemoryPeerStore {
     async fn upsert_peer(&self, record: PeerRecord) -> Result<(), CoreError> {
         self.peers.insert(record.peer_id.clone(), record);
         Ok(())
+    }
+
+    async fn register_peer_pk(&self, record: PeerRecord) -> Result<RegisterPkOutcome, CoreError> {
+        use dashmap::mapref::entry::Entry;
+        match self.peers.entry(record.peer_id.clone()) {
+            Entry::Vacant(vac) => {
+                vac.insert(record);
+                Ok(RegisterPkOutcome::Ok)
+            }
+            Entry::Occupied(mut occ) => {
+                let old = occ.get();
+                if !old.hw_uuid.is_empty() {
+                    if old.hw_uuid != record.hw_uuid {
+                        return Ok(RegisterPkOutcome::UuidMismatch);
+                    }
+                    if old.pk.len() == 32 && old.last_ip != record.last_ip && old.pk != record.pk {
+                        return Ok(RegisterPkOutcome::UuidMismatch);
+                    }
+                }
+                occ.insert(record);
+                Ok(RegisterPkOutcome::Ok)
+            }
+        }
     }
 }
 

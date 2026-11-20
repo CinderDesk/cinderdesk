@@ -136,21 +136,56 @@ impl SqliteStore {
     ///
     /// - Preserves `conn_type = NULL` for early `action = "new"` events prior to login.
     /// - Enforces strict idempotency on `(target_peer_id, client_nonce)` across retries/restarts.
+    /// - Correlates `action = "close"` events against the matching prior open event for
+    ///   `(target_peer_id, conn_id)` to populate accurate `opened_at`, `closed_at`, and `duration_ms` (F13).
     /// - Returns `Ok(true)` if newly inserted, `Ok(false)` if deduplicated by `client_nonce`.
     pub async fn record_conn_audit(&self, input: ConnAuditInput) -> Result<bool, StoreError> {
         let id = Uuid::now_v7().to_string();
         let now = now_ms();
         let is_close = input.action.as_deref() == Some("close");
-        let closed_at = if is_close { Some(now) } else { None };
         let conn_type_i64 = input.conn_type.map(i64::from);
 
         let mut tx = self.begin_write().await?;
+
+        let mut opened_at = now;
+        let mut closed_at = if is_close { Some(now) } else { None };
+        let mut duration_ms: Option<i64> = None;
+        let mut correlated_open_id: Option<String> = None;
+
+        if is_close && let Some(cid) = input.conn_id.as_deref() {
+            let prior: Option<(String, i64, Option<i64>)> = sqlx::query_as(
+                "SELECT id, opened_at, closed_at
+                 FROM connection_audits
+                 WHERE source = 'client_report'
+                   AND target_peer_id = ?
+                   AND conn_id = ?
+                   AND COALESCE(action, '') != 'close'
+                 ORDER BY CASE WHEN closed_at IS NULL THEN 0 ELSE 1 END ASC,
+                          CASE WHEN action = 'new' THEN 0 ELSE 1 END ASC,
+                          opened_at DESC
+                 LIMIT 1",
+            )
+            .bind(&input.target_peer_id)
+            .bind(cid)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if let Some((orig_id, orig_opened_at, orig_closed_at)) = prior {
+                opened_at = orig_opened_at;
+                closed_at = Some(now);
+                duration_ms = Some(now.saturating_sub(orig_opened_at));
+                if orig_closed_at.is_none() {
+                    correlated_open_id = Some(orig_id);
+                }
+            }
+        }
+
         let res = sqlx::query(
             "INSERT INTO connection_audits (
                 id, conn_id, session_id, client_nonce, source, conn_type, action,
                 source_peer_id, source_name, source_ip, target_peer_id, target_hw_uuid,
-                actor_user_id, relay_mode, bytes_tx, bytes_rx, opened_at, closed_at, info_json
-             ) VALUES (?, ?, ?, ?, 'client_report', ?, ?, ?, ?, ?, ?, ?, NULL, 'unknown', NULL, NULL, ?, ?, ?)",
+                actor_user_id, relay_mode, bytes_tx, bytes_rx, opened_at, closed_at, duration_ms, info_json
+             ) VALUES (?, ?, ?, ?, 'client_report', ?, ?, ?, ?, ?, ?, ?, NULL, 'unknown', NULL, NULL, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&input.conn_id)
@@ -163,14 +198,29 @@ impl SqliteStore {
         .bind(&input.source_ip)
         .bind(&input.target_peer_id)
         .bind(&input.target_hw_uuid)
-        .bind(now)
+        .bind(opened_at)
         .bind(closed_at)
+        .bind(duration_ms)
         .bind(&input.info_json)
         .execute(&mut *tx)
         .await;
 
         match res {
             Ok(_) => {
+                if let (Some(orig_id), Some(c_at), Some(dur)) =
+                    (correlated_open_id, closed_at, duration_ms)
+                {
+                    sqlx::query(
+                        "UPDATE connection_audits
+                         SET closed_at = ?, duration_ms = ?
+                         WHERE id = ? AND closed_at IS NULL",
+                    )
+                    .bind(c_at)
+                    .bind(dur)
+                    .bind(&orig_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 tx.commit().await?;
                 Ok(true)
             }
@@ -184,6 +234,9 @@ impl SqliteStore {
     }
 
     /// Persists a server-observed completed relay session from `RuntimeHub`.
+    ///
+    /// Idempotency (F05): deduplicated via `idx_conn_audits_server_session_unique` on `session_id`
+    /// so retries after transient storage errors or restarts never duplicate rows.
     pub async fn record_completed_relay_session(
         &self,
         session: &CompletedSession,
@@ -195,7 +248,7 @@ impl SqliteStore {
         let source_ip = session.source_remote_addr.ip().to_string();
 
         let mut tx = self.begin_write().await?;
-        sqlx::query(
+        let res = sqlx::query(
             "INSERT INTO connection_audits (
                 id, session_id, relay_uuid, source, conn_type, action,
                 source_peer_id, source_ip, target_peer_id, actor_user_id,
@@ -214,9 +267,19 @@ impl SqliteStore {
         .bind(closed_at)
         .bind(duration_ms)
         .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        .await;
+
+        match res {
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) if is_unique_violation(&err) => {
+                tx.rollback().await?;
+                Ok(())
+            }
+            Err(err) => Err(StoreError::Sqlx(err)),
+        }
     }
 
     /// Persists a client-reported file transfer audit (`/api/audit/file`) idempotently.
