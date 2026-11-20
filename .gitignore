@@ -23,6 +23,9 @@ id_ed25519.pub
 .env.*
 !.env.example
 
+# Local audit drafts (never commit)
+docs/*AUDIT*.md
+
 # OS / Editors
 .DS_Store
 Thumbs.db

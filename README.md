@@ -8,15 +8,15 @@
 
 ### Architectural Pillars
 
-- **Protocol-Faithful Data Plane**: Built directly atop the Rust `rustdesk-server` (`hbbs` / `hbbr` / `hbb_common`) stack with upstream signaling compatibility fixes, avoiding fragile clean-room protocol rewrites.
-- **In-Process Control Plane**: Runs `hbbs`, `hbbr`, and the `axum` API server inside a single `tokio` runtime—enabling real-time in-memory device presence, instant session revocation, and zero-overhead observability.
+- **Protocol-Faithful Data Plane**: Wire-compatible with official RustDesk `1.4.1+ / 1.5.x` clients using vendored upstream `.proto` definitions (`prost`) and pure-Rust libsodium-compatible crypto—avoiding both fragile blind rewrites and deprecated upstream C dependencies (`hbb_common` / `sodiumoxide`).
+- **In-Process Control Plane**: Runs `hbbs`, `hbbr`, and the `axum` API server inside a single `tokio` runtime—enabling real-time in-memory device presence, instant relay session revocation (Phase 2), and zero-overhead observability.
 - **Single Static Binary**: Bundles the compiled modern SPA via `rust-embed` with no Nginx, PHP-FPM, or Node.js runtime required in production.
 - **Flexible Storage**: First-class support for both embedded **SQLite** (zero-config out of the box) and **PostgreSQL** (for production fleets).
 
-## Status
+## Architecture & Status
 
-🚧 **Early bootstrap / Architecture design phase.**
+🚧 **M0 Protocol & Interop Spike** — Architecture blueprint finalized in [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
 ## License
 
-Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](https://www.gnu.org/licenses/agpl-3.0.en.html).
+Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0-only)](./LICENSE).
