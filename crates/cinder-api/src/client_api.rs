@@ -630,6 +630,7 @@ async fn sysinfo(
             cpu,
             memory,
             client_version,
+            mac_address: mac,
             http_last_ip: client_ip,
             info_json,
         })
@@ -918,6 +919,14 @@ async fn audit_conn(
     // Strictly preserve the connecting peer IP reported by the host (never substitute
     // the reporting host's own HTTP egress address).
     let source_ip = clean_opt(req.ip);
+
+    if let Some(ct) = req.conn_type
+        && i16::try_from(ct).is_err()
+    {
+        return Err(ApiError::BadRequest(format!(
+            "invalid conn_type out of range: {ct}"
+        )));
+    }
 
     state
         .store

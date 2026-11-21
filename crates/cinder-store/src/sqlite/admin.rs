@@ -403,9 +403,10 @@ impl SqliteStore {
 
         sqlx::query(
             "UPDATE access_tokens
-             SET revoked_at = ?, replaced_by_id = ?, last_used_at = ?
+             SET family_id = COALESCE(family_id, ?), revoked_at = ?, replaced_by_id = ?, last_used_at = ?
              WHERE id = ?",
         )
+        .bind(&family_id)
         .bind(now)
         .bind(&new_id)
         .bind(now)
@@ -820,7 +821,7 @@ impl SqliteStore {
             "1 = 1"
         };
         let search_clause = if search_pat.is_some() {
-            "(LOWER(d.peer_id) LIKE ? OR LOWER(COALESCE(d.alias, '')) LIKE ? OR LOWER(COALESCE(d.hostname, '')) LIKE ? OR LOWER(COALESCE(d.os_username, '')) LIKE ? OR LOWER(COALESCE(d.last_ip, '')) LIKE ?)"
+            "(LOWER(d.peer_id) LIKE ? OR LOWER(COALESCE(d.alias, '')) LIKE ? OR LOWER(COALESCE(d.hostname, '')) LIKE ? OR LOWER(COALESCE(d.os_username, '')) LIKE ? OR LOWER(COALESCE(d.last_ip, '')) LIKE ? OR LOWER(COALESCE(d.http_last_ip, '')) LIKE ? OR LOWER(COALESCE(d.os, '')) LIKE ?)"
         } else {
             "1 = 1"
         };
@@ -836,7 +837,7 @@ impl SqliteStore {
             count_q = count_q.bind(st);
         }
         if let Some(pat) = &search_pat {
-            for _ in 0..5 {
+            for _ in 0..7 {
                 count_q = count_q.bind(pat);
             }
         }
@@ -864,7 +865,7 @@ impl SqliteStore {
             list_q = list_q.bind(st);
         }
         if let Some(pat) = &search_pat {
-            for _ in 0..5 {
+            for _ in 0..7 {
                 list_q = list_q.bind(pat);
             }
         }
@@ -969,6 +970,10 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
 
+        if next_owner != prev_owner {
+            crate::sqlite::bump_device_identity_version_tx(&mut tx, now).await?;
+        }
+
         if let Some(audit_input) = audit {
             Self::insert_security_audit_tx(&mut tx, audit_input).await?;
         }
@@ -1012,10 +1017,11 @@ impl SqliteStore {
             .bind(peer_id)
             .execute(&mut *tx)
             .await?;
-        if res.rows_affected() > 0
-            && let Some(audit_input) = audit
-        {
-            Self::insert_security_audit_tx(&mut tx, audit_input).await?;
+        if res.rows_affected() > 0 {
+            crate::sqlite::bump_device_identity_version_tx(&mut tx, now_ms()).await?;
+            if let Some(audit_input) = audit {
+                Self::insert_security_audit_tx(&mut tx, audit_input).await?;
+            }
         }
         tx.commit().await?;
         Ok((res.rows_affected() > 0, prev_owner))

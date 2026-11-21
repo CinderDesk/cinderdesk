@@ -270,8 +270,9 @@ impl RelayServer {
             }
         }
 
-        // Wait briefly for cancelled relay sessions to finish dropping their SessionGuards (F05).
-        let drained = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // Wait briefly for cancelled relay sessions to finish dropping their SessionGuards (F05),
+        // fitting strictly within the <=2s Phase A shutdown budget (`ARCHITECTURE.md` §7.3).
+        let drained = tokio::time::timeout(std::time::Duration::from_millis(1750), async {
             while active_tasks.join_next().await.is_some() {}
         })
         .await
@@ -280,10 +281,10 @@ impl RelayServer {
             let remaining = active_tasks.len();
             warn!(
                 remaining,
-                "cinder-relay shutdown drain exceeded 2s; aborting remaining relay tasks"
+                "cinder-relay shutdown drain exceeded 1750ms; aborting remaining relay tasks"
             );
             active_tasks.abort_all();
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), async {
                 while active_tasks.join_next().await.is_some() {}
             })
             .await;

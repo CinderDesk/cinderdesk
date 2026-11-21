@@ -1,0 +1,29 @@
+[Unit]
+Description=CinderDesk RustDesk Server & Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cinderdesk
+Group=cinderdesk
+WorkingDirectory=/var/lib/cinderdesk
+EnvironmentFile=-/etc/cinderdesk/cinderdesk.env
+ExecStart=/usr/local/bin/cinderdesk serve --data-dir /var/lib/cinderdesk
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65536
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/cinderdesk
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

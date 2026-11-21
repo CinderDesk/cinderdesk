@@ -130,6 +130,34 @@ impl ApiConfig {
     }
 }
 
+/// Dedicated internal Prometheus `/metrics` listener configuration (`ARCHITECTURE.md` §2 & §8 M3).
+/// Defaults strictly to loopback `127.0.0.1:9090` and is never mounted on the public `:21114` listener.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricsConfig {
+    pub enabled: bool,
+    pub bind_ip: IpAddr,
+    pub port: u16,
+    pub bearer_token: Option<String>,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 9090,
+            bearer_token: None,
+        }
+    }
+}
+
+impl MetricsConfig {
+    #[must_use]
+    pub fn bind_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind_ip, self.port)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub data_dir: PathBuf,
@@ -137,6 +165,7 @@ pub struct AppConfig {
     pub signal: SignalConfig,
     pub relay: RelayConfig,
     pub api: ApiConfig,
+    pub metrics: MetricsConfig,
 }
 
 impl Default for AppConfig {
@@ -147,6 +176,7 @@ impl Default for AppConfig {
             signal: SignalConfig::default(),
             relay: RelayConfig::default(),
             api: ApiConfig::default(),
+            metrics: MetricsConfig::default(),
         }
     }
 }

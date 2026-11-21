@@ -1,0 +1,30 @@
+# Optional PostgreSQL 16 overlay for CinderDesk.
+# Usage:
+#   POSTGRES_PASSWORD=<strong-secret> docker compose \
+#     -f deploy/docker-compose.yml -f deploy/docker-compose.postgres.yml up -d
+services:
+  cinderdesk:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CINDER_DATABASE_URL: ${CINDER_DATABASE_URL:-postgres://${POSTGRES_USER:-cinderdesk}:${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD in .env before starting with PostgreSQL}@postgres:5432/${POSTGRES_DB:-cinderdesk}}
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: cinderdesk-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cinderdesk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD in .env before starting with PostgreSQL}
+      POSTGRES_DB: ${POSTGRES_DB:-cinderdesk}
+    volumes:
+      - cinderdesk_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cinderdesk} -d ${POSTGRES_DB:-cinderdesk}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  cinderdesk_pgdata:

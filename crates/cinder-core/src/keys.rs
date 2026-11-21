@@ -108,6 +108,17 @@ impl ServerKeys {
         &self.public_key_b64
     }
 
+    /// Strictly read-only load of an existing `id_ed25519` private key from `dir` (N08).
+    /// Never creates or modifies any files on disk (including missing `id_ed25519.pub`).
+    /// Returns `(keys, pub_file_exists)`.
+    pub fn load_readonly(dir: &Path) -> Result<(Self, bool), CoreError> {
+        let sk_path = dir.join("id_ed25519");
+        let pub_path = dir.join("id_ed25519.pub");
+        let contents = Zeroizing::new(fs::read_to_string(&sk_path)?);
+        let keys = Self::from_libsodium_base64(&contents)?;
+        Ok((keys, pub_path.is_file()))
+    }
+
     /// Loads `id_ed25519` from `dir`, or atomically generates and persists both
     /// `id_ed25519` (`0600`) and `id_ed25519.pub` if absent.
     pub fn load_or_generate(dir: &Path) -> Result<(Self, bool), CoreError> {

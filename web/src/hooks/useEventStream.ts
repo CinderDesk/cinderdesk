@@ -33,6 +33,7 @@ export function useEventStream(): void {
     let activeAbort: AbortController | null = null;
     let reconnectTimer: number | null = null;
     let attempt = 0;
+    let hasConnectedOnce = false;
 
     const cleanupConnection = () => {
       if (activeAbort) {
@@ -51,6 +52,10 @@ export function useEventStream(): void {
 
     const scheduleReconnect = (expectedConnEpoch: number) => {
       if (disposed || expectedConnEpoch !== connEpoch) return;
+      // M2-05: Advance both epochs immediately on disconnect so any already-resolved
+      // snapshot promise queued in microtasks cannot overwrite `disconnected` back to `live`.
+      connEpoch += 1;
+      syncEpoch += 1;
       cleanupConnection();
       usePresenceStore.getState().setDisconnected();
       const base = Math.min(15_000, 1000 * Math.pow(2, attempt));
@@ -125,8 +130,18 @@ export function useEventStream(): void {
         const startInitialSync = () => {
           if (initialSyncStarted || myConnEpoch !== connEpoch) return;
           initialSyncStarted = true;
+          const isReconnect = hasConnectedOnce;
+          hasConnectedOnce = true;
           attempt = 0;
-          void hydrateSnapshot(myConnEpoch, false);
+          if (isReconnect) {
+            // M2-01: Re-validate open device details, fleet list, and audits after any SSE drop
+            // in case device ownership or permissions changed while disconnected.
+            void queryClient.invalidateQueries({ queryKey: ["devices", userId] });
+            void queryClient.invalidateQueries({ queryKey: ["device", userId] });
+            void queryClient.invalidateQueries({ queryKey: ["device-audits", userId] });
+            void queryClient.invalidateQueries({ queryKey: ["overview", userId] });
+          }
+          void hydrateSnapshot(myConnEpoch, isReconnect);
         };
 
         es.addEventListener("hello", () => {
@@ -164,6 +179,8 @@ export function useEventStream(): void {
           }
           if (ownershipChanged) {
             void queryClient.invalidateQueries({ queryKey: ["devices", userId] });
+            void queryClient.invalidateQueries({ queryKey: ["device", userId] });
+            void queryClient.invalidateQueries({ queryKey: ["device-audits", userId] });
             void queryClient.invalidateQueries({ queryKey: ["overview", userId] });
           }
           usePresenceStore.getState().beginSync();

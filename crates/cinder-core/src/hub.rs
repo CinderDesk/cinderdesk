@@ -273,6 +273,8 @@ impl RuntimeHub {
         if !was_online {
             guard.seq = guard.seq.saturating_add(1);
             let seq = guard.seq;
+            let online_total = guard.peers.values().filter(|p| p.online).count() as f64;
+            metrics::gauge!("cinder_peers_online").set(online_total);
             let _ = self.events_tx.send(SequencedEvent {
                 seq,
                 event: RuntimeEvent::PeerOnline {
@@ -296,6 +298,8 @@ impl RuntimeHub {
             entry.online = false;
             guard.seq = guard.seq.saturating_add(1);
             let seq = guard.seq;
+            let online_total = guard.peers.values().filter(|p| p.online).count() as f64;
+            metrics::gauge!("cinder_peers_online").set(online_total);
             let _ = self.events_tx.send(SequencedEvent {
                 seq,
                 event: RuntimeEvent::PeerOffline {
@@ -351,6 +355,10 @@ impl RuntimeHub {
                     observed_at: now_utc,
                 },
             });
+        }
+        if !expired_ids.is_empty() {
+            let online_total = guard.peers.values().filter(|p| p.online).count() as f64;
+            metrics::gauge!("cinder_peers_online").set(online_total);
         }
         expired_ids.len()
     }
@@ -557,6 +565,8 @@ impl RuntimeHub {
             can_kick: true,
         };
         self.active_sessions.insert(session_id, session);
+        metrics::counter!("cinder_relay_sessions_total").increment(1);
+        metrics::gauge!("cinder_relay_sessions_active").set(self.active_sessions.len() as f64);
 
         self.emit_event(RuntimeEvent::SessionOpened {
             session_id,
@@ -634,6 +644,13 @@ impl RuntimeHub {
         }
     }
 
+    /// Returns the count of coalesced presence updates awaiting DB persistence (F11).
+    #[must_use]
+    pub fn dirty_presence_len(&self) -> usize {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.dirty_peers.len()
+    }
+
     #[must_use]
     pub fn completed_sessions(&self) -> Vec<CompletedSession> {
         let guard = self
@@ -694,6 +711,9 @@ impl RuntimeHub {
 
     fn finish_session(&self, completed: CompletedSession) {
         self.active_sessions.remove(&completed.session_id);
+        metrics::gauge!("cinder_relay_sessions_active").set(self.active_sessions.len() as f64);
+        metrics::counter!("cinder_relay_bytes_tx_total").increment(completed.bytes_tx);
+        metrics::counter!("cinder_relay_bytes_rx_total").increment(completed.bytes_rx);
         self.emit_event(RuntimeEvent::SessionClosed {
             session_id: completed.session_id,
             attempt_id: completed.attempt_id,

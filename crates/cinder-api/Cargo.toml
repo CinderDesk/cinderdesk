@@ -15,6 +15,8 @@ cinder-core.workspace = true
 cinder-store.workspace = true
 dashmap.workspace = true
 futures-util.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
 mime_guess.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
@@ -27,6 +29,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 tempfile.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tower.workspace = true

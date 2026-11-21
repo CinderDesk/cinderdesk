@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight, Plus, Tag, Trash2 } from "lucide-react";
 import { adminApi } from "../lib/api";
@@ -15,6 +15,16 @@ export default function AddressBookView() {
     queryKey: ["personal-ab", userId, page],
     queryFn: () => adminApi.personalAb(page, AB_PAGE_SIZE),
   });
+
+  // M2-11: Automatically clamp back to the last valid page if deleting the final item
+  // on page N shrinks total pages below N.
+  useEffect(() => {
+    if (!abQuery.data) return;
+    const maxPage = Math.max(1, Math.ceil(abQuery.data.total / AB_PAGE_SIZE));
+    if (page > maxPage) {
+      setPage(maxPage);
+    }
+  }, [abQuery.data, page]);
 
   const [peerId, setPeerId] = useState("");
   const [alias, setAlias] = useState("");

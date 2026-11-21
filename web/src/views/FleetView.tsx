@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -124,6 +124,7 @@ function VirtualizedFleetList({
   focusedPeerId,
   pendingFocusTarget,
   onClearPendingFocus,
+  onFallbackFocus,
   initialScrollTop,
   onScrollTopChange,
   onSelect,
@@ -133,6 +134,7 @@ function VirtualizedFleetList({
   focusedPeerId: string | null;
   pendingFocusTarget: { peerId: string; index: number } | null;
   onClearPendingFocus: () => void;
+  onFallbackFocus: () => void;
   initialScrollTop: number;
   onScrollTopChange: (scrollTop: number) => void;
   onSelect: (peerId: string, index: number) => void;
@@ -184,6 +186,7 @@ function VirtualizedFleetList({
         window.requestAnimationFrame(tryFocus);
       } else {
         onClearPendingFocus();
+        onFallbackFocus();
       }
     };
     const rafId = window.requestAnimationFrame(tryFocus);
@@ -191,7 +194,13 @@ function VirtualizedFleetList({
       cancelled = true;
       window.cancelAnimationFrame(rafId);
     };
-  }, [pendingFocusTarget, devices.length, virtualizer, onClearPendingFocus]);
+  }, [
+    pendingFocusTarget,
+    devices.length,
+    virtualizer,
+    onClearPendingFocus,
+    onFallbackFocus,
+  ]);
 
   return (
     <div
@@ -262,7 +271,10 @@ export function FleetView({
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const mountedReturnCheckedRef = useRef(false);
-  const pendingFocusRef = useRef<{ peerId: string; index: number } | null>(null);
+  const [pendingFocusTarget, setPendingFocusTarget] = useState<{
+    peerId: string;
+    index: number;
+  } | null>(null);
 
   const byPeerId = usePresenceStore((s) =>
     onlineFilter === "all" ? null : s.byPeerId,
@@ -352,32 +364,47 @@ export function FleetView({
       }
       if (!mountedReturnCheckedRef.current) {
         mountedReturnCheckedRef.current = true;
-        pendingFocusRef.current = {
+        setPendingFocusTarget({
           peerId: focusResolution.peerId,
           index: focusResolution.index,
-        };
+        });
       }
       return;
     }
     mountedReturnCheckedRef.current = true;
     if (focusResolution.kind === "fallback") {
-      pendingFocusRef.current = {
+      setPendingFocusTarget({
         peerId: focusResolution.peerId,
         index: focusResolution.index,
-      };
+      });
       setFocusedPeer(focusResolution.peerId, focusResolution.index);
     } else {
-      pendingFocusRef.current = null;
+      setPendingFocusTarget(null);
       setFocusedPeer(null, -1);
       searchInputRef.current?.focus();
     }
   }, [focusResolution, lastFocusedIndex, setFocusedPeer]);
+
+  const clearPendingFocus = useCallback(() => {
+    setPendingFocusTarget(null);
+  }, []);
+
+  const fallbackFocusToSearch = useCallback(() => {
+    searchInputRef.current?.focus();
+  }, []);
 
   const totalDevices =
     overviewQuery.data?.devices.total ?? devicesQuery.data?.total ?? 0;
   const matchedTotal = devicesQuery.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(matchedTotal / FLEET_PAGE_SIZE));
   const activeSessions = overviewQuery.data?.active_sessions ?? 0;
+
+  // M2-11: Clamp page back into valid range if deletions shrink the dataset below current page.
+  useEffect(() => {
+    if (devicesQuery.data && page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [devicesQuery.data, page, totalPages, setPage]);
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
@@ -503,11 +530,10 @@ export function FleetView({
             pendingFocusTarget={
               focusResolution?.kind === "fallback"
                 ? { peerId: focusResolution.peerId, index: focusResolution.index }
-                : pendingFocusRef.current
+                : pendingFocusTarget
             }
-            onClearPendingFocus={() => {
-              pendingFocusRef.current = null;
-            }}
+            onClearPendingFocus={clearPendingFocus}
+            onFallbackFocus={fallbackFocusToSearch}
             initialScrollTop={scrollTop}
             onScrollTopChange={setScrollTop}
             onSelect={(peerId, idx) => {

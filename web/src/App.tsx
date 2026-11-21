@@ -20,6 +20,7 @@ function RouteSpinner() {
 export function App() {
   const [path, setPath] = useState<string>(() => window.location.pathname || "/");
   const accessToken = useAuthStore((s) => s.accessToken);
+  const userId = useAuthStore((s) => s.user?.id ?? null);
   const bootstrapped = useAuthStore((s) => s.bootstrapped);
 
   const navigate = useCallback((nextPath: string) => {
@@ -58,8 +59,10 @@ export function App() {
 
   const deviceMatch = /^\/devices\/([^/]+)$/.exec(path);
 
+  // M2-03: Key the entire authenticated layout subtree by `userId` so cross-tab identity
+  // switches immediately unmount and discard any locally mounted form drafts.
   return (
-    <Layout currentPath={path} navigate={navigate}>
+    <Layout key={userId ?? "anon"} currentPath={path} navigate={navigate}>
       <Suspense fallback={<RouteSpinner />}>
         {deviceMatch && deviceMatch[1] ? (
           <DeviceDetailView

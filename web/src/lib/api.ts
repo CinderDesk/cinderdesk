@@ -162,14 +162,87 @@ export interface SecurityAuditItem {
 }
 
 // ---------------------------------------------------------------------------
-// M2-08: Cross-Tab Refresh Coordination (BroadcastChannel + Web Locks API)
+// M2-08 / P1-2: Cross-Tab Session Serialization (Web Locks + localStorage fallback + BroadcastChannel)
 // ---------------------------------------------------------------------------
 
 type AuthBroadcastMessage =
-  | { type: "session"; accessToken: string; user: AdminUser; ts: number }
-  | { type: "logout"; ts: number };
+  | {
+      type: "session";
+      accessToken: string;
+      user: AdminUser;
+      ts: number;
+      tabId: string;
+    }
+  | { type: "logout"; ts: number; tabId: string };
 
+interface SessionSyncMarker {
+  type: "session" | "logout";
+  ts: number;
+  tabId: string;
+}
+
+const AUTH_LOCK_NAME = "cinderdesk_auth_session";
+const AUTH_FALLBACK_LOCK_KEY = "cinderdesk_auth_session_lock";
+const AUTH_SYNC_MARKER_KEY = "cinderdesk_auth_sync_marker";
+
+const TAB_ID: string =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+// Monotonic per-tab session epoch & total-order (ts, tabId) watermark prevent
+// stale in-flight refresh responses or same-millisecond cross-tab broadcasts from
+// overwriting a newer login or logout state.
+let sessionEpoch = 0;
 let lastSyncedTokenTs = 0;
+let lastBroadcastTs = 0;
+let lastBroadcastTabId = "";
+
+function isNewerOrder(
+  ts: number,
+  tabId: string,
+  prevTs: number,
+  prevTabId: string,
+): boolean {
+  if (ts !== prevTs) return ts > prevTs;
+  return tabId >= prevTabId;
+}
+
+function readSyncMarker(): SessionSyncMarker | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(AUTH_SYNC_MARKER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SessionSyncMarker>;
+    if (
+      (parsed.type === "session" || parsed.type === "logout") &&
+      typeof parsed.ts === "number" &&
+      typeof parsed.tabId === "string"
+    ) {
+      return parsed as SessionSyncMarker;
+    }
+  } catch {
+    // Ignore storage access errors in restricted privacy modes
+  }
+  return null;
+}
+
+function writeSyncMarker(marker: SessionSyncMarker): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(AUTH_SYNC_MARKER_KEY, JSON.stringify(marker));
+  } catch {
+    // Ignore storage access errors in restricted privacy modes
+  }
+}
+
+function nextBroadcastTs(): number {
+  const marker = readSyncMarker();
+  const base = Math.max(Date.now(), lastBroadcastTs, marker?.ts ?? 0);
+  lastBroadcastTs = base + 1;
+  lastBroadcastTabId = TAB_ID;
+  return lastBroadcastTs;
+}
 
 const authChannel: BroadcastChannel | null =
   typeof BroadcastChannel !== "undefined"
@@ -179,7 +252,14 @@ const authChannel: BroadcastChannel | null =
 if (authChannel) {
   authChannel.onmessage = (ev: MessageEvent<AuthBroadcastMessage>) => {
     const msg = ev.data;
-    if (!msg) return;
+    if (!msg || typeof msg.ts !== "number") return;
+    const senderTab = typeof msg.tabId === "string" ? msg.tabId : "";
+    if (!isNewerOrder(msg.ts, senderTab, lastBroadcastTs, lastBroadcastTabId)) {
+      return;
+    }
+    lastBroadcastTs = msg.ts;
+    lastBroadcastTabId = senderTab;
+    sessionEpoch += 1;
     if (msg.type === "session") {
       lastSyncedTokenTs = Math.max(lastSyncedTokenTs, msg.ts);
       useAuthStore.getState().setSession(msg.accessToken, msg.user);
@@ -190,30 +270,182 @@ if (authChannel) {
   };
 }
 
+// Fallback cross-tab logout propagation when BroadcastChannel is unavailable.
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (ev: StorageEvent) => {
+    if (ev.key !== AUTH_SYNC_MARKER_KEY || !ev.newValue) return;
+    try {
+      const marker = JSON.parse(ev.newValue) as Partial<SessionSyncMarker>;
+      if (
+        (marker.type !== "session" && marker.type !== "logout") ||
+        typeof marker.ts !== "number" ||
+        typeof marker.tabId !== "string" ||
+        marker.tabId === TAB_ID
+      ) {
+        return;
+      }
+      if (
+        !isNewerOrder(
+          marker.ts,
+          marker.tabId,
+          lastBroadcastTs,
+          lastBroadcastTabId,
+        )
+      ) {
+        return;
+      }
+      if (marker.type === "logout") {
+        lastBroadcastTs = marker.ts;
+        lastBroadcastTabId = marker.tabId;
+        lastSyncedTokenTs = 0;
+        sessionEpoch += 1;
+        useAuthStore.getState().clearSession();
+      }
+    } catch {
+      // Ignore malformed storage entries
+    }
+  });
+}
+
 export function broadcastSession(accessToken: string, user: AdminUser): void {
-  const ts = Date.now();
+  sessionEpoch += 1;
+  const ts = nextBroadcastTs();
   lastSyncedTokenTs = ts;
+  writeSyncMarker({ type: "session", ts, tabId: TAB_ID });
   authChannel?.postMessage({
     type: "session",
     accessToken,
     user,
     ts,
+    tabId: TAB_ID,
   } satisfies AuthBroadcastMessage);
 }
 
 export function broadcastLogout(): void {
+  sessionEpoch += 1;
+  const ts = nextBroadcastTs();
   lastSyncedTokenTs = 0;
+  writeSyncMarker({ type: "logout", ts, tabId: TAB_ID });
   authChannel?.postMessage({
     type: "logout",
-    ts: Date.now(),
+    ts,
+    tabId: TAB_ID,
   } satisfies AuthBroadcastMessage);
+}
+
+const delay = (ms: number) =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+async function withFallbackStorageLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (typeof localStorage === "undefined") {
+    return fn();
+  }
+  const owner = `${TAB_ID}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+  const leaseMs = 8_000;
+  const deadline = Date.now() + 10_000;
+  let acquired = false;
+
+  while (Date.now() < deadline) {
+    try {
+      const raw = localStorage.getItem(AUTH_FALLBACK_LOCK_KEY);
+      const parsed = raw
+        ? (JSON.parse(raw) as { owner?: string; expiresAt?: number })
+        : null;
+      const now = Date.now();
+      if (!parsed || !parsed.expiresAt || parsed.expiresAt <= now) {
+        localStorage.setItem(
+          AUTH_FALLBACK_LOCK_KEY,
+          JSON.stringify({ owner, expiresAt: now + leaseMs }),
+        );
+        // Short verification delay to detect simultaneous writers without Web Locks.
+        await delay(15);
+        const verify = localStorage.getItem(AUTH_FALLBACK_LOCK_KEY);
+        if (verify && (JSON.parse(verify) as { owner?: string }).owner === owner) {
+          acquired = true;
+          break;
+        }
+      }
+    } catch {
+      // Storage unavailable (e.g. private browsing quota); fall through cleanly.
+      break;
+    }
+    await delay(25 + Math.floor(Math.random() * 25));
+  }
+
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      try {
+        const cur = localStorage.getItem(AUTH_FALLBACK_LOCK_KEY);
+        if (cur && (JSON.parse(cur) as { owner?: string }).owner === owner) {
+          localStorage.removeItem(AUTH_FALLBACK_LOCK_KEY);
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+}
+
+/**
+ * Serializes ALL auth-cookie-mutating operations (`login`, `logout`, `refresh`) across
+ * same-origin tabs so late HTTP `Set-Cookie` responses can never overwrite a newer principal.
+ */
+async function withAuthSessionLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== "undefined" && navigator.locks?.request) {
+    return navigator.locks.request(AUTH_LOCK_NAME, fn);
+  }
+  return withFallbackStorageLock(fn);
 }
 
 let inflightRefresh: Promise<string | null> | null = null;
 
-async function executeRefreshLocked(priorToken: string | null): Promise<string | null> {
-  // If another tab refreshed while we waited on the Web Lock, reuse its fresh token
-  // instead of double-spending the rotated HttpOnly refresh cookie!
+async function executeRefreshLocked(
+  priorToken: string | null,
+  epochBeforeLock: number,
+  markerBeforeLock: SessionSyncMarker | null,
+): Promise<string | null> {
+  // Check synchronous localStorage marker in case another tab completed login/logout/refresh
+  // just before releasing the lock and its BroadcastChannel message is still queued.
+  const latestMarker = readSyncMarker();
+  const markerChanged =
+    latestMarker !== null &&
+    (markerBeforeLock === null ||
+      latestMarker.ts !== markerBeforeLock.ts ||
+      latestMarker.tabId !== markerBeforeLock.tabId);
+
+  if (markerChanged && latestMarker.tabId !== TAB_ID) {
+    if (latestMarker.type === "logout") {
+      if (
+        isNewerOrder(
+          latestMarker.ts,
+          latestMarker.tabId,
+          lastBroadcastTs,
+          lastBroadcastTabId,
+        )
+      ) {
+        lastBroadcastTs = latestMarker.ts;
+        lastBroadcastTabId = latestMarker.tabId;
+        lastSyncedTokenTs = 0;
+        sessionEpoch += 1;
+        useAuthStore.getState().clearSession();
+      }
+      return null;
+    }
+    // Another tab just completed login or refresh; give BroadcastChannel a brief turn to deliver.
+    if (sessionEpoch === epochBeforeLock && authChannel) {
+      await delay(30);
+    }
+  }
+
+  // If another tab or local login/logout already advanced sessionEpoch while we waited,
+  // adopt current state without double-spending the rotated HttpOnly refresh cookie.
+  if (sessionEpoch !== epochBeforeLock) {
+    return useAuthStore.getState().accessToken;
+  }
   const current = useAuthStore.getState();
   if (
     current.accessToken &&
@@ -223,17 +455,25 @@ async function executeRefreshLocked(priorToken: string | null): Promise<string |
     return current.accessToken;
   }
 
+  const epochAtFetch = sessionEpoch;
   try {
     const resp = await fetch("/admin/api/auth/refresh", {
       method: "POST",
       credentials: "include",
     });
+    // Discard stale refresh result if login/logout/broadcast occurred while in flight.
+    if (sessionEpoch !== epochAtFetch) {
+      return useAuthStore.getState().accessToken;
+    }
     if (!resp.ok) {
       useAuthStore.getState().clearSession();
       broadcastLogout();
       return null;
     }
     const data = (await resp.json()) as AdminLoginResult;
+    if (sessionEpoch !== epochAtFetch) {
+      return useAuthStore.getState().accessToken;
+    }
     if (data.kind === "authenticated") {
       useAuthStore.getState().setSession(data.access_token, data.user);
       broadcastSession(data.access_token, data.user);
@@ -243,7 +483,9 @@ async function executeRefreshLocked(priorToken: string | null): Promise<string |
     broadcastLogout();
     return null;
   } catch {
-    useAuthStore.getState().setBootstrapped();
+    if (sessionEpoch === epochAtFetch) {
+      useAuthStore.getState().setBootstrapped();
+    }
     return null;
   }
 }
@@ -251,15 +493,13 @@ async function executeRefreshLocked(priorToken: string | null): Promise<string |
 export async function refreshSession(): Promise<string | null> {
   if (inflightRefresh) return inflightRefresh;
   const priorToken = useAuthStore.getState().accessToken;
+  const epochBeforeLock = sessionEpoch;
+  const markerBeforeLock = readSyncMarker();
   inflightRefresh = (async () => {
     try {
-      if (typeof navigator !== "undefined" && navigator.locks?.request) {
-        return await navigator.locks.request(
-          "cinderdesk_auth_refresh",
-          () => executeRefreshLocked(priorToken),
-        );
-      }
-      return await executeRefreshLocked(priorToken);
+      return await withAuthSessionLock(() =>
+        executeRefreshLocked(priorToken, epochBeforeLock, markerBeforeLock),
+      );
     } finally {
       inflightRefresh = null;
     }
@@ -321,29 +561,33 @@ async function apiFetch<T>(
 }
 
 export const adminApi = {
-  login: async (username: string, password: string) => {
-    const res = await apiFetch<AdminLoginResult>(
-      "/admin/api/auth/login",
-      {
-        method: "POST",
-        body: JSON.stringify({ username, password }),
-      },
-      false,
-    );
-    if (res.kind === "authenticated") {
-      broadcastSession(res.access_token, res.user);
-    }
-    return res;
-  },
-  logout: async () => {
-    const res = await apiFetch<{ ok: boolean }>(
-      "/admin/api/auth/logout",
-      { method: "POST" },
-      false,
-    );
-    broadcastLogout();
-    return res;
-  },
+  login: async (username: string, password: string) =>
+    withAuthSessionLock(async () => {
+      const res = await apiFetch<AdminLoginResult>(
+        "/admin/api/auth/login",
+        {
+          method: "POST",
+          body: JSON.stringify({ username, password }),
+        },
+        false,
+      );
+      if (res.kind === "authenticated") {
+        useAuthStore.getState().setSession(res.access_token, res.user);
+        broadcastSession(res.access_token, res.user);
+      }
+      return res;
+    }),
+  logout: async () =>
+    withAuthSessionLock(async () => {
+      const res = await apiFetch<{ ok: boolean }>(
+        "/admin/api/auth/logout",
+        { method: "POST" },
+        false,
+      );
+      useAuthStore.getState().clearSession();
+      broadcastLogout();
+      return res;
+    }),
   me: () => apiFetch<AdminUser>("/admin/api/auth/me"),
   issueSseTicket: (signal?: AbortSignal) =>
     apiFetch<{ ticket: string; expires_in: number }>(

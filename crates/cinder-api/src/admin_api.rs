@@ -509,6 +509,18 @@ async fn auth_login(
     }
 
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    // P1-2: If this browser already carries a refresh cookie from a previous account/session
+    // (direct account switch via /login without explicit logout), revoke that prior token family
+    // BEFORE issuing the new session so a late in-flight refresh response from another tab can
+    // never resurrect the previous principal even if it overwrites the shared HttpOnly cookie.
+    if let Some(prev_raw) = extract_cookie(&headers, REFRESH_COOKIE_NAME) {
+        let prev_hash = hash_token_sha256(&prev_raw);
+        let _ = state
+            .store
+            .revoke_admin_refresh_family_by_hash(&prev_hash)
+            .await;
+    }
+
     let raw_refresh = generate_opaque_token();
     let refresh_hash = hash_token_sha256(&raw_refresh);
     let refresh_exp = Utc::now() + ChronoDuration::days(ADMIN_REFRESH_TTL_DAYS);
@@ -583,14 +595,12 @@ async fn auth_refresh(
         Ok(u) => u,
         Err(cinder_store::StoreError::NotFound(_))
         | Err(cinder_store::StoreError::Forbidden(_)) => {
-            let secure = should_set_secure_cookie(&headers, peer_addr, &state);
-            let clear = build_refresh_cookie("", 0, secure);
-            let mut resp = ApiError::Unauthorized("invalid or revoked refresh session".to_owned())
-                .into_response();
-            if let Ok(hv) = HeaderValue::from_str(&clear) {
-                resp.headers_mut().append(SET_COOKIE, hv);
-            }
-            return Ok(resp);
+            // P1-2: Do NOT blindly emit `Set-Cookie: Max-Age=0` on a rejected refresh.
+            // If another tab just logged in as a new principal while this stale refresh was
+            // in flight, clearing the cookie here would wipe the new principal's valid session.
+            return Err(ApiError::Unauthorized(
+                "invalid or revoked refresh session".to_owned(),
+            ));
         }
         Err(err) => return Err(ApiError::from(err)),
     };
@@ -707,6 +717,11 @@ async fn events_stream(
         return Err(ApiError::Unauthorized("SSE ticket expired".to_owned()));
     }
 
+    // M2-01: Subscribe to BOTH presence and authz channels BEFORE loading authoritative
+    // account & ownership state from DB so no concurrent demotion/transfer falls in the setup gap.
+    let rx = state.hub.subscribe();
+    let authz_rx = state.hub.subscribe_authz();
+
     // M2-01: Re-validate account status, role, and token_version at ticket consumption time.
     let current_user = state
         .store
@@ -723,44 +738,103 @@ async fn events_stream(
     }
 
     let is_operator_or_admin = matches!(ticket.role, Role::Admin | Role::Operator);
+    // P1-1: Capture cross-process device identity version BEFORE loading owned_peer_ids so any
+    // concurrent out-of-process rename (e.g. `cinderdesk import-hbbs`) forces a fresh reload.
+    let initial_identity_version = if is_operator_or_admin {
+        0
+    } else {
+        state.store.get_device_identity_version().await?
+    };
     let owned_peer_ids: Option<std::collections::HashSet<String>> = if is_operator_or_admin {
         None
     } else {
         Some(state.store.list_owned_peer_ids(&ticket.user_id).await?)
     };
 
-    let rx = state.hub.subscribe();
-    let authz_rx = state.hub.subscribe_authz();
     let shutdown = state.shutdown.clone();
+    let store = state.store.clone();
     let boot_id = state.hub.boot_id().to_owned();
     let stream_user_id = ticket.user_id;
     let stream_role = ticket.role;
     let stream_tv = ticket.token_version;
 
+    struct SseConnGuard;
+    impl Drop for SseConnGuard {
+        fn drop(&mut self) {
+            metrics::gauge!("cinder_sse_connections_active").decrement(1.0);
+        }
+    }
+    metrics::gauge!("cinder_sse_connections_active").increment(1.0);
+
     struct StreamCtx {
         rx: tokio::sync::broadcast::Receiver<cinder_core::SequencedEvent>,
         authz_rx: tokio::sync::broadcast::Receiver<AuthzEvent>,
         shutdown: tokio_util::sync::CancellationToken,
+        store: cinder_store::Store,
         boot_id: String,
         user_id: String,
         role: Role,
         token_version: i64,
         is_op: bool,
         owned_ids: Option<std::collections::HashSet<String>>,
+        identity_version: i64,
         sent_hello: bool,
+        _conn_guard: SseConnGuard,
+    }
+
+    impl StreamCtx {
+        /// P1-1: Verifies whether an out-of-process write (such as online `import-hbbs` renaming
+        /// a device's public `peer_id`) bumped `authz.device_identity_version`, reloading the
+        /// authoritative `owned_ids` set from DB before filtering presence events.
+        async fn sync_owned_if_identity_changed(&mut self) -> Result<(), ()> {
+            let Some(ref mut set) = self.owned_ids else {
+                return Ok(());
+            };
+            let current_ver = match self.store.get_device_identity_version().await {
+                Ok(v) => v,
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        user_id = %self.user_id,
+                        "failed to check device_identity_version for SSE; closing stream fail-closed"
+                    );
+                    return Err(());
+                }
+            };
+            if current_ver != self.identity_version {
+                match self.store.list_owned_peer_ids(&self.user_id).await {
+                    Ok(fresh_owned) => {
+                        *set = fresh_owned;
+                        self.identity_version = current_ver;
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            user_id = %self.user_id,
+                            "failed to reload SSE owned_peer_ids after identity version bump; closing stream fail-closed"
+                        );
+                        return Err(());
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 
     let ctx = StreamCtx {
         rx,
         authz_rx,
         shutdown,
+        store,
         boot_id,
         user_id: stream_user_id,
         role: stream_role,
         token_version: stream_tv,
         is_op: is_operator_or_admin,
         owned_ids: owned_peer_ids,
+        identity_version: initial_identity_version,
         sent_hello: false,
+        _conn_guard: SseConnGuard,
     };
 
     let stream = futures_util::stream::unfold(ctx, move |mut ctx| async move {
@@ -793,11 +867,25 @@ async fn events_stream(
                             if let Some(ref mut set) = ctx.owned_ids {
                                 let was_mine = prev_owner_user_id.as_deref() == Some(ctx.user_id.as_str());
                                 let is_mine = next_owner_user_id.as_deref() == Some(ctx.user_id.as_str());
-                                if was_mine || is_mine {
-                                    if is_mine {
-                                        set.insert(peer_id.clone());
-                                    } else {
-                                        set.remove(&peer_id);
+                                // M2-01: Reload authoritative ownership set from DB instead of applying
+                                // incremental add/remove deltas so out-of-order concurrent transfers
+                                // (e.g., A->B->C) can never re-add a revoked device to `owned_ids`.
+                                if was_mine || is_mine || set.contains(&peer_id) {
+                                    let latest_ver =
+                                        ctx.store.get_device_identity_version().await.unwrap_or(ctx.identity_version);
+                                    match ctx.store.list_owned_peer_ids(&ctx.user_id).await {
+                                        Ok(fresh_owned) => {
+                                            *set = fresh_owned;
+                                            ctx.identity_version = latest_ver;
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                error = %err,
+                                                user_id = %ctx.user_id,
+                                                "failed to reload SSE owned_peer_ids; closing stream fail-closed"
+                                            );
+                                            return None;
+                                        }
                                     }
                                     let ev = Event::default()
                                         .event("resync")
@@ -821,6 +909,9 @@ async fn events_stream(
                             let seq = seq_evt.seq;
                             match seq_evt.event {
                                 RuntimeEvent::PeerOnline { peer_id, last_ip, observed_at } => {
+                                    if ctx.sync_owned_if_identity_changed().await.is_err() {
+                                        return None;
+                                    }
                                     if let Some(ref set) = ctx.owned_ids && !set.contains(&peer_id) {
                                         continue;
                                     }
@@ -838,6 +929,9 @@ async fn events_stream(
                                     return Some((Ok(ev), ctx));
                                 }
                                 RuntimeEvent::PeerOffline { peer_id, observed_at } => {
+                                    if ctx.sync_owned_if_identity_changed().await.is_err() {
+                                        return None;
+                                    }
                                     if let Some(ref set) = ctx.owned_ids && !set.contains(&peer_id) {
                                         continue;
                                     }
@@ -1317,7 +1411,9 @@ async fn get_personal_ab(
     auth.require(&state, AdminAction::ManageOwnAb)?;
     let guid = state.store.get_or_create_personal_ab(&auth.user).await?;
     let page = query.current.max(1);
-    let page_size = query.page_size.clamp(1, 500);
+    // M2-11: Match the storage layer's 200-row ceiling so response `pageSize` and SQL offset
+    // always agree for every API caller.
+    let page_size = query.page_size.clamp(1, 200);
     let peers = state
         .store
         .list_ab_peers(&auth.user, &guid, page, page_size)

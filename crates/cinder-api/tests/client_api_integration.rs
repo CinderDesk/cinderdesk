@@ -2,7 +2,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use cinder_api::{ApiState, build_router};
 use cinder_core::{ApiConfig, MasterKey, RuntimeHub, ServerSetupInfo, hash_password};
-use cinder_store::{CreateUserInput, SqliteStore};
+use cinder_store::{CreateUserInput, Store};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,15 +10,15 @@ use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-async fn open_store(path: &std::path::Path, key: &MasterKey) -> SqliteStore {
-    let store = SqliteStore::connect_file(path, key.db_envelope().expect("envelope"))
+async fn open_store(path: &std::path::Path, key: &MasterKey) -> Store {
+    let store = Store::connect_sqlite_file(path, key.db_envelope().expect("envelope"))
         .await
         .expect("connect sqlite");
     store.migrate().await.expect("migrate sqlite");
     store
 }
 
-fn test_api_state(store: SqliteStore, key: &MasterKey) -> ApiState {
+fn test_api_state(store: Store, key: &MasterKey) -> ApiState {
     ApiState::new(
         ApiConfig::default(),
         store,

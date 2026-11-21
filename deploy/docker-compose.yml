@@ -1,0 +1,38 @@
+# Default single-node SQLite deployment (zero external database required).
+# For PostgreSQL HA deployment, overlay deploy/docker-compose.postgres.yml:
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.postgres.yml up -d
+services:
+  cinderdesk:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: ghcr.io/cinderdesk/cinderdesk:latest
+    container_name: cinderdesk
+    restart: unless-stopped
+    environment:
+      CINDER_DATA_DIR: /data
+      # Set CINDER_PUBLIC_HOST to your server's external domain or IP (never localhost for remote clients).
+      CINDER_PUBLIC_HOST: ${CINDER_PUBLIC_HOST:-}
+      CINDER_API_BIND_IP: 0.0.0.0
+      CINDER_API_PORT: 21114
+      # Comma-separated exact IP addresses (not CIDRs) of trusted TLS reverse proxies.
+      CINDER_TRUSTED_PROXIES: ${CINDER_TRUSTED_PROXIES:-127.0.0.1}
+      # Initial admin bootstrap is disabled by default so no known-password account is created.
+      # Provide strong credentials in .env on first launch, or run:
+      #   docker compose run --rm cinderdesk user create --username admin --password <strong-pw> --role admin
+      CINDER_BOOTSTRAP_ADMIN_USER: ${CINDER_BOOTSTRAP_ADMIN_USER:-}
+      CINDER_BOOTSTRAP_ADMIN_PASSWORD: ${CINDER_BOOTSTRAP_ADMIN_PASSWORD:-}
+      # Leave empty for default SQLite in /data/cinderdesk.sqlite3, or use docker-compose.postgres.yml.
+      CINDER_DATABASE_URL: ${CINDER_DATABASE_URL:-}
+    ports:
+      # Bind HTTP API to loopback by default so a TLS reverse proxy (Caddy/Nginx) fronts it:
+      - "127.0.0.1:21114:21114"
+      - "21115:21115/tcp"
+      - "21116:21116/tcp"
+      - "21116:21116/udp"
+      - "21117:21117/tcp"
+    volumes:
+      - cinderdesk_data:/data
+
+volumes:
+  cinderdesk_data:

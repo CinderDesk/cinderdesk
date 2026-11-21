@@ -2,14 +2,17 @@ use crate::admin_api::admin_api_router;
 use crate::client_api::client_api_router;
 use crate::error::ApiError;
 use crate::spa::serve_spa;
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
 use cinder_core::{
     AdminJwtSigner, ApiConfig, Authorizer, DefaultAuthorizer, Role, RuntimeHub, ServerSetupInfo,
 };
-use cinder_store::SqliteStore;
+use cinder_store::Store;
 use dashmap::DashMap;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -34,7 +37,7 @@ pub struct SseTicket {
 #[derive(Clone)]
 pub struct ApiState {
     pub config: ApiConfig,
-    pub store: SqliteStore,
+    pub store: Store,
     pub hub: Arc<RuntimeHub>,
     pub jwt_signer: AdminJwtSigner,
     pub authorizer: Arc<dyn Authorizer>,
@@ -48,7 +51,7 @@ impl ApiState {
     #[must_use]
     pub fn new(
         config: ApiConfig,
-        store: SqliteStore,
+        store: Store,
         hub: Arc<RuntimeHub>,
         jwt_signer: AdminJwtSigner,
         presence_ttl: Duration,
@@ -76,9 +79,38 @@ pub fn build_router(state: ApiState) -> Router {
         .nest("/api", client_api_router())
         .nest("/admin/api", admin_api_router())
         .fallback(serve_spa)
+        .layer(middleware::from_fn(record_http_metrics))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn record_http_metrics(req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path();
+    let surface = if path.starts_with("/admin/api") {
+        "admin_api"
+    } else if path.starts_with("/api") {
+        "client_api"
+    } else if path == "/healthz" || path == "/readyz" {
+        "health"
+    } else {
+        "spa"
+    };
+    let resp = next.run(req).await;
+    let status_class = match resp.status().as_u16() {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        _ => "5xx",
+    };
+    metrics::counter!(
+        "cinder_http_requests_total",
+        "surface" => surface,
+        "status" => status_class
+    )
+    .increment(1);
+    resp
 }
 
 async fn healthz() -> Json<Value> {

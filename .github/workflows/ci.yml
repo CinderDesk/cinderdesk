@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  web:
+    name: Web Console (Typecheck, Lint, Build & Bundle Gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm --dir web install --frozen-lockfile
+      - run: pnpm --dir web typecheck
+      - run: pnpm --dir web lint
+      - run: pnpm --dir web build
+      - name: Enforce < 150 KB gzipped initial JS bundle budget
+        run: |
+          ENTRY_JS=$(ls web/dist/assets/index-*.js | head -n 1)
+          GZIP_BYTES=$(gzip -9 -c "$ENTRY_JS" | wc -c)
+          echo "Initial JS: $ENTRY_JS -> $GZIP_BYTES bytes gzipped"
+          test "$GZIP_BYTES" -lt 153600
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+  rust-and-conformance:
+    name: Rust Lint, Unit/Integration & Dual-Engine (SQLite + PostgreSQL 16) Conformance
+    needs: web
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cinderdesk
+          POSTGRES_PASSWORD: cinderdesk_ci_password
+          POSTGRES_DB: cinderdesk_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U cinderdesk -d cinderdesk_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run full workspace tests (SQLite + Embedded SPA + Protocol + Live Sockets + PostgreSQL 16 Conformance & Failover Drill)
+        env:
+          CINDER_TEST_POSTGRES_URL: postgres://cinderdesk:cinderdesk_ci_password@127.0.0.1:5432/cinderdesk_test
+        run: cargo test --workspace -- --nocapture
+
+  security-audit:
+    name: Cargo Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  docker-smoke:
+    name: Distroless Static Musl Container Build Smoke Test
+    needs: [web, rust-and-conformance]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: cinderdesk:ci-smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify binary executes, initializes nonroot volume, serves SPA, and restarts cleanly
+        run: |
+          docker run --rm cinderdesk:ci-smoke --version
+          docker volume create cinderdesk_ci_smoke
+          trap 'docker rm -f cinderdesk_ci_run >/dev/null 2>&1 || true; docker volume rm -f cinderdesk_ci_smoke >/dev/null 2>&1 || true' EXIT
+          # N08: doctor on empty nonroot volume creates no files and reports healthy
+          docker run --rm -v cinderdesk_ci_smoke:/data cinderdesk:ci-smoke doctor --skip-port-checks
+          # First serve: auto-initializes keys + SQLite + canary in nonroot /data, serves embedded SPA
+          docker run -d --name cinderdesk_ci_run -v cinderdesk_ci_smoke:/data -p 127.0.0.1:21114:21114 cinderdesk:ci-smoke serve
+          sleep 2
+          curl -fsS http://127.0.0.1:21114/healthz
+          ASSET=$(curl -fsS http://127.0.0.1:21114/ | grep -oE '/assets/index-[^"]+\.js' | head -n 1)
+          test -n "$ASSET"
+          curl -fsSI "http://127.0.0.1:21114${ASSET}"
+          docker stop cinderdesk_ci_run && docker rm cinderdesk_ci_run
+          # Restart against persisted DB + verify read-only master-key canary decryption
+          docker run --rm -v cinderdesk_ci_smoke:/data cinderdesk:ci-smoke doctor --skip-port-checks
+          docker run -d --name cinderdesk_ci_run -v cinderdesk_ci_smoke:/data -p 127.0.0.1:21114:21114 cinderdesk:ci-smoke serve
+          sleep 2
+          curl -fsS http://127.0.0.1:21114/readyz
+      - name: Verify Compose templates (SQLite default & PostgreSQL overlay password guard)
+        run: |
+          # P1-3: Default SQLite Compose template MUST parse with zero PostgreSQL env vars
+          env -u POSTGRES_PASSWORD -u POSTGRES_USER -u POSTGRES_DB -u CINDER_DATABASE_URL \
+            docker compose -f deploy/docker-compose.yml config >/dev/null
+          # P1-3: PostgreSQL overlay MUST reject missing/empty POSTGRES_PASSWORD at parse time
+          if env -u POSTGRES_PASSWORD docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.postgres.yml config >/dev/null 2>&1; then
+            echo "ERROR: PostgreSQL overlay unexpectedly accepted missing POSTGRES_PASSWORD"
+            exit 1
+          fi
+          # PostgreSQL overlay MUST parse cleanly when POSTGRES_PASSWORD is provided
+          POSTGRES_PASSWORD=ci_strong_secret \
+            docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.postgres.yml config >/dev/null

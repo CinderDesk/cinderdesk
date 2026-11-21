@@ -770,11 +770,15 @@ async fn set_peer_tags_tx(
         .execute(&mut **tx)
         .await?;
 
-    for raw_tag in tags {
-        let tag_name = raw_tag.trim();
-        if tag_name.is_empty() {
-            continue;
-        }
+    let mut normalized_tags: Vec<&str> = tags
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    normalized_tags.sort_unstable();
+    normalized_tags.dedup();
+
+    for tag_name in normalized_tags {
         let existing: Option<(String,)> =
             sqlx::query_as("SELECT id FROM address_book_tags WHERE ab_id = ? AND name = ?")
                 .bind(ab_guid)

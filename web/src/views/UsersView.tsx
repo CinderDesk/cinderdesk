@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight, Shield, Trash2, UserPlus } from "lucide-react";
 import { ApiError, adminApi } from "../lib/api";
@@ -18,6 +18,16 @@ export default function UsersView() {
     queryFn: () => adminApi.listUsers(undefined, page, USERS_PAGE_SIZE),
     enabled: currentUser?.role === "admin",
   });
+
+  // M2-11: Automatically clamp back to the last valid page if deleting the final user
+  // on page N shrinks total pages below N.
+  useEffect(() => {
+    if (!usersQuery.data) return;
+    const maxPage = Math.max(1, Math.ceil(usersQuery.data.total / USERS_PAGE_SIZE));
+    if (page > maxPage) {
+      setPage(maxPage);
+    }
+  }, [usersQuery.data, page]);
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");

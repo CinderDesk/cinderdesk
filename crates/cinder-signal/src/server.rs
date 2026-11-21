@@ -207,6 +207,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             return replies;
         }
         let norm = try_into_v4(addr);
+        metrics::counter!("cinder_signal_requests_total", "kind" => "register_peer").increment(1);
         let ip_str = norm.ip().to_string();
         let existing = self.peer_store.get_peer(&rp.id).await.ok().flatten();
         let request_pk = match existing {
@@ -264,6 +265,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         }
 
         let norm = try_into_v4(addr);
+        metrics::counter!("cinder_signal_requests_total", "kind" => "register_pk").increment(1);
         let ip_str = norm.ip().to_string();
         let record = PeerRecord {
             peer_id: rk.id.clone(),
@@ -318,6 +320,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         caller_addr: SocketAddr,
         from_udp: bool,
     ) -> Option<RendezvousMessage> {
+        metrics::counter!("cinder_signal_requests_total", "kind" => "punch_hole").increment(1);
         let norm_caller = try_into_v4(caller_addr);
         if self.config.require_key && ph.licence_key != self.keys.public_key_base64() {
             return Some(RendezvousMessage {

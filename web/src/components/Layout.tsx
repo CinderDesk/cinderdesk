@@ -50,6 +50,8 @@ export function Layout({
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -62,15 +64,26 @@ export function Layout({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  // M2-13: Never pretend sign-out succeeded if the server failed to revoke the HttpOnly cookie.
   const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    setLogoutError(null);
     try {
       await adminApi.logout();
-    } catch {
-      // Ignore transport errors on sign-out
-    } finally {
       usePresenceStore.getState().reset();
       clearSession();
       navigate("/login");
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Network or server error";
+      setLogoutError(
+        `Server sign-out failed (${msg}). Your session cookie may still be active — please retry.`,
+      );
+    } finally {
+      setLoggingOut(false);
     }
   };
 
@@ -131,11 +144,12 @@ export function Layout({
           </div>
           <button
             type="button"
+            disabled={loggingOut}
             onClick={() => void handleLogout()}
-            className="cinder-muted flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+            className="cinder-muted flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-60 dark:hover:text-rose-400"
           >
             <LogOut className="h-3.5 w-3.5" />
-            <span>Sign out</span>
+            <span>{loggingOut ? "Signing out..." : "Sign out"}</span>
           </button>
         </div>
       </aside>
@@ -222,6 +236,32 @@ export function Layout({
               >
                 <LogOut className="h-4 w-4" />
                 Sign out
+              </button>
+            </div>
+          </div>
+        )}
+
+        {logoutError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-600 dark:text-rose-300 md:px-6"
+          >
+            <span>{logoutError}</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => void handleLogout()}
+                className="rounded-md bg-rose-600 px-2.5 py-1 font-medium text-white hover:bg-rose-500 disabled:opacity-60"
+              >
+                Retry sign out
+              </button>
+              <button
+                type="button"
+                onClick={() => setLogoutError(null)}
+                className="rounded-md px-2 py-1 hover:bg-rose-500/20"
+              >
+                Dismiss
               </button>
             </div>
           </div>

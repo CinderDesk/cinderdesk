@@ -1,6 +1,16 @@
 -- CinderDesk SQLite Incremental Migration 0003 (M2 Audit Hardening)
 -- Preserves 0001 and 0002 immutability for seamless upgrade of existing databases.
 
+-- F02: Preserve any legacy MAC address stored only in info_json before scrubbing.
+UPDATE devices
+SET mac_address = json_extract(info_json, '$.mac')
+WHERE (mac_address IS NULL OR TRIM(mac_address) = '')
+  AND info_json IS NOT NULL
+  AND json_valid(info_json)
+  AND json_type(info_json) = 'object'
+  AND json_type(info_json, '$.mac') = 'text'
+  AND TRIM(json_extract(info_json, '$.mac')) != '';
+
 -- F02: Scrub legacy pre-hardening devices.info_json rows to strict hardware/OS allowlist only.
 UPDATE devices
 SET info_json = (
@@ -12,7 +22,7 @@ SET info_json = (
         )
     END
     FROM json_each(devices.info_json)
-    WHERE key IN ('cpu', 'memory', 'os', 'hostname', 'username', 'version', 'serial', 'platform')
+    WHERE key IN ('cpu', 'memory', 'os', 'hostname', 'username', 'version', 'serial', 'platform', 'mac')
 )
 WHERE info_json IS NOT NULL
   AND json_valid(info_json)

@@ -381,8 +381,8 @@ impl SqliteStore {
         sqlx::query(
             "INSERT INTO devices (
                 id, peer_id, hostname, os_username, platform, os, cpu, memory,
-                client_version, http_last_ip, http_last_seen_at, info_json, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                client_version, mac_address, http_last_ip, http_last_seen_at, info_json, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(peer_id) DO UPDATE SET
                 hostname = COALESCE(excluded.hostname, devices.hostname),
                 os_username = COALESCE(excluded.os_username, devices.os_username),
@@ -391,6 +391,7 @@ impl SqliteStore {
                 cpu = COALESCE(excluded.cpu, devices.cpu),
                 memory = COALESCE(excluded.memory, devices.memory),
                 client_version = COALESCE(excluded.client_version, devices.client_version),
+                mac_address = COALESCE(excluded.mac_address, devices.mac_address),
                 http_last_ip = COALESCE(excluded.http_last_ip, devices.http_last_ip),
                 http_last_seen_at = MAX(COALESCE(devices.http_last_seen_at, 0), excluded.http_last_seen_at),
                 info_json = excluded.info_json,
@@ -405,6 +406,7 @@ impl SqliteStore {
         .bind(&t.cpu)
         .bind(&t.memory)
         .bind(&t.client_version)
+        .bind(&t.mac_address)
         .bind(&t.http_last_ip)
         .bind(now)
         .bind(&t.info_json)
@@ -919,6 +921,7 @@ impl SqliteStore {
                     .await?;
 
                     if is_rename {
+                        crate::sqlite::bump_device_identity_version_tx(&mut tx, now).await?;
                         summary.renamed += 1;
                     } else {
                         summary.updated += 1;

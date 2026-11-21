@@ -4,8 +4,10 @@ pub mod admin_api;
 pub mod client_api;
 pub mod error;
 pub mod extract;
+pub mod metrics_server;
 pub mod server;
 pub mod spa;
 
 pub use error::ApiError;
+pub use metrics_server::{MetricsServer, build_metrics_router, install_prometheus_recorder};
 pub use server::{ApiServer, ApiState, SseTicket, build_router};

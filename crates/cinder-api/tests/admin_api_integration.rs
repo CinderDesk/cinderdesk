@@ -2,7 +2,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use cinder_api::{ApiState, build_router};
 use cinder_core::{ApiConfig, MasterKey, RuntimeHub, ServerSetupInfo, hash_password};
-use cinder_store::{CreateUserInput, SqliteStore, SysinfoTelemetry};
+use cinder_store::{CreateUserInput, Store, SysinfoTelemetry};
 use serde_json::{Value, json};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
@@ -11,10 +11,10 @@ use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-async fn setup_admin_env() -> (NamedTempFile, SqliteStore, Arc<RuntimeHub>, axum::Router) {
+async fn setup_admin_env() -> (NamedTempFile, Store, Arc<RuntimeHub>, axum::Router) {
     let tmp = NamedTempFile::new().expect("tempfile");
     let key = MasterKey::generate();
-    let store = SqliteStore::connect_file(tmp.path(), key.db_envelope().unwrap())
+    let store = Store::connect_sqlite_file(tmp.path(), key.db_envelope().unwrap())
         .await
         .unwrap();
     store.migrate().await.unwrap();
@@ -210,6 +210,7 @@ async fn admin_rbac_sse_single_use_ticket_snapshot_and_crud_lifecycle() {
             cpu: None,
             memory: None,
             client_version: Some("1.5.3".to_owned()),
+            mac_address: None,
             http_last_ip: Some("198.51.100.10".to_owned()),
             info_json: None,
         })
@@ -535,6 +536,7 @@ async fn m2_audit_sse_authz_revocation_ownership_null_clear_overview_ab_dto_and_
                 cpu: None,
                 memory: None,
                 client_version: Some("1.5.3".to_owned()),
+                mac_address: None,
                 http_last_ip: None,
                 info_json: None,
             })
@@ -777,6 +779,514 @@ async fn m2_audit_sse_authz_revocation_ownership_null_clear_overview_ab_dto_and_
         eof.is_none(),
         "deactivated user's live SSE stream must close immediately"
     );
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn internal_metrics_endpoint_renders_prometheus_and_enforces_optional_bearer_token() {
+    use cinder_api::{build_metrics_router, install_prometheus_recorder};
+
+    let handle = install_prometheus_recorder().expect("install prometheus recorder");
+    let (_tmp, store, hub, public_router) = setup_admin_env().await;
+
+    // Generate live HTTP + Hub metrics
+    let (st, _, _) = req_full(
+        &public_router,
+        Method::GET,
+        "/healthz",
+        None,
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    hub.record_peer_seen(
+        "555000111",
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 21116)),
+        false,
+    );
+
+    // Public router MUST NOT expose Prometheus metrics on /metrics (serves SPA fallback HTML instead)
+    let (_, pub_headers, pub_body) = req_full(
+        &public_router,
+        Method::GET,
+        "/metrics",
+        None,
+        &[],
+        String::new(),
+    )
+    .await;
+    assert!(
+        pub_headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(!pub_body.contains("cinder_http_requests_total"));
+
+    // Dedicated internal metrics router with bearer token enforcement
+    let metrics_router = build_metrics_router(handle, Some("secret-scrape-token".to_owned()));
+    let (unauth_st, _, _) = req_full(
+        &metrics_router,
+        Method::GET,
+        "/metrics",
+        None,
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+
+    let (ok_st, ok_headers, ok_body) = req_full(
+        &metrics_router,
+        Method::GET,
+        "/metrics",
+        Some("secret-scrape-token"),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(ok_st, StatusCode::OK);
+    assert!(
+        ok_headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/plain")
+    );
+    assert!(ok_body.contains("cinder_http_requests_total"));
+    assert!(ok_body.contains("cinder_peers_online"));
+
+    store.close().await;
+}
+
+/// M2-01: Out-of-order concurrent ownership transfers (A -> B -> C committed in DB,
+/// but notifications arrive out of order: B -> C first, then A -> B) MUST NOT re-add
+/// the transferred device to intermediate owner B's live SSE stream.
+#[tokio::test]
+async fn sse_out_of_order_ownership_transfers_reload_authoritative_db_state() {
+    use chrono::Utc;
+    use cinder_core::{AuthzEvent, PeerRecord};
+    use futures_util::StreamExt;
+
+    let (_tmp, store, hub, router) = setup_admin_env().await;
+
+    let user_a = store
+        .create_user(CreateUserInput {
+            username: "owner_a".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("UserPass!123").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let user_b = store
+        .create_user(CreateUserInput {
+            username: "owner_b".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("UserPass!123").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let user_c = store
+        .create_user(CreateUserInput {
+            username: "owner_c".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("UserPass!123").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    store
+        .upsert_peer_record(PeerRecord {
+            peer_id: "100200300".to_owned(),
+            hw_uuid: b"hw-abc".to_vec(),
+            pk: vec![0x31; 32],
+            last_ip: "10.0.0.10".to_owned(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    store
+        .assign_device_admin_metadata("100200300", Some(&user_b.id), None, None, "approved", None)
+        .await
+        .unwrap();
+
+    // User B signs in and opens live SSE stream
+    let (st, _, b_body) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[],
+        json!({"username": "owner_b", "password": "UserPass!123"}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let b_jwt = serde_json::from_str::<Value>(&b_body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st, _, ticket_body) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/events/ticket",
+        Some(&b_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket = serde_json::from_str::<Value>(&ticket_body).unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/admin/api/events?ticket={ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body_stream = resp.into_body().into_data_stream();
+
+    // Consume hello
+    let hello = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&hello).contains("event: hello"));
+
+    // Final committed owner in DB is user_c (after A -> B -> C)
+    store
+        .assign_device_admin_metadata("100200300", Some(&user_c.id), None, None, "approved", None)
+        .await
+        .unwrap();
+
+    // Deliver broadcasts OUT OF ORDER: B -> C arrives first, stale A -> B arrives SECOND!
+    hub.emit_authz(AuthzEvent::DeviceOwnershipChanged {
+        peer_id: "100200300".to_owned(),
+        prev_owner_user_id: Some(user_b.id.clone()),
+        next_owner_user_id: Some(user_c.id.clone()),
+    });
+    hub.emit_authz(AuthzEvent::DeviceOwnershipChanged {
+        peer_id: "100200300".to_owned(),
+        prev_owner_user_id: Some(user_a.id.clone()),
+        next_owner_user_id: Some(user_b.id.clone()),
+    });
+
+    // Consume both resync frames
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&frame).contains("ownership_changed"));
+    }
+
+    // Subsequent presence event for 100200300 MUST NOT leak to user B despite stale A -> B arriving last!
+    hub.record_peer_seen(
+        "100200300",
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 21116)),
+        false,
+    );
+    let leaked = tokio::time::timeout(Duration::from_millis(150), body_stream.next()).await;
+    assert!(
+        leaked.is_err(),
+        "M2-01: out-of-order A->B event must NOT re-add device owned by C to B's SSE stream"
+    );
+
+    store.close().await;
+}
+
+/// P1-1: Online out-of-process `import-hbbs` rename updates a regular user's live SSE stream
+/// without requiring any in-process AuthzEvent: the user MUST NOT receive presence/IP of another
+/// device that reuses the old peer_id, and MUST receive presence of their renamed device's new peer_id.
+#[tokio::test]
+async fn sse_live_stream_respects_out_of_process_import_hbbs_rename() {
+    use cinder_core::{PeerRecord, PeerStore};
+    use futures_util::StreamExt;
+
+    let (_tmp, store, hub, router) = setup_admin_env().await;
+    let user_a = store
+        .create_user(CreateUserInput {
+            username: "p1_owner_a".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("Pass!1234").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    // Seed an imported peer owned by user_a with legacy_guid = "p1-guid-01", peer_id = "700100001"
+    let hbbs_v1 = tempfile::NamedTempFile::new().unwrap();
+    let opts1 = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(hbbs_v1.path())
+        .create_if_missing(true);
+    let p1 = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts1)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE peer (guid BLOB, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+        .execute(&p1)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+        .bind(b"p1-guid-01".as_slice())
+        .bind("700100001")
+        .bind(b"p1-uuid-01".as_slice())
+        .bind([0x11u8; 32].as_slice())
+        .execute(&p1)
+        .await
+        .unwrap();
+    p1.close().await;
+    store
+        .import_hbbs_sqlite(hbbs_v1.path(), false)
+        .await
+        .unwrap();
+    store
+        .assign_device_admin_metadata("700100001", Some(&user_a.id), None, None, "approved", None)
+        .await
+        .unwrap();
+
+    // User A logs in and opens a live SSE stream
+    let (status, _, login_raw) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("host", "localhost")],
+        json!({"username": "p1_owner_a", "password": "Pass!1234"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let login_body: Value = serde_json::from_str(&login_raw).unwrap();
+    let token_a = login_body["access_token"].as_str().unwrap().to_owned();
+
+    let (status, _, ticket_raw) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/events/ticket",
+        Some(&token_a),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ticket_body: Value = serde_json::from_str(&ticket_raw).unwrap();
+    let ticket = ticket_body["ticket"].as_str().unwrap().to_owned();
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/admin/api/events?ticket={ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body_stream = resp.into_body().into_data_stream();
+
+    let hello = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&hello).contains("event: hello"));
+
+    // Simulate separate CLI `cinderdesk import-hbbs` renaming 700100001 -> 700200002 (NO in-memory AuthzEvent!)
+    let hbbs_v2 = tempfile::NamedTempFile::new().unwrap();
+    let opts2 = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(hbbs_v2.path())
+        .create_if_missing(true);
+    let p2 = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts2)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE peer (guid BLOB, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+        .execute(&p2)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+        .bind(b"p1-guid-01".as_slice())
+        .bind("700200002")
+        .bind(b"p1-uuid-01".as_slice())
+        .bind([0x11u8; 32].as_slice())
+        .execute(&p2)
+        .await
+        .unwrap();
+    p2.close().await;
+    let rename_summary = store
+        .import_hbbs_sqlite(hbbs_v2.path(), false)
+        .await
+        .unwrap();
+    assert_eq!(rename_summary.renamed, 1);
+
+    // Another unrelated device takes over old peer_id 700100001 and comes online with a different IP
+    store
+        .upsert_peer(PeerRecord {
+            peer_id: "700100001".to_owned(),
+            hw_uuid: b"other-device".to_vec(),
+            pk: vec![0x99; 32],
+            last_ip: "203.0.113.99".to_owned(),
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+    hub.record_peer_seen(
+        "700100001",
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 99), 21116)),
+        false,
+    );
+
+    // User A's existing stream MUST NOT receive the other device's online status/IP!
+    let leaked = tokio::time::timeout(Duration::from_millis(150), body_stream.next()).await;
+    assert!(
+        leaked.is_err(),
+        "P1-1: live SSE stream MUST NOT leak old peer_id 700100001 after online import-hbbs rename"
+    );
+
+    // User A's renamed device 700200002 comes online -> MUST be delivered on the SAME live stream!
+    hub.record_peer_seen(
+        "700200002",
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 42), 21116)),
+        false,
+    );
+    let renamed_evt = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .expect("P1-1: live SSE stream must receive renamed device 700200002")
+        .unwrap()
+        .unwrap();
+    let payload = String::from_utf8_lossy(&renamed_evt);
+    assert!(
+        payload.contains("700200002"),
+        "expected 700200002 in {payload}"
+    );
+    assert!(
+        payload.contains("198.51.100.42"),
+        "expected new device IP in {payload}"
+    );
+
+    store.close().await;
+}
+
+/// P1-2 & M2-11: Direct account switch via `/admin/api/auth/login` revokes the prior refresh cookie
+/// family, rejected refresh returns 401 without blindly emitting `Set-Cookie: Max-Age=0`, and
+/// `/admin/api/ab/personal` clamps `pageSize` consistently to 200.
+#[tokio::test]
+async fn direct_login_revokes_prior_refresh_family_and_ab_page_size_matches_store() {
+    let (_tmp, store, _hub, router) = setup_admin_env().await;
+    store
+        .create_user(CreateUserInput {
+            username: "switch_user_b".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("PassB!1234").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. User A (admin) logs in -> cookie_a
+    let (status, headers_a, _) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("host", "localhost")],
+        json!({"username": "admin", "password": "Pass!123456"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie_a = extract_cookie_pair(&headers_a);
+
+    // 2. Same browser directly visits /login as User B (carrying cookie_a without calling /logout)
+    let (status, headers_b, body_b_raw) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("host", "localhost"), ("cookie", &cookie_a)],
+        json!({"username": "switch_user_b", "password": "PassB!1234"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie_b = extract_cookie_pair(&headers_b);
+    let body_b: Value = serde_json::from_str(&body_b_raw).unwrap();
+    let token_b = body_b["access_token"].as_str().unwrap().to_owned();
+
+    // 3. Old cookie_a MUST be revoked (401) AND the 401 response MUST NOT emit Set-Cookie clearing cookie_b
+    let (status, headers_stale, _) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[("host", "localhost"), ("cookie", &cookie_a)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        headers_stale.get(header::SET_COOKIE).is_none(),
+        "P1-2: rejected refresh must not emit Set-Cookie Max-Age=0 that would wipe a newer login's cookie"
+    );
+
+    // 4. New cookie_b MUST still refresh cleanly as User B
+    let (status, _, refresh_b_raw) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[("host", "localhost"), ("cookie", &cookie_b)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let refresh_b: Value = serde_json::from_str(&refresh_b_raw).unwrap();
+    assert_eq!(refresh_b["user"]["username"], "switch_user_b");
+
+    // 5. M2-11: /admin/api/ab/personal?pageSize=500 MUST clamp and echo pageSize=200
+    let (status, _, ab_raw) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/ab/personal?current=1&pageSize=500",
+        Some(&token_b),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ab_body: Value = serde_json::from_str(&ab_raw).unwrap();
+    assert_eq!(ab_body["pageSize"], 200);
 
     store.close().await;
 }

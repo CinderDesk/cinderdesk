@@ -103,8 +103,22 @@ pub struct SysinfoTelemetry {
     pub cpu: Option<String>,
     pub memory: Option<String>,
     pub client_version: Option<String>,
+    pub mac_address: Option<String>,
     pub http_last_ip: Option<String>,
     pub info_json: Option<String>,
+}
+
+/// Read-only master-key canary verification outcome for `cinderdesk doctor` (N08).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanaryCheckStatus {
+    /// Database file or schema does not yet exist / has no canary or encrypted data.
+    Uninitialized,
+    /// Provided master key successfully decrypted the stored canary (or sample encrypted row).
+    Verified,
+    /// Database already contains a canary or encrypted credentials, but no master key was available.
+    MissingMasterKey,
+    /// Stored canary is corrupted/NULL or cannot be decrypted by the provided master key.
+    Mismatch(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -10,7 +10,7 @@ pub mod security;
 pub mod traits;
 
 pub use auth::{AdminAction, Authorizer, DefaultAuthorizer, Principal, Role};
-pub use config::{ApiConfig, AppConfig, RelayConfig, ServerSetupInfo, SignalConfig};
+pub use config::{ApiConfig, AppConfig, MetricsConfig, RelayConfig, ServerSetupInfo, SignalConfig};
 pub use error::CoreError;
 pub use hub::{
     ActiveSession, AuthzEvent, CompletedSession, PeerPresence, PendingConnectionIntent,

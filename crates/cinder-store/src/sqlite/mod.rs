@@ -5,7 +5,7 @@ pub mod devices;
 pub mod users;
 
 use crate::error::StoreError;
-use crate::models::WalCheckpointReport;
+use crate::models::{CanaryCheckStatus, WalCheckpointReport};
 use chrono::{DateTime, Utc};
 use cinder_core::{CoreError, CryptoEnvelope, PeerRecord, PeerStore, RegisterPkOutcome};
 use sqlx::SqlitePool;
@@ -18,6 +18,25 @@ use tracing::info;
 
 const MASTER_KEY_CANARY_KEY: &str = "security.master_key_canary";
 const MASTER_KEY_CANARY_PLAINTEXT: &[u8] = b"cinderdesk-master-key-check-v1";
+pub(crate) const DEVICE_IDENTITY_VERSION_KEY: &str = "authz.device_identity_version";
+
+pub(crate) async fn bump_device_identity_version_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    now: i64,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO system_settings (key, value_json, updated_at)
+         VALUES (?, '1', ?)
+         ON CONFLICT (key) DO UPDATE SET
+             value_json = CAST(COALESCE(CAST(system_settings.value_json AS INTEGER), 0) + 1 AS TEXT),
+             updated_at = excluded.updated_at",
+    )
+    .bind(DEVICE_IDENTITY_VERSION_KEY)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
 
 fn sqlite_migrator() -> Migrator {
     Migrator {
@@ -138,44 +157,57 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Verifies that the active `MasterKey` matches the database's encrypted canary (F06).
+    fn verify_canary_raw_json(envelope: &CryptoEnvelope, raw_json: &str) -> Result<(), StoreError> {
+        let parsed: serde_json::Value = serde_json::from_str(raw_json)
+            .map_err(|e| StoreError::Crypto(format!("invalid master key canary JSON: {e}")))?;
+        let enc = parsed
+            .get("ct")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                StoreError::Crypto("missing ciphertext in master key canary".to_owned())
+            })?;
+        let pt = envelope
+            .decrypt("system_settings", MASTER_KEY_CANARY_KEY, "value_json", enc)
+            .map_err(|e| {
+                StoreError::Crypto(format!(
+                    "master key does not match existing database canary: {e}"
+                ))
+            })?;
+        if pt.as_slice() != MASTER_KEY_CANARY_PLAINTEXT {
+            return Err(StoreError::Crypto(
+                "master key canary verification failed".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verifies that the active `MasterKey` matches the database's encrypted canary (F06, N01).
     ///
     /// - If `security.master_key_canary` exists in `system_settings`, decrypts and checks it;
-    ///   returns `Err(StoreError::Crypto)` immediately on mismatch to prevent mixed-key corruption.
+    ///   returns `Err(StoreError::Crypto)` immediately on mismatch or NULL value to prevent mixed-key corruption.
     /// - If no canary exists yet (fresh DB or upgrade from pre-canary M1 DB), validates any
     ///   existing encrypted `address_book_peers.password_enc` rows before initializing the canary.
     pub async fn verify_or_init_master_key_canary(&self) -> Result<(), StoreError> {
         let mut tx = self.begin_write().await?;
-        let existing: Option<(String,)> =
+        let existing: Option<(Option<String>,)> =
             sqlx::query_as("SELECT value_json FROM system_settings WHERE key = ?")
                 .bind(MASTER_KEY_CANARY_KEY)
                 .fetch_optional(&mut *tx)
                 .await?;
 
-        if let Some((raw_json,)) = existing {
-            let parsed: serde_json::Value = serde_json::from_str(&raw_json)
-                .map_err(|e| StoreError::Crypto(format!("invalid master key canary JSON: {e}")))?;
-            let enc = parsed
-                .get("ct")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    StoreError::Crypto("missing ciphertext in master key canary".to_owned())
-                })?;
-            let pt = self
-                .envelope
-                .decrypt("system_settings", MASTER_KEY_CANARY_KEY, "value_json", enc)
-                .map_err(|e| {
-                    StoreError::Crypto(format!(
-                        "master key does not match existing database canary: {e}"
-                    ))
-                })?;
-            if pt.as_slice() != MASTER_KEY_CANARY_PLAINTEXT {
+        match existing {
+            Some((Some(raw_json),)) => {
+                Self::verify_canary_raw_json(&self.envelope, &raw_json)?;
+                tx.commit().await?;
+                return Ok(());
+            }
+            Some((None,)) => {
+                tx.rollback().await?;
                 return Err(StoreError::Crypto(
-                    "master key canary verification failed".to_owned(),
+                    "master key canary row exists with NULL value_json".to_owned(),
                 ));
             }
-            tx.commit().await?;
-            return Ok(());
+            None => {}
         }
 
         // Pre-canary DB upgrade safety check: verify any existing encrypted peer passwords first.
@@ -213,6 +245,111 @@ impl SqliteStore {
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub async fn get_device_identity_version(&self) -> Result<i64, StoreError> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT COALESCE(CAST(value_json AS INTEGER), 0)
+             FROM system_settings
+             WHERE key = ?",
+        )
+        .bind(DEVICE_IDENTITY_VERSION_KEY)
+        .fetch_optional(&self.read_pool)
+        .await?;
+        Ok(row.map_or(0, |(v,)| v))
+    }
+
+    /// Strictly read-only SQLite health & master-key canary check for `cinderdesk doctor` (N08).
+    /// Never creates files, never enables WAL, and never mutates an empty directory.
+    pub async fn verify_master_key_canary_readonly(
+        db_path: &Path,
+        envelope: Option<&CryptoEnvelope>,
+    ) -> Result<CanaryCheckStatus, StoreError> {
+        if db_path.exists() && !db_path.is_file() {
+            return Err(StoreError::Validation(format!(
+                "SQLite database path '{}' exists but is not a regular file",
+                db_path.display()
+            )));
+        }
+        if !db_path.is_file() {
+            return Ok(CanaryCheckStatus::Uninitialized);
+        }
+
+        let read_opts = SqliteConnectOptions::new()
+            .filename(db_path)
+            .read_only(true)
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(read_opts)
+            .await?;
+
+        let _: (i64,) = sqlx::query_as("SELECT 1").fetch_one(&pool).await?;
+
+        let has_settings: Option<(String,)> = sqlx::query_as(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'system_settings'",
+        )
+        .fetch_optional(&pool)
+        .await?;
+        if has_settings.is_none() {
+            pool.close().await;
+            return Ok(CanaryCheckStatus::Uninitialized);
+        }
+
+        let canary_row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT value_json FROM system_settings WHERE key = ?")
+                .bind(MASTER_KEY_CANARY_KEY)
+                .fetch_optional(&pool)
+                .await?;
+
+        let result = match canary_row {
+            Some((Some(raw_json),)) => match envelope {
+                None => Ok(CanaryCheckStatus::MissingMasterKey),
+                Some(env) => match Self::verify_canary_raw_json(env, &raw_json) {
+                    Ok(()) => Ok(CanaryCheckStatus::Verified),
+                    Err(err) => Ok(CanaryCheckStatus::Mismatch(err.to_string())),
+                },
+            },
+            Some((None,)) => Ok(CanaryCheckStatus::Mismatch(
+                "master key canary row exists with NULL value_json".to_owned(),
+            )),
+            None => {
+                let has_ab_peers: Option<(String,)> = sqlx::query_as(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'address_book_peers'",
+                )
+                .fetch_optional(&pool)
+                .await?;
+                let sample_peer: Option<(String, String)> = if has_ab_peers.is_some() {
+                    sqlx::query_as(
+                        "SELECT id, password_enc FROM address_book_peers
+                         WHERE password_enc IS NOT NULL AND password_enc != ''
+                         LIMIT 1",
+                    )
+                    .fetch_optional(&pool)
+                    .await?
+                } else {
+                    None
+                };
+                match sample_peer {
+                    None => Ok(CanaryCheckStatus::Uninitialized),
+                    Some((row_id, enc)) => match envelope {
+                        None => Ok(CanaryCheckStatus::MissingMasterKey),
+                        Some(env) => {
+                            match env.decrypt("address_book_peers", &row_id, "password_enc", &enc) {
+                                Ok(_) => Ok(CanaryCheckStatus::Verified),
+                                Err(err) => Ok(CanaryCheckStatus::Mismatch(format!(
+                                    "master key cannot decrypt existing address book credentials: {err}"
+                                ))),
+                            }
+                        }
+                    },
+                }
+            }
+        };
+
+        pool.close().await;
+        result
     }
 
     /// Starts an immediate write transaction (`BEGIN IMMEDIATE`) on the single-writer pool,

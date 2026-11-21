@@ -246,6 +246,7 @@ async fn unattended_sysinfo_never_overwrites_admin_ownership_or_status() {
             cpu: Some("x86_64".to_owned()),
             memory: Some("1GB".to_owned()),
             client_version: Some("1.5.0".to_owned()),
+            mac_address: Some("aa:bb:cc:dd:ee:01".to_owned()),
             http_last_ip: Some("198.51.100.1".to_owned()),
             info_json: Some("{\"hostname\":\"old-host\"}".to_owned()),
         })
@@ -290,6 +291,7 @@ async fn unattended_sysinfo_never_overwrites_admin_ownership_or_status() {
             cpu: Some("x86_64".to_owned()),
             memory: Some("2GB".to_owned()),
             client_version: Some("1.5.3".to_owned()),
+            mac_address: Some("aa:bb:cc:dd:ee:02".to_owned()),
             http_last_ip: Some("198.51.100.2".to_owned()),
             info_json: Some("{\"hostname\":\"new-host\"}".to_owned()),
         })
@@ -1058,6 +1060,7 @@ async fn f13_f14_and_shared_ab_precedence_user_over_group_over_everyone() {
             cpu: None,
             memory: None,
             client_version: Some("1.5.3".to_owned()),
+            mac_address: None,
             http_last_ip: None,
             info_json: None,
         })
