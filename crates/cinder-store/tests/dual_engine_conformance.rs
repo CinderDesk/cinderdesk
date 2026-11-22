@@ -4,9 +4,9 @@ use cinder_core::{
     RegisterPkOutcome, Role, SessionId, hash_password,
 };
 use cinder_store::{
-    AddAbPeerInput, ConnAuditInput, CreateTokenInput, CreateUserInput, PgLeaderLock,
-    SecurityAuditInput, Store, StoreError, SysinfoTelemetry, UpdateDeviceAdminInput,
-    UpdateUserAdminInput,
+    AddAbPeerInput, ConnAuditInput, CreateTokenInput, CreateUserInput, ExpectedDeviceBinding,
+    PgLeaderLock, PgLockMonitorOutcome, SecurityAuditInput, Store, StoreError, SysinfoTelemetry,
+    UpdateDeviceAdminInput, UpdateUserAdminInput,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -117,7 +117,10 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         StoreError::Conflict(_)
     ));
     assert!(matches!(
-        store.delete_user_admin(&admin.id, None).await.unwrap_err(),
+        store
+            .delete_user_admin(&admin.id, None, None)
+            .await
+            .unwrap_err(),
         StoreError::Conflict(_)
     ));
 
@@ -1317,6 +1320,240 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         }
     }
 
+    // --- S1: Stale Device Detail PATCH/DELETE rejects reassigned peer_id on both engines ---
+    {
+        let pid = "777000111";
+        let (out_a, _) = store
+            .register_peer_pk_atomic_bound(PeerRecord {
+                peer_id: pid.to_owned(),
+                binding: None,
+                hw_uuid: b"s1-hw-device-a".to_vec(),
+                pk: vec![0x11; 32],
+                last_ip: "198.51.100.11".to_owned(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(out_a, RegisterPkOutcome::Ok);
+        let dev_a = store.get_device_by_peer_id(pid).await.unwrap().unwrap();
+        assert_eq!(dev_a.peer_id_binding_version, 1);
+
+        // Delete Device A and register Device B on the reused peer_id
+        let (deleted_a, _) = store
+            .delete_device_admin(
+                pid,
+                ExpectedDeviceBinding {
+                    device_id: Some(dev_a.id.clone()),
+                    binding_version: Some(dev_a.peer_id_binding_version),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(deleted_a);
+
+        let (out_b, _) = store
+            .register_peer_pk_atomic_bound(PeerRecord {
+                peer_id: pid.to_owned(),
+                binding: None,
+                hw_uuid: b"s1-hw-device-b".to_vec(),
+                pk: vec![0x22; 32],
+                last_ip: "198.51.100.22".to_owned(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(out_b, RegisterPkOutcome::Ok);
+        let dev_b = store.get_device_by_peer_id(pid).await.unwrap().unwrap();
+        assert_ne!(dev_b.id, dev_a.id);
+
+        // Stale PATCH carrying Device A's id MUST fail with Conflict and leave Device B untouched
+        assert!(matches!(
+            store
+                .update_device_admin(
+                    pid,
+                    UpdateDeviceAdminInput {
+                        alias: Some(Some("ShouldNotApplyToB".to_owned())),
+                        expected_device_id: Some(dev_a.id.clone()),
+                        expected_binding_version: Some(dev_a.peer_id_binding_version),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap_err(),
+            StoreError::Conflict(_)
+        ));
+        // Stale DELETE carrying Device A's id MUST fail with Conflict and leave Device B intact
+        assert!(matches!(
+            store
+                .delete_device_admin(
+                    pid,
+                    ExpectedDeviceBinding {
+                        device_id: Some(dev_a.id.clone()),
+                        binding_version: Some(dev_a.peer_id_binding_version),
+                    },
+                    None,
+                )
+                .await
+                .unwrap_err(),
+            StoreError::Conflict(_)
+        ));
+        let b_after_stale = store.get_device_by_peer_id(pid).await.unwrap().unwrap();
+        assert_eq!(b_after_stale.id, dev_b.id);
+        assert!(b_after_stale.alias.is_none());
+
+        // Matching PATCH & DELETE with Device B's (id, binding_version) MUST succeed
+        let (updated_b, _) = store
+            .update_device_admin(
+                pid,
+                UpdateDeviceAdminInput {
+                    alias: Some(Some("Device B Legit".to_owned())),
+                    expected_device_id: Some(dev_b.id.clone()),
+                    expected_binding_version: Some(dev_b.peer_id_binding_version),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated_b.alias.as_deref(), Some("Device B Legit"));
+
+        let (deleted_b, _) = store
+            .delete_device_admin(
+                pid,
+                ExpectedDeviceBinding {
+                    device_id: Some(dev_b.id.clone()),
+                    binding_version: Some(dev_b.peer_id_binding_version),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(deleted_b);
+    }
+
+    // --- S3: One-time bootstrap admin marker prevents recreation after delete/disable/rotation ---
+    {
+        let created = store
+            .ensure_bootstrap_admin("boot_s3_admin", "BootstrapPass!123")
+            .await
+            .unwrap()
+            .expect("first bootstrap must create admin");
+        assert_eq!(created.role, "admin");
+        assert!(created.is_active);
+
+        // Second call on same DB is a no-op
+        assert!(
+            store
+                .ensure_bootstrap_admin("boot_s3_admin", "DifferentPass!456")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Rotate password & disable, verify restart bootstrap does not overwrite or re-enable
+        let rotated_hash = hash_password("RotatedPass!789").unwrap();
+        let updated = store
+            .update_user_admin(
+                &created.id,
+                UpdateUserAdminInput {
+                    is_active: Some(false),
+                    password_hash: Some(rotated_hash),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!updated.is_active);
+        assert!(
+            store
+                .ensure_bootstrap_admin("boot_s3_admin", "BootstrapPass!123")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let reloaded = store
+            .get_user_by_id(&created.id)
+            .await
+            .unwrap()
+            .expect("bootstrap user still present");
+        assert!(!reloaded.is_active);
+
+        // Delete bootstrap admin (another active admin already exists from earlier conformance steps)
+        let deleted_id = store
+            .delete_user_admin(&created.id, Some(&admin.id), None)
+            .await
+            .unwrap();
+        assert_eq!(deleted_id, created.id);
+
+        // Restarting with CINDER_BOOTSTRAP_ADMIN_* still configured MUST NOT recreate the deleted account
+        assert!(
+            store
+                .ensure_bootstrap_admin("boot_s3_admin", "BootstrapPass!123")
+                .await
+                .unwrap()
+                .is_none(),
+            "S3: deleted bootstrap admin must never be recreated on restart"
+        );
+        assert!(
+            store
+                .get_user_by_username("boot_s3_admin")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // --- #10: Relay audit duration_ms clamps backward wall-clock jumps to 0 on both engines ---
+    {
+        let t_base = Utc::now();
+        for (label, delta_ms, expected_dur) in [
+            ("forward", 2500i64, 2500i64),
+            ("equal", 0i64, 0i64),
+            ("backward", -5000i64, 0i64),
+        ] {
+            let pid = format!("88800{label}");
+            let started_at = t_base;
+            let closed_at = t_base + Duration::milliseconds(delta_ms);
+            store
+                .record_completed_relay_session(&CompletedSession {
+                    session_id: SessionId::new(),
+                    attempt_id: AttemptId::new(),
+                    relay_uuid: format!("dur-{label}"),
+                    source_peer_id: Some("ctl-dur".to_owned()),
+                    source_remote_addr: SocketAddr::V4(SocketAddrV4::new(
+                        Ipv4Addr::new(198, 51, 100, 9),
+                        41000,
+                    )),
+                    target_peer_id: pid.clone(),
+                    started_at,
+                    closed_at,
+                    bytes_tx: 100,
+                    bytes_rx: 200,
+                    kicked: false,
+                })
+                .await
+                .unwrap();
+            let rows = store.list_conn_audits(Some(&pid), 5).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].duration_ms,
+                Some(expected_dur),
+                "#10: relay audit duration mismatch for {label}"
+            );
+            assert_eq!(
+                rows[0].opened_at.timestamp_millis(),
+                started_at.timestamp_millis()
+            );
+            assert_eq!(
+                rows[0].closed_at.unwrap().timestamp_millis(),
+                closed_at.timestamp_millis()
+            );
+        }
+    }
+
     // Verify historical encrypted secret remains readable with shared master_key
     let fresh_env = master_key.db_envelope().unwrap();
     assert!(
@@ -2136,7 +2373,12 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
         ));
         // Now Phase B finishes -> trigger release_lock
         release_lock.cancel();
-        monitor.await.unwrap();
+        let planned_outcome = monitor.await.unwrap();
+        assert_eq!(
+            planned_outcome,
+            PgLockMonitorOutcome::ReleasedCleanly,
+            "#7: planned shutdown unlock must report confirmed ReleasedCleanly"
+        );
         let lock_b = PgLeaderLock::acquire_with_key(&pg_url, planned_key)
             .await
             .expect("N07: standby acquires lock immediately after Phase B releases it");
@@ -2188,7 +2430,12 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
         "fail-closed cancellation took {:?}",
         failover_elapsed
     );
-    let _ = monitor_handle.await;
+    let loss_outcome = monitor_handle.await.unwrap();
+    assert_eq!(
+        loss_outcome,
+        PgLockMonitorOutcome::AlreadyLost,
+        "#7: terminated lock backend must report AlreadyLost"
+    );
 
     // Standby Node B acquires lock immediately AND decrypts historical secrets with shared MasterKey
     let node_b_lock = PgLeaderLock::acquire_with_key(&pg_url, lock_key)

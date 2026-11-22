@@ -18,7 +18,7 @@ pub use hub::{
     SequencedEvent, SessionGuard,
 };
 pub use ids::{AttemptId, DeviceId, SessionId, UserId};
-pub use keys::ServerKeys;
+pub use keys::{PublicKeyFileStatus, ServerKeys};
 pub use security::{
     AdminJwtClaims, AdminJwtSigner, CryptoEnvelope, MasterKey, generate_opaque_token,
     hash_password, hash_token_sha256, normalize_identifier, validate_username, verify_password,

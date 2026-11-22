@@ -21,6 +21,7 @@ use tracing::info;
 const MASTER_KEY_CANARY_KEY: &str = "security.master_key_canary";
 const MASTER_KEY_CANARY_PLAINTEXT: &[u8] = b"cinderdesk-master-key-check-v1";
 pub(crate) const DEVICE_IDENTITY_VERSION_KEY: &str = "authz.device_identity_version";
+pub(crate) const BOOTSTRAP_ADMIN_COMPLETED_KEY: &str = "auth.bootstrap_admin_completed";
 
 /// Exact SHA-384 digest of the pre-v0.1 M2 (`56679d0`) `0003_m2_audit_hardening.sql`.
 /// Recognized explicitly in `SqliteStore::migrate()` so existing M2 databases upgrade
@@ -466,10 +467,30 @@ impl SqliteStore {
     /// `(busy, log_frames, checkpointed_frames)` so callers can log partial/busy
     /// checkpoints separately from committed transaction durability.
     pub async fn wal_checkpoint_truncate(&self) -> Result<WalCheckpointReport, StoreError> {
-        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+        self.wal_checkpoint_truncate_bounded(Duration::from_millis(500))
+            .await
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` with an explicit bounded SQLite `busy_timeout`
+    /// on the write connection so a long-running reader holding WAL frames cannot block the
+    /// single write connection for 5s and starve `pool.close()` during shutdown (#8).
+    pub async fn wal_checkpoint_truncate_bounded(
+        &self,
+        busy_timeout: Duration,
+    ) -> Result<WalCheckpointReport, StoreError> {
+        let mut conn = self.write_pool.acquire().await?;
+        let ms = busy_timeout.as_millis().clamp(1, 5_000) as u64;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA busy_timeout = {ms}")))
+            .execute(&mut *conn)
+            .await;
+        let res: Result<(i64, i64, i64), sqlx::Error> =
             sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
-                .fetch_one(&self.write_pool)
-                .await?;
+                .fetch_one(&mut *conn)
+                .await;
+        let _ = sqlx::query("PRAGMA busy_timeout = 5000")
+            .execute(&mut *conn)
+            .await;
+        let (busy, log_frames, checkpointed_frames) = res?;
         Ok(WalCheckpointReport {
             busy,
             log_frames,

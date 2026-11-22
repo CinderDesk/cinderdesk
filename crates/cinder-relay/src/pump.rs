@@ -41,28 +41,22 @@ where
         return PumpOutcome::Cancelled;
     }
 
-    // Drain pipelined unread bytes before starting steady-state pumping.
-    if !leftover_a.is_empty() {
-        let len = leftover_a.len() as u64;
-        if tokio::select! {
-            biased;
-            () = cancel.cancelled() => return PumpOutcome::Cancelled,
-            res = stream_b.write_all(&leftover_a) => res.is_err(),
-        } {
-            return PumpOutcome::IoError;
-        }
-        guard.add_tx(len);
+    let tx_counter = guard.bytes_tx_counter();
+    let rx_counter = guard.bytes_rx_counter();
+
+    // Drain pipelined unread bytes before starting steady-state pumping, accounting each
+    // accepted partial write immediately so mid-write cancel/error never drops bytes (S4).
+    if !leftover_a.is_empty()
+        && let Err(outcome) =
+            write_all_counted(&mut stream_b, &leftover_a, &tx_counter, None, &cancel).await
+    {
+        return outcome;
     }
-    if !leftover_b.is_empty() {
-        let len = leftover_b.len() as u64;
-        if tokio::select! {
-            biased;
-            () = cancel.cancelled() => return PumpOutcome::Cancelled,
-            res = stream_a.write_all(&leftover_b) => res.is_err(),
-        } {
-            return PumpOutcome::IoError;
-        }
-        guard.add_rx(len);
+    if !leftover_b.is_empty()
+        && let Err(outcome) =
+            write_all_counted(&mut stream_a, &leftover_b, &rx_counter, None, &cancel).await
+    {
+        return outcome;
     }
 
     let (mut read_a, mut write_a) = tokio::io::split(stream_a);
@@ -70,8 +64,6 @@ where
 
     let origin = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
-    let tx_counter = guard.bytes_tx_counter();
-    let rx_counter = guard.bytes_rx_counter();
 
     let a_to_b = copy_one_way(
         &mut read_a,
@@ -103,6 +95,35 @@ where
     }
 }
 
+async fn write_all_counted<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+    counter: &AtomicU64,
+    activity: Option<(&AtomicU64, Instant)>,
+    cancel: &CancellationToken,
+) -> Result<(), PumpOutcome> {
+    let mut written = 0usize;
+    while written < data.len() {
+        let write_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(PumpOutcome::Cancelled),
+            res = writer.write(&data[written..]) => res,
+        };
+        match write_res {
+            Ok(0) => return Err(PumpOutcome::IoError),
+            Ok(n) => {
+                written += n;
+                counter.fetch_add(n as u64, Ordering::Relaxed);
+                if let Some((last_activity_ms, origin)) = activity {
+                    last_activity_ms.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+            }
+            Err(_) => return Err(PumpOutcome::IoError),
+        }
+    }
+    Ok(())
+}
+
 async fn copy_one_way<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -132,17 +153,17 @@ where
             Err(_) => return PumpOutcome::IoError,
         };
 
-        let write_res = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return PumpOutcome::Cancelled,
-            res = writer.write_all(&buf[..n]) => res,
-        };
-        if write_res.is_err() {
-            return PumpOutcome::IoError;
+        if let Err(outcome) = write_all_counted(
+            writer,
+            &buf[..n],
+            &counter,
+            Some((&last_activity_ms, origin)),
+            &cancel,
+        )
+        .await
+        {
+            return outcome;
         }
-
-        counter.fetch_add(n as u64, Ordering::Relaxed);
-        last_activity_ms.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 }
 
@@ -260,5 +281,146 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, PumpOutcome::IdleTimeout);
+    }
+
+    /// S4: Partial writes accepted before an I/O error or cancellation MUST be counted in
+    /// `bytes_tx` / `bytes_rx` on both initial buffered bytes and steady-state pumping.
+    #[tokio::test]
+    async fn pump_counts_partial_writes_before_error_on_leftover_and_steady_state() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct ShortFailStream {
+            max_accept: usize,
+            accepted: Arc<AtomicU64>,
+            fail_after_accept: bool,
+            read_payload: Vec<u8>,
+            read_pos: usize,
+        }
+
+        impl AsyncRead for ShortFailStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.read_pos >= self.read_payload.len() {
+                    return Poll::Pending;
+                }
+                let remaining = &self.read_payload[self.read_pos..];
+                let to_copy = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..to_copy]);
+                self.read_pos += to_copy;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for ShortFailStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.max_accept == 0 {
+                    if self.fail_after_accept {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "short write fail",
+                        )));
+                    }
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(self.max_accept);
+                self.max_accept -= take;
+                self.accepted.fetch_add(take as u64, Ordering::SeqCst);
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Case 1: Leftover buffer short-writes 7 bytes then errors
+        {
+            let hub = Arc::new(RuntimeHub::new());
+            let cancel = CancellationToken::new();
+            let guard = hub.register_relay_session(&dummy_ticket(), &cancel);
+            let accepted_b = Arc::new(AtomicU64::new(0));
+            let stream_a = ShortFailStream {
+                max_accept: 100,
+                accepted: Arc::new(AtomicU64::new(0)),
+                fail_after_accept: false,
+                read_payload: Vec::new(),
+                read_pos: 0,
+            };
+            let stream_b = ShortFailStream {
+                max_accept: 7,
+                accepted: Arc::clone(&accepted_b),
+                fail_after_accept: true,
+                read_payload: Vec::new(),
+                read_pos: 0,
+            };
+            let outcome = pump_bidirectional(
+                stream_a,
+                BytesMut::from(&b"0123456789abcdef"[..]),
+                stream_b,
+                BytesMut::new(),
+                &guard,
+                Duration::from_secs(5),
+            )
+            .await;
+            drop(guard);
+            assert_eq!(outcome, PumpOutcome::IoError);
+            assert_eq!(accepted_b.load(Ordering::SeqCst), 7);
+            let completed = hub.completed_sessions();
+            assert_eq!(completed[0].bytes_tx, 7);
+        }
+
+        // Case 2: Steady-state pump short-writes 11 bytes then errors
+        {
+            let hub = Arc::new(RuntimeHub::new());
+            let cancel = CancellationToken::new();
+            let guard = hub.register_relay_session(&dummy_ticket(), &cancel);
+            let accepted_b = Arc::new(AtomicU64::new(0));
+            let stream_a = ShortFailStream {
+                max_accept: 100,
+                accepted: Arc::new(AtomicU64::new(0)),
+                fail_after_accept: false,
+                read_payload: b"abcdefghijklmnopqrstuvwxyz".to_vec(),
+                read_pos: 0,
+            };
+            let stream_b = ShortFailStream {
+                max_accept: 11,
+                accepted: Arc::clone(&accepted_b),
+                fail_after_accept: true,
+                read_payload: Vec::new(),
+                read_pos: 0,
+            };
+            let outcome = pump_bidirectional(
+                stream_a,
+                BytesMut::new(),
+                stream_b,
+                BytesMut::new(),
+                &guard,
+                Duration::from_secs(5),
+            )
+            .await;
+            drop(guard);
+            assert_eq!(outcome, PumpOutcome::IoError);
+            assert_eq!(accepted_b.load(Ordering::SeqCst), 11);
+            let completed = hub.completed_sessions();
+            assert_eq!(completed[0].bytes_tx, 11);
+        }
     }
 }

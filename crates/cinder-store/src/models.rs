@@ -67,6 +67,7 @@ pub struct Device {
     pub id: String,
     pub legacy_guid: Option<Vec<u8>>,
     pub peer_id: String,
+    pub peer_id_binding_version: i64,
     pub hw_uuid: Option<Vec<u8>>,
     pub pk: Option<Vec<u8>>,
     pub owner_user_id: Option<String>,
@@ -299,12 +300,20 @@ pub struct UpdateUserAdminInput {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct ExpectedDeviceBinding {
+    pub device_id: Option<String>,
+    pub binding_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct UpdateDeviceAdminInput {
     pub alias: Option<Option<String>>,
     pub owner_user_id: Option<Option<String>>,
     pub device_group_id: Option<Option<String>>,
     pub status: Option<String>,
     pub note: Option<Option<String>>,
+    pub expected_device_id: Option<String>,
+    pub expected_binding_version: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

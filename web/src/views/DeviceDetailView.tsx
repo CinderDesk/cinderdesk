@@ -56,11 +56,15 @@ export default function DeviceDetailView({
   }, [deviceQuery.data]);
 
   const updateMut = useMutation({
-    mutationFn: () =>
-      adminApi.updateDevice(peerId, {
+    mutationFn: () => {
+      const target = deviceQuery.data;
+      return adminApi.updateDevice(peerId, {
         alias: alias.trim() || null,
         note: note.trim() || null,
-      }),
+        expected_device_id: target?.id,
+        expected_binding_version: target?.binding_version,
+      });
+    },
     onSuccess: () => {
       setSavedMsg("Saved");
       void queryClient.invalidateQueries({ queryKey: ["device", userId, peerId] });
@@ -70,7 +74,13 @@ export default function DeviceDetailView({
   });
 
   const deleteMut = useMutation({
-    mutationFn: () => adminApi.deleteDevice(peerId),
+    mutationFn: () => {
+      const target = deviceQuery.data;
+      return adminApi.deleteDevice(peerId, {
+        deviceId: target?.id,
+        bindingVersion: target?.binding_version,
+      });
+    },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["devices", userId] });
       void queryClient.invalidateQueries({ queryKey: ["overview", userId] });
@@ -139,6 +149,25 @@ export default function DeviceDetailView({
           </button>
         )}
       </div>
+
+      {deleteMut.isError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-600 dark:text-rose-400"
+        >
+          <span>{(deleteMut.error as Error).message}</span>
+          <button
+            type="button"
+            onClick={() => {
+              deleteMut.reset();
+              void deviceQuery.refetch();
+            }}
+            className="cinder-elevated rounded-md px-2.5 py-1 text-xs font-medium"
+          >
+            Reload Device
+          </button>
+        </div>
+      )}
 
       {/* Header Card */}
       <div className="cinder-surface rounded-xl p-5">

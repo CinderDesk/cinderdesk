@@ -30,6 +30,7 @@ interface PresenceStoreState {
   beginSync: () => void;
   setDisconnected: () => void;
   pushEvent: (evt: BufferedPresenceEvent) => void;
+  pushEventsBatch: (evts: BufferedPresenceEvent[]) => void;
   hydrateSnapshotAndReplay: (
     bootId: string,
     snapshotSeq: number,
@@ -106,6 +107,37 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
             observed_at: evt.observed_at,
           },
         },
+      };
+    }),
+
+  pushEventsBatch: (evts) =>
+    set((s) => {
+      if (evts.length === 0) return s;
+      if (s.buffering) {
+        return { buffer: [...s.buffer, ...evts] };
+      }
+      let nextSeq = s.lastSeq;
+      let delta = 0;
+      let nextMap: Record<string, PeerLiveRecord> | null = null;
+      for (const evt of evts) {
+        if (evt.seq <= nextSeq) continue;
+        if (!nextMap) nextMap = { ...s.byPeerId };
+        const prev = nextMap[evt.peer_id];
+        const nextOnline = evt.type === "peer.online";
+        delta += (nextOnline ? 1 : 0) - (prev?.online ? 1 : 0);
+        nextMap[evt.peer_id] = {
+          peer_id: evt.peer_id,
+          online: nextOnline,
+          last_ip: evt.last_ip ?? prev?.last_ip,
+          observed_at: evt.observed_at,
+        };
+        nextSeq = evt.seq;
+      }
+      if (!nextMap) return s;
+      return {
+        lastSeq: nextSeq,
+        onlineCount: Math.max(0, s.onlineCount + delta),
+        byPeerId: nextMap,
       };
     }),
 

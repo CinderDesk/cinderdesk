@@ -1,7 +1,7 @@
 use crate::error::StoreError;
 use crate::models::{
-    Device, DeviceSummaryCounts, Page, SecurityAuditInput, SecurityAuditRecord,
-    UpdateDeviceAdminInput, UpdateUserAdminInput, User,
+    Device, DeviceSummaryCounts, ExpectedDeviceBinding, Page, SecurityAuditInput,
+    SecurityAuditRecord, UpdateDeviceAdminInput, UpdateUserAdminInput, User,
 };
 use crate::postgres::devices::PgDeviceJoinedRow;
 use crate::postgres::{PgStore, is_pg_unique_violation, parse_uuid};
@@ -763,7 +763,9 @@ impl PgStore {
             .await?;
         }
 
-        if let Some(audit_input) = audit {
+        let canonical_id = uid.to_string();
+        if let Some(mut audit_input) = audit {
+            audit_input.target_id = Some(&canonical_id);
             Self::insert_security_audit_tx(&mut tx, audit_input).await?;
         }
 
@@ -783,8 +785,9 @@ impl PgStore {
     pub async fn delete_user_admin(
         &self,
         user_id: &str,
+        forbid_self_user_id: Option<&str>,
         audit: Option<SecurityAuditInput<'_>>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<String, StoreError> {
         let Ok(uid) = Uuid::parse_str(user_id.trim()) else {
             return Err(StoreError::NotFound(format!("user {user_id}")));
         };
@@ -793,21 +796,31 @@ impl PgStore {
             .execute(&mut *tx)
             .await?;
 
-        let existing: Option<(String, bool)> =
-            sqlx::query_as("SELECT role, is_active FROM users WHERE id = $1 FOR UPDATE")
+        let existing: Option<(Uuid, String, bool)> =
+            sqlx::query_as("SELECT id, role, is_active FROM users WHERE id = $1 FOR UPDATE")
                 .bind(uid)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let Some((role, is_active)) = existing else {
+        let Some((row_uid, role, is_active)) = existing else {
             tx.rollback().await?;
             return Err(StoreError::NotFound(format!("user {user_id}")));
         };
+        let canonical_id = row_uid.to_string();
+
+        if forbid_self_user_id.is_some_and(|actor| {
+            actor == canonical_id || Uuid::parse_str(actor.trim()).ok() == Some(row_uid)
+        }) {
+            tx.rollback().await?;
+            return Err(StoreError::Conflict(
+                "cannot delete your own currently signed-in account".to_owned(),
+            ));
+        }
 
         if role == "admin" && is_active {
             let (other_admins,): (i64,) = sqlx::query_as(
                 "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = TRUE AND id != $1",
             )
-            .bind(uid)
+            .bind(row_uid)
             .fetch_one(&mut *tx)
             .await?;
             if other_admins == 0 {
@@ -819,14 +832,15 @@ impl PgStore {
         }
 
         sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(uid)
+            .bind(row_uid)
             .execute(&mut *tx)
             .await?;
-        if let Some(audit_input) = audit {
+        if let Some(mut audit_input) = audit {
+            audit_input.target_id = Some(&canonical_id);
             Self::insert_security_audit_tx(&mut tx, audit_input).await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(canonical_id)
     }
 
     pub async fn list_owned_peer_ids(&self, user_id: &str) -> Result<HashSet<String>, StoreError> {
@@ -971,7 +985,7 @@ impl PgStore {
         .await?;
 
         let rows: Vec<PgDeviceJoinedRow> = sqlx::query_as(
-            "SELECT d.id, d.legacy_guid, d.peer_id, d.hw_uuid, d.pk,
+            "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
                     d.owner_user_id, u.username AS owner_username,
                     d.device_group_id, dg.name AS device_group_name,
                     d.alias, d.hostname, d.os_username, d.platform, d.os, d.cpu, d.memory,
@@ -1020,7 +1034,7 @@ impl PgStore {
         let mut tx = self.pool.begin().await?;
 
         let existing: Option<PgDeviceJoinedRow> = sqlx::query_as(
-            "SELECT d.id, d.legacy_guid, d.peer_id, d.hw_uuid, d.pk,
+            "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
                     d.owner_user_id, u.username AS owner_username,
                     d.device_group_id, dg.name AS device_group_name,
                     d.alias, d.hostname, d.os_username, d.platform, d.os, d.cpu, d.memory,
@@ -1040,6 +1054,23 @@ impl PgStore {
             return Err(StoreError::NotFound(format!("device {peer_id}")));
         };
         let cur: Device = cur_row.into();
+        if let Some(ref exp_id) = input.expected_device_id
+            && &cur.id != exp_id
+        {
+            tx.rollback().await?;
+            return Err(StoreError::Conflict(
+                "device identity changed (peer_id now belongs to a different device); reload and retry".to_owned(),
+            ));
+        }
+        if let Some(exp_ver) = input.expected_binding_version
+            && cur.peer_id_binding_version != exp_ver
+        {
+            tx.rollback().await?;
+            return Err(StoreError::Conflict(
+                "device peer_id binding changed; reload and retry".to_owned(),
+            ));
+        }
+        let cur_uid = parse_uuid(&cur.id, "device_id")?;
         let prev_owner = cur.owner_user_id.clone();
 
         let next_alias = match input.alias {
@@ -1099,7 +1130,7 @@ impl PgStore {
             "UPDATE devices
              SET alias = $1, owner_user_id = $2, device_group_id = $3, status = $4, note = $5,
                  updated_at = GREATEST(updated_at, $6)
-             WHERE peer_id = $7",
+             WHERE id = $7 AND peer_id = $8 AND peer_id_binding_version = $9",
         )
         .bind(&next_alias)
         .bind(next_owner_uid)
@@ -1107,7 +1138,9 @@ impl PgStore {
         .bind(&next_status)
         .bind(&next_note)
         .bind(now)
+        .bind(cur_uid)
         .bind(peer_id)
+        .bind(cur.peer_id_binding_version)
         .execute(&mut *tx)
         .await?;
 
@@ -1120,7 +1153,7 @@ impl PgStore {
         }
 
         let updated_row: PgDeviceJoinedRow = sqlx::query_as(
-            "SELECT d.id, d.legacy_guid, d.peer_id, d.hw_uuid, d.pk,
+            "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
                     d.owner_user_id, u.username AS owner_username,
                     d.device_group_id, dg.name AS device_group_name,
                     d.alias, d.hostname, d.os_username, d.platform, d.os, d.cpu, d.memory,
@@ -1142,22 +1175,45 @@ impl PgStore {
     pub async fn delete_device_admin(
         &self,
         peer_id: &str,
+        expected: ExpectedDeviceBinding,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(bool, Option<String>), StoreError> {
         let mut tx = self.pool.begin().await?;
-        let existing: Option<(Option<Uuid>,)> =
-            sqlx::query_as("SELECT owner_user_id FROM devices WHERE peer_id = $1 FOR UPDATE")
-                .bind(peer_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((prev_owner,)) = existing else {
+        let existing: Option<(Uuid, i64, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, peer_id_binding_version, owner_user_id FROM devices WHERE peer_id = $1 FOR UPDATE",
+        )
+        .bind(peer_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((row_uid, binding_ver, prev_owner)) = existing else {
             tx.rollback().await?;
             return Ok((false, None));
         };
-        let res = sqlx::query("DELETE FROM devices WHERE peer_id = $1")
-            .bind(peer_id)
-            .execute(&mut *tx)
-            .await?;
+        let row_id = row_uid.to_string();
+        if let Some(ref exp_id) = expected.device_id
+            && &row_id != exp_id
+        {
+            tx.rollback().await?;
+            return Err(StoreError::Conflict(
+                "device identity changed (peer_id now belongs to a different device); reload and retry".to_owned(),
+            ));
+        }
+        if let Some(exp_ver) = expected.binding_version
+            && binding_ver != exp_ver
+        {
+            tx.rollback().await?;
+            return Err(StoreError::Conflict(
+                "device peer_id binding changed; reload and retry".to_owned(),
+            ));
+        }
+        let res = sqlx::query(
+            "DELETE FROM devices WHERE id = $1 AND peer_id = $2 AND peer_id_binding_version = $3",
+        )
+        .bind(row_uid)
+        .bind(peer_id)
+        .bind(binding_ver)
+        .execute(&mut *tx)
+        .await?;
         if res.rows_affected() > 0 {
             crate::postgres::bump_device_identity_version_tx(&mut tx, Utc::now()).await?;
             if let Some(audit_input) = audit {

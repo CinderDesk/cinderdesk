@@ -58,6 +58,7 @@ pub(crate) struct PgDeviceJoinedRow {
     id: Uuid,
     legacy_guid: Option<Vec<u8>>,
     peer_id: String,
+    peer_id_binding_version: i64,
     hw_uuid: Option<Vec<u8>>,
     pk: Option<Vec<u8>>,
     owner_user_id: Option<Uuid>,
@@ -90,6 +91,7 @@ impl<'r> FromRow<'r, PgRow> for PgDeviceJoinedRow {
             id: row.try_get("id")?,
             legacy_guid: row.try_get("legacy_guid")?,
             peer_id: row.try_get("peer_id")?,
+            peer_id_binding_version: row.try_get("peer_id_binding_version")?,
             hw_uuid: row.try_get("hw_uuid")?,
             pk: row.try_get("pk")?,
             owner_user_id: row.try_get("owner_user_id")?,
@@ -124,6 +126,7 @@ impl From<PgDeviceJoinedRow> for Device {
             id: r.id.to_string(),
             legacy_guid: r.legacy_guid,
             peer_id: r.peer_id,
+            peer_id_binding_version: r.peer_id_binding_version,
             hw_uuid: r.hw_uuid,
             pk: r.pk,
             owner_user_id: r.owner_user_id.map(|u| u.to_string()),
@@ -374,7 +377,7 @@ impl PgStore {
 
     pub async fn get_device_by_peer_id(&self, peer_id: &str) -> Result<Option<Device>, StoreError> {
         let row: Option<PgDeviceJoinedRow> = sqlx::query_as(
-            "SELECT d.id, d.legacy_guid, d.peer_id, d.hw_uuid, d.pk,
+            "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
                     d.owner_user_id, u.username AS owner_username,
                     d.device_group_id, dg.name AS device_group_name,
                     d.alias, d.hostname, d.os_username, d.platform, d.os, d.cpu, d.memory,
@@ -546,7 +549,7 @@ impl PgStore {
         .await?;
 
         let rows: Vec<PgDeviceJoinedRow> = sqlx::query_as(
-            "SELECT d.id, d.legacy_guid, d.peer_id, d.hw_uuid, d.pk,
+            "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
                     d.owner_user_id, u.username AS owner_username,
                     d.device_group_id, dg.name AS device_group_name,
                     d.alias, d.hostname, d.os_username, d.platform, d.os, d.cpu, d.memory,

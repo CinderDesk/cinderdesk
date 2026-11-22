@@ -232,7 +232,7 @@ impl SqliteStore {
             if let Some((orig_id, orig_opened_at)) = prior {
                 opened_at = orig_opened_at;
                 closed_at = Some(now);
-                duration_ms = Some(now.saturating_sub(orig_opened_at));
+                duration_ms = Some(now.saturating_sub(orig_opened_at).max(0));
                 correlated_open_id = Some(orig_id);
             }
         }
@@ -337,7 +337,7 @@ impl SqliteStore {
         let id = Uuid::now_v7().to_string();
         let opened_at = dt_to_ms(session.started_at);
         let closed_at = dt_to_ms(session.closed_at);
-        let duration_ms = closed_at.saturating_sub(opened_at);
+        let duration_ms = closed_at.saturating_sub(opened_at).max(0);
         let source_ip = session.source_remote_addr.ip().to_string();
 
         let mut tx = self.begin_write().await?;

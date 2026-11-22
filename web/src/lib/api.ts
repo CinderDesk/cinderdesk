@@ -10,8 +10,11 @@ export class ApiError extends Error {
 
 export class AuthLockError extends ApiError {
   readonly retryable = true;
-  readonly reason: "timeout" | "storage_unavailable";
-  constructor(reason: "timeout" | "storage_unavailable", message: string) {
+  readonly reason: "timeout" | "storage_unavailable" | "lease_lost";
+  constructor(
+    reason: "timeout" | "storage_unavailable" | "lease_lost",
+    message: string,
+  ) {
     super(503, message);
     this.name = "AuthLockError";
     this.reason = reason;
@@ -33,6 +36,7 @@ export type AdminLoginResult =
 export interface AdminDevice {
   id: string;
   peer_id: string;
+  binding_version: number;
   alias: string | null;
   hostname: string | null;
   os_username: string | null;
@@ -221,10 +225,52 @@ function isNewerOrder(
   return tabId >= prevTabId;
 }
 
+let syncRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+let syncRecoveryBaseDelayMs = 250;
+let syncRecoveryAttempt = 0;
+
+function clearPendingSyncRecovery(): void {
+  desiredSyncEpoch = 0;
+  desiredSyncUserId = null;
+  syncRecoveryAttempt = 0;
+  if (syncRecoveryTimer !== null) {
+    clearTimeout(syncRecoveryTimer);
+    syncRecoveryTimer = null;
+  }
+}
+
+function schedulePendingSyncRecovery(): void {
+  if (desiredSyncEpoch <= 0 || syncRecoveryTimer !== null) return;
+  const delayMs = Math.min(
+    5_000,
+    syncRecoveryBaseDelayMs * Math.pow(2, Math.min(syncRecoveryAttempt, 4)),
+  );
+  syncRecoveryAttempt += 1;
+  syncRecoveryTimer = setTimeout(() => {
+    syncRecoveryTimer = null;
+    if (desiredSyncEpoch > 0 && !inflightRefresh) {
+      void refreshSession();
+    }
+  }, delayMs);
+}
+
+/** #5: Safely access `localStorage` inside try/catch so environments whose getter throws
+ * `SecurityError` (e.g. sandboxed iframes, strict privacy policies) never hang startup. */
+function getLocalStorage(): Storage | null {
+  try {
+    const g = globalThis as { localStorage?: Storage };
+    if (typeof g.localStorage === "undefined") return null;
+    return g.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 function readSyncMarker(): SessionSyncMarker | null {
   try {
-    if (typeof localStorage === "undefined") return null;
-    const raw = localStorage.getItem(AUTH_SYNC_MARKER_KEY);
+    const storage = getLocalStorage();
+    if (!storage) return null;
+    const raw = storage.getItem(AUTH_SYNC_MARKER_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SessionSyncMarker>;
     if (
@@ -242,8 +288,9 @@ function readSyncMarker(): SessionSyncMarker | null {
 
 function writeSyncMarker(marker: SessionSyncMarker): void {
   try {
-    if (typeof localStorage === "undefined") return;
-    localStorage.setItem(AUTH_SYNC_MARKER_KEY, JSON.stringify(marker));
+    const storage = getLocalStorage();
+    if (!storage) return;
+    storage.setItem(AUTH_SYNC_MARKER_KEY, JSON.stringify(marker));
   } catch {
     // Ignore storage access errors in restricted privacy modes
   }
@@ -273,8 +320,7 @@ if (authChannel) {
     lastBroadcastTs = msg.ts;
     lastBroadcastTabId = senderTab;
     sessionEpoch += 1;
-    desiredSyncEpoch = 0;
-    desiredSyncUserId = null;
+    clearPendingSyncRecovery();
     if (msg.type === "session") {
       lastSyncedTokenTs = Math.max(lastSyncedTokenTs, msg.ts);
       useAuthStore.getState().setSession(msg.accessToken, msg.user);
@@ -314,8 +360,7 @@ if (typeof window !== "undefined") {
       if (marker.type === "logout") {
         lastSyncedTokenTs = 0;
         sessionEpoch += 1;
-        desiredSyncEpoch = 0;
-        desiredSyncUserId = null;
+        clearPendingSyncRecovery();
         useAuthStore.getState().clearSession();
       } else if (marker.type === "session" && !authChannel) {
         // R04: Without BroadcastChannel, clear any superseded principal immediately,
@@ -327,6 +372,7 @@ if (typeof window !== "undefined") {
           sessionEpoch += 1;
           desiredSyncEpoch = sessionEpoch;
           desiredSyncUserId = marker.userId;
+          syncRecoveryAttempt = 0;
           useAuthStore.getState().clearSession();
           void refreshSession();
         }
@@ -335,12 +381,28 @@ if (typeof window !== "undefined") {
       // Ignore malformed storage entries
     }
   });
+
+  // #6: If a BroadcastChannel-less cross-tab sync previously timed out or hit a transient
+  // failure, resume convergence automatically when the tab regains focus, visibility, or network.
+  const triggerPendingSyncRecovery = () => {
+    if (desiredSyncEpoch > 0 && !inflightRefresh) {
+      void refreshSession();
+    }
+  };
+  window.addEventListener("focus", triggerPendingSyncRecovery);
+  window.addEventListener("online", triggerPendingSyncRecovery);
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        triggerPendingSyncRecovery();
+      }
+    });
+  }
 }
 
 export function broadcastSession(accessToken: string, user: AdminUser): void {
   sessionEpoch += 1;
-  desiredSyncEpoch = 0;
-  desiredSyncUserId = null;
+  clearPendingSyncRecovery();
   const ts = nextBroadcastTs();
   lastSyncedTokenTs = ts;
   writeSyncMarker({ type: "session", ts, tabId: TAB_ID, userId: user.id });
@@ -355,8 +417,7 @@ export function broadcastSession(accessToken: string, user: AdminUser): void {
 
 export function broadcastLogout(): void {
   sessionEpoch += 1;
-  desiredSyncEpoch = 0;
-  desiredSyncUserId = null;
+  clearPendingSyncRecovery();
   const ts = nextBroadcastTs();
   lastSyncedTokenTs = 0;
   writeSyncMarker({ type: "logout", ts, tabId: TAB_ID });
@@ -397,23 +458,38 @@ export function __setFallbackLockTimingsForTests(opts: {
   leaseMs?: number;
   renewMs?: number;
   waitBudgetMs?: number;
+  syncRecoveryBaseDelayMs?: number;
 }): void {
   if (typeof opts.leaseMs === "number") fallbackLockLeaseMs = opts.leaseMs;
   if (typeof opts.renewMs === "number") fallbackLockRenewMs = opts.renewMs;
   if (typeof opts.waitBudgetMs === "number") {
     fallbackLockWaitBudgetMs = opts.waitBudgetMs;
   }
+  if (typeof opts.syncRecoveryBaseDelayMs === "number") {
+    syncRecoveryBaseDelayMs = opts.syncRecoveryBaseDelayMs;
+  }
+}
+
+interface AuthLockContext {
+  signal: AbortSignal;
+  assertLease: () => void;
 }
 
 /**
- * R03: Fail-closed cross-tab fallback lock using localStorage leases when Web Locks are
- * unavailable. Cookie-mutating operations NEVER execute outside the acquired lock branch:
- * - While another live tab renews its 8s lease (even >10s), waiters keep queuing up to 60s.
- * - If the lock cannot be acquired (hard wait ceiling or storage unavailable/quota error),
- *   throws a retryable `AuthLockError` without mutating session cookies.
+ * R03 / #4 / #5: Fail-closed cross-tab fallback lock using localStorage leases when Web Locks
+ * are unavailable. Cookie-mutating operations NEVER execute outside the acquired lock branch:
+ * - Accessing `localStorage` itself is guarded inside `getLocalStorage()` (#5).
+ * - While another live tab renews its lease, waiters keep queuing up to the wait budget.
+ * - If lease renewal fails or another tab supersedes the lease after a pause (#4), `signal`
+ *   aborts immediately and `assertLease()` rejects with retryable `AuthLockError("lease_lost")`.
+ * - If the lock cannot be acquired (wait ceiling or storage unavailable/quota error), throws
+ *   a retryable `AuthLockError` without mutating session cookies.
  */
-async function withFallbackStorageLock<T>(fn: () => Promise<T>): Promise<T> {
-  if (typeof localStorage === "undefined") {
+async function withFallbackStorageLock<T>(
+  fn: (ctx: AuthLockContext) => Promise<T>,
+): Promise<T> {
+  const storage = getLocalStorage();
+  if (!storage) {
     throw new AuthLockError(
       "storage_unavailable",
       "Browser storage is unavailable to coordinate session cookies safely; enable storage or use HTTPS.",
@@ -426,7 +502,7 @@ async function withFallbackStorageLock<T>(fn: () => Promise<T>): Promise<T> {
   while (Date.now() < deadline) {
     let raw: string | null;
     try {
-      raw = localStorage.getItem(AUTH_FALLBACK_LOCK_KEY);
+      raw = storage.getItem(AUTH_FALLBACK_LOCK_KEY);
     } catch {
       throw new AuthLockError(
         "storage_unavailable",
@@ -446,7 +522,7 @@ async function withFallbackStorageLock<T>(fn: () => Promise<T>): Promise<T> {
     const now = Date.now();
     if (!parsed || !parsed.expiresAt || parsed.expiresAt <= now) {
       try {
-        localStorage.setItem(
+        storage.setItem(
           AUTH_FALLBACK_LOCK_KEY,
           JSON.stringify({ owner, expiresAt: now + fallbackLockLeaseMs }),
         );
@@ -460,7 +536,7 @@ async function withFallbackStorageLock<T>(fn: () => Promise<T>): Promise<T> {
       await delay(15);
       let verify: string | null;
       try {
-        verify = localStorage.getItem(AUTH_FALLBACK_LOCK_KEY);
+        verify = storage.getItem(AUTH_FALLBACK_LOCK_KEY);
       } catch {
         throw new AuthLockError(
           "storage_unavailable",
@@ -486,37 +562,75 @@ async function withFallbackStorageLock<T>(fn: () => Promise<T>): Promise<T> {
     );
   }
 
-  // Periodically renew the lease while the lock is held so slow networks (>8s) never drop mutual exclusion.
+  const leaseAbort = new AbortController();
+  let leaseLost = false;
+
+  const verifyLeaseOwned = (): boolean => {
+    try {
+      const cur = storage.getItem(AUTH_FALLBACK_LOCK_KEY);
+      if (!cur) return false;
+      const parsed = JSON.parse(cur) as { owner?: string; expiresAt?: number };
+      return (
+        parsed.owner === owner &&
+        typeof parsed.expiresAt === "number" &&
+        parsed.expiresAt > Date.now()
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const markLeaseLost = () => {
+    if (!leaseLost) {
+      leaseLost = true;
+      leaseAbort.abort();
+    }
+  };
+
+  const assertLease = () => {
+    if (leaseLost || !verifyLeaseOwned()) {
+      markLeaseLost();
+      throw new AuthLockError(
+        "lease_lost",
+        "Session coordination lease was lost before completing cookie operation; please retry.",
+      );
+    }
+  };
+
+  // Periodically renew the lease while the lock is held so slow networks never drop mutual
+  // exclusion; if renewal fails or another tab took over after a pause, abort in-flight work.
   const renewTimer =
-    typeof window !== "undefined"
-      ? window.setInterval(() => {
+    typeof setInterval === "function"
+      ? setInterval(() => {
+          if (leaseLost) return;
           try {
-            const cur = localStorage.getItem(AUTH_FALLBACK_LOCK_KEY);
-            if (cur && (JSON.parse(cur) as { owner?: string }).owner === owner) {
-              localStorage.setItem(
-                AUTH_FALLBACK_LOCK_KEY,
-                JSON.stringify({
-                  owner,
-                  expiresAt: Date.now() + fallbackLockLeaseMs,
-                }),
-              );
+            if (!verifyLeaseOwned()) {
+              markLeaseLost();
+              return;
             }
+            storage.setItem(
+              AUTH_FALLBACK_LOCK_KEY,
+              JSON.stringify({
+                owner,
+                expiresAt: Date.now() + fallbackLockLeaseMs,
+              }),
+            );
           } catch {
-            // Ignore storage errors during renewal
+            markLeaseLost();
           }
         }, fallbackLockRenewMs)
       : null;
 
   try {
-    return await fn();
+    return await fn({ signal: leaseAbort.signal, assertLease });
   } finally {
-    if (renewTimer !== null && typeof window !== "undefined") {
-      window.clearInterval(renewTimer);
+    if (renewTimer !== null && typeof clearInterval === "function") {
+      clearInterval(renewTimer);
     }
     try {
-      const cur = localStorage.getItem(AUTH_FALLBACK_LOCK_KEY);
+      const cur = storage.getItem(AUTH_FALLBACK_LOCK_KEY);
       if (cur && (JSON.parse(cur) as { owner?: string }).owner === owner) {
-        localStorage.removeItem(AUTH_FALLBACK_LOCK_KEY);
+        storage.removeItem(AUTH_FALLBACK_LOCK_KEY);
       }
     } catch {
       // Ignore cleanup errors
@@ -529,10 +643,15 @@ async function withFallbackStorageLock<T>(fn: () => Promise<T>): Promise<T> {
  * same-origin tabs (and strictly FIFO within the current tab) so late HTTP `Set-Cookie`
  * responses can never overwrite a newer principal.
  */
-async function withAuthSessionLock<T>(fn: () => Promise<T>): Promise<T> {
+async function withAuthSessionLock<T>(
+  fn: (ctx: AuthLockContext) => Promise<T>,
+): Promise<T> {
   return withInTabAuthLock(async () => {
     if (typeof navigator !== "undefined" && navigator.locks?.request) {
-      return navigator.locks.request(AUTH_LOCK_NAME, fn);
+      const controller = new AbortController();
+      return navigator.locks.request(AUTH_LOCK_NAME, () =>
+        fn({ signal: controller.signal, assertLease: () => {} }),
+      );
     }
     return withFallbackStorageLock(fn);
   });
@@ -544,6 +663,7 @@ async function executeRefreshLocked(
   priorToken: string | null,
   epochBeforeLock: number,
   markerBeforeLock: SessionSyncMarker | null,
+  lockCtx: AuthLockContext,
 ): Promise<string | null> {
   // Check synchronous localStorage marker in case another tab completed login/logout/refresh
   // just before releasing the lock and its BroadcastChannel/storage event is still queued.
@@ -568,8 +688,7 @@ async function executeRefreshLocked(
         lastBroadcastTabId = latestMarker.tabId;
         lastSyncedTokenTs = 0;
         sessionEpoch += 1;
-        desiredSyncEpoch = 0;
-        desiredSyncUserId = null;
+        clearPendingSyncRecovery();
         useAuthStore.getState().clearSession();
       }
       return null;
@@ -615,22 +734,46 @@ async function executeRefreshLocked(
     return current.accessToken;
   }
 
+  // #4: Re-verify fallback lock lease immediately before mutating the rotating refresh cookie.
+  lockCtx.assertLease();
+
   const epochAtFetch = sessionEpoch;
   try {
     const resp = await fetch("/admin/api/auth/refresh", {
       method: "POST",
       credentials: "include",
+      signal: lockCtx.signal,
     });
+    // #4: If our fallback lease was lost while the fetch was in flight, never commit or
+    // broadcast stale state over a newer tab's cookie operation.
+    if (lockCtx.signal.aborted) {
+      throw new AuthLockError(
+        "lease_lost",
+        "Session coordination lease was lost while refresh was in flight; please retry.",
+      );
+    }
     // Discard stale refresh result if login/logout/broadcast occurred while in flight.
     if (sessionEpoch !== epochAtFetch) {
       return useAuthStore.getState().accessToken;
     }
     if (!resp.ok) {
-      useAuthStore.getState().clearSession();
-      broadcastLogout();
+      if (resp.status === 401 || resp.status === 403) {
+        useAuthStore.getState().clearSession();
+        broadcastLogout();
+      } else {
+        // S2: Transient proxy/server errors (e.g. 502/503/504/429) must NEVER broadcast
+        // logout and evict other healthy signed-in tabs.
+        useAuthStore.getState().setBootstrapped();
+      }
       return null;
     }
     const data = (await resp.json()) as AdminLoginResult;
+    if (lockCtx.signal.aborted) {
+      throw new AuthLockError(
+        "lease_lost",
+        "Session coordination lease was lost before applying refresh response; please retry.",
+      );
+    }
     if (sessionEpoch !== epochAtFetch) {
       return useAuthStore.getState().accessToken;
     }
@@ -642,7 +785,16 @@ async function executeRefreshLocked(
     useAuthStore.getState().clearSession();
     broadcastLogout();
     return null;
-  } catch {
+  } catch (err) {
+    if (err instanceof AuthLockError) {
+      throw err;
+    }
+    if (lockCtx.signal.aborted) {
+      throw new AuthLockError(
+        "lease_lost",
+        "Session coordination lease was lost during refresh; please retry.",
+      );
+    }
     if (sessionEpoch === epochAtFetch) {
       useAuthStore.getState().setBootstrapped();
     }
@@ -664,13 +816,22 @@ export async function refreshSession(): Promise<string | null> {
         const targetEpoch = desiredSyncEpoch;
         let token: string | null;
         try {
-          token = await withAuthSessionLock(() =>
-            executeRefreshLocked(priorToken, epochBeforeLock, markerBeforeLock),
+          token = await withAuthSessionLock((lockCtx) =>
+            executeRefreshLocked(
+              priorToken,
+              epochBeforeLock,
+              markerBeforeLock,
+              lockCtx,
+            ),
           );
         } catch (err) {
           if (err instanceof AuthLockError) {
-            // R03: Fail-closed lock acquisition failure — never mutate cookies or broadcast logout.
+            // R03 / #4 / #6: Fail-closed lock acquisition or lease-loss failure — never mutate
+            // cookies or broadcast logout; if a cross-tab sync target is pending, schedule recovery.
             useAuthStore.getState().setBootstrapped();
+            if (desiredSyncEpoch > 0) {
+              schedulePendingSyncRecovery();
+            }
             return null;
           }
           throw err;
@@ -686,11 +847,14 @@ export async function refreshSession(): Promise<string | null> {
                   latestUserId !== desiredSyncUserId))));
         if (!needsFollowup) {
           if (desiredSyncEpoch <= epochBeforeLock) {
-            desiredSyncEpoch = 0;
-            desiredSyncUserId = null;
+            clearPendingSyncRecovery();
           }
           return token;
         }
+      }
+      // #6: Still unconverged after 5 immediate attempts — retain target and schedule recovery.
+      if (desiredSyncEpoch > 0) {
+        schedulePendingSyncRecovery();
       }
       return useAuthStore.getState().accessToken;
     } finally {
@@ -755,15 +919,23 @@ async function apiFetch<T>(
 
 export const adminApi = {
   login: async (username: string, password: string) =>
-    withAuthSessionLock(async () => {
+    withAuthSessionLock(async (lockCtx) => {
+      lockCtx.assertLease();
       const res = await apiFetch<AdminLoginResult>(
         "/admin/api/auth/login",
         {
           method: "POST",
           body: JSON.stringify({ username, password }),
+          signal: lockCtx.signal,
         },
         false,
       );
+      if (lockCtx.signal.aborted) {
+        throw new AuthLockError(
+          "lease_lost",
+          "Session coordination lease was lost during login; please retry.",
+        );
+      }
       if (res.kind === "authenticated") {
         useAuthStore.getState().setSession(res.access_token, res.user);
         broadcastSession(res.access_token, res.user);
@@ -771,12 +943,19 @@ export const adminApi = {
       return res;
     }),
   logout: async () =>
-    withAuthSessionLock(async () => {
+    withAuthSessionLock(async (lockCtx) => {
+      lockCtx.assertLease();
       const res = await apiFetch<{ ok: boolean }>(
         "/admin/api/auth/logout",
-        { method: "POST" },
+        { method: "POST", signal: lockCtx.signal },
         false,
       );
+      if (lockCtx.signal.aborted) {
+        throw new AuthLockError(
+          "lease_lost",
+          "Session coordination lease was lost during logout; please retry.",
+        );
+      }
       useAuthStore.getState().clearSession();
       broadcastLogout();
       return res;
@@ -818,17 +997,29 @@ export const adminApi = {
       status?: "approved" | "pending" | "blocked";
       note?: string | null;
       owner_user_id?: string | null;
+      expected_device_id?: string;
+      expected_binding_version?: number;
     },
   ) =>
     apiFetch<AdminDevice>(`/admin/api/devices/${encodeURIComponent(peerId)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
-  deleteDevice: (peerId: string) =>
-    apiFetch<{ deleted: boolean }>(
-      `/admin/api/devices/${encodeURIComponent(peerId)}`,
+  deleteDevice: (
+    peerId: string,
+    expected?: { deviceId?: string; bindingVersion?: number },
+  ) => {
+    const qs = new URLSearchParams();
+    if (expected?.deviceId) qs.set("expected_device_id", expected.deviceId);
+    if (typeof expected?.bindingVersion === "number") {
+      qs.set("expected_binding_version", String(expected.bindingVersion));
+    }
+    const q = qs.toString();
+    return apiFetch<{ deleted: boolean }>(
+      `/admin/api/devices/${encodeURIComponent(peerId)}${q ? `?${q}` : ""}`,
       { method: "DELETE" },
-    ),
+    );
+  },
   listUsers: (search?: string, current = 1, pageSize = 100) => {
     const qs = new URLSearchParams({
       current: String(current),

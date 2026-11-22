@@ -28,6 +28,16 @@ impl std::fmt::Debug for ServerKeys {
     }
 }
 
+/// Read-only verification status of `id_ed25519.pub` against the public key derived
+/// from `id_ed25519` (S6a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicKeyFileStatus {
+    Matched,
+    Missing,
+    Mismatch { expected: String, actual: String },
+    Corrupted(String),
+}
+
 impl ServerKeys {
     /// Generates a new Ed25519 keypair, retrying up to 300 times so the base64
     /// public key avoids `'/'` and `':'` (matching upstream `rustdesk-server`).
@@ -112,11 +122,69 @@ impl ServerKeys {
     /// Never creates or modifies any files on disk (including missing `id_ed25519.pub`).
     /// Returns `(keys, pub_file_exists)`.
     pub fn load_readonly(dir: &Path) -> Result<(Self, bool), CoreError> {
+        let (keys, status) = Self::load_readonly_verified(dir)?;
+        Ok((keys, !matches!(status, PublicKeyFileStatus::Missing)))
+    }
+
+    /// Strictly read-only load of `id_ed25519` that also validates any existing
+    /// `id_ed25519.pub` against the derived public key without modifying disk state (S6a).
+    pub fn load_readonly_verified(dir: &Path) -> Result<(Self, PublicKeyFileStatus), CoreError> {
         let sk_path = dir.join("id_ed25519");
         let pub_path = dir.join("id_ed25519.pub");
         let contents = Zeroizing::new(fs::read_to_string(&sk_path)?);
         let keys = Self::from_libsodium_base64(&contents)?;
-        Ok((keys, pub_path.is_file()))
+
+        if !pub_path.exists() {
+            return Ok((keys, PublicKeyFileStatus::Missing));
+        }
+        if !pub_path.is_file() {
+            return Ok((
+                keys,
+                PublicKeyFileStatus::Corrupted("id_ed25519.pub is not a regular file".to_owned()),
+            ));
+        }
+
+        let raw_pub = match fs::read_to_string(&pub_path) {
+            Ok(s) => s,
+            Err(err) => {
+                return Ok((
+                    keys,
+                    PublicKeyFileStatus::Corrupted(format!("failed to read id_ed25519.pub: {err}")),
+                ));
+            }
+        };
+        let trimmed = raw_pub.trim();
+        let decoded = match STANDARD.decode(trimmed) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Ok((
+                    keys,
+                    PublicKeyFileStatus::Corrupted(format!(
+                        "id_ed25519.pub is not valid base64: {err}"
+                    )),
+                ));
+            }
+        };
+        if decoded.len() != LIBSODIUM_SIGN_PUBLICKEYBYTES {
+            return Ok((
+                keys,
+                PublicKeyFileStatus::Corrupted(format!(
+                    "id_ed25519.pub decoded to {} bytes (expected {LIBSODIUM_SIGN_PUBLICKEYBYTES})",
+                    decoded.len()
+                )),
+            ));
+        }
+        let expected_bytes = keys.public_key_bytes();
+        if decoded.as_slice() != expected_bytes.as_slice() {
+            return Ok((
+                keys,
+                PublicKeyFileStatus::Mismatch {
+                    expected: STANDARD.encode(expected_bytes),
+                    actual: trimmed.to_owned(),
+                },
+            ));
+        }
+        Ok((keys, PublicKeyFileStatus::Matched))
     }
 
     /// Loads `id_ed25519` from `dir`, or atomically generates and persists both

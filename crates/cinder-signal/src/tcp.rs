@@ -23,7 +23,8 @@ impl<P: PeerStore, A: AdmissionHook> Drop for TcpSessionCleanup<P, A> {
     fn drop(&mut self) {
         self.state.unregister_tcp_session(self.norm_addr, &self.tx);
         if let Some(peer_id) = &self.registered_peer_id {
-            self.state.unregister_tcp_peer(peer_id, &self.tx);
+            self.state
+                .unregister_tcp_peer(peer_id, self.registered_binding.as_ref(), &self.tx);
         }
     }
 }
@@ -149,13 +150,22 @@ where
                 if bytes.is_empty() {
                     if let Some(peer_id) = &cleanup.registered_peer_id {
                         // Refresh online TTL upon receiving host heartbeat reply without
-                        // echoing back (prevents ping-pong loop).
-                        let _ = state.hub().try_record_peer_seen_bound(
-                            peer_id,
-                            cleanup.registered_binding.clone(),
-                            norm_addr,
-                            true,
-                        );
+                        // echoing back (prevents ping-pong loop), only while this TCP
+                        // connection still owns the active channel & DB binding (#1).
+                        let still_valid = state
+                            .refresh_tcp_peer_heartbeat(
+                                peer_id,
+                                cleanup.registered_binding.as_ref(),
+                                &cleanup.tx,
+                                norm_addr,
+                            )
+                            .await;
+                        if !still_valid {
+                            debug!(%norm_addr, %peer_id, "closing superseded TCP peer channel on heartbeat");
+                            cleanup.registered_peer_id = None;
+                            cleanup.registered_binding = None;
+                            break;
+                        }
                     } else {
                         framed.send_heartbeat().await?;
                     }
@@ -236,7 +246,16 @@ where
         Some(rendezvous_message::Union::RegisterPk(rk)) => {
             let (resp, registered) = state.handle_register_pk(rk, norm_addr, true).await;
             if let Some((peer_id, binding)) = registered {
-                state.register_tcp_peer(peer_id.clone(), cleanup.tx.clone());
+                if let Some(prev_peer_id) = cleanup.registered_peer_id.as_deref()
+                    && prev_peer_id != peer_id
+                {
+                    state.unregister_tcp_peer(
+                        prev_peer_id,
+                        cleanup.registered_binding.as_ref(),
+                        &cleanup.tx,
+                    );
+                }
+                state.register_tcp_peer(peer_id.clone(), binding.clone(), cleanup.tx.clone());
                 cleanup.registered_peer_id = Some(peer_id);
                 cleanup.registered_binding = binding;
             }

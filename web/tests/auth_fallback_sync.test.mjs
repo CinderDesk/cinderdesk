@@ -82,7 +82,11 @@ function makeFakeBrowserEnv({ storageThrows = false } = {}) {
       },
     },
   };
-  globalThis.localStorage = localStorage;
+  Object.defineProperty(globalThis, "localStorage", {
+    value: localStorage,
+    configurable: true,
+    writable: true,
+  });
   Object.defineProperty(globalThis, "navigator", {
     value: {},
     configurable: true,
@@ -381,4 +385,241 @@ test("R04: without BroadcastChannel, in-flight refresh converges to new principa
     "R04: in-flight refresh MUST discard stale USER_1 and converge to USER_2 automatically",
   );
   assert.equal(callNum, 2);
+});
+
+test("#5: throwing localStorage getter finishes bootstrap cleanly with zero uncoordinated cookie requests", async (t) => {
+  const harness = await createBundledHarness();
+  t.after(() => rmSync(harness.dir, { recursive: true, force: true }));
+
+  makeFakeBrowserEnv();
+  // Override localStorage getter itself to throw SecurityError (strict sandboxed/privacy context)
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      throw new Error("SecurityError: The operation is insecure.");
+    },
+  });
+
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    throw new Error("fetch must never be called without lock coordination");
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=issue5-getter-throws`);
+  const token = await mod.refreshSession();
+  assert.equal(token, null);
+  assert.equal(
+    mod.useAuthStore.getState().bootstrapped,
+    true,
+    "#5: startup must exit Connecting state even when localStorage getter throws",
+  );
+  assert.equal(
+    fetchCalls,
+    0,
+    "#5: zero uncoordinated cookie requests may be sent when localStorage getter throws",
+  );
+});
+
+test("#4: fallback lock lease loss aborts in-flight refresh and prevents stale state commit", async (t) => {
+  const harness = await createBundledHarness();
+  t.after(() => rmSync(harness.dir, { recursive: true, force: true }));
+
+  const { backing } = makeFakeBrowserEnv();
+  let fetchEntered;
+  const enteredPromise = new Promise((r) => {
+    fetchEntered = r;
+  });
+  let abortedObserved = false;
+
+  globalThis.fetch = async (_url, init) => {
+    fetchEntered();
+    return new Promise((resolve, reject) => {
+      if (init?.signal?.aborted) {
+        abortedObserved = true;
+        reject(new Error("aborted"));
+        return;
+      }
+      const timer = setTimeout(() => {
+        resolve(
+          new Response(
+            JSON.stringify({
+              kind: "authenticated",
+              access_token: "stale-after-lease-loss",
+              expires_in: 900,
+              user: USER_1,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }, 2000);
+      init?.signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        abortedObserved = true;
+        reject(new Error("aborted"));
+      });
+    });
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=issue4-lease-loss`);
+  mod.__setFallbackLockTimingsForTests({ leaseMs: 120, renewMs: 30, waitBudgetMs: 1000 });
+
+  const refreshPromise = mod.refreshSession();
+  await enteredPromise;
+
+  // Simulate another tab taking over the lease while Tab 1 was paused/throttled
+  backing.set(
+    "cinderdesk_auth_session_lock",
+    JSON.stringify({ owner: "other-tab-takeover", expiresAt: Date.now() + 10_000 }),
+  );
+
+  const token = await refreshPromise;
+  assert.equal(token, null);
+  assert.equal(
+    abortedObserved,
+    true,
+    "#4: in-flight cookie refresh must abort immediately when renewal detects lease loss",
+  );
+  assert.equal(
+    mod.useAuthStore.getState().accessToken,
+    null,
+    "#4: stale token must never be committed after lease loss",
+  );
+  assert.equal(
+    backing.get("cinderdesk_auth_sync_marker"),
+    undefined,
+    "#4: lease loss must not broadcast logout",
+  );
+});
+
+test("#6: BroadcastChannel-less sync recovers automatically after lock timeout and cancels on explicit logout", async (t) => {
+  const harness = await createBundledHarness();
+  t.after(() => rmSync(harness.dir, { recursive: true, force: true }));
+
+  const { backing, windowObj } = makeFakeBrowserEnv();
+  let refreshCalls = 0;
+  globalThis.fetch = async (url) => {
+    if (url === "/admin/api/auth/refresh") {
+      refreshCalls += 1;
+      return new Response(
+        JSON.stringify({
+          kind: "authenticated",
+          access_token: "recovered-tok-u2",
+          expires_in: 900,
+          user: USER_2,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=issue6-recovery`);
+  mod.__setFallbackLockTimingsForTests({
+    leaseMs: 150,
+    renewMs: 40,
+    waitBudgetMs: 80,
+    syncRecoveryBaseDelayMs: 60,
+  });
+  mod.useAuthStore.getState().setSession("tok-u1", USER_1);
+
+  // Hold fallback lock from another tab so the initial cross-tab sync refresh times out!
+  backing.set(
+    "cinderdesk_auth_session_lock",
+    JSON.stringify({ owner: "busy-tab", expiresAt: Date.now() + 200 }),
+  );
+
+  const switchMarker = JSON.stringify({
+    type: "session",
+    ts: Date.now() + 100,
+    tabId: "tab-b",
+    userId: USER_2.id,
+  });
+  backing.set("cinderdesk_auth_sync_marker", switchMarker);
+  windowObj.dispatchStorage("cinderdesk_auth_sync_marker", switchMarker);
+
+  // Wait past the initial 80ms waitBudget -> lock timed out, still logged out locally
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(mod.useAuthStore.getState().user, null);
+
+  // Release the busy lock -> scheduled recovery MUST automatically converge to USER_2!
+  backing.delete("cinderdesk_auth_session_lock");
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(
+    mod.useAuthStore.getState().user?.id,
+    USER_2.id,
+    "#6: tab must automatically converge to USER_2 once fallback lock becomes available",
+  );
+  assert.equal(mod.useAuthStore.getState().accessToken, "recovered-tok-u2");
+  assert.equal(refreshCalls, 1);
+
+  // Now verify explicit logout cancels any pending recovery
+  backing.set(
+    "cinderdesk_auth_session_lock",
+    JSON.stringify({ owner: "busy-tab-2", expiresAt: Date.now() + 500 }),
+  );
+  const switchMarker2 = JSON.stringify({
+    type: "session",
+    ts: Date.now() + 500,
+    tabId: "tab-b",
+    userId: USER_1.id,
+  });
+  backing.set("cinderdesk_auth_sync_marker", switchMarker2);
+  windowObj.dispatchStorage("cinderdesk_auth_sync_marker", switchMarker2);
+  await new Promise((r) => setTimeout(r, 110));
+
+  // Explicit logout arrives before recovery fires
+  const logoutMarker = JSON.stringify({
+    type: "logout",
+    ts: Date.now() + 800,
+    tabId: "tab-b",
+  });
+  backing.set("cinderdesk_auth_sync_marker", logoutMarker);
+  windowObj.dispatchStorage("cinderdesk_auth_sync_marker", logoutMarker);
+  backing.delete("cinderdesk_auth_session_lock");
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(
+    refreshCalls,
+    1,
+    "#6: explicit logout must cancel scheduled sync recovery",
+  );
+  assert.equal(mod.useAuthStore.getState().user, null);
+});
+
+test("S2: transient 503 on refresh never broadcasts logout, while definitive 401 does", async (t) => {
+  const harness = await createBundledHarness();
+  t.after(() => rmSync(harness.dir, { recursive: true, force: true }));
+
+  const { backing } = makeFakeBrowserEnv();
+  let nextStatus = 503;
+  globalThis.fetch = async (url) => {
+    if (url === "/admin/api/auth/refresh") {
+      return new Response(JSON.stringify({ error: "unavailable" }), {
+        status: nextStatus,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=s2-transient-503`);
+  mod.__setFallbackLockTimingsForTests({ leaseMs: 200, renewMs: 50, waitBudgetMs: 1000 });
+
+  // Case 1: Transient 503 -> bootstrapped=true, NO logout broadcast marker written!
+  const tok503 = await mod.refreshSession();
+  assert.equal(tok503, null);
+  assert.equal(mod.useAuthStore.getState().bootstrapped, true);
+  assert.equal(
+    backing.get("cinderdesk_auth_sync_marker"),
+    undefined,
+    "S2: transient 503 must NEVER write logout marker to evict other healthy tabs",
+  );
+
+  // Case 2: Definitive 401 -> clears session AND writes logout marker!
+  nextStatus = 401;
+  const tok401 = await mod.refreshSession();
+  assert.equal(tok401, null);
+  const rawMarker = backing.get("cinderdesk_auth_sync_marker");
+  assert.ok(rawMarker, "S2: definitive 401 must broadcast logout marker");
+  assert.equal(JSON.parse(rawMarker).type, "logout");
 });

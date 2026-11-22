@@ -32,10 +32,44 @@ export function useEventStream(): void {
     let source: EventSource | null = null;
     let activeAbort: AbortController | null = null;
     let reconnectTimer: number | null = null;
+    let presenceFlushRaf: number | null = null;
+    let pendingPresenceEvents: BufferedPresenceEvent[] = [];
     let attempt = 0;
     let hasConnectedOnce = false;
 
+    const flushPendingPresence = () => {
+      if (presenceFlushRaf !== null) {
+        window.cancelAnimationFrame(presenceFlushRaf);
+        presenceFlushRaf = null;
+      }
+      if (pendingPresenceEvents.length === 0) return;
+      const batch = pendingPresenceEvents;
+      pendingPresenceEvents = [];
+      usePresenceStore.getState().pushEventsBatch(batch);
+    };
+
+    const enqueuePresenceEvent = (evt: BufferedPresenceEvent) => {
+      pendingPresenceEvents.push(evt);
+      if (presenceFlushRaf === null) {
+        presenceFlushRaf = window.requestAnimationFrame(() => {
+          presenceFlushRaf = null;
+          if (disposed || pendingPresenceEvents.length === 0) {
+            pendingPresenceEvents = [];
+            return;
+          }
+          const batch = pendingPresenceEvents;
+          pendingPresenceEvents = [];
+          usePresenceStore.getState().pushEventsBatch(batch);
+        });
+      }
+    };
+
     const cleanupConnection = () => {
+      if (presenceFlushRaf !== null) {
+        window.cancelAnimationFrame(presenceFlushRaf);
+        presenceFlushRaf = null;
+      }
+      pendingPresenceEvents = [];
       if (activeAbort) {
         activeAbort.abort();
         activeAbort = null;
@@ -87,6 +121,8 @@ export function useEventStream(): void {
         ) {
           return;
         }
+        // Flush any rAF-queued SSE presence deltas into the store buffer before replaying.
+        flushPendingPresence();
         usePresenceStore
           .getState()
           .hydrateSnapshotAndReplay(
@@ -154,7 +190,7 @@ export function useEventStream(): void {
             const parsed = JSON.parse(
               (msg as MessageEvent<string>).data,
             ) as BufferedPresenceEvent;
-            usePresenceStore.getState().pushEvent(parsed);
+            enqueuePresenceEvent(parsed);
           } catch {
             // Ignore malformed frame
           }
@@ -183,6 +219,11 @@ export function useEventStream(): void {
             void queryClient.invalidateQueries({ queryKey: ["device-audits", userId] });
             void queryClient.invalidateQueries({ queryKey: ["overview", userId] });
           }
+          if (presenceFlushRaf !== null) {
+            window.cancelAnimationFrame(presenceFlushRaf);
+            presenceFlushRaf = null;
+          }
+          pendingPresenceEvents = [];
           usePresenceStore.getState().beginSync();
           void hydrateSnapshot(myConnEpoch, ownershipChanged);
         });

@@ -9,7 +9,7 @@ use cinder_core::{
 };
 use cinder_relay::RelayServer;
 use cinder_signal::SignalServer;
-use cinder_store::{CreateUserInput, Store};
+use cinder_store::{CreateUserInput, PgLockMonitorOutcome, Store};
 use clap::{Args, Parser, Subcommand};
 use doctor::{DoctorConfig, run_doctor};
 use std::net::{IpAddr, Ipv4Addr};
@@ -806,6 +806,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             shutdown.cancel();
 
+            let checkpoint_budget = ShutdownBudgets::PRODUCTION.phase_b_checkpoint;
             run_shutdown_sequence(
                 ShutdownTasks {
                     signal: sig_handle,
@@ -822,7 +823,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 || flush_runtime_state(&hub, &store),
                 || async {
                     let mut report = StorageFinalizeReport::default();
-                    match store.wal_checkpoint_truncate().await {
+                    let busy_budget = checkpoint_budget
+                        .saturating_sub(Duration::from_millis(100))
+                        .max(Duration::from_millis(100));
+                    match store.wal_checkpoint_truncate_bounded(busy_budget).await {
                         Ok(Some(cp)) => {
                             if cp.busy != 0 || cp.checkpointed_frames < cp.log_frames {
                                 report.checkpoint_busy = true;
@@ -846,10 +850,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             warn!(error = %err, "WAL checkpoint(TRUNCATE) failed during shutdown");
                         }
                     }
+                    report
+                },
+                || async {
                     // N07: Always close DB connection pool BEFORE releasing the PG leader lock so
                     // no pooled DB statement from this process can overlap with a promoted standby.
                     store.close().await;
-                    report
                 },
             )
             .await
@@ -876,6 +882,7 @@ struct ShutdownBudgets {
     phase_a: Duration,
     abort_grace: Duration,
     phase_b_flush: Duration,
+    phase_b_checkpoint: Duration,
     phase_b_finalize: Duration,
 }
 
@@ -884,6 +891,7 @@ impl ShutdownBudgets {
         phase_a: Duration::from_secs(2),
         abort_grace: Duration::from_millis(250),
         phase_b_flush: Duration::from_secs(3),
+        phase_b_checkpoint: Duration::from_millis(600),
         phase_b_finalize: Duration::from_secs(2),
     };
 }
@@ -901,14 +909,26 @@ async fn await_handle_once<T>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_shutdown_sequence<E1, E2, E3, E4, FFlush, FutFlush, FClose, FutClose>(
+async fn run_shutdown_sequence<
+    E1,
+    E2,
+    E3,
+    E4,
+    FFlush,
+    FutFlush,
+    FCheckpoint,
+    FutCheckpoint,
+    FClose,
+    FutClose,
+>(
     tasks: ShutdownTasks<E1, E2, E3, E4>,
     budgets: ShutdownBudgets,
     triggered_by_lock_loss: bool,
     hub: Arc<RuntimeHub>,
     pg_lock_release: CancellationToken,
-    pg_lock_handle: Option<tokio::task::JoinHandle<()>>,
+    pg_lock_handle: Option<tokio::task::JoinHandle<PgLockMonitorOutcome>>,
     flush_fn: FFlush,
+    checkpoint_fn: FCheckpoint,
     close_fn: FClose,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
@@ -918,8 +938,10 @@ where
     E4: std::fmt::Debug,
     FFlush: FnOnce() -> FutFlush,
     FutFlush: std::future::Future<Output = Result<(), String>>,
+    FCheckpoint: FnOnce() -> FutCheckpoint,
+    FutCheckpoint: std::future::Future<Output = StorageFinalizeReport>,
     FClose: FnOnce() -> FutClose,
-    FutClose: std::future::Future<Output = StorageFinalizeReport>,
+    FutClose: std::future::Future<Output = ()>,
 {
     let mut sig_slot = Some(tasks.signal);
     let mut rel_slot = Some(tasks.relay);
@@ -1016,18 +1038,37 @@ where
         && remaining_audits == 0
         && remaining_presence == 0;
 
-    let finalize_started = std::time::Instant::now();
-    let close_outcome = tokio::time::timeout(budgets.phase_b_finalize, close_fn()).await;
-    let (pool_close_timed_out, storage_report) = match close_outcome {
-        Ok(report) => (false, report),
+    // #8: Give WAL checkpoint its own bounded sub-budget separate from pool close so a
+    // long-running SQLite reader holding WAL frames never starves `store.close()` or forces
+    // a spurious non-zero exit (committed transactions are already fsync-durable in WAL).
+    let storage_report = match tokio::time::timeout(budgets.phase_b_checkpoint, checkpoint_fn())
+        .await
+    {
+        Ok(report) => report,
         Err(_) => {
             warn!(
-                budget = ?budgets.phase_b_finalize,
-                "Phase B storage finalization/pool close timed out"
+                budget = ?budgets.phase_b_checkpoint,
+                "Phase B WAL checkpoint exceeded dedicated budget; proceeding to storage pool close (committed transactions remain durable in WAL)"
             );
-            (true, StorageFinalizeReport::default())
+            StorageFinalizeReport {
+                checkpoint_busy: true,
+                checkpoint_error: None,
+            }
         }
     };
+
+    let finalize_started = std::time::Instant::now();
+    let pool_close_timed_out =
+        match tokio::time::timeout(budgets.phase_b_finalize, close_fn()).await {
+            Ok(()) => false,
+            Err(_) => {
+                warn!(
+                    budget = ?budgets.phase_b_finalize,
+                    "Phase B storage pool close timed out"
+                );
+                true
+            }
+        };
 
     let mut pg_lock_handoff_issue: Option<String> = None;
     let pg_lock_status: &'static str;
@@ -1039,8 +1080,38 @@ where
                 .saturating_sub(finalize_started.elapsed())
                 .max(Duration::from_millis(50));
             match tokio::time::timeout(remaining_budget, lock_task).await {
-                Ok(Ok(())) => {
+                Ok(Ok(PgLockMonitorOutcome::ReleasedCleanly)) => {
                     pg_lock_status = "released_cleanly";
+                }
+                Ok(Ok(PgLockMonitorOutcome::AlreadyLost)) => {
+                    pg_lock_status = "already_lost";
+                    warn!("PG leader lock was already lost before planned shutdown handoff");
+                    pg_lock_handoff_issue = Some(
+                        "PG leader lock was already lost before planned shutdown handoff"
+                            .to_owned(),
+                    );
+                }
+                Ok(Ok(PgLockMonitorOutcome::UnlockNotHeld)) => {
+                    pg_lock_status = "unlock_not_held";
+                    warn!("pg_advisory_unlock reported lock was not held during shutdown handoff");
+                    pg_lock_handoff_issue = Some(
+                        "PG leader lock handoff failed: pg_advisory_unlock returned false"
+                            .to_owned(),
+                    );
+                }
+                Ok(Ok(PgLockMonitorOutcome::UnlockSqlError(err))) => {
+                    pg_lock_status = "unlock_sql_error";
+                    warn!(error = %err, "pg_advisory_unlock SQL error during shutdown handoff");
+                    pg_lock_handoff_issue =
+                        Some(format!("PG leader lock handoff SQL error: {err}"));
+                }
+                Ok(Ok(PgLockMonitorOutcome::UnlockTimedOut)) => {
+                    pg_lock_status = "unlock_timed_out";
+                    warn!("pg_advisory_unlock timed out during shutdown handoff");
+                    pg_lock_handoff_issue = Some(
+                        "PG leader lock handoff timed out waiting for pg_advisory_unlock"
+                            .to_owned(),
+                    );
                 }
                 Ok(Err(join_err)) => {
                     pg_lock_status = "join_error";
@@ -1377,6 +1448,7 @@ mod tests {
         let pg_lock_handle = tokio::spawn(async move {
             release_bg.cancelled().await;
             lock_released_bg.store(true, Ordering::SeqCst);
+            PgLockMonitorOutcome::ReleasedCleanly
         });
 
         let flush_called = Arc::new(AtomicBool::new(false));
@@ -1400,6 +1472,7 @@ mod tests {
                 phase_a: Duration::from_millis(40),
                 abort_grace: Duration::from_millis(50),
                 phase_b_flush: Duration::from_millis(200),
+                phase_b_checkpoint: Duration::from_millis(200),
                 phase_b_finalize: Duration::from_millis(200),
             },
             false,
@@ -1410,9 +1483,9 @@ mod tests {
                 flush_called_cb.store(true, Ordering::SeqCst);
                 Ok(())
             },
+            || async { StorageFinalizeReport::default() },
             move || async move {
                 close_called_cb.store(true, Ordering::SeqCst);
-                StorageFinalizeReport::default()
             },
         )
         .await;
@@ -1442,6 +1515,7 @@ mod tests {
             let release_bg = pg_lock_release.clone();
             let pg_lock_handle = tokio::spawn(async move {
                 release_bg.cancelled().await;
+                PgLockMonitorOutcome::ReleasedCleanly
             });
 
             let res = run_shutdown_sequence(
@@ -1456,6 +1530,7 @@ mod tests {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
                     phase_b_flush: Duration::from_millis(200),
+                    phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(200),
                 },
                 false,
@@ -1464,6 +1539,7 @@ mod tests {
                 Some(pg_lock_handle),
                 || async { Err("simulated DB write failure".to_owned()) },
                 || async { StorageFinalizeReport::default() },
+                || async {},
             )
             .await;
 
@@ -1487,6 +1563,7 @@ mod tests {
                 release_bg.cancelled().await;
                 lock_saw_db_closed_bg
                     .store(db_closed_in_lock.load(Ordering::SeqCst), Ordering::SeqCst);
+                PgLockMonitorOutcome::ReleasedCleanly
             });
 
             let db_closed_cb = Arc::clone(&db_closed);
@@ -1502,6 +1579,7 @@ mod tests {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
                     phase_b_flush: Duration::from_millis(200),
+                    phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(200),
                 },
                 false,
@@ -1509,9 +1587,9 @@ mod tests {
                 pg_lock_release.clone(),
                 Some(pg_lock_handle),
                 || async { Ok(()) },
+                || async { StorageFinalizeReport::default() },
                 move || async move {
                     db_closed_cb.store(true, Ordering::SeqCst);
-                    StorageFinalizeReport::default()
                 },
             )
             .await;
@@ -1621,6 +1699,7 @@ mod tests {
         let pg_release_bg = pg_lock_release.clone();
         let pg_lock_handle = tokio::spawn(async move {
             pg_release_bg.cancelled().await;
+            PgLockMonitorOutcome::ReleasedCleanly
         });
 
         let hub_for_flush = Arc::clone(&hub);
@@ -1639,6 +1718,7 @@ mod tests {
                 phase_a: Duration::from_millis(40),
                 abort_grace: Duration::from_millis(50),
                 phase_b_flush: Duration::from_millis(200),
+                phase_b_checkpoint: Duration::from_millis(200),
                 phase_b_finalize: Duration::from_millis(200),
             },
             false,
@@ -1652,6 +1732,7 @@ mod tests {
                 Ok(())
             },
             || async { StorageFinalizeReport::default() },
+            || async {},
         )
         .await;
 
@@ -1691,6 +1772,7 @@ mod tests {
             let release_bg = pg_lock_release.clone();
             let pg_lock_handle = tokio::spawn(async move {
                 release_bg.cancelled().await;
+                PgLockMonitorOutcome::ReleasedCleanly
             });
 
             let err = run_shutdown_sequence(
@@ -1705,6 +1787,7 @@ mod tests {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
                     phase_b_flush: Duration::from_millis(200),
+                    phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(40),
                 },
                 false,
@@ -1712,7 +1795,8 @@ mod tests {
                 pg_lock_release.clone(),
                 Some(pg_lock_handle),
                 || async { Ok(()) },
-                || async { std::future::pending::<StorageFinalizeReport>().await },
+                || async { StorageFinalizeReport::default() },
+                || async { std::future::pending::<()>().await },
             )
             .await
             .expect_err("R08: storage pool close timeout must exit non-zero");
@@ -1731,9 +1815,8 @@ mod tests {
         {
             let hub = Arc::new(RuntimeHub::new());
             let pg_lock_release = CancellationToken::new();
-            let pg_lock_handle = tokio::spawn(async move {
-                std::future::pending::<()>().await;
-            });
+            let pg_lock_handle =
+                tokio::spawn(async move { std::future::pending::<PgLockMonitorOutcome>().await });
 
             let err = run_shutdown_sequence(
                 ShutdownTasks {
@@ -1747,6 +1830,7 @@ mod tests {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
                     phase_b_flush: Duration::from_millis(200),
+                    phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(60),
                 },
                 false,
@@ -1755,6 +1839,7 @@ mod tests {
                 Some(pg_lock_handle),
                 || async { Ok(()) },
                 || async { StorageFinalizeReport::default() },
+                || async {},
             )
             .await
             .expect_err("R08: PG leader lock handoff timeout must exit non-zero");
@@ -1781,6 +1866,7 @@ mod tests {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
                     phase_b_flush: Duration::from_millis(200),
+                    phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(200),
                 },
                 false,
@@ -1794,6 +1880,7 @@ mod tests {
                         checkpoint_error: None,
                     }
                 },
+                || async {},
             )
             .await;
 
@@ -1802,5 +1889,244 @@ mod tests {
                 "R08: SQLite busy checkpoint after durable commit + clean close must still exit 0: {res:?}"
             );
         }
+
+        // Case 4 (#7): Non-confirmed PG lock outcomes MUST exit non-zero instead of logging released_cleanly
+        for outcome in [
+            PgLockMonitorOutcome::AlreadyLost,
+            PgLockMonitorOutcome::UnlockNotHeld,
+            PgLockMonitorOutcome::UnlockSqlError("connection reset".to_owned()),
+            PgLockMonitorOutcome::UnlockTimedOut,
+        ] {
+            let hub = Arc::new(RuntimeHub::new());
+            let pg_lock_release = CancellationToken::new();
+            let release_bg = pg_lock_release.clone();
+            let ret = outcome.clone();
+            let pg_lock_handle = tokio::spawn(async move {
+                release_bg.cancelled().await;
+                ret
+            });
+            let err = run_shutdown_sequence(
+                ShutdownTasks {
+                    signal: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    flush: tokio::spawn(async {}),
+                    metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
+                },
+                ShutdownBudgets {
+                    phase_a: Duration::from_millis(200),
+                    abort_grace: Duration::from_millis(50),
+                    phase_b_flush: Duration::from_millis(200),
+                    phase_b_checkpoint: Duration::from_millis(200),
+                    phase_b_finalize: Duration::from_millis(200),
+                },
+                false,
+                hub,
+                pg_lock_release,
+                Some(pg_lock_handle),
+                || async { Ok(()) },
+                || async { StorageFinalizeReport::default() },
+                || async {},
+            )
+            .await
+            .expect_err("#7: unconfirmed PG lock release outcome must fail shutdown");
+            assert!(
+                err.to_string().contains("PG leader lock"),
+                "#7: unexpected error for {outcome:?}: {err}"
+            );
+        }
+    }
+
+    /// #8: Under a REAL concurrent SQLite reader transaction holding WAL frames, bounded
+    /// WAL checkpoint MUST NOT starve `store.close()` or force a non-zero shutdown exit,
+    /// and all committed writes MUST survive reopening the database.
+    #[tokio::test]
+    async fn sqlite_shutdown_with_real_long_reader_exits_zero_and_preserves_committed_data() {
+        use sqlx::Connection as _;
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cinderdesk.sqlite3");
+        let mk = MasterKey::generate();
+        let store = Store::connect_sqlite_file(&db_path, mk.db_envelope().unwrap())
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+
+        // Hold an open external SQLite read transaction so WAL frames cannot be truncated
+        let mut reader =
+            sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&db_path))
+                .await
+                .unwrap();
+        sqlx::query("BEGIN DEFERRED")
+            .execute(&mut reader)
+            .await
+            .unwrap();
+        let _: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+
+        // Commit a real user write into WAL while the long reader holds the older snapshot
+        let committed_user = store
+            .create_user(CreateUserInput {
+                username: "wal_durable_user".to_owned(),
+                email: None,
+                display_name: None,
+                password_hash: Some(hash_password("StrongPass!1").unwrap()),
+                role: "admin".to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let hub = Arc::new(RuntimeHub::new());
+        let pg_lock_release = CancellationToken::new();
+        let res = run_shutdown_sequence(
+            ShutdownTasks {
+                signal: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                flush: tokio::spawn(async {}),
+                metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
+            },
+            ShutdownBudgets {
+                phase_a: Duration::from_millis(200),
+                abort_grace: Duration::from_millis(50),
+                phase_b_flush: Duration::from_millis(200),
+                phase_b_checkpoint: Duration::from_millis(350),
+                phase_b_finalize: Duration::from_millis(500),
+            },
+            false,
+            hub,
+            pg_lock_release,
+            None,
+            || async { Ok(()) },
+            || async {
+                let mut report = StorageFinalizeReport::default();
+                match store
+                    .wal_checkpoint_truncate_bounded(Duration::from_millis(150))
+                    .await
+                {
+                    Ok(Some(cp)) if cp.busy != 0 || cp.checkpointed_frames < cp.log_frames => {
+                        report.checkpoint_busy = true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => report.checkpoint_error = Some(e.to_string()),
+                }
+                report
+            },
+            || async {
+                store.close().await;
+            },
+        )
+        .await;
+
+        assert!(
+            res.is_ok(),
+            "#8: SQLite shutdown under active long reader must still exit 0: {res:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "#8: bounded checkpoint + close must not block for 5s busy_timeout (elapsed={:?})",
+            started.elapsed()
+        );
+
+        // Release reader and reopen store -> committed user MUST be intact!
+        sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+        reader.close().await.unwrap();
+
+        let reopened = Store::connect_sqlite_file(&db_path, mk.db_envelope().unwrap())
+            .await
+            .unwrap();
+        let fetched = reopened
+            .get_user_by_id(&committed_user.id)
+            .await
+            .unwrap()
+            .expect("#8: committed user must survive busy-WAL shutdown");
+        assert_eq!(fetched.username, "wal_durable_user");
+        reopened.close().await;
+    }
+
+    /// S6a & S6b: `doctor` detects mismatched/corrupted `id_ed25519.pub` without modifying
+    /// files on disk AND rejects duplicate TCP listener bindings while allowing same-port TCP+UDP.
+    #[tokio::test]
+    async fn doctor_verifies_pub_file_integrity_readonly_and_detects_duplicate_tcp_ports() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cinderdesk.sqlite3");
+        let db_url = format!("sqlite://{}", db_path.display());
+
+        let (keys, _) = ServerKeys::load_or_generate(dir.path()).unwrap();
+        let other_keys = ServerKeys::generate();
+        let pub_path = dir.path().join("id_ed25519.pub");
+
+        let make_cfg = |api_port: u16, relay_port: u16| DoctorConfig {
+            data_dir: dir.path(),
+            database_url: db_url.clone(),
+            master_key_env: None,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            api_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            api_port,
+            nat_port: 21115,
+            rendezvous_port: 21116,
+            relay_port,
+            metrics_enabled: false,
+            metrics_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            metrics_port: 9090,
+            allow_insecure_cookies: false,
+            check_ports: false,
+            json_output: false,
+        };
+
+        // 1. Matched `.pub` + non-conflicting TCP ports (and legal same-port TCP+UDP 21116) -> Ok
+        assert!(
+            run_doctor(make_cfg(21114, 21117)).await.is_ok(),
+            "S6a/S6b: valid matched .pub and distinct TCP ports must pass"
+        );
+
+        // 2. S6b: Duplicate non-zero TCP bind address (api_port == relay_port) -> Fail
+        assert!(
+            run_doctor(make_cfg(21117, 21117)).await.is_err(),
+            "S6b: duplicate TCP port across API and relay must fail doctor"
+        );
+
+        // 3. S6a: Mismatched `.pub` (valid base64 of a DIFFERENT key) -> Fail & file untouched
+        let mismatch_bytes = other_keys.public_key_base64().as_bytes().to_vec();
+        std::fs::write(&pub_path, &mismatch_bytes).unwrap();
+        assert!(
+            run_doctor(make_cfg(21114, 21117)).await.is_err(),
+            "S6a: mismatched id_ed25519.pub must fail doctor"
+        );
+        assert_eq!(
+            std::fs::read(&pub_path).unwrap(),
+            mismatch_bytes,
+            "S6a: read-only doctor must never overwrite mismatched .pub"
+        );
+
+        // 4. S6a: Corrupted `.pub` (invalid base64) -> Fail & file untouched
+        let corrupt_bytes = b"not-valid-base64!!!".to_vec();
+        std::fs::write(&pub_path, &corrupt_bytes).unwrap();
+        assert!(
+            run_doctor(make_cfg(21114, 21117)).await.is_err(),
+            "S6a: corrupted id_ed25519.pub must fail doctor"
+        );
+        assert_eq!(
+            std::fs::read(&pub_path).unwrap(),
+            corrupt_bytes,
+            "S6a: read-only doctor must never modify corrupted .pub"
+        );
+
+        // 5. S6a: Missing `.pub` -> Warn (passes without creating file)
+        std::fs::remove_file(&pub_path).unwrap();
+        assert!(
+            run_doctor(make_cfg(21114, 21117)).await.is_ok(),
+            "S6a: missing id_ed25519.pub should warn without failing"
+        );
+        assert!(
+            !pub_path.exists(),
+            "S6a: read-only doctor must never create missing .pub"
+        );
+        let _ = keys;
     }
 }

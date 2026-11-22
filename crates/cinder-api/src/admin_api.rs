@@ -16,8 +16,8 @@ use cinder_core::{
     generate_opaque_token, hash_password, hash_token_sha256, verify_password,
 };
 use cinder_store::{
-    AddAbPeerInput, AddressBookPeer, CreateUserInput, Device, SecurityAuditInput,
-    UpdateAbPeerInput, UpdateDeviceAdminInput, UpdateUserAdminInput, User,
+    AddAbPeerInput, AddressBookPeer, CreateUserInput, Device, ExpectedDeviceBinding,
+    SecurityAuditInput, UpdateAbPeerInput, UpdateDeviceAdminInput, UpdateUserAdminInput, User,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -201,6 +201,7 @@ impl From<&User> for AdminUserDto {
 struct AdminDeviceDto {
     id: String,
     peer_id: String,
+    binding_version: i64,
     alias: Option<String>,
     hostname: Option<String>,
     os_username: Option<String>,
@@ -228,6 +229,7 @@ impl From<Device> for AdminDeviceDto {
         Self {
             id: d.id,
             peer_id: d.peer_id,
+            binding_version: d.peer_id_binding_version,
             alias: d.alias,
             hostname: d.hostname,
             os_username: d.os_username,
@@ -418,6 +420,18 @@ struct UpdateDeviceRequest {
     status: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     note: Option<Option<String>>,
+    #[serde(default)]
+    expected_device_id: Option<String>,
+    #[serde(default)]
+    expected_binding_version: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeleteDeviceQuery {
+    #[serde(default)]
+    expected_device_id: Option<String>,
+    #[serde(default)]
+    expected_binding_version: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1419,6 +1433,8 @@ async fn update_device(
                 device_group_id: req.device_group_id,
                 status: req.status,
                 note: req.note,
+                expected_device_id: req.expected_device_id,
+                expected_binding_version: req.expected_binding_version,
             },
             Some(SecurityAuditInput {
                 event_type: "device.updated",
@@ -1447,6 +1463,7 @@ async fn delete_device(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(peer_id): Path<String>,
+    Query(query): Query<DeleteDeviceQuery>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::DeleteDevice)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
@@ -1454,6 +1471,10 @@ async fn delete_device(
         .store
         .delete_device_admin(
             &peer_id,
+            ExpectedDeviceBinding {
+                device_id: query.expected_device_id,
+                binding_version: query.expected_binding_version,
+            },
             Some(SecurityAuditInput {
                 event_type: "device.deleted",
                 actor_user_id: Some(&auth.principal.user_id),
@@ -1614,16 +1635,15 @@ async fn delete_user(
     Path(user_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::WriteUsers)?;
-    if user_id == auth.principal.user_id {
-        return Err(ApiError::Conflict(
-            "cannot delete your own currently signed-in account".to_owned(),
-        ));
-    }
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
-    state
+    // #2: Resolve canonical DB user identity inside `delete_user_admin` so self-delete
+    // protection, audit logs, and live SSE `AuthzEvent::UserChanged` revocation always
+    // compare against the exact canonical user ID (even for uppercase/unhyphenated PG UUIDs).
+    let canonical_user_id = state
         .store
         .delete_user_admin(
             &user_id,
+            Some(&auth.principal.user_id),
             Some(SecurityAuditInput {
                 event_type: "user.deleted",
                 actor_user_id: Some(&auth.principal.user_id),
@@ -1636,7 +1656,7 @@ async fn delete_user(
         )
         .await?;
     state.hub.emit_authz(AuthzEvent::UserChanged {
-        user_id,
+        user_id: canonical_user_id,
         token_version: i64::MAX,
         is_active: false,
         role: String::new(),

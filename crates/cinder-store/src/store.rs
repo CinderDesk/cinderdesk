@@ -2,9 +2,10 @@ use crate::error::StoreError;
 use crate::models::{
     AddAbPeerInput, AddressBookPeer, AddressBookProfile, AddressBookTag, AuthenticatedClient,
     CanaryCheckStatus, ConnAuditInput, ConnectionAuditRecord, CreateTokenInput, CreateUserInput,
-    Device, DeviceGroupItem, DeviceSummaryCounts, FileAuditInput, FileAuditRecord,
-    ImportHbbsSummary, Page, SecurityAuditInput, SecurityAuditRecord, SysinfoTelemetry,
-    UpdateAbPeerInput, UpdateDeviceAdminInput, UpdateUserAdminInput, User, WalCheckpointReport,
+    Device, DeviceGroupItem, DeviceSummaryCounts, ExpectedDeviceBinding, FileAuditInput,
+    FileAuditRecord, ImportHbbsSummary, Page, SecurityAuditInput, SecurityAuditRecord,
+    SysinfoTelemetry, UpdateAbPeerInput, UpdateDeviceAdminInput, UpdateUserAdminInput, User,
+    WalCheckpointReport,
 };
 use crate::postgres::{PgLeaderLock, PgStore};
 use crate::sqlite::SqliteStore;
@@ -15,6 +16,7 @@ use cinder_core::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
 /// Zero-overhead dual-engine storage dispatcher (`ARCHITECTURE.md` §5.1).
 /// No `sqlx::AnyPool`, no `#[async_trait]` heap boxing — static enum dispatch via `delegate_store!`.
@@ -136,6 +138,16 @@ impl Store {
     pub async fn wal_checkpoint_truncate(&self) -> Result<Option<WalCheckpointReport>, StoreError> {
         match self {
             Self::Sqlite(s) => Ok(Some(s.wal_checkpoint_truncate().await?)),
+            Self::Postgres(_) => Ok(None),
+        }
+    }
+
+    pub async fn wal_checkpoint_truncate_bounded(
+        &self,
+        busy_timeout: Duration,
+    ) -> Result<Option<WalCheckpointReport>, StoreError> {
+        match self {
+            Self::Sqlite(s) => Ok(Some(s.wal_checkpoint_truncate_bounded(busy_timeout).await?)),
             Self::Postgres(_) => Ok(None),
         }
     }
@@ -526,9 +538,10 @@ impl Store {
     pub async fn delete_user_admin(
         &self,
         user_id: &str,
+        forbid_self_user_id: Option<&str>,
         audit: Option<SecurityAuditInput<'_>>,
-    ) -> Result<(), StoreError> {
-        delegate_store!(self, delete_user_admin(user_id, audit))
+    ) -> Result<String, StoreError> {
+        delegate_store!(self, delete_user_admin(user_id, forbid_self_user_id, audit))
     }
 
     pub async fn list_owned_peer_ids(&self, user_id: &str) -> Result<HashSet<String>, StoreError> {
@@ -583,9 +596,10 @@ impl Store {
     pub async fn delete_device_admin(
         &self,
         peer_id: &str,
+        expected: ExpectedDeviceBinding,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(bool, Option<String>), StoreError> {
-        delegate_store!(self, delete_device_admin(peer_id, audit))
+        delegate_store!(self, delete_device_admin(peer_id, expected, audit))
     }
 
     pub async fn list_security_audits(

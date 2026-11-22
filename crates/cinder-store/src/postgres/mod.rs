@@ -24,6 +24,23 @@ use uuid::Uuid;
 const MASTER_KEY_CANARY_KEY: &str = "security.master_key_canary";
 const MASTER_KEY_CANARY_PLAINTEXT: &[u8] = b"cinderdesk-master-key-check-v1";
 pub(crate) const DEVICE_IDENTITY_VERSION_KEY: &str = "authz.device_identity_version";
+pub(crate) const BOOTSTRAP_ADMIN_COMPLETED_KEY: &str = "auth.bootstrap_admin_completed";
+
+/// Explicit outcome returned by [`PgLeaderLock::spawn_monitor`] so shutdown orchestration
+/// distinguishes confirmed PostgreSQL unlock from prior lock loss, SQL failure, or timeout (#7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgLockMonitorOutcome {
+    /// `SELECT pg_advisory_unlock(...)` returned `true` on the dedicated lock session.
+    ReleasedCleanly,
+    /// Periodic lock heartbeat observed lock loss or connection error before planned release.
+    AlreadyLost,
+    /// `SELECT pg_advisory_unlock(...)` returned `false` (session no longer held the lock).
+    UnlockNotHeld,
+    /// `SELECT pg_advisory_unlock(...)` returned a SQL/connection error.
+    UnlockSqlError(String),
+    /// `SELECT pg_advisory_unlock(...)` timed out before database confirmation.
+    UnlockTimedOut,
+}
 
 pub(crate) async fn bump_device_identity_version_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -227,7 +244,7 @@ impl PgLeaderLock {
         self,
         on_lock_lost: CancellationToken,
         release_lock: CancellationToken,
-    ) -> JoinHandle<()> {
+    ) -> JoinHandle<PgLockMonitorOutcome> {
         self.spawn_monitor_with_interval(on_lock_lost, release_lock, PG_LEADER_HEARTBEAT_INTERVAL)
     }
 
@@ -236,7 +253,7 @@ impl PgLeaderLock {
         on_lock_lost: CancellationToken,
         release_lock: CancellationToken,
         interval: Duration,
-    ) -> JoinHandle<()> {
+    ) -> JoinHandle<PgLockMonitorOutcome> {
         tokio::spawn(async move {
             let class_id = (self.lock_key >> 32) as i32;
             let obj_id = (self.lock_key & 0xFFFF_FFFF) as i32;
@@ -249,15 +266,40 @@ impl PgLeaderLock {
                 tokio::select! {
                     () = release_lock.cancelled() => {
                         info!("releasing PostgreSQL leader advisory lock after Phase B completion");
-                        let _ = tokio::time::timeout(
+                        let unlock_res = tokio::time::timeout(
                             Duration::from_secs(2),
-                            sqlx::query("SELECT pg_advisory_unlock($1)")
+                            sqlx::query_as::<_, (bool,)>("SELECT pg_advisory_unlock($1)")
                                 .bind(self.lock_key)
-                                .execute(&mut self.conn),
-                        ).await;
+                                .fetch_one(&mut self.conn),
+                        )
+                        .await;
                         metrics::gauge!("cinder_pg_leader_lock_held").set(0.0);
                         let _ = self.conn.close().await;
-                        break;
+                        return match unlock_res {
+                            Ok(Ok((true,))) => PgLockMonitorOutcome::ReleasedCleanly,
+                            Ok(Ok((false,))) => {
+                                warn!(
+                                    lock_key = self.lock_key,
+                                    "pg_advisory_unlock returned false during planned shutdown handoff"
+                                );
+                                PgLockMonitorOutcome::UnlockNotHeld
+                            }
+                            Ok(Err(err)) => {
+                                warn!(
+                                    error = %err,
+                                    lock_key = self.lock_key,
+                                    "pg_advisory_unlock failed during planned shutdown handoff"
+                                );
+                                PgLockMonitorOutcome::UnlockSqlError(err.to_string())
+                            }
+                            Err(_) => {
+                                warn!(
+                                    lock_key = self.lock_key,
+                                    "pg_advisory_unlock timed out during planned shutdown handoff"
+                                );
+                                PgLockMonitorOutcome::UnlockTimedOut
+                            }
+                        };
                     }
                     _ = ticker.tick() => {
                         let check = tokio::time::timeout(
@@ -291,7 +333,7 @@ impl PgLeaderLock {
                                 metrics::gauge!("cinder_pg_leader_lock_held").set(0.0);
                                 on_lock_lost.cancel();
                                 let _ = self.conn.close().await;
-                                break;
+                                return PgLockMonitorOutcome::AlreadyLost;
                             }
                             Ok(Err(err)) => {
                                 error!(
@@ -302,7 +344,7 @@ impl PgLeaderLock {
                                 metrics::gauge!("cinder_pg_leader_lock_held").set(0.0);
                                 on_lock_lost.cancel();
                                 let _ = self.conn.close().await;
-                                break;
+                                return PgLockMonitorOutcome::AlreadyLost;
                             }
                             Err(_) => {
                                 warn!(
@@ -312,7 +354,7 @@ impl PgLeaderLock {
                                 metrics::gauge!("cinder_pg_leader_lock_held").set(0.0);
                                 on_lock_lost.cancel();
                                 let _ = self.conn.close().await;
-                                break;
+                                return PgLockMonitorOutcome::AlreadyLost;
                             }
                         }
                     }

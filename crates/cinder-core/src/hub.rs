@@ -373,10 +373,25 @@ impl RuntimeHub {
     }
 
     pub fn mark_peer_offline(&self, peer_id: &str) -> u64 {
+        self.mark_peer_offline_bound(peer_id, None, false)
+    }
+
+    /// Marks `peer_id` offline only if its current in-memory presence still belongs to
+    /// `expected_binding` (when supplied) and, if `require_via_tcp` is set, is currently
+    /// tracked as TCP-connected. Prevents a superseded TCP session from marking a newer
+    /// UDP or reassigned device binding offline (#1).
+    pub fn mark_peer_offline_bound(
+        &self,
+        peer_id: &str,
+        expected_binding: Option<&PeerBinding>,
+        require_via_tcp: bool,
+    ) -> u64 {
         let now_utc = Utc::now();
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.peers.get_mut(peer_id)
             && entry.online
+            && (!require_via_tcp || entry.via_tcp)
+            && (expected_binding.is_none() || entry.binding.as_ref() == expected_binding)
         {
             entry.online = false;
             let binding = entry.binding.clone();
@@ -568,6 +583,23 @@ impl RuntimeHub {
         relay_uuid: &str,
         grace: Duration,
     ) -> Option<RelayTicket> {
+        let never = CancellationToken::new();
+        self.claim_relay_ticket_with_grace_cancel(relay_uuid, grace, &never)
+            .await
+    }
+
+    /// Cancellable variant of [`Self::claim_relay_ticket_with_grace`] that aborts immediately
+    /// when `cancel` fires during graceful shutdown so long `arrival_grace` windows never stall
+    /// relay drain (S5).
+    pub async fn claim_relay_ticket_with_grace_cancel(
+        &self,
+        relay_uuid: &str,
+        grace: Duration,
+        cancel: &CancellationToken,
+    ) -> Option<RelayTicket> {
+        if cancel.is_cancelled() {
+            return None;
+        }
         if let Some(ticket) = self.try_claim_relay_ticket(relay_uuid) {
             return Some(ticket);
         }
@@ -588,6 +620,11 @@ impl RuntimeHub {
             // Register in Notify waiter list BEFORE re-checking the map so no wakeup can be lost.
             notified.as_mut().enable();
 
+            if cancel.is_cancelled() {
+                self.cleanup_ticket_waiter(relay_uuid, &notify);
+                return None;
+            }
+
             if let Some(ticket) = self.try_claim_relay_ticket(relay_uuid) {
                 self.cleanup_ticket_waiter(relay_uuid, &notify);
                 return Some(ticket);
@@ -598,10 +635,15 @@ impl RuntimeHub {
                 self.cleanup_ticket_waiter(relay_uuid, &notify);
                 return None;
             }
-            if tokio::time::timeout(deadline - now, notified)
-                .await
-                .is_err()
-            {
+            let wait_res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    self.cleanup_ticket_waiter(relay_uuid, &notify);
+                    return None;
+                }
+                res = tokio::time::timeout(deadline - now, notified) => res,
+            };
+            if wait_res.is_err() {
                 let res = self.try_claim_relay_ticket(relay_uuid);
                 self.cleanup_ticket_waiter(relay_uuid, &notify);
                 return res;

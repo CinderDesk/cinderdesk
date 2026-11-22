@@ -1669,6 +1669,11 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename_postgres() {
     // Device A's observation is STILL online and pending delayed flush!
     verify_r01_existing_device_peer_id_takeover(&store, &hub, &router).await;
 
+    // #2 (P1) & S1 (P2) on PostgreSQL 16: real REST DELETE user with non-canonical uppercase/
+    // unhyphenated UUID enforces self-delete guard and immediately revokes live SSE session
+    // metadata delivery; stale Device Detail PATCH/DELETE receives 409 Conflict!
+    verify_p1_delete_user_sse_revocation_and_s1_device_cas(&store, &hub, &router, true).await;
+
     store.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {test_schema} CASCADE"
@@ -2282,5 +2287,311 @@ async fn sse_r02_pending_event_after_resync_blocks_revoked_and_retransferred_use
         );
     }
 
+    store.close().await;
+}
+
+/// #2 (P1) + S1 (P2) shared dual-engine REST verifier (SQLite & PostgreSQL 16):
+/// - Real REST `DELETE /admin/api/users/{id}` (including uppercase and unhyphenated UUIDs on PG)
+///   blocks self-deletion (`409 Conflict`), enforces last-admin protection, AND immediately
+///   terminates existing high-privilege SSE streams so NO subsequent `SessionOpened`/`SessionClosed`
+///   metadata is delivered.
+/// - Real REST `GET/PATCH/DELETE /admin/api/devices/{peer_id}` exposes `binding_version` and
+///   rejects stale `(expected_device_id, expected_binding_version)` with `409 Conflict` after
+///   `peer_id` reuse without modifying or deleting the new device B.
+async fn verify_p1_delete_user_sse_revocation_and_s1_device_cas(
+    store: &Store,
+    hub: &Arc<RuntimeHub>,
+    router: &axum::Router,
+    test_non_canonical_uuid: bool,
+) {
+    use cinder_core::{AttemptId, RelayTicket};
+    use futures_util::StreamExt;
+
+    let admin_actor = store
+        .create_user(CreateUserInput {
+            username: "p1_admin_actor".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("Pass!1234").unwrap()),
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let admin_target = store
+        .create_user(CreateUserInput {
+            username: "p1_admin_target".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("Pass!1234").unwrap()),
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let (st, _, actor_login) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("host", "localhost")],
+        json!({"username": "p1_admin_actor", "password": "Pass!1234"}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let actor_jwt = serde_json::from_str::<Value>(&actor_login).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st, _, target_login) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("host", "localhost")],
+        json!({"username": "p1_admin_target", "password": "Pass!1234"}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let target_jwt = serde_json::from_str::<Value>(&target_login).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Self-delete check MUST reject even with uppercase/unhyphenated UUID on PG!
+    let self_delete_path = if test_non_canonical_uuid {
+        format!(
+            "/admin/api/users/{}",
+            admin_target.id.replace('-', "").to_uppercase()
+        )
+    } else {
+        format!("/admin/api/users/{}", admin_target.id)
+    };
+    let (st, _, _) = req_full(
+        router,
+        Method::DELETE,
+        &self_delete_path,
+        Some(&target_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "#2: self-delete must be blocked even with non-canonical UUID path"
+    );
+
+    // Open live SSE stream for admin_target (high-privilege subscriber to SessionOpened/Closed)
+    let (st, _, t_raw) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/events/ticket",
+        Some(&target_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket = serde_json::from_str::<Value>(&t_raw).unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/admin/api/events?ticket={ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut target_stream = resp.into_body().into_data_stream();
+    let hello = tokio::time::timeout(Duration::from_secs(2), target_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&hello).contains("event: hello"));
+
+    // Real REST delete of admin_target by admin_actor using UPPERCASE UUID on PG!
+    let delete_target_path = if test_non_canonical_uuid {
+        format!("/admin/api/users/{}", admin_target.id.to_uppercase())
+    } else {
+        format!("/admin/api/users/{}", admin_target.id)
+    };
+    let (st, _, _) = req_full(
+        router,
+        Method::DELETE,
+        &delete_target_path,
+        Some(&actor_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "#2: admin delete must succeed");
+
+    // Immediately open and close a real relay session on hub -> admin_target MUST receive ZERO
+    // post-deletion `session` events and its stream MUST terminate cleanly!
+    let now = std::time::Instant::now();
+    let guard = hub.register_relay_session(
+        &RelayTicket {
+            relay_uuid: "p1-post-delete-secret-session".to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: Some("990001".to_owned()),
+            source_remote_addr: SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(198, 51, 100, 99),
+                50000,
+            )),
+            target_peer_id: "990002".to_owned(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(30),
+        },
+        &tokio_util::sync::CancellationToken::new(),
+    );
+    drop(guard);
+
+    let next_chunk = tokio::time::timeout(Duration::from_secs(2), target_stream.next())
+        .await
+        .expect("#2: deleted user SSE stream must close promptly");
+    assert!(
+        next_chunk.is_none(),
+        "#2: deleted admin MUST NOT receive post-deletion session metadata: {:?}",
+        next_chunk.map(|r| r.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    );
+
+    // --- S1 REST check: Device Detail exposes `binding_version` and rejects stale PATCH/DELETE ---
+    let pid = "778000111";
+    store
+        .register_peer_pk_atomic_bound(cinder_core::PeerRecord {
+            peer_id: pid.to_owned(),
+            binding: None,
+            hw_uuid: b"s1-rest-hw-a".to_vec(),
+            pk: vec![0x31; 32],
+            last_ip: "198.51.100.31".to_owned(),
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    let (st, _, dev_a_raw) = req_full(
+        router,
+        Method::GET,
+        &format!("/admin/api/devices/{pid}"),
+        Some(&actor_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dev_a_json: Value = serde_json::from_str(&dev_a_raw).unwrap();
+    let dev_a_id = dev_a_json["id"].as_str().unwrap().to_owned();
+    let dev_a_bv = dev_a_json["binding_version"].as_i64().unwrap();
+
+    // Delete A cleanly with its matching CAS params and register B on the same peer_id
+    let (st, _, _) = req_full(
+        router,
+        Method::DELETE,
+        &format!(
+            "/admin/api/devices/{pid}?expected_device_id={dev_a_id}&expected_binding_version={dev_a_bv}"
+        ),
+        Some(&actor_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    store
+        .register_peer_pk_atomic_bound(cinder_core::PeerRecord {
+            peer_id: pid.to_owned(),
+            binding: None,
+            hw_uuid: b"s1-rest-hw-b".to_vec(),
+            pk: vec![0x32; 32],
+            last_ip: "198.51.100.32".to_owned(),
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    // Stale PATCH from A's detail page MUST return 409 Conflict and leave B unmodified
+    let (st, _, _) = req_full(
+        router,
+        Method::PATCH,
+        &format!("/admin/api/devices/{pid}"),
+        Some(&actor_jwt),
+        &[],
+        json!({
+            "alias": "WrongAliasFromStaleA",
+            "expected_device_id": dev_a_id,
+            "expected_binding_version": dev_a_bv,
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "S1: stale PATCH must return 409");
+
+    // Stale DELETE from A's detail page MUST return 409 Conflict and keep B alive
+    let (st, _, _) = req_full(
+        router,
+        Method::DELETE,
+        &format!(
+            "/admin/api/devices/{pid}?expected_device_id={dev_a_id}&expected_binding_version={dev_a_bv}"
+        ),
+        Some(&actor_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "S1: stale DELETE must return 409");
+
+    // Fresh GET shows B untouched, and PATCH with B's (id, binding_version) succeeds
+    let (st, _, dev_b_raw) = req_full(
+        router,
+        Method::GET,
+        &format!("/admin/api/devices/{pid}"),
+        Some(&actor_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dev_b_json: Value = serde_json::from_str(&dev_b_raw).unwrap();
+    assert!(dev_b_json["alias"].is_null());
+    let dev_b_id = dev_b_json["id"].as_str().unwrap().to_owned();
+    let dev_b_bv = dev_b_json["binding_version"].as_i64().unwrap();
+    assert_ne!(dev_b_id, dev_a_id);
+
+    let (st, _, patched_b_raw) = req_full(
+        router,
+        Method::PATCH,
+        &format!("/admin/api/devices/{pid}"),
+        Some(&actor_jwt),
+        &[],
+        json!({
+            "alias": "DeviceBConfirmed",
+            "expected_device_id": dev_b_id,
+            "expected_binding_version": dev_b_bv,
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&patched_b_raw).unwrap()["alias"],
+        "DeviceBConfirmed"
+    );
+    let _ = admin_actor.id;
+}
+
+#[tokio::test]
+async fn sqlite_p1_delete_user_sse_revocation_and_s1_device_cas() {
+    let (_tmp, store, hub, router) = setup_admin_env().await;
+    verify_p1_delete_user_sse_revocation_and_s1_device_cas(&store, &hub, &router, false).await;
     store.close().await;
 }

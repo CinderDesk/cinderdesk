@@ -29,6 +29,12 @@ use tracing::{debug, info, warn};
 const CHANNEL_CAPACITY: usize = 256;
 const UDP_OUTBOUND_CAPACITY: usize = 4096;
 
+#[derive(Clone)]
+struct TcpPeerEntry {
+    tx: mpsc::Sender<RendezvousMessage>,
+    binding: Option<PeerBinding>,
+}
+
 pub struct SignalState<P: PeerStore, A: AdmissionHook> {
     config: SignalConfig,
     keys: ServerKeys,
@@ -37,7 +43,7 @@ pub struct SignalState<P: PeerStore, A: AdmissionHook> {
     admission: Arc<A>,
     udp_tx: mpsc::Sender<(RendezvousMessage, SocketAddr)>,
     tcp_sessions: DashMap<SocketAddr, mpsc::Sender<RendezvousMessage>>,
-    tcp_peers: DashMap<String, mpsc::Sender<RendezvousMessage>>,
+    tcp_peers: DashMap<String, TcpPeerEntry>,
     relay_rotation: AtomicUsize,
     send_key_exchange: AtomicBool,
 }
@@ -123,17 +129,84 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         self.hub.remove_intent(norm_addr);
     }
 
-    pub(crate) fn register_tcp_peer(&self, peer_id: String, tx: mpsc::Sender<RendezvousMessage>) {
-        self.tcp_peers.insert(peer_id, tx);
+    pub(crate) fn register_tcp_peer(
+        &self,
+        peer_id: String,
+        binding: Option<PeerBinding>,
+        tx: mpsc::Sender<RendezvousMessage>,
+    ) {
+        self.tcp_peers.insert(peer_id, TcpPeerEntry { tx, binding });
     }
 
-    pub(crate) fn unregister_tcp_peer(&self, peer_id: &str, tx: &mpsc::Sender<RendezvousMessage>) {
+    pub(crate) fn evict_tcp_peer(&self, peer_id: &str) {
+        self.tcp_peers.remove(peer_id);
+    }
+
+    pub(crate) fn unregister_tcp_peer(
+        &self,
+        peer_id: &str,
+        binding: Option<&PeerBinding>,
+        tx: &mpsc::Sender<RendezvousMessage>,
+    ) {
         let removed = self
             .tcp_peers
-            .remove_if(peer_id, |_, existing| existing.same_channel(tx))
+            .remove_if(peer_id, |_, existing| existing.tx.same_channel(tx))
             .is_some();
         if removed {
-            self.hub.mark_peer_offline(peer_id);
+            self.hub.mark_peer_offline_bound(peer_id, binding, true);
+        }
+    }
+
+    /// Validates that a TCP peer heartbeat still belongs to the active channel and
+    /// authoritative DB `PeerBinding` before refreshing hub presence (#1).
+    /// Returns `false` if this TCP connection has been superseded and should close.
+    pub(crate) async fn refresh_tcp_peer_heartbeat(
+        &self,
+        peer_id: &str,
+        binding: Option<&PeerBinding>,
+        tx: &mpsc::Sender<RendezvousMessage>,
+        norm_addr: SocketAddr,
+    ) -> bool {
+        let is_active_channel = self
+            .tcp_peers
+            .get(peer_id)
+            .is_some_and(|e| e.tx.same_channel(tx) && e.binding.as_ref() == binding);
+        if !is_active_channel {
+            return false;
+        }
+        let db_matches = match self.peer_store.get_peer(peer_id).await {
+            Ok(Some(rec)) => rec.binding.is_none() || rec.binding.as_ref() == binding,
+            Ok(None) => false,
+            Err(_) => false,
+        };
+        if !db_matches {
+            let removed = self
+                .tcp_peers
+                .remove_if(peer_id, |_, existing| existing.tx.same_channel(tx))
+                .is_some();
+            if removed {
+                self.hub.mark_peer_offline_bound(peer_id, binding, true);
+            }
+            return false;
+        }
+        let _ = self
+            .hub
+            .try_record_peer_seen_bound(peer_id, binding.cloned(), norm_addr, true);
+        true
+    }
+
+    /// Returns `true` iff `peer_id` is currently online in `hub` within `presence_ttl`
+    /// AND its in-memory binding matches the authoritative `peer_store` binding.
+    pub async fn is_peer_online_verified(&self, peer_id: &str) -> bool {
+        let Some(presence) = self.hub.get_peer_presence(peer_id) else {
+            return false;
+        };
+        if !presence.online || presence.last_seen_mono.elapsed() >= self.config.presence_ttl {
+            return false;
+        }
+        match self.peer_store.get_peer(peer_id).await {
+            Ok(Some(rec)) => rec.binding.is_none() || presence.binding == rec.binding,
+            _ => false,
         }
     }
 
@@ -157,13 +230,32 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
     }
 
     pub async fn send_to_peer(&self, peer_id: &str, msg: RendezvousMessage) -> bool {
-        if let Some(tx) = self.tcp_peers.get(peer_id).map(|e| e.value().clone())
-            && tx.send(msg.clone()).await.is_ok()
-        {
-            return true;
+        let Ok(Some(db_record)) = self.peer_store.get_peer(peer_id).await else {
+            self.evict_tcp_peer(peer_id);
+            return false;
+        };
+        let expected_binding = db_record.binding.as_ref();
+        let presence = self.hub.get_peer_presence(peer_id);
+
+        if let Some(entry) = self.tcp_peers.get(peer_id).map(|e| e.value().clone()) {
+            let binding_ok =
+                expected_binding.is_none() || entry.binding.as_ref() == expected_binding;
+            let presence_allows_tcp = presence.as_ref().is_none_or(|p| {
+                p.via_tcp && (expected_binding.is_none() || p.binding.as_ref() == expected_binding)
+            });
+            if binding_ok && presence_allows_tcp {
+                if entry.tx.send(msg.clone()).await.is_ok() {
+                    return true;
+                }
+            } else if !binding_ok {
+                let _ = self
+                    .tcp_peers
+                    .remove_if(peer_id, |_, existing| existing.tx.same_channel(&entry.tx));
+            }
         }
-        if let Some(presence) = self.hub.get_peer_presence(peer_id)
+        if let Some(presence) = presence
             && !presence.via_tcp
+            && (expected_binding.is_none() || presence.binding.as_ref() == expected_binding)
         {
             self.send_udp(msg, presence.socket_addr).await;
             return true;
@@ -210,10 +302,25 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         metrics::counter!("cinder_signal_requests_total", "kind" => "register_peer").increment(1);
         let ip_str = norm.ip().to_string();
         let existing = self.peer_store.get_peer(&rp.id).await.ok().flatten();
+        let active_presence = self.hub.get_peer_presence(&rp.id);
         let (request_pk, binding) = match existing {
             Some(record) => {
                 let ip_changed = !norm.ip().is_loopback() && record.last_ip != ip_str;
-                (record.pk.len() != 32 || ip_changed, record.binding)
+                // #3: Only accept lightweight RegisterPeer keepalive without re-proving Ed25519
+                // identity when the current binding already has an active, authenticated UDP
+                // endpoint matching this exact `SocketAddr`. Prevents another host behind the
+                // same NAT exit IP from spoofing a reassigned `peer_id` before RegisterPk.
+                let confirmed_udp_endpoint = active_presence.as_ref().is_some_and(|p| {
+                    p.online
+                        && p.last_seen_mono.elapsed() < self.config.presence_ttl
+                        && !p.via_tcp
+                        && p.binding == record.binding
+                        && p.socket_addr == norm
+                });
+                (
+                    record.pk.len() != 32 || ip_changed || !confirmed_udp_endpoint,
+                    record.binding,
+                )
             }
             None => (true, None),
         };
@@ -318,6 +425,12 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 None,
             );
         }
+        // #1: If a peer authenticated via UDP (including a new device taking over a reused
+        // `peer_id` or an existing device switching from TCP to UDP), immediately evict any
+        // prior TCP channel so signaling never routes to a stale TCP socket.
+        if !via_tcp {
+            self.evict_tcp_peer(&rk.id);
+        }
         // Official RustDesk `rendezvous_mediator.rs` multiplies `keep_alive` by 1000 (seconds -> ms).
         let keep_alive = if via_tcp {
             self.config.tcp_keep_alive_secs as i32
@@ -380,14 +493,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             });
         }
 
-        let peer_exists = self
-            .peer_store
-            .get_peer(&ph.id)
-            .await
-            .ok()
-            .flatten()
-            .is_some();
-        if !peer_exists {
+        let Some(peer_record) = self.peer_store.get_peer(&ph.id).await.ok().flatten() else {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::PunchHoleResponse(
                     PunchHoleResponse {
@@ -396,7 +502,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     },
                 )),
             });
-        }
+        };
 
         let Some(presence) = self.hub.get_peer_presence(&ph.id) else {
             return Some(RendezvousMessage {
@@ -408,7 +514,10 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 )),
             });
         };
-        if !presence.online || presence.last_seen_mono.elapsed() >= self.config.presence_ttl {
+        if !presence.online
+            || presence.last_seen_mono.elapsed() >= self.config.presence_ttl
+            || (peer_record.binding.is_some() && presence.binding != peer_record.binding)
+        {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::PunchHoleResponse(
                     PunchHoleResponse {
@@ -546,7 +655,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             });
         }
 
-        if !self.hub.is_peer_online(&rf.id, self.config.presence_ttl) {
+        if !self.is_peer_online_verified(&rf.id).await {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
                     refuse_reason: "Remote desktop is offline".to_owned(),
@@ -914,9 +1023,12 @@ impl<P: PeerStore, A: AdmissionHook> SignalServer<P, A> {
             }
         }
 
-        if let Some(udp_task) = udp_guard.0.take() {
+        // #9: Keep `udp_task` inside `udp_guard` while awaiting so dropping/cancelling
+        // `SignalServer::run` mid-await still aborts the spawned UDP task immediately.
+        if let Some(udp_task) = udp_guard.0.as_mut() {
             let _ = udp_task.await;
         }
+        udp_guard.0 = None;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while tasks.join_next().await.is_some() {}
         })

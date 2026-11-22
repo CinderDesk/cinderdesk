@@ -89,13 +89,17 @@ impl RelayState {
             return Err(RelayError::InvalidHandshake);
         }
 
-        // Validate against RuntimeHub RelayTicket with bounded arrival-grace Notify window.
+        // Validate against RuntimeHub RelayTicket with bounded arrival-grace Notify window,
+        // aborting immediately on shutdown so long arrival_grace windows never stall drain (S5).
         // Never trust `rf.id` as source_peer_id (official clients may send target ID there).
         let Some(ticket) = self
             .hub
-            .claim_relay_ticket_with_grace(&rf.uuid, self.config.arrival_grace)
+            .claim_relay_ticket_with_grace_cancel(&rf.uuid, self.config.arrival_grace, &shutdown)
             .await
         else {
+            if shutdown.is_cancelled() {
+                return Ok(());
+            }
             warn!(
                 %remote_addr,
                 relay_uuid = %rf.uuid,
@@ -489,5 +493,55 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, RelayError::UnauthorizedTicket(_)));
+    }
+
+    /// S5: A relay leg waiting inside a long `arrival_grace` window (>1.75s) MUST abort
+    /// promptly when shutdown fires instead of exhausting the relay drain budget.
+    #[tokio::test]
+    async fn ticket_arrival_grace_wait_cancels_immediately_on_shutdown() {
+        let keys = ServerKeys::generate();
+        let hub = Arc::new(RuntimeHub::new());
+        let cfg = RelayConfig {
+            arrival_grace: Duration::from_secs(10),
+            ..RelayConfig::default()
+        };
+        let state = Arc::new(RelayState::new(cfg, keys.clone(), hub));
+        let (client, server) = tokio::io::duplex(1024);
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40002));
+        let shutdown = CancellationToken::new();
+
+        let mut framed = FramedStream::new(client, 65536);
+        framed
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                    uuid: "waiting-for-ticket-on-shutdown".to_owned(),
+                    licence_key: keys.public_key_base64().to_owned(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+
+        let cancel_bg = shutdown.clone();
+        let handle =
+            tokio::spawn(async move { state.handle_stream(server, addr, cancel_bg).await });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let started = Instant::now();
+        shutdown.cancel();
+
+        let res = tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("S5: ticket grace wait must exit promptly on shutdown")
+            .unwrap();
+        assert!(
+            res.is_ok(),
+            "S5: cancelled ticket waiter must exit cleanly: {res:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "S5: shutdown cancellation took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

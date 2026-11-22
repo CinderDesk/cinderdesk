@@ -230,30 +230,140 @@ impl PgStore {
         Ok(())
     }
 
+    /// One-time headless bootstrap of initial admin account (e.g. from `CINDER_BOOTSTRAP_ADMIN_*`).
+    ///
+    /// Persists `auth.bootstrap_admin_completed` in `system_settings` atomically so once
+    /// initialization has completed (or the username already exists on an upgraded DB),
+    /// deleting, disabling, demoting, or rotating the bootstrap admin will never recreate
+    /// or overwrite it on subsequent restarts (S3).
     pub async fn ensure_bootstrap_admin(
         &self,
         username: &str,
         password: &str,
     ) -> Result<Option<User>, StoreError> {
-        if self.get_user_by_username(username).await?.is_some() {
+        let marker_exists: Option<(String,)> =
+            sqlx::query_as("SELECT key FROM system_settings WHERE key = $1")
+                .bind(crate::postgres::BOOTSTRAP_ADMIN_COMPLETED_KEY)
+                .fetch_optional(&self.pool)
+                .await?;
+        if marker_exists.is_some() {
             return Ok(None);
         }
-        let password_hash = hash_password(password)?;
-        match self
-            .create_user(CreateUserInput {
-                username: username.to_owned(),
-                email: None,
-                display_name: Some("Administrator".to_owned()),
-                password_hash: Some(password_hash),
-                role: "admin".to_owned(),
-                note: Some("Bootstrapped admin account".to_owned()),
-            })
-            .await
-        {
-            Ok(user) => Ok(Some(user)),
-            Err(StoreError::Conflict(_)) => Ok(None),
-            Err(err) => Err(err),
+
+        let trimmed = username.trim();
+        validate_username(trimmed)?;
+        let norm = normalize_identifier(trimmed);
+        let password_hash = if self.get_user_by_username(trimmed).await?.is_none() {
+            Some(hash_password(password)?)
+        } else {
+            None
+        };
+
+        let now = Utc::now();
+        let marker_json = serde_json::json!({
+            "username": trimmed,
+            "completed_at": now.to_rfc3339(),
+        });
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))")
+            .execute(&mut *tx)
+            .await?;
+
+        let tx_marker: Option<(String,)> =
+            sqlx::query_as("SELECT key FROM system_settings WHERE key = $1")
+                .bind(crate::postgres::BOOTSTRAP_ADMIN_COMPLETED_KEY)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if tx_marker.is_some() {
+            tx.rollback().await?;
+            return Ok(None);
         }
+
+        let existing: Option<(Uuid,)> =
+            sqlx::query_as("SELECT id FROM users WHERE username_norm = $1")
+                .bind(&norm)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if existing.is_some() {
+            sqlx::query(
+                "INSERT INTO system_settings (key, value_json, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (key) DO NOTHING",
+            )
+            .bind(crate::postgres::BOOTSTRAP_ADMIN_COMPLETED_KEY)
+            .bind(&marker_json)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        let password_hash = match password_hash {
+            Some(h) => h,
+            None => hash_password(password)?,
+        };
+        let id = Uuid::now_v7();
+        let insert_res = sqlx::query(
+            "INSERT INTO users (
+                id, username, username_norm, email, email_norm,
+                display_name, password_hash, role, is_active, totp_enabled,
+                token_version, note, created_at, updated_at
+             ) VALUES ($1, $2, $3, NULL, NULL, $4, $5, 'admin', TRUE, FALSE, 1, $6, $7, $8)",
+        )
+        .bind(id)
+        .bind(trimmed)
+        .bind(&norm)
+        .bind("Administrator")
+        .bind(&password_hash)
+        .bind("Bootstrapped admin account")
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(err) = insert_res {
+            if is_pg_unique_violation(&err) {
+                sqlx::query(
+                    "INSERT INTO system_settings (key, value_json, updated_at)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (key) DO NOTHING",
+                )
+                .bind(crate::postgres::BOOTSTRAP_ADMIN_COMPLETED_KEY)
+                .bind(&marker_json)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Ok(None);
+            }
+            tx.rollback().await?;
+            return Err(StoreError::Sqlx(err));
+        }
+
+        sqlx::query(
+            "INSERT INTO system_settings (key, value_json, updated_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(crate::postgres::BOOTSTRAP_ADMIN_COMPLETED_KEY)
+        .bind(&marker_json)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        let created: PgUserRow = sqlx::query_as(
+            "SELECT id, username, email, display_name, password_hash, role, is_active,
+                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
+             FROM users WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(created.into()))
     }
 
     pub async fn list_accessible_users(

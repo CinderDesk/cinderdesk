@@ -63,7 +63,7 @@ where
             framed.send_message(&reply).await?;
         }
         Some(rendezvous_message::Union::OnlineRequest(req)) => {
-            let states = build_online_bitmap(&state, &req.peers);
+            let states = build_online_bitmap_verified(&state, &req.peers).await;
             let reply = RendezvousMessage {
                 union: Some(rendezvous_message::Union::OnlineResponse(OnlineResponse {
                     states,
@@ -77,6 +77,23 @@ where
     }
 
     Ok(())
+}
+
+/// Encodes online presence as a packed MSB-first bitset matching upstream `hbbs`,
+/// verifying each online hub entry against the authoritative `PeerStore` binding (#1/#3).
+pub async fn build_online_bitmap_verified<P: PeerStore, A: AdmissionHook>(
+    state: &SignalState<P, A>,
+    peers: &[String],
+) -> Bytes {
+    let mut states = BytesMut::zeroed(peers.len().div_ceil(8));
+    for (idx, peer_id) in peers.iter().enumerate() {
+        if state.is_peer_online_verified(peer_id).await {
+            let byte_idx = idx / 8;
+            let bit_idx = 7 - (idx % 8);
+            states[byte_idx] |= 0x01 << bit_idx;
+        }
+    }
+    states.freeze()
 }
 
 /// Encodes online presence as a packed MSB-first bitset matching upstream `hbbs`.

@@ -1,4 +1,4 @@
-use cinder_core::{MasterKey, ServerKeys};
+use cinder_core::{MasterKey, PublicKeyFileStatus, ServerKeys};
 use cinder_store::{CanaryCheckStatus, PgLeaderLock, Store};
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
@@ -76,20 +76,35 @@ pub async fn run_doctor(cfg: DoctorConfig<'_>) -> Result<(), Box<dyn std::error:
                 }
             }
         }
-        // N08: Strictly read-only identity key load — never writes a missing `id_ed25519.pub`.
-        match ServerKeys::load_readonly(cfg.data_dir) {
-            Ok((keys, true)) => checks.push(DoctorCheck {
+        // N08 / S6a: Strictly read-only identity key load — never writes or modifies
+        // `id_ed25519.pub`, and verifies existing `.pub` content matches the private key.
+        match ServerKeys::load_readonly_verified(cfg.data_dir) {
+            Ok((keys, PublicKeyFileStatus::Matched)) => checks.push(DoctorCheck {
                 name: "identity_key",
                 status: "ok",
                 detail: format!("valid Ed25519 keypair (pub={})", keys.public_key_base64()),
             }),
-            Ok((keys, false)) => checks.push(DoctorCheck {
+            Ok((keys, PublicKeyFileStatus::Missing)) => checks.push(DoctorCheck {
                 name: "identity_key",
                 status: "warn",
                 detail: format!(
                     "valid private key (pub={}), but id_ed25519.pub is missing (not written by read-only doctor; will regenerate on serve/keygen)",
                     keys.public_key_base64()
                 ),
+            }),
+            Ok((_keys, PublicKeyFileStatus::Mismatch { expected, actual })) => {
+                checks.push(DoctorCheck {
+                    name: "identity_key",
+                    status: "fail",
+                    detail: format!(
+                        "id_ed25519.pub does not match id_ed25519 private key (expected={expected}, found={actual})"
+                    ),
+                });
+            }
+            Ok((_keys, PublicKeyFileStatus::Corrupted(reason))) => checks.push(DoctorCheck {
+                name: "identity_key",
+                status: "fail",
+                detail: format!("id_ed25519.pub is corrupted: {reason}"),
             }),
             Err(err) => checks.push(DoctorCheck {
                 name: "identity_key",
@@ -326,46 +341,70 @@ pub async fn run_doctor(cfg: DoctorConfig<'_>) -> Result<(), Box<dyn std::error:
         });
     }
 
-    // 6. Optional bind port availability probes
-    if cfg.check_ports {
-        probe_tcp(
-            &mut checks,
-            "port_nat_tcp",
-            SocketAddr::new(cfg.bind_ip, cfg.nat_port),
-        )
-        .await;
-        probe_tcp(
-            &mut checks,
+    // 6. Listener config conflict check (S6b) + optional live port probes
+    let mut tcp_listeners: Vec<(&'static str, SocketAddr)> = vec![
+        ("port_nat_tcp", SocketAddr::new(cfg.bind_ip, cfg.nat_port)),
+        (
             "port_signal_tcp",
             SocketAddr::new(cfg.bind_ip, cfg.rendezvous_port),
-        )
-        .await;
+        ),
+        (
+            "port_relay_tcp",
+            SocketAddr::new(cfg.bind_ip, cfg.relay_port),
+        ),
+        (
+            "port_api_tcp",
+            SocketAddr::new(cfg.api_bind_ip, cfg.api_port),
+        ),
+    ];
+    if cfg.metrics_enabled {
+        tcp_listeners.push((
+            "port_metrics_tcp",
+            SocketAddr::new(cfg.metrics_bind_ip, cfg.metrics_port),
+        ));
+    }
+
+    let mut tcp_conflicts = Vec::new();
+    for i in 0..tcp_listeners.len() {
+        for j in (i + 1)..tcp_listeners.len() {
+            let (name_a, addr_a) = tcp_listeners[i];
+            let (name_b, addr_b) = tcp_listeners[j];
+            if tcp_addrs_conflict(addr_a, addr_b) {
+                tcp_conflicts.push(format!(
+                    "{name_a} ({addr_a}) conflicts with {name_b} ({addr_b})"
+                ));
+            }
+        }
+    }
+    if tcp_conflicts.is_empty() {
+        checks.push(DoctorCheck {
+            name: "port_config_conflicts",
+            status: "ok",
+            detail: "no conflicting TCP listener addresses configured".to_owned(),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "port_config_conflicts",
+            status: "fail",
+            detail: format!("conflicting TCP listeners: {}", tcp_conflicts.join("; ")),
+        });
+    }
+
+    if cfg.check_ports {
+        // Hold bound TCP listeners across the probe loop so simultaneous-bind conflicts
+        // (including dual-stack/wildcard overlaps) are caught by the OS kernel as well (S6b),
+        // while still allowing legitimate same-port TCP+UDP (`port_signal_tcp` + `port_signal_udp`).
+        let mut held_tcp: Vec<TcpListener> = Vec::new();
+        for (name, addr) in tcp_listeners {
+            probe_tcp(&mut checks, &mut held_tcp, name, addr).await;
+        }
         probe_udp(
             &mut checks,
             "port_signal_udp",
             SocketAddr::new(cfg.bind_ip, cfg.rendezvous_port),
         )
         .await;
-        probe_tcp(
-            &mut checks,
-            "port_relay_tcp",
-            SocketAddr::new(cfg.bind_ip, cfg.relay_port),
-        )
-        .await;
-        probe_tcp(
-            &mut checks,
-            "port_api_tcp",
-            SocketAddr::new(cfg.api_bind_ip, cfg.api_port),
-        )
-        .await;
-        if cfg.metrics_enabled {
-            probe_tcp(
-                &mut checks,
-                "port_metrics_tcp",
-                SocketAddr::new(cfg.metrics_bind_ip, cfg.metrics_port),
-            )
-            .await;
-        }
+        drop(held_tcp);
     }
 
     let failed = checks.iter().filter(|c| c.status == "fail").count();
@@ -410,10 +449,27 @@ pub async fn run_doctor(cfg: DoctorConfig<'_>) -> Result<(), Box<dyn std::error:
     }
 }
 
-async fn probe_tcp(checks: &mut Vec<DoctorCheck>, name: &'static str, addr: SocketAddr) {
+fn tcp_addrs_conflict(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() == 0 || b.port() == 0 || a.port() != b.port() {
+        return false;
+    }
+    match (a.ip(), b.ip()) {
+        (IpAddr::V4(ia), IpAddr::V4(ib)) => ia == ib || ia.is_unspecified() || ib.is_unspecified(),
+        (IpAddr::V6(ia), IpAddr::V6(ib)) => ia == ib || ia.is_unspecified() || ib.is_unspecified(),
+        (IpAddr::V4(_), IpAddr::V6(ib)) => ib.is_unspecified(),
+        (IpAddr::V6(ia), IpAddr::V4(_)) => ia.is_unspecified(),
+    }
+}
+
+async fn probe_tcp(
+    checks: &mut Vec<DoctorCheck>,
+    held: &mut Vec<TcpListener>,
+    name: &'static str,
+    addr: SocketAddr,
+) {
     match TcpListener::bind(addr).await {
         Ok(listener) => {
-            drop(listener);
+            held.push(listener);
             checks.push(DoctorCheck {
                 name,
                 status: "ok",

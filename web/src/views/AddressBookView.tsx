@@ -179,6 +179,25 @@ export default function AddressBookView() {
           <div className="cinder-muted p-10 text-center text-sm">
             Loading address book...
           </div>
+        ) : abQuery.isError ? (
+          <div
+            role="alert"
+            className="flex flex-col items-center justify-center gap-3 p-10 text-center text-sm text-rose-600 dark:text-rose-400"
+          >
+            <p>
+              Failed to load address book:{" "}
+              {abQuery.error instanceof Error
+                ? abQuery.error.message
+                : "unexpected error"}
+            </p>
+            <button
+              type="button"
+              onClick={() => void abQuery.refetch()}
+              className="cinder-elevated rounded-lg px-3 py-1.5 text-xs font-medium"
+            >
+              Retry
+            </button>
+          </div>
         ) : !abQuery.data || abQuery.data.peers.length === 0 ? (
           <div className="cinder-muted p-10 text-center text-sm">
             Your personal address book is empty.
