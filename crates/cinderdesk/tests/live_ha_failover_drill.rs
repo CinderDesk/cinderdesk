@@ -314,7 +314,7 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
                 Ok(rep)
                     if matches!(
                         rep.union,
-                        Some(rendezvous_message::Union::RegisterPeerResponse(_))
+                        Some(rendezvous_message::Union::RegisterPeerResponse(r)) if !r.request_pk
                     ) =>
                 {
                     last_admit = Instant::now();

@@ -20,6 +20,15 @@ const MASTER_KEY_CANARY_KEY: &str = "security.master_key_canary";
 const MASTER_KEY_CANARY_PLAINTEXT: &[u8] = b"cinderdesk-master-key-check-v1";
 pub(crate) const DEVICE_IDENTITY_VERSION_KEY: &str = "authz.device_identity_version";
 
+/// Exact SHA-384 digest of the pre-v0.1 M2 (`56679d0`) `0003_m2_audit_hardening.sql`.
+/// Recognized explicitly in `SqliteStore::migrate()` so existing M2 databases upgrade
+/// cleanly to the MAC-preserving 0003 while any unknown/tampered checksum is still rejected.
+const LEGACY_M2_0003_CHECKSUM: [u8; 48] = [
+    0x78, 0x67, 0x11, 0xc8, 0x60, 0x3f, 0xa2, 0x66, 0x11, 0xf1, 0x18, 0x3c, 0x6b, 0x7a, 0x69, 0xfb,
+    0x4f, 0xd9, 0x6c, 0x70, 0xf3, 0x53, 0x0e, 0x3a, 0x8c, 0x07, 0xb5, 0xd3, 0x9b, 0x44, 0xdd, 0xa6,
+    0xcb, 0x8f, 0x06, 0x44, 0x45, 0x34, 0x9d, 0x66, 0xa9, 0x1d, 0x4d, 0x37, 0xdb, 0x08, 0x1f, 0x1b,
+];
+
 pub(crate) async fn bump_device_identity_version_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     now: i64,
@@ -150,8 +159,72 @@ impl SqliteStore {
     }
 
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        sqlite_migrator().run(&self.write_pool).await?;
+        let migrator = sqlite_migrator();
+        self.reconcile_legacy_m2_0003_checksum(&migrator).await?;
+        migrator.run(&self.write_pool).await?;
         info!("SQLite migrations up to date");
+        Ok(())
+    }
+
+    /// F02: Upgrades databases that already applied the pre-v0.1 M2 (`56679d0`) version of
+    /// migration `0003` (identified strictly by its exact 48-byte SHA-384 digest) to the
+    /// MAC-preserving `0003` digest, while leaving any unknown/tampered checksum untouched
+    /// so `sqlx::Migrator` rejects it with `VersionMismatch(3)`.
+    async fn reconcile_legacy_m2_0003_checksum(
+        &self,
+        migrator: &Migrator,
+    ) -> Result<(), StoreError> {
+        let Some(new_m3) = migrator.migrations.iter().find(|m| m.version == 3) else {
+            return Ok(());
+        };
+        let mut tx = self.begin_write().await?;
+        let has_table: Option<(String,)> = sqlx::query_as(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if has_table.is_none() {
+            tx.rollback().await?;
+            return Ok(());
+        }
+
+        let applied: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT checksum FROM _sqlx_migrations WHERE version = 3 AND success = 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some((stored_checksum,)) = applied
+            && stored_checksum.as_slice() == LEGACY_M2_0003_CHECKSUM.as_slice()
+        {
+            // Backfill any remaining JSON MAC into mac_address (idempotent no-op if already scrubbed).
+            sqlx::query(
+                "UPDATE devices
+                 SET mac_address = json_extract(info_json, '$.mac')
+                 WHERE (mac_address IS NULL OR TRIM(mac_address) = '')
+                   AND info_json IS NOT NULL
+                   AND json_valid(info_json)
+                   AND json_type(info_json) = 'object'
+                   AND json_type(info_json, '$.mac') = 'text'
+                   AND TRIM(json_extract(info_json, '$.mac')) != ''",
+            )
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE _sqlx_migrations
+                 SET checksum = ?
+                 WHERE version = 3 AND checksum = ?",
+            )
+            .bind(new_m3.checksum.as_ref())
+            .bind(LEGACY_M2_0003_CHECKSUM.as_slice())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            info!("reconciled legacy pre-v0.1 M2 migration 0003 checksum to MAC-preserving 0003");
+        } else {
+            tx.rollback().await?;
+        }
         Ok(())
     }
 

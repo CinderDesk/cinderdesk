@@ -752,6 +752,24 @@ impl SqliteStore {
         Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
+    /// Returns `(peer_id -> created_at)` for every device owned by `user_id` so presence
+    /// snapshots & overview counts reject stale in-memory observations recorded before a
+    /// reused `peer_id` was created for this device.
+    pub async fn list_owned_peer_created_at(
+        &self,
+        user_id: &str,
+    ) -> Result<std::collections::HashMap<String, DateTime<Utc>>, StoreError> {
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT peer_id, created_at FROM devices WHERE owner_user_id = ?")
+                .bind(user_id)
+                .fetch_all(&self.read_pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, created_ms)| (id, ms_to_dt(created_ms)))
+            .collect())
+    }
+
     // -----------------------------------------------------------------------
     // Admin Fleet Devices CRUD & Summary
     // -----------------------------------------------------------------------

@@ -729,7 +729,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let pg_lock_handle = pg_leader_lock
                 .map(|lock| lock.spawn_monitor(shutdown.clone(), pg_lock_release.clone()));
 
-            let mut metrics_handle = if let Some(handle) = prom_handle {
+            let metrics_handle = if let Some(handle) = prom_handle {
                 let metrics_server = MetricsServer::bind(&metrics_cfg, handle).await?;
                 Some(tokio::spawn(metrics_server.run(shutdown.clone())))
             } else {
@@ -756,15 +756,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             let api_server = ApiServer::bind(api_state).await?;
 
-            let mut sig_handle = tokio::spawn(signal_server.run(shutdown.clone()));
-            let mut rel_handle = tokio::spawn(relay_server.run(shutdown.clone()));
-            let mut api_handle = tokio::spawn(api_server.run(shutdown.clone()));
+            let sig_handle = tokio::spawn(signal_server.run(shutdown.clone()));
+            let rel_handle = tokio::spawn(relay_server.run(shutdown.clone()));
+            let api_handle = tokio::spawn(api_server.run(shutdown.clone()));
 
             let flush_hub = Arc::clone(&hub);
             let flush_store = store.clone();
             let flush_shutdown = shutdown.clone();
             let audit_notify = hub.audit_notify();
-            let mut flush_handle = tokio::spawn(async move {
+            let flush_handle = tokio::spawn(async move {
                 let mut flush_ticker = tokio::time::interval(PRESENCE_FLUSH_INTERVAL);
                 flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 flush_ticker.tick().await;
@@ -805,148 +805,242 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             shutdown.cancel();
 
-            let mut phase_a_incomplete = false;
-            match tokio::time::timeout(Duration::from_secs(2), async {
-                let (sig, rel, api, fl, met) = tokio::join!(
-                    &mut sig_handle,
-                    &mut rel_handle,
-                    &mut api_handle,
-                    &mut flush_handle,
-                    async {
-                        match metrics_handle.as_mut() {
-                            Some(h) => Some(h.await),
-                            None => None,
+            run_shutdown_sequence(
+                ShutdownTasks {
+                    signal: sig_handle,
+                    relay: rel_handle,
+                    api: api_handle,
+                    flush: flush_handle,
+                    metrics: metrics_handle,
+                },
+                ShutdownBudgets::PRODUCTION,
+                triggered_by_lock_loss,
+                Arc::clone(&hub),
+                pg_lock_release,
+                pg_lock_handle,
+                || flush_runtime_state(&hub, &store),
+                || async {
+                    match store.wal_checkpoint_truncate().await {
+                        Ok(Some(report)) => {
+                            if report.busy != 0 || report.checkpointed_frames < report.log_frames {
+                                warn!(
+                                    busy = report.busy,
+                                    log_frames = report.log_frames,
+                                    checkpointed_frames = report.checkpointed_frames,
+                                    "WAL checkpoint completed partially or reported busy reader (committed transactions remain durable in WAL)"
+                                );
+                            } else {
+                                info!(
+                                    log_frames = report.log_frames,
+                                    checkpointed_frames = report.checkpointed_frames,
+                                    "WAL checkpoint(TRUNCATE) completed cleanly"
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!(error = %err, "WAL checkpoint(TRUNCATE) failed during shutdown");
                         }
                     }
-                );
-                (sig, rel, api, fl, met)
-            })
+                    // N07: Always close DB connection pool BEFORE releasing the PG leader lock so
+                    // no pooled DB statement from this process can overlap with a promoted standby.
+                    store.close().await;
+                },
+            )
             .await
-            {
-                Err(_) => {
-                    phase_a_incomplete = true;
-                    // N07: Explicitly abort any ingress/relay/API tasks that outlived Phase A
-                    // so they cannot continue running detached during Phase B or lock handoff.
-                    sig_handle.abort();
-                    rel_handle.abort();
-                    api_handle.abort();
-                    flush_handle.abort();
-                    if let Some(ref h) = metrics_handle {
-                        h.abort();
-                    }
-                    let _ = tokio::time::timeout(Duration::from_millis(250), async {
-                        let _ = tokio::join!(
-                            &mut sig_handle,
-                            &mut rel_handle,
-                            &mut api_handle,
-                            &mut flush_handle
-                        );
-                    })
-                    .await;
-                    warn!(
-                        "Phase A shutdown exceeded 2s budget; aborted remaining ingress/relay tasks"
-                    );
-                }
-                Ok((sig, rel, api, fl, met)) => {
-                    if !matches!(sig, Ok(Ok(()))) {
-                        phase_a_incomplete = true;
-                        warn!(result = ?sig, "cinder-signal exited abnormally during shutdown");
-                    }
-                    if !matches!(rel, Ok(Ok(()))) {
-                        phase_a_incomplete = true;
-                        warn!(result = ?rel, "cinder-relay did not drain cleanly during shutdown");
-                    }
-                    if !matches!(api, Ok(Ok(()))) {
-                        phase_a_incomplete = true;
-                        warn!(result = ?api, "cinder-api exited abnormally during shutdown");
-                    }
-                    if fl.is_err() {
-                        phase_a_incomplete = true;
-                        warn!(result = ?fl, "background flush task panicked during shutdown");
-                    }
-                    if let Some(m) = met
-                        && !matches!(m, Ok(Ok(())))
-                    {
-                        warn!(result = ?m, "cinder-metrics exited abnormally during shutdown");
-                    }
-                }
+        }
+    }
+}
+
+struct ShutdownTasks<E1, E2, E3, E4> {
+    signal: tokio::task::JoinHandle<Result<(), E1>>,
+    relay: tokio::task::JoinHandle<Result<(), E2>>,
+    api: tokio::task::JoinHandle<Result<(), E3>>,
+    flush: tokio::task::JoinHandle<()>,
+    metrics: Option<tokio::task::JoinHandle<Result<(), E4>>>,
+}
+
+#[derive(Clone, Copy)]
+struct ShutdownBudgets {
+    phase_a: Duration,
+    abort_grace: Duration,
+    phase_b_flush: Duration,
+    phase_b_finalize: Duration,
+}
+
+impl ShutdownBudgets {
+    const PRODUCTION: Self = Self {
+        phase_a: Duration::from_secs(2),
+        abort_grace: Duration::from_millis(250),
+        phase_b_flush: Duration::from_secs(3),
+        phase_b_finalize: Duration::from_secs(2),
+    };
+}
+
+/// Polls a `JoinHandle` at most once: clears `slot` immediately upon completion so a cancelled
+/// outer `timeout` + `join!` can NEVER poll an already-completed `JoinHandle` a second time
+/// (which panics/aborts in Tokio 1.54+ under `panic = "abort"`).
+async fn await_handle_once<T>(
+    slot: &mut Option<tokio::task::JoinHandle<T>>,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let handle = slot.as_mut()?;
+    let res = handle.await;
+    *slot = None;
+    Some(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_shutdown_sequence<E1, E2, E3, E4, FFlush, FutFlush, FClose, FutClose>(
+    tasks: ShutdownTasks<E1, E2, E3, E4>,
+    budgets: ShutdownBudgets,
+    triggered_by_lock_loss: bool,
+    hub: Arc<RuntimeHub>,
+    pg_lock_release: CancellationToken,
+    pg_lock_handle: Option<tokio::task::JoinHandle<()>>,
+    flush_fn: FFlush,
+    close_fn: FClose,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    E1: std::fmt::Debug,
+    E2: std::fmt::Debug,
+    E3: std::fmt::Debug,
+    E4: std::fmt::Debug,
+    FFlush: FnOnce() -> FutFlush,
+    FutFlush: std::future::Future<Output = Result<(), String>>,
+    FClose: FnOnce() -> FutClose,
+    FutClose: std::future::Future<Output = ()>,
+{
+    let mut sig_slot = Some(tasks.signal);
+    let mut rel_slot = Some(tasks.relay);
+    let mut api_slot = Some(tasks.api);
+    let mut flush_slot = Some(tasks.flush);
+    let mut metrics_slot = tasks.metrics;
+
+    let mut phase_a_incomplete = false;
+    match tokio::time::timeout(budgets.phase_a, async {
+        tokio::join!(
+            await_handle_once(&mut sig_slot),
+            await_handle_once(&mut rel_slot),
+            await_handle_once(&mut api_slot),
+            await_handle_once(&mut flush_slot),
+            await_handle_once(&mut metrics_slot),
+        )
+    })
+    .await
+    {
+        Err(_) => {
+            phase_a_incomplete = true;
+            // F05/N07: Abort ONLY tasks still remaining in `Some(_)` — already-completed tasks
+            // were cleared to `None` inside `await_handle_once` and are NEVER polled again.
+            if let Some(ref h) = sig_slot {
+                h.abort();
             }
-
-            // Phase B: Final persistence flush (3s) separated from WAL checkpoint, DB pool close & PG lock release (2s)
-            info!("Phase B flushing pending presence & relay audits and finalizing storage");
-            let flush_outcome =
-                tokio::time::timeout(Duration::from_secs(3), flush_runtime_state(&hub, &store))
-                    .await;
-            let clean_for_early_lock_release =
-                !triggered_by_lock_loss && !phase_a_incomplete && flush_outcome.is_ok();
-
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                match store.wal_checkpoint_truncate().await {
-                    Ok(Some(report)) => {
-                        if report.busy != 0 || report.checkpointed_frames < report.log_frames {
-                            warn!(
-                                busy = report.busy,
-                                log_frames = report.log_frames,
-                                checkpointed_frames = report.checkpointed_frames,
-                                "WAL checkpoint completed partially or reported busy reader (committed transactions remain durable in WAL)"
-                            );
-                        } else {
-                            info!(
-                                log_frames = report.log_frames,
-                                checkpointed_frames = report.checkpointed_frames,
-                                "WAL checkpoint(TRUNCATE) completed cleanly"
-                            );
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        warn!(error = %err, "WAL checkpoint(TRUNCATE) failed during shutdown");
-                    }
-                }
-                // N07: Always close DB connection pool BEFORE releasing the PG leader lock so
-                // no pooled DB statement from this process can overlap with a promoted standby.
-                store.close().await;
-                if clean_for_early_lock_release {
-                    pg_lock_release.cancel();
-                    if let Some(lock_task) = pg_lock_handle {
-                        let _ = lock_task.await;
-                    }
-                } else if !triggered_by_lock_loss && pg_lock_handle.is_some() {
-                    warn!(
-                        phase_a_incomplete,
-                        flush_timed_out = flush_outcome.is_err(),
-                        "skipping early PG leader lock release after incomplete shutdown; lock will release on process exit"
-                    );
-                }
+            if let Some(ref h) = rel_slot {
+                h.abort();
+            }
+            if let Some(ref h) = api_slot {
+                h.abort();
+            }
+            if let Some(ref h) = flush_slot {
+                h.abort();
+            }
+            if let Some(ref h) = metrics_slot {
+                h.abort();
+            }
+            let _ = tokio::time::timeout(budgets.abort_grace, async {
+                let _ = tokio::join!(
+                    await_handle_once(&mut sig_slot),
+                    await_handle_once(&mut rel_slot),
+                    await_handle_once(&mut api_slot),
+                    await_handle_once(&mut flush_slot),
+                    await_handle_once(&mut metrics_slot),
+                );
             })
             .await;
-
-            if triggered_by_lock_loss {
-                return Err("exiting fail-closed due to PostgreSQL leader lock loss".into());
+            warn!(
+                "Phase A shutdown exceeded {:?} budget; aborted remaining ingress/relay tasks",
+                budgets.phase_a
+            );
+        }
+        Ok((sig, rel, api, fl, met)) => {
+            if !matches!(sig, Some(Ok(Ok(())))) {
+                phase_a_incomplete = true;
+                warn!(result = ?sig, "cinder-signal exited abnormally during shutdown");
             }
-
-            let remaining_audits = hub.pending_completed_sessions().len();
-            let remaining_presence = hub.dirty_presence_len();
-            match flush_outcome {
-                Err(_) => Err(format!(
-                    "Phase B persistence flush timed out ({remaining_audits} unpersisted relay audits, {remaining_presence} pending presence updates remaining)"
-                )
-                .into()),
-                Ok(Err(err)) => Err(format!(
-                    "Phase B persistence flush failed ({remaining_audits} unpersisted relay audits, {remaining_presence} pending presence updates remaining): {err}"
-                )
-                .into()),
-                Ok(Ok(())) if remaining_audits > 0 || remaining_presence > 0 || phase_a_incomplete => {
-                    Err(format!(
-                        "shutdown finished with incomplete drain (phase_a_incomplete={phase_a_incomplete}, remaining_audits={remaining_audits}, remaining_presence={remaining_presence})"
-                    )
-                    .into())
-                }
-                Ok(Ok(())) => {
-                    info!("Phase B shutdown complete");
-                    Ok(())
-                }
+            if !matches!(rel, Some(Ok(Ok(())))) {
+                phase_a_incomplete = true;
+                warn!(result = ?rel, "cinder-relay did not drain cleanly during shutdown");
             }
+            if !matches!(api, Some(Ok(Ok(())))) {
+                phase_a_incomplete = true;
+                warn!(result = ?api, "cinder-api exited abnormally during shutdown");
+            }
+            if !matches!(fl, Some(Ok(()))) {
+                phase_a_incomplete = true;
+                warn!(result = ?fl, "background flush task panicked during shutdown");
+            }
+            if let Some(m) = met
+                && !matches!(m, Ok(Ok(())))
+            {
+                warn!(result = ?m, "cinder-metrics exited abnormally during shutdown");
+            }
+        }
+    }
+
+    // Phase B: Final persistence flush separated from WAL checkpoint, DB pool close & PG lock release
+    info!("Phase B flushing pending presence & relay audits and finalizing storage");
+    let flush_outcome = tokio::time::timeout(budgets.phase_b_flush, flush_fn()).await;
+    let remaining_audits = hub.pending_completed_sessions().len();
+    let remaining_presence = hub.dirty_presence_len();
+    // F05/N07: Approve voluntary early PG leader-lock release ONLY when Phase A drained cleanly
+    // AND Phase B final persistence succeeded (`Ok(Ok(()))`) with zero unpersisted items remaining.
+    let clean_for_early_lock_release = !triggered_by_lock_loss
+        && !phase_a_incomplete
+        && matches!(flush_outcome, Ok(Ok(())))
+        && remaining_audits == 0
+        && remaining_presence == 0;
+
+    let _ = tokio::time::timeout(budgets.phase_b_finalize, async {
+        close_fn().await;
+        if clean_for_early_lock_release {
+            pg_lock_release.cancel();
+            if let Some(lock_task) = pg_lock_handle {
+                let _ = lock_task.await;
+            }
+        } else if !triggered_by_lock_loss && pg_lock_handle.is_some() {
+            warn!(
+                phase_a_incomplete,
+                flush_ok = matches!(flush_outcome, Ok(Ok(()))),
+                remaining_audits,
+                remaining_presence,
+                "skipping early PG leader lock release after incomplete or failed shutdown; lock will release on process exit"
+            );
+        }
+    })
+    .await;
+
+    if triggered_by_lock_loss {
+        return Err("exiting fail-closed due to PostgreSQL leader lock loss".into());
+    }
+
+    match flush_outcome {
+        Err(_) => Err(format!(
+            "Phase B persistence flush timed out ({remaining_audits} unpersisted relay audits, {remaining_presence} pending presence updates remaining)"
+        )
+        .into()),
+        Ok(Err(err)) => Err(format!(
+            "Phase B persistence flush failed ({remaining_audits} unpersisted relay audits, {remaining_presence} pending presence updates remaining): {err}"
+        )
+        .into()),
+        Ok(Ok(())) if remaining_audits > 0 || remaining_presence > 0 || phase_a_incomplete => {
+            Err(format!(
+                "shutdown finished with incomplete drain (phase_a_incomplete={phase_a_incomplete}, remaining_audits={remaining_audits}, remaining_presence={remaining_presence})"
+            )
+            .into())
+        }
+        Ok(Ok(())) => {
+            info!("Phase B shutdown complete");
+            Ok(())
         }
     }
 }
@@ -1184,5 +1278,166 @@ mod tests {
             "N08: doctor with port checks enabled MUST fail when a required port is occupied"
         );
         drop(busy_listener);
+    }
+
+    /// F05/N07: Partial Phase A completion + timeout MUST NOT panic/abort by double-polling
+    /// an already-completed JoinHandle, MUST still execute Phase B final flush, and MUST NOT
+    /// release the PG leader lock early.
+    #[tokio::test]
+    async fn shutdown_sequence_handles_partial_phase_a_timeout_without_panic_and_runs_phase_b() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let hub = Arc::new(RuntimeHub::new());
+        let pg_lock_release = CancellationToken::new();
+        let lock_released = Arc::new(AtomicBool::new(false));
+        let lock_released_bg = Arc::clone(&lock_released);
+        let release_bg = pg_lock_release.clone();
+        let pg_lock_handle = tokio::spawn(async move {
+            release_bg.cancelled().await;
+            lock_released_bg.store(true, Ordering::SeqCst);
+        });
+
+        let flush_called = Arc::new(AtomicBool::new(false));
+        let flush_called_cb = Arc::clone(&flush_called);
+        let close_called = Arc::new(AtomicBool::new(false));
+        let close_called_cb = Arc::clone(&close_called);
+
+        let res = run_shutdown_sequence(
+            ShutdownTasks {
+                // Completes immediately so its JoinHandle is consumed inside the first join!
+                signal: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                // Hangs past Phase A budget so timeout fires with partial completion!
+                relay: tokio::spawn(async {
+                    std::future::pending::<Result<(), &'static str>>().await
+                }),
+                api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                flush: tokio::spawn(async {}),
+                metrics: Some(tokio::spawn(async { Ok::<(), &'static str>(()) })),
+            },
+            ShutdownBudgets {
+                phase_a: Duration::from_millis(40),
+                abort_grace: Duration::from_millis(50),
+                phase_b_flush: Duration::from_millis(200),
+                phase_b_finalize: Duration::from_millis(200),
+            },
+            false,
+            hub,
+            pg_lock_release.clone(),
+            Some(pg_lock_handle),
+            move || async move {
+                flush_called_cb.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            move || async move {
+                close_called_cb.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+
+        assert!(res.is_err(), "incomplete Phase A drain must exit non-zero");
+        assert!(
+            flush_called.load(Ordering::SeqCst),
+            "F05/N07: Phase B final flush MUST still execute after partial Phase A timeout"
+        );
+        assert!(close_called.load(Ordering::SeqCst));
+        assert!(
+            !pg_lock_release.is_cancelled() && !lock_released.load(Ordering::SeqCst),
+            "N07: PG leader lock must NOT be voluntarily released early after incomplete Phase A"
+        );
+    }
+
+    /// F05/N07: A fast-failing Phase B persistence flush (`Ok(Err(...))`) MUST NOT satisfy
+    /// `clean_for_early_lock_release`, and clean shutdown MUST close DB before releasing lock.
+    #[tokio::test]
+    async fn shutdown_sequence_gates_early_pg_lock_release_on_actual_flush_success() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Case 1: Fast DB error during Phase B flush -> must NOT release PG lock early
+        {
+            let hub = Arc::new(RuntimeHub::new());
+            let pg_lock_release = CancellationToken::new();
+            let release_bg = pg_lock_release.clone();
+            let pg_lock_handle = tokio::spawn(async move {
+                release_bg.cancelled().await;
+            });
+
+            let res = run_shutdown_sequence(
+                ShutdownTasks {
+                    signal: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    flush: tokio::spawn(async {}),
+                    metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
+                },
+                ShutdownBudgets {
+                    phase_a: Duration::from_millis(200),
+                    abort_grace: Duration::from_millis(50),
+                    phase_b_flush: Duration::from_millis(200),
+                    phase_b_finalize: Duration::from_millis(200),
+                },
+                false,
+                hub,
+                pg_lock_release.clone(),
+                Some(pg_lock_handle),
+                || async { Err("simulated DB write failure".to_owned()) },
+                || async {},
+            )
+            .await;
+
+            assert!(res.is_err(), "failed Phase B flush must exit non-zero");
+            assert!(
+                !pg_lock_release.is_cancelled(),
+                "N07: Ok(Err(_)) from Phase B flush MUST NOT trigger early PG leader lock release"
+            );
+        }
+
+        // Case 2: Clean Phase A + Clean Phase B -> close DB strictly BEFORE releasing PG lock
+        {
+            let hub = Arc::new(RuntimeHub::new());
+            let pg_lock_release = CancellationToken::new();
+            let db_closed = Arc::new(AtomicBool::new(false));
+            let db_closed_in_lock = Arc::clone(&db_closed);
+            let lock_saw_db_closed = Arc::new(AtomicBool::new(false));
+            let lock_saw_db_closed_bg = Arc::clone(&lock_saw_db_closed);
+            let release_bg = pg_lock_release.clone();
+            let pg_lock_handle = tokio::spawn(async move {
+                release_bg.cancelled().await;
+                lock_saw_db_closed_bg
+                    .store(db_closed_in_lock.load(Ordering::SeqCst), Ordering::SeqCst);
+            });
+
+            let db_closed_cb = Arc::clone(&db_closed);
+            let res = run_shutdown_sequence(
+                ShutdownTasks {
+                    signal: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    flush: tokio::spawn(async {}),
+                    metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
+                },
+                ShutdownBudgets {
+                    phase_a: Duration::from_millis(200),
+                    abort_grace: Duration::from_millis(50),
+                    phase_b_flush: Duration::from_millis(200),
+                    phase_b_finalize: Duration::from_millis(200),
+                },
+                false,
+                hub,
+                pg_lock_release.clone(),
+                Some(pg_lock_handle),
+                || async { Ok(()) },
+                move || async move {
+                    db_closed_cb.store(true, Ordering::SeqCst);
+                },
+            )
+            .await;
+
+            assert!(res.is_ok(), "clean shutdown must succeed: {res:?}");
+            assert!(pg_lock_release.is_cancelled());
+            assert!(
+                lock_saw_db_closed.load(Ordering::SeqCst),
+                "N07: DB pool must close BEFORE PG leader lock is released"
+            );
+        }
     }
 }

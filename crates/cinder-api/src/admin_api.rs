@@ -509,16 +509,16 @@ async fn auth_login(
     }
 
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
-    // P1-2: If this browser already carries a refresh cookie from a previous account/session
+    // P1-2 / P2-2: If this browser already carries a refresh cookie from a previous account/session
     // (direct account switch via /login without explicit logout), revoke that prior token family
-    // BEFORE issuing the new session so a late in-flight refresh response from another tab can
-    // never resurrect the previous principal even if it overwrites the shared HttpOnly cookie.
+    // BEFORE issuing the new session and propagate any DB error fail-closed (`Ok(false)` simply
+    // means no active prior row existed).
     if let Some(prev_raw) = extract_cookie(&headers, REFRESH_COOKIE_NAME) {
         let prev_hash = hash_token_sha256(&prev_raw);
-        let _ = state
+        state
             .store
             .revoke_admin_refresh_family_by_hash(&prev_hash)
-            .await;
+            .await?;
     }
 
     let raw_refresh = generate_opaque_token();
@@ -660,13 +660,20 @@ async fn presence_snapshot(
     auth.require(&state, AdminAction::ReadFleet)?;
     let mut snapshot = state.hub.presence_snapshot(state.presence_ttl);
 
-    // Non-operator/admin users only observe presence for devices they own (unbounded, M2-11).
+    // Non-operator/admin users only observe live online presence for devices they currently own
+    // whose observation was recorded at or after the device row was created, preventing a reused
+    // public `peer_id` from exposing a previous device's stale IP or last_seen_utc.
     if !auth.principal.is_operator_or_admin() {
-        let owned_ids = state
+        let owned_created = state
             .store
-            .list_owned_peer_ids(&auth.principal.user_id)
+            .list_owned_peer_created_at(&auth.principal.user_id)
             .await?;
-        snapshot.items.retain(|i| owned_ids.contains(&i.peer_id));
+        snapshot.items.retain(|i| {
+            i.online
+                && owned_created
+                    .get(&i.peer_id)
+                    .is_some_and(|created_at| i.last_seen_utc >= *created_at)
+        });
     }
 
     Ok(Json(json!({
@@ -778,6 +785,7 @@ async fn events_stream(
         is_op: bool,
         owned_ids: Option<std::collections::HashSet<String>>,
         identity_version: i64,
+        pending_event: Option<Event>,
         sent_hello: bool,
         _conn_guard: SseConnGuard,
     }
@@ -786,9 +794,11 @@ async fn events_stream(
         /// P1-1: Verifies whether an out-of-process write (such as online `import-hbbs` renaming
         /// a device's public `peer_id`) bumped `authz.device_identity_version`, reloading the
         /// authoritative `owned_ids` set from DB before filtering presence events.
-        async fn sync_owned_if_identity_changed(&mut self) -> Result<(), ()> {
+        /// Returns `Ok(true)` if this user's owned `peer_id` set changed so the stream emits a
+        /// `resync` frame to reconcile frontend online counts and device lists.
+        async fn sync_owned_if_identity_changed(&mut self) -> Result<bool, ()> {
             let Some(ref mut set) = self.owned_ids else {
-                return Ok(());
+                return Ok(false);
             };
             let current_ver = match self.store.get_device_identity_version().await {
                 Ok(v) => v,
@@ -804,8 +814,10 @@ async fn events_stream(
             if current_ver != self.identity_version {
                 match self.store.list_owned_peer_ids(&self.user_id).await {
                     Ok(fresh_owned) => {
+                        let changed = *set != fresh_owned;
                         *set = fresh_owned;
                         self.identity_version = current_ver;
+                        return Ok(changed);
                     }
                     Err(err) => {
                         warn!(
@@ -817,7 +829,7 @@ async fn events_stream(
                     }
                 }
             }
-            Ok(())
+            Ok(false)
         }
     }
 
@@ -833,6 +845,7 @@ async fn events_stream(
         is_op: is_operator_or_admin,
         owned_ids: owned_peer_ids,
         identity_version: initial_identity_version,
+        pending_event: None,
         sent_hello: false,
         _conn_guard: SseConnGuard,
     };
@@ -843,6 +856,9 @@ async fn events_stream(
             let ev = Event::default()
                 .event("hello")
                 .data(json!({ "boot_id": ctx.boot_id }).to_string());
+            return Some((Ok::<Event, Infallible>(ev), ctx));
+        }
+        if let Some(ev) = ctx.pending_event.take() {
             return Some((Ok::<Event, Infallible>(ev), ctx));
         }
         loop {
@@ -909,10 +925,20 @@ async fn events_stream(
                             let seq = seq_evt.seq;
                             match seq_evt.event {
                                 RuntimeEvent::PeerOnline { peer_id, last_ip, observed_at } => {
-                                    if ctx.sync_owned_if_identity_changed().await.is_err() {
+                                    let Ok(owned_changed) = ctx.sync_owned_if_identity_changed().await else {
                                         return None;
-                                    }
-                                    if let Some(ref set) = ctx.owned_ids && !set.contains(&peer_id) {
+                                    };
+                                    let allowed = ctx
+                                        .owned_ids
+                                        .as_ref()
+                                        .is_none_or(|set| set.contains(&peer_id));
+                                    if !allowed {
+                                        if owned_changed {
+                                            let resync = Event::default()
+                                                .event("resync")
+                                                .data(json!({ "reason": "ownership_changed" }).to_string());
+                                            return Some((Ok(resync), ctx));
+                                        }
                                         continue;
                                     }
                                     let data = json!({
@@ -926,13 +952,30 @@ async fn events_stream(
                                         .event("presence")
                                         .id(seq.to_string())
                                         .data(data.to_string());
+                                    if owned_changed {
+                                        ctx.pending_event = Some(ev);
+                                        let resync = Event::default()
+                                            .event("resync")
+                                            .data(json!({ "reason": "ownership_changed" }).to_string());
+                                        return Some((Ok(resync), ctx));
+                                    }
                                     return Some((Ok(ev), ctx));
                                 }
                                 RuntimeEvent::PeerOffline { peer_id, observed_at } => {
-                                    if ctx.sync_owned_if_identity_changed().await.is_err() {
+                                    let Ok(owned_changed) = ctx.sync_owned_if_identity_changed().await else {
                                         return None;
-                                    }
-                                    if let Some(ref set) = ctx.owned_ids && !set.contains(&peer_id) {
+                                    };
+                                    let allowed = ctx
+                                        .owned_ids
+                                        .as_ref()
+                                        .is_none_or(|set| set.contains(&peer_id));
+                                    if !allowed {
+                                        if owned_changed {
+                                            let resync = Event::default()
+                                                .event("resync")
+                                                .data(json!({ "reason": "ownership_changed" }).to_string());
+                                            return Some((Ok(resync), ctx));
+                                        }
                                         continue;
                                     }
                                     let data = json!({
@@ -945,6 +988,13 @@ async fn events_stream(
                                         .event("presence")
                                         .id(seq.to_string())
                                         .data(data.to_string());
+                                    if owned_changed {
+                                        ctx.pending_event = Some(ev);
+                                        let resync = Event::default()
+                                            .event("resync")
+                                            .data(json!({ "reason": "ownership_changed" }).to_string());
+                                        return Some((Ok(resync), ctx));
+                                    }
                                     return Some((Ok(ev), ctx));
                                 }
                                 RuntimeEvent::SessionOpened {
@@ -1054,18 +1104,24 @@ async fn overview(State(state): State<ApiState>, auth: AdminAuth) -> Result<Json
     auth.require(&state, AdminAction::ReadOverview)?;
     let device_counts = state.store.device_summary_counts(&auth.principal).await?;
     let snapshot = state.hub.presence_snapshot(state.presence_ttl);
-    // M2-09: Non-operator/admin users only see online counts for devices they own.
+    // M2-09: Non-operator/admin users only see online counts for devices they currently own
+    // with observations recorded at or after device creation.
     let online_devices = if auth.principal.is_operator_or_admin() {
         snapshot.items.iter().filter(|p| p.online).count() as u64
     } else {
-        let owned_ids = state
+        let owned_created = state
             .store
-            .list_owned_peer_ids(&auth.principal.user_id)
+            .list_owned_peer_created_at(&auth.principal.user_id)
             .await?;
         snapshot
             .items
             .iter()
-            .filter(|p| p.online && owned_ids.contains(&p.peer_id))
+            .filter(|p| {
+                p.online
+                    && owned_created
+                        .get(&p.peer_id)
+                        .is_some_and(|created_at| p.last_seen_utc >= *created_at)
+            })
             .count() as u64
     };
     let active_sessions = if auth.principal.is_operator_or_admin() {

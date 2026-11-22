@@ -471,12 +471,14 @@ impl SqliteStore {
                      last_seen_at = ?,
                      updated_at = MAX(updated_at, ?)
                  WHERE peer_id = ?
+                   AND created_at <= ?
                    AND (last_seen_at IS NULL OR last_seen_at <= ?)",
             )
             .bind(last_ip)
             .bind(ms)
             .bind(ms)
             .bind(peer_id)
+            .bind(ms)
             .bind(ms)
             .execute(&mut *tx)
             .await?;

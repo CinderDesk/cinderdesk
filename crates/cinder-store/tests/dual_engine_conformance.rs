@@ -935,59 +935,219 @@ async fn sqlite_dual_engine_conformance() {
     store.close().await;
 }
 
-/// F02: Upgrading an M1 SQLite DB (0001 + 0002 -> 0003) scrubs unsafe keys like
-/// `preset-address-book-password` while preserving `mac` and backfilling `devices.mac_address`.
+/// F02: Official `SqliteStore::migrate()` seamlessly covers ALL three real starting states
+/// (M1 at 0002, M2 with legacy 0003 checksum `786711c8603fa266...`, M3 with new 0003 checksum)
+/// and restarts cleanly, while strictly rejecting unknown/tampered 0003 checksums.
 #[tokio::test]
 async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
-    let file = NamedTempFile::new().unwrap();
-    let opts = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(file.path())
-        .create_if_missing(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../migrations/sqlite/0001_initial_schema.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../migrations/sqlite/0002_m1_audit_hardening.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO devices (id, peer_id, mac_address, info_json, status, created_at, updated_at)
-         VALUES ('dev-f02', '999000111', NULL,
-                 '{\"cpu\":\"Apple M3\",\"mac\":\"AA:BB:CC:DD:EE:FF\",\"preset-address-book-password\":\"leak-me\"}',
-                 'approved', 1000, 1000)",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    const LEGACY_M2_0003_SQL: &str = concat!(
+        "-- CinderDesk SQLite Incremental Migration 0003 (M2 Audit Hardening)\n",
+        "-- Preserves 0001 and 0002 immutability for seamless upgrade of existing databases.\n",
+        "\n",
+        "-- F02: Scrub legacy pre-hardening devices.info_json rows to strict hardware/OS allowlist only.\n",
+        "UPDATE devices\n",
+        "SET info_json = (\n",
+        "    SELECT CASE\n",
+        "        WHEN COUNT(*) = 0 THEN NULL\n",
+        "        ELSE json_group_object(\n",
+        "            key,\n",
+        "            CASE WHEN type IN ('object', 'array') THEN json(value) ELSE value END\n",
+        "        )\n",
+        "    END\n",
+        "    FROM json_each(devices.info_json)\n",
+        "    WHERE key IN ('cpu', 'memory', 'os', 'hostname', 'username', 'version', 'serial', 'platform')\n",
+        ")\n",
+        "WHERE info_json IS NOT NULL\n",
+        "  AND json_valid(info_json)\n",
+        "  AND json_type(info_json) = 'object';\n",
+        "\n",
+        "UPDATE devices\n",
+        "SET info_json = NULL\n",
+        "WHERE info_json IS NOT NULL\n",
+        "  AND (NOT json_valid(info_json) OR json_type(info_json) != 'object');\n",
+        "\n",
+        "-- F03: Clear unverified hw_uuid left by pre-F03 unauthenticated HTTP sysinfo on rows that never\n",
+        "-- completed signaling RegisterPk (pk IS NULL) and were not imported from native hbbs (legacy_guid IS NULL).\n",
+        "UPDATE devices\n",
+        "SET hw_uuid = NULL\n",
+        "WHERE pk IS NULL\n",
+        "  AND legacy_guid IS NULL\n",
+        "  AND hw_uuid IS NOT NULL;\n",
+    );
 
-    sqlx::raw_sql(include_str!(
-        "../../../migrations/sqlite/0003_m2_audit_hardening.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let (mac_addr, info_json): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT mac_address, info_json FROM devices WHERE id = 'dev-f02'")
-            .fetch_one(&pool)
+    // Path 1: Upgrade from M1 (applied 0001 + 0002 via official sqlx Migrator) -> preserves MAC + scrubs secret
+    {
+        let file = NamedTempFile::new().unwrap();
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(file.path())
+            .create_if_missing(true);
+        let raw_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
             .await
             .unwrap();
-    assert_eq!(mac_addr.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
-    let parsed: serde_json::Value = serde_json::from_str(info_json.as_deref().unwrap()).unwrap();
-    assert_eq!(parsed["cpu"], "Apple M3");
-    assert_eq!(parsed["mac"], "AA:BB:CC:DD:EE:FF");
-    assert!(parsed.get("preset-address-book-password").is_none());
-    pool.close().await;
+        let m1_migrator = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(vec![
+                sqlx::migrate::Migration::new(
+                    1,
+                    std::borrow::Cow::Borrowed("initial_schema"),
+                    sqlx::migrate::MigrationType::Simple,
+                    sqlx::SqlSafeStr::into_sql_str(include_str!(
+                        "../../../migrations/sqlite/0001_initial_schema.sql"
+                    )),
+                    false,
+                ),
+                sqlx::migrate::Migration::new(
+                    2,
+                    std::borrow::Cow::Borrowed("m1_audit_hardening"),
+                    sqlx::migrate::MigrationType::Simple,
+                    sqlx::SqlSafeStr::into_sql_str(include_str!(
+                        "../../../migrations/sqlite/0002_m1_audit_hardening.sql"
+                    )),
+                    false,
+                ),
+            ]),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        m1_migrator.run(&raw_pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, peer_id, mac_address, info_json, status, created_at, updated_at)
+             VALUES ('dev-f02', '999000111', NULL,
+                     '{\"cpu\":\"Apple M3\",\"mac\":\"AA:BB:CC:DD:EE:FF\",\"preset-address-book-password\":\"leak-me\"}',
+                     'approved', 1000, 1000)",
+        )
+        .execute(&raw_pool)
+        .await
+        .unwrap();
+        raw_pool.close().await;
+
+        let mk = MasterKey::generate();
+        let store = Store::connect_sqlite_file(file.path(), mk.db_envelope().unwrap())
+            .await
+            .unwrap();
+        store
+            .migrate()
+            .await
+            .expect("M1 (0002) -> new 0003 upgrade");
+        let dev = store
+            .get_device_by_peer_id("999000111")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dev.mac_address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        let parsed = dev.info_json.as_ref().unwrap();
+        assert_eq!(parsed["cpu"], "Apple M3");
+        assert_eq!(parsed["mac"], "AA:BB:CC:DD:EE:FF");
+        assert!(parsed.get("preset-address-book-password").is_none());
+        store.close().await;
+
+        // Restart against upgraded DB (Path 3: already at new 0003) MUST succeed
+        let store_restart = Store::connect_sqlite_file(file.path(), mk.db_envelope().unwrap())
+            .await
+            .unwrap();
+        store_restart
+            .migrate()
+            .await
+            .expect("restart at new 0003 must succeed");
+        store_restart.close().await;
+    }
+
+    // Path 2: Existing M2 database that already ran LEGACY 0003 (`56679d0`) MUST upgrade & restart cleanly!
+    {
+        let file = NamedTempFile::new().unwrap();
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(file.path())
+            .create_if_missing(true);
+        let raw_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        let legacy_m2_migrator = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(vec![
+                sqlx::migrate::Migration::new(
+                    1,
+                    std::borrow::Cow::Borrowed("initial_schema"),
+                    sqlx::migrate::MigrationType::Simple,
+                    sqlx::SqlSafeStr::into_sql_str(include_str!(
+                        "../../../migrations/sqlite/0001_initial_schema.sql"
+                    )),
+                    false,
+                ),
+                sqlx::migrate::Migration::new(
+                    2,
+                    std::borrow::Cow::Borrowed("m1_audit_hardening"),
+                    sqlx::migrate::MigrationType::Simple,
+                    sqlx::SqlSafeStr::into_sql_str(include_str!(
+                        "../../../migrations/sqlite/0002_m1_audit_hardening.sql"
+                    )),
+                    false,
+                ),
+                sqlx::migrate::Migration::new(
+                    3,
+                    std::borrow::Cow::Borrowed("m2_audit_hardening"),
+                    sqlx::migrate::MigrationType::Simple,
+                    sqlx::SqlSafeStr::into_sql_str(LEGACY_M2_0003_SQL),
+                    false,
+                ),
+            ]),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        legacy_m2_migrator.run(&raw_pool).await.unwrap();
+        raw_pool.close().await;
+
+        let mk = MasterKey::generate();
+        let store = Store::connect_sqlite_file(file.path(), mk.db_envelope().unwrap())
+            .await
+            .unwrap();
+        store
+            .migrate()
+            .await
+            .expect("F02: DB with legacy M2 0003 checksum MUST upgrade cleanly");
+        store.close().await;
+
+        let store2 = Store::connect_sqlite_file(file.path(), mk.db_envelope().unwrap())
+            .await
+            .unwrap();
+        store2
+            .migrate()
+            .await
+            .expect("F02: second restart after reconciling legacy 0003 MUST succeed");
+        store2.close().await;
+    }
+
+    // Path 4: Unknown/tampered 0003 checksum MUST still be strictly rejected!
+    {
+        let file = NamedTempFile::new().unwrap();
+        let mk = MasterKey::generate();
+        let store = Store::connect_sqlite_file(file.path(), mk.db_envelope().unwrap())
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        store.close().await;
+
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(file.path());
+        let raw_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 3")
+            .bind([0xABu8; 48].as_slice())
+            .execute(&raw_pool)
+            .await
+            .unwrap();
+        raw_pool.close().await;
+
+        let tampered_store = Store::connect_sqlite_file(file.path(), mk.db_envelope().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            tampered_store.migrate().await.is_err(),
+            "F02: unknown/tampered migration 0003 checksum MUST still be rejected"
+        );
+        tampered_store.close().await;
+    }
 }
 
 fn with_pg_search_path(base_url: &str, schema: &str) -> String {

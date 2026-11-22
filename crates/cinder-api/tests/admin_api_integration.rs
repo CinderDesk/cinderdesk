@@ -1150,7 +1150,22 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename() {
         .unwrap();
     assert_eq!(rename_summary.renamed, 1);
 
-    // Another unrelated device takes over old peer_id 700100001 and comes online with a different IP
+    // Another unrelated device (owned by user_b) takes over old peer_id 700100001.
+    // First record old Device A's observation before rename/re-creation to test P2-1 snapshot & flush isolation!
+    let user_b = store
+        .create_user(CreateUserInput {
+            username: "p1_owner_b".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("Pass!1234").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let stale_old_obs_time = chrono::Utc::now() - chrono::Duration::seconds(5);
+    // Ensure a 2ms gap so new device created_at > stale_old_obs_time
     store
         .upsert_peer(PeerRecord {
             peer_id: "700100001".to_owned(),
@@ -1161,17 +1176,58 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename() {
         })
         .await
         .unwrap();
+    store
+        .assign_device_admin_metadata("700100001", Some(&user_b.id), None, None, "approved", None)
+        .await
+        .unwrap();
+
+    // P2-1: A delayed presence flush from BEFORE Device B's row creation MUST NOT overwrite Device B's IP!
+    let stale_updated = store
+        .flush_presence_batch(&[(
+            "700100001".to_owned(),
+            "192.0.2.10".to_owned(),
+            stale_old_obs_time,
+        )])
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_updated, 0,
+        "P2-1: delayed flush predating new device created_at must not overwrite reused peer_id"
+    );
+    let dev_b_after_flush = store
+        .get_device_by_peer_id("700100001")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dev_b_after_flush.last_ip.as_deref(), Some("203.0.113.99"));
+
+    // Now the other device comes online on 700100001 with IP 203.0.113.99
     hub.record_peer_seen(
         "700100001",
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 99), 21116)),
         false,
     );
 
-    // User A's existing stream MUST NOT receive the other device's online status/IP!
+    // User A's existing stream receives a `resync` (to clear stale online count in UI)
+    // and MUST NEVER leak old peer_id 700100001's new status or IP 203.0.113.99!
+    let resync_evt = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .expect("P2-1: live SSE stream should emit resync when owned set changed")
+        .unwrap()
+        .unwrap();
+    let resync_str = String::from_utf8_lossy(&resync_evt);
+    assert!(
+        resync_str.contains("event: resync") && resync_str.contains("ownership_changed"),
+        "expected ownership_changed resync frame, got: {resync_str}"
+    );
+    assert!(
+        !resync_str.contains("203.0.113.99") && !resync_str.contains("700100001"),
+        "P1-1: resync frame MUST NOT leak reused peer_id or other device's IP: {resync_str}"
+    );
     let leaked = tokio::time::timeout(Duration::from_millis(150), body_stream.next()).await;
     assert!(
         leaked.is_err(),
-        "P1-1: live SSE stream MUST NOT leak old peer_id 700100001 after online import-hbbs rename"
+        "P1-1: live SSE stream MUST NOT leak old peer_id 700100001 presence after online import-hbbs rename"
     );
 
     // User A's renamed device 700200002 comes online -> MUST be delivered on the SAME live stream!
@@ -1193,6 +1249,40 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename() {
     assert!(
         payload.contains("198.51.100.42"),
         "expected new device IP in {payload}"
+    );
+
+    // P2-1: Verify snapshot isolation when an old peer goes offline, is renamed away, and a new
+    // user's device reuses the old peer_id without having sent a heartbeat yet.
+    let (status, _, login_b_raw) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("host", "localhost")],
+        json!({"username": "p1_owner_b", "password": "Pass!1234"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token_b = serde_json::from_str::<Value>(&login_b_raw).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Mark 700100001 offline in hub -> snapshot MUST NOT leak stale offline IP to owner B
+    hub.mark_peer_offline("700100001");
+    let (status, _, snap_b_raw) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/presence/snapshot",
+        Some(&token_b),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap_b: Value = serde_json::from_str(&snap_b_raw).unwrap();
+    assert!(
+        snap_b["items"].as_array().unwrap().is_empty(),
+        "P2-1: offline stale peer presence must not appear in regular user snapshot: {snap_b}"
     );
 
     store.close().await;
@@ -1289,4 +1379,264 @@ async fn direct_login_revokes_prior_refresh_family_and_ab_page_size_matches_stor
     assert_eq!(ab_body["pageSize"], 200);
 
     store.close().await;
+}
+
+/// P1-1 / P2-1 (PostgreSQL): End-to-end live SSE stream rename + snapshot + flush isolation
+/// verified directly against PostgreSQL inside an isolated schema when `CINDER_TEST_POSTGRES_URL` is set.
+#[tokio::test]
+async fn sse_live_stream_respects_out_of_process_import_hbbs_rename_postgres() {
+    use cinder_core::{PeerRecord, PeerStore};
+    use futures_util::StreamExt;
+
+    let Ok(base_pg_url) = std::env::var("CINDER_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PG SSE rename test (set CINDER_TEST_POSTGRES_URL to enable)");
+        return;
+    };
+
+    let test_schema = format!("cinder_api_sse_{}", uuid::Uuid::now_v7().simple());
+    let admin_store =
+        Store::connect_postgres(&base_pg_url, MasterKey::generate().db_envelope().unwrap())
+            .await
+            .expect("connect pg admin");
+    let admin_pg = admin_store.as_postgres().expect("pg");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {test_schema}")))
+        .execute(admin_pg.pool())
+        .await
+        .expect("create isolated api sse schema");
+
+    let without_frag = base_pg_url.split('#').next().unwrap_or(&base_pg_url);
+    let sep = if without_frag.contains('?') { '&' } else { '?' };
+    let pg_url = format!("{without_frag}{sep}options=-csearch_path%3D{test_schema}");
+
+    let key = MasterKey::generate();
+    let store = Store::connect_postgres(&pg_url, key.db_envelope().unwrap())
+        .await
+        .expect("connect pg isolated schema");
+    let (actual_schema,): (Option<String>,) = sqlx::query_as("SELECT current_schema()")
+        .fetch_one(store.as_postgres().expect("pg").pool())
+        .await
+        .unwrap();
+    assert_eq!(actual_schema.as_deref(), Some(test_schema.as_str()));
+
+    store.migrate().await.unwrap();
+    store.verify_or_init_master_key_canary().await.unwrap();
+
+    let user_a = store
+        .create_user(CreateUserInput {
+            username: "pg_sse_owner_a".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("Pass!1234").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let user_b = store
+        .create_user(CreateUserInput {
+            username: "pg_sse_owner_b".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("Pass!1234").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let hub = Arc::new(RuntimeHub::new());
+    let state = ApiState::new(
+        ApiConfig::default(),
+        store.clone(),
+        Arc::clone(&hub),
+        key.admin_jwt_signer().unwrap(),
+        Duration::from_secs(90),
+        ServerSetupInfo {
+            public_host: Some("rd.example.com".to_owned()),
+            public_key: "TEST_PUBLIC_KEY_BASE64".to_owned(),
+            nat_port: 21115,
+            rendezvous_port: 21116,
+            relay_port: 21117,
+            api_port: 21114,
+            relay_servers: vec!["rd.example.com:21117".to_owned()],
+            always_use_relay: false,
+        },
+        CancellationToken::new(),
+    );
+    let router = build_router(state);
+
+    // Seed imported peer 800100001 owned by user_a
+    let hbbs_v1 = tempfile::NamedTempFile::new().unwrap();
+    let p1 = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(hbbs_v1.path())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE peer (guid BLOB, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+        .execute(&p1)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+        .bind(b"pg-sse-guid-01".as_slice())
+        .bind("800100001")
+        .bind(b"pg-sse-uuid-01".as_slice())
+        .bind([0x22u8; 32].as_slice())
+        .execute(&p1)
+        .await
+        .unwrap();
+    p1.close().await;
+    store
+        .import_hbbs_sqlite(hbbs_v1.path(), false)
+        .await
+        .unwrap();
+    store
+        .assign_device_admin_metadata("800100001", Some(&user_a.id), None, None, "approved", None)
+        .await
+        .unwrap();
+
+    // User A opens live SSE stream
+    let (status, _, login_raw) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("host", "localhost")],
+        json!({"username": "pg_sse_owner_a", "password": "Pass!1234"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token_a = serde_json::from_str::<Value>(&login_raw).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _, ticket_raw) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/events/ticket",
+        Some(&token_a),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ticket = serde_json::from_str::<Value>(&ticket_raw).unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/admin/api/events?ticket={ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body_stream = resp.into_body().into_data_stream();
+    let hello = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&hello).contains("event: hello"));
+
+    // Separate PG connection simulates out-of-process CLI `import-hbbs` renaming 800100001 -> 800200002
+    let cli_store = Store::connect_postgres(&pg_url, key.db_envelope().unwrap())
+        .await
+        .unwrap();
+    let hbbs_v2 = tempfile::NamedTempFile::new().unwrap();
+    let p2 = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(hbbs_v2.path())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE peer (guid BLOB, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+        .execute(&p2)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+        .bind(b"pg-sse-guid-01".as_slice())
+        .bind("800200002")
+        .bind(b"pg-sse-uuid-01".as_slice())
+        .bind([0x22u8; 32].as_slice())
+        .execute(&p2)
+        .await
+        .unwrap();
+    p2.close().await;
+    let rename_summary = cli_store
+        .import_hbbs_sqlite(hbbs_v2.path(), false)
+        .await
+        .unwrap();
+    assert_eq!(rename_summary.renamed, 1);
+    cli_store.close().await;
+
+    // Device B (owned by user_b) reuses 800100001 and comes online
+    store
+        .upsert_peer(PeerRecord {
+            peer_id: "800100001".to_owned(),
+            hw_uuid: b"pg-other-device".to_vec(),
+            pk: vec![0x88; 32],
+            last_ip: "203.0.113.88".to_owned(),
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+    store
+        .assign_device_admin_metadata("800100001", Some(&user_b.id), None, None, "approved", None)
+        .await
+        .unwrap();
+    hub.record_peer_seen(
+        "800100001",
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 88), 21116)),
+        false,
+    );
+
+    // User A gets resync (no leak of 800100001 or 203.0.113.88), then receives renamed 800200002!
+    let resync_evt = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let resync_str = String::from_utf8_lossy(&resync_evt);
+    assert!(resync_str.contains("event: resync"));
+    assert!(!resync_str.contains("203.0.113.88") && !resync_str.contains("800100001"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), body_stream.next())
+            .await
+            .is_err(),
+        "P1-1 PG: must not leak old peer_id 800100001"
+    );
+
+    hub.record_peer_seen(
+        "800200002",
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 88), 21116)),
+        false,
+    );
+    let renamed_evt = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .expect("P1-1 PG: must deliver renamed device 800200002")
+        .unwrap()
+        .unwrap();
+    let payload = String::from_utf8_lossy(&renamed_evt);
+    assert!(payload.contains("800200002") && payload.contains("198.51.100.88"));
+
+    store.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {test_schema} CASCADE"
+    )))
+    .execute(admin_pg.pool())
+    .await
+    .expect("drop isolated api sse schema");
+    admin_store.close().await;
 }

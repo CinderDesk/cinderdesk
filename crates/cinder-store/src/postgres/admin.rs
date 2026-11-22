@@ -371,7 +371,9 @@ impl PgStore {
             return Ok(false);
         };
 
-        // N02: Serialize family revocation with any in-flight cross-generation rotation.
+        // N02: Serialize family revocation with any in-flight cross-generation rotation, then
+        // re-read `family_id` inside the lock so a legacy NULL-family token rotated while waiting
+        // still revokes its newly created descendant family.
         let family_lock_key = format!(
             "cinderdesk:refresh_family:{}",
             family_id.as_deref().unwrap_or(&id.to_string())
@@ -381,7 +383,14 @@ impl PgStore {
             .execute(&mut *tx)
             .await?;
 
-        let affected = if let Some(fam) = family_id {
+        let current_family_id: Option<String> =
+            sqlx::query_scalar("SELECT family_id FROM access_tokens WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+
+        let affected = if let Some(fam) = current_family_id.or(family_id) {
             sqlx::query(
                 "UPDATE access_tokens SET revoked_at = $1
                  WHERE family_id = $2 AND revoked_at IS NULL",
@@ -694,6 +703,21 @@ impl PgStore {
                 .fetch_all(&self.pool)
                 .await?;
         Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    pub async fn list_owned_peer_created_at(
+        &self,
+        user_id: &str,
+    ) -> Result<std::collections::HashMap<String, DateTime<Utc>>, StoreError> {
+        let Ok(uid) = Uuid::parse_str(user_id.trim()) else {
+            return Ok(std::collections::HashMap::new());
+        };
+        let rows: Vec<(String, DateTime<Utc>)> =
+            sqlx::query_as("SELECT peer_id, created_at FROM devices WHERE owner_user_id = $1")
+                .bind(uid)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().collect())
     }
 
     pub async fn device_summary_counts(

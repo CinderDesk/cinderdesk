@@ -179,6 +179,7 @@ interface SessionSyncMarker {
   type: "session" | "logout";
   ts: number;
   tabId: string;
+  userId?: string;
 }
 
 const AUTH_LOCK_NAME = "cinderdesk_auth_session";
@@ -270,7 +271,7 @@ if (authChannel) {
   };
 }
 
-// Fallback cross-tab logout propagation when BroadcastChannel is unavailable.
+// Fallback cross-tab session & logout propagation when BroadcastChannel is unavailable.
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (ev: StorageEvent) => {
     if (ev.key !== AUTH_SYNC_MARKER_KEY || !ev.newValue) return;
@@ -294,12 +295,22 @@ if (typeof window !== "undefined") {
       ) {
         return;
       }
+      lastBroadcastTs = marker.ts;
+      lastBroadcastTabId = marker.tabId;
       if (marker.type === "logout") {
-        lastBroadcastTs = marker.ts;
-        lastBroadcastTabId = marker.tabId;
         lastSyncedTokenTs = 0;
         sessionEpoch += 1;
         useAuthStore.getState().clearSession();
+      } else if (marker.type === "session" && !authChannel) {
+        // Without BroadcastChannel, clear any superseded principal immediately and
+        // refresh via the shared HttpOnly cookie so this tab converges to the new subject.
+        const currentUserId = useAuthStore.getState().user?.id;
+        if (marker.userId && currentUserId !== marker.userId) {
+          lastSyncedTokenTs = 0;
+          sessionEpoch += 1;
+          useAuthStore.getState().clearSession();
+          void refreshSession();
+        }
       }
     } catch {
       // Ignore malformed storage entries
@@ -311,7 +322,7 @@ export function broadcastSession(accessToken: string, user: AdminUser): void {
   sessionEpoch += 1;
   const ts = nextBroadcastTs();
   lastSyncedTokenTs = ts;
-  writeSyncMarker({ type: "session", ts, tabId: TAB_ID });
+  writeSyncMarker({ type: "session", ts, tabId: TAB_ID, userId: user.id });
   authChannel?.postMessage({
     type: "session",
     accessToken,
@@ -374,9 +385,30 @@ async function withFallbackStorageLock<T>(fn: () => Promise<T>): Promise<T> {
     await delay(25 + Math.floor(Math.random() * 25));
   }
 
+  // Periodically renew the lease while the lock is held so slow networks (>8s) never drop mutual exclusion.
+  const renewTimer =
+    acquired && typeof window !== "undefined"
+      ? window.setInterval(() => {
+          try {
+            const cur = localStorage.getItem(AUTH_FALLBACK_LOCK_KEY);
+            if (cur && (JSON.parse(cur) as { owner?: string }).owner === owner) {
+              localStorage.setItem(
+                AUTH_FALLBACK_LOCK_KEY,
+                JSON.stringify({ owner, expiresAt: Date.now() + leaseMs }),
+              );
+            }
+          } catch {
+            // Ignore storage errors during renewal
+          }
+        }, 2_000)
+      : null;
+
   try {
     return await fn();
   } finally {
+    if (renewTimer !== null && typeof window !== "undefined") {
+      window.clearInterval(renewTimer);
+    }
     if (acquired) {
       try {
         const cur = localStorage.getItem(AUTH_FALLBACK_LOCK_KEY);

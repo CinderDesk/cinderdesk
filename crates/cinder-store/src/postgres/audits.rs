@@ -184,14 +184,15 @@ impl PgStore {
                 .fetch_optional(&mut *tx)
                 .await?
             } else {
-                let (open_new_count,): (i64,) = sqlx::query_as(
-                    "SELECT COUNT(*)
+                let (open_new_count, open_total_count): (i64, i64) = sqlx::query_as(
+                    "SELECT COALESCE(SUM(CASE WHEN action = 'new' THEN 1 ELSE 0 END), 0)::bigint,
+                            COUNT(*)
                      FROM connection_audits
                      WHERE source = 'client_report'
                        AND target_peer_id = $1
                        AND conn_id = $2
                        AND session_id IS NULL
-                       AND action = 'new'
+                       AND COALESCE(action, '') != 'close'
                        AND closed_at IS NULL",
                 )
                 .bind(&input.target_peer_id)
@@ -199,7 +200,7 @@ impl PgStore {
                 .fetch_one(&mut *tx)
                 .await?;
 
-                if open_new_count > 1 {
+                if open_new_count > 1 || (open_new_count == 0 && open_total_count > 1) {
                     None
                 } else {
                     should_seal_sessionless = true;

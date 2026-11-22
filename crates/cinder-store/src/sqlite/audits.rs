@@ -192,14 +192,15 @@ impl SqliteStore {
                 .fetch_optional(&mut *tx)
                 .await?
             } else {
-                let (open_new_count,): (i64,) = sqlx::query_as(
-                    "SELECT COUNT(*)
+                let (open_new_count, open_total_count): (i64, i64) = sqlx::query_as(
+                    "SELECT COALESCE(SUM(CASE WHEN action = 'new' THEN 1 ELSE 0 END), 0),
+                            COUNT(*)
                      FROM connection_audits
                      WHERE source = 'client_report'
                        AND target_peer_id = ?
                        AND conn_id = ?
                        AND session_id IS NULL
-                       AND action = 'new'
+                       AND COALESCE(action, '') != 'close'
                        AND closed_at IS NULL",
                 )
                 .bind(&input.target_peer_id)
@@ -207,7 +208,10 @@ impl SqliteStore {
                 .fetch_one(&mut *tx)
                 .await?;
 
-                if open_new_count > 1 {
+                // F13: Leave duration unknown when multiple unclosed 'new' openings exist,
+                // OR when no 'new' opening exists and multiple unclosed stage rows cannot be
+                // reliably distinguished.
+                if open_new_count > 1 || (open_new_count == 0 && open_total_count > 1) {
                     None
                 } else {
                     should_seal_sessionless = true;

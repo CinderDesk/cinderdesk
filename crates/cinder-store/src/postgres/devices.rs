@@ -458,6 +458,7 @@ impl PgStore {
                      last_seen_at = $2,
                      updated_at = GREATEST(updated_at, $3)
                  WHERE peer_id = $4
+                   AND created_at <= $5
                    AND (last_seen_at IS NULL OR last_seen_at <= $5)",
             )
             .bind(last_ip)

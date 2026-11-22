@@ -528,6 +528,13 @@ impl Store {
         delegate_store!(self, list_owned_peer_ids(user_id))
     }
 
+    pub async fn list_owned_peer_created_at(
+        &self,
+        user_id: &str,
+    ) -> Result<std::collections::HashMap<String, DateTime<Utc>>, StoreError> {
+        delegate_store!(self, list_owned_peer_created_at(user_id))
+    }
+
     pub async fn get_device_identity_version(&self) -> Result<i64, StoreError> {
         delegate_store!(self, get_device_identity_version())
     }
