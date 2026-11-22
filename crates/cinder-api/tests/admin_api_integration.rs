@@ -1764,6 +1764,8 @@ async fn verify_r01_existing_device_peer_id_takeover(
         .await
         .unwrap();
 
+    // Clear any prior dirty presence entries on shared test hubs before recording Device A.
+    let _ = hub.drain_dirty_presence();
     // Device A heartbeats on 710000001 (stays ONLINE in RuntimeHub & queued in dirty_peers!)
     let dev_a_old_binding = store
         .get_peer_record("710000001")
