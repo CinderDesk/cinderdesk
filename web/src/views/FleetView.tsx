@@ -507,6 +507,24 @@ export function FleetView({
           </select>
         </div>
 
+        {onlineFilter !== "all" && totalPages > 1 && (
+          <div className="cinder-border cinder-muted flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs">
+            <span>
+              Showing {filteredDevices.length} {onlineFilter} device
+              {filteredDevices.length === 1 ? "" : "s"} on page {page} of{" "}
+              {totalPages} (connectivity filter applies to the current page of up
+              to {FLEET_PAGE_SIZE.toLocaleString()} devices).
+            </span>
+            <button
+              type="button"
+              onClick={() => setOnlineFilter("all")}
+              className="text-amber-500 hover:underline"
+            >
+              Show all on page
+            </button>
+          </div>
+        )}
+
         {devicesQuery.isLoading ? (
           <div className="cinder-muted p-12 text-center text-sm">
             Loading fleet devices...
@@ -518,10 +536,47 @@ export function FleetView({
         ) : filteredDevices.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 p-12 text-center">
             <Server className="cinder-muted h-8 w-8 opacity-60" />
-            <div className="text-sm font-medium">No devices match your filters</div>
-            <p className="cinder-muted text-xs">
-              Connect a RustDesk client using the Setup Guide or adjust your search criteria.
+            <div className="text-sm font-medium">
+              {onlineFilter !== "all" && totalPages > 1
+                ? `No ${onlineFilter} devices on page ${page} of ${totalPages}`
+                : "No devices match your filters"}
+            </div>
+            <p className="cinder-muted max-w-md text-xs">
+              {onlineFilter !== "all" && totalPages > 1
+                ? `The ${onlineFilter} filter applies to the current page (up to ${FLEET_PAGE_SIZE.toLocaleString()} devices). Matching devices may exist on another page of the ${matchedTotal.toLocaleString()} total devices.`
+                : "Connect a RustDesk client using the Setup Guide or adjust your search criteria."}
             </p>
+            {onlineFilter !== "all" && totalPages > 1 && (
+              <div className="mt-2 flex items-center gap-2">
+                {page > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setPage(Math.max(1, page - 1))}
+                    className="cinder-elevated inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                    Previous page
+                  </button>
+                )}
+                {page < totalPages && (
+                  <button
+                    type="button"
+                    onClick={() => setPage(Math.min(totalPages, page + 1))}
+                    className="cinder-elevated inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs"
+                  >
+                    Next page
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setOnlineFilter("all")}
+                  className="cinder-elevated rounded-md px-3 py-1.5 text-xs text-amber-500"
+                >
+                  Clear {onlineFilter} filter
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <VirtualizedFleetList
@@ -547,7 +602,10 @@ export function FleetView({
         {totalPages > 1 && (
           <div className="cinder-border flex items-center justify-between border-t px-4 py-2.5 text-xs">
             <span className="cinder-muted">
-              Page {page} of {totalPages} ({matchedTotal} total devices)
+              Page {page} of {totalPages}
+              {onlineFilter !== "all"
+                ? ` · ${filteredDevices.length} ${onlineFilter} on this page · ${matchedTotal.toLocaleString()} total devices across all pages`
+                : ` (${matchedTotal.toLocaleString()} total devices)`}
             </span>
             <div className="flex items-center gap-2">
               <button

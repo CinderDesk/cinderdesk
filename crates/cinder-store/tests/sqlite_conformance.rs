@@ -271,6 +271,7 @@ async fn unattended_sysinfo_never_overwrites_admin_ownership_or_status() {
     let reg = store
         .register_peer_pk_atomic(cinder_core::PeerRecord {
             peer_id: "500000001".to_owned(),
+            binding: None,
             hw_uuid: b"hw-1".to_vec(),
             pk: pk.clone(),
             last_ip: "203.0.113.50".to_owned(),
@@ -890,6 +891,7 @@ async fn f09_concurrent_first_register_pk_allows_at_most_one_binding() {
 
     let r1 = PeerRecord {
         peer_id: "800000001".to_owned(),
+        binding: None,
         hw_uuid: b"hw-alpha".to_vec(),
         pk: vec![0xAA; 32],
         last_ip: "198.51.100.1".to_owned(),
@@ -897,6 +899,7 @@ async fn f09_concurrent_first_register_pk_allows_at_most_one_binding() {
     };
     let r2 = PeerRecord {
         peer_id: "800000001".to_owned(),
+        binding: None,
         hw_uuid: b"hw-beta".to_vec(),
         pk: vec![0xBB; 32],
         last_ip: "198.51.100.2".to_owned(),
@@ -929,15 +932,16 @@ async fn f09_concurrent_first_register_pk_allows_at_most_one_binding() {
 
 #[tokio::test]
 async fn f11_stale_presence_batch_never_regresses_timestamps_or_ip() {
-    use cinder_core::PeerRecord;
+    use cinder_core::{DirtyPresence, PeerRecord};
 
     let (_file, store) = temp_store().await;
     let t_new = Utc::now();
     let t_old = t_new - chrono::Duration::seconds(30);
 
-    store
-        .register_peer_pk_atomic(PeerRecord {
+    let (_, binding) = store
+        .register_peer_pk_atomic_bound(PeerRecord {
             peer_id: "810000001".to_owned(),
+            binding: None,
             hw_uuid: b"hw-f11".to_vec(),
             pk: vec![0xCC; 32],
             last_ip: "203.0.113.99".to_owned(),
@@ -948,7 +952,12 @@ async fn f11_stale_presence_batch_never_regresses_timestamps_or_ip() {
 
     // Delayed presence batch with older timestamp and older IP MUST NOT overwrite fresher state
     let affected = store
-        .flush_presence_batch(&[("810000001".to_owned(), "198.51.100.1".to_owned(), t_old)])
+        .flush_presence_batch(&[DirtyPresence {
+            peer_id: "810000001".to_owned(),
+            binding,
+            last_ip: "198.51.100.1".to_owned(),
+            last_seen_utc: t_old,
+        }])
         .await
         .unwrap();
     assert_eq!(affected, 0);
@@ -1224,6 +1233,7 @@ async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
     let reg_a = store
         .register_peer_pk_atomic(PeerRecord {
             peer_id: "900000001".to_owned(),
+            binding: None,
             hw_uuid: b"real-device-uuid".to_vec(),
             pk: vec![0x11u8; 32],
             last_ip: "198.51.100.1".to_owned(),
@@ -1244,6 +1254,7 @@ async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
     let spoof_b = store
         .register_peer_pk_atomic(PeerRecord {
             peer_id: "900000002".to_owned(),
+            binding: None,
             hw_uuid: b"attacker-uuid".to_vec(),
             pk: vec![0x22u8; 32],
             last_ip: "198.51.100.2".to_owned(),

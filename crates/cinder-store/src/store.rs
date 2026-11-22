@@ -10,10 +10,10 @@ use crate::postgres::{PgLeaderLock, PgStore};
 use crate::sqlite::SqliteStore;
 use chrono::{DateTime, Utc};
 use cinder_core::{
-    CompletedSession, CoreError, CryptoEnvelope, PeerRecord, PeerStore, Principal,
-    RegisterPkOutcome,
+    CompletedSession, CoreError, CryptoEnvelope, DirtyPresence, PeerBinding, PeerRecord, PeerStore,
+    Principal, RegisterPkOutcome,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Zero-overhead dual-engine storage dispatcher (`ARCHITECTURE.md` §5.1).
@@ -223,6 +223,13 @@ impl Store {
         delegate_store!(self, register_peer_pk_atomic(record))
     }
 
+    pub async fn register_peer_pk_atomic_bound(
+        &self,
+        record: PeerRecord,
+    ) -> Result<(RegisterPkOutcome, Option<PeerBinding>), StoreError> {
+        delegate_store!(self, register_peer_pk_atomic_bound(record))
+    }
+
     pub async fn get_device_by_peer_id(&self, peer_id: &str) -> Result<Option<Device>, StoreError> {
         delegate_store!(self, get_device_by_peer_id(peer_id))
     }
@@ -241,7 +248,7 @@ impl Store {
 
     pub async fn flush_presence_batch(
         &self,
-        updates: &[(String, String, DateTime<Utc>)],
+        updates: &[DirtyPresence],
     ) -> Result<usize, StoreError> {
         delegate_store!(self, flush_presence_batch(updates))
     }
@@ -528,11 +535,15 @@ impl Store {
         delegate_store!(self, list_owned_peer_ids(user_id))
     }
 
-    pub async fn list_owned_peer_created_at(
+    pub async fn list_owned_peer_bindings(
         &self,
         user_id: &str,
-    ) -> Result<std::collections::HashMap<String, DateTime<Utc>>, StoreError> {
-        delegate_store!(self, list_owned_peer_created_at(user_id))
+    ) -> Result<HashMap<String, PeerBinding>, StoreError> {
+        delegate_store!(self, list_owned_peer_bindings(user_id))
+    }
+
+    pub async fn list_all_peer_bindings(&self) -> Result<HashMap<String, PeerBinding>, StoreError> {
+        delegate_store!(self, list_all_peer_bindings())
     }
 
     pub async fn get_device_identity_version(&self) -> Result<i64, StoreError> {
@@ -605,6 +616,16 @@ impl PeerStore for Store {
         match self {
             Self::Sqlite(s) => s.register_peer_pk(record).await,
             Self::Postgres(p) => p.register_peer_pk(record).await,
+        }
+    }
+
+    async fn register_peer_pk_with_binding(
+        &self,
+        record: PeerRecord,
+    ) -> Result<(RegisterPkOutcome, Option<PeerBinding>), CoreError> {
+        match self {
+            Self::Sqlite(s) => s.register_peer_pk_with_binding(record).await,
+            Self::Postgres(p) => p.register_peer_pk_with_binding(record).await,
         }
     }
 }

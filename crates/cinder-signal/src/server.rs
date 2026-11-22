@@ -6,8 +6,8 @@ use bytes::Bytes;
 use chrono::Utc;
 use cinder_core::{
     AdmissionDecision, AdmissionHook, AttemptId, CallerIdentity, ConnectionRequestContext,
-    PeerRecord, PeerStore, PendingConnectionIntent, RelayTicket, RuntimeHub, ServerKeys,
-    SignalConfig,
+    PeerBinding, PeerRecord, PeerStore, PendingConnectionIntent, RelayTicket, RuntimeHub,
+    ServerKeys, SignalConfig,
 };
 use cinder_proto::pb::{
     ConfigUpdate, FetchLocalAddr, IceCandidate, LocalAddr, NatType, PunchHole, PunchHoleRequest,
@@ -210,16 +210,22 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         metrics::counter!("cinder_signal_requests_total", "kind" => "register_peer").increment(1);
         let ip_str = norm.ip().to_string();
         let existing = self.peer_store.get_peer(&rp.id).await.ok().flatten();
-        let request_pk = match existing {
+        let (request_pk, binding) = match existing {
             Some(record) => {
                 let ip_changed = !norm.ip().is_loopback() && record.last_ip != ip_str;
-                record.pk.len() != 32 || ip_changed
+                (record.pk.len() != 32 || ip_changed, record.binding)
             }
-            None => true,
+            None => (true, None),
         };
 
-        if !request_pk {
-            self.hub.record_peer_seen(&rp.id, norm, false);
+        if !request_pk
+            && self
+                .hub
+                .try_record_peer_seen_bound(&rp.id, binding, norm, false)
+                .is_none()
+        {
+            // Hub writes are frozen for shutdown drain; suppress success reply.
+            return replies;
         }
 
         replies.push(RendezvousMessage {
@@ -244,7 +250,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         rk: RegisterPk,
         addr: SocketAddr,
         via_tcp: bool,
-    ) -> (RegisterPkResponse, Option<String>) {
+    ) -> (RegisterPkResponse, Option<(String, Option<PeerBinding>)>) {
         if rk.uuid.is_empty() || rk.pk.len() != 32 {
             return (
                 RegisterPkResponse {
@@ -269,14 +275,15 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         let ip_str = norm.ip().to_string();
         let record = PeerRecord {
             peer_id: rk.id.clone(),
+            binding: None,
             hw_uuid: rk.uuid.to_vec(),
             pk: rk.pk.to_vec(),
             last_ip: ip_str,
             updated_at: Utc::now(),
         };
-        match self.peer_store.register_peer_pk(record).await {
-            Ok(cinder_core::RegisterPkOutcome::Ok) => {}
-            Ok(cinder_core::RegisterPkOutcome::UuidMismatch) => {
+        let binding = match self.peer_store.register_peer_pk_with_binding(record).await {
+            Ok((cinder_core::RegisterPkOutcome::Ok, binding)) => binding,
+            Ok((cinder_core::RegisterPkOutcome::UuidMismatch, _)) => {
                 warn!(peer_id = %rk.id, "RegisterPk rejected: hw_uuid or (ip, pk) mismatch");
                 return (
                     RegisterPkResponse {
@@ -296,9 +303,21 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     None,
                 );
             }
-        }
+        };
 
-        self.hub.record_peer_seen(&rk.id, norm, via_tcp);
+        if self
+            .hub
+            .try_record_peer_seen_bound(&rk.id, binding.clone(), norm, via_tcp)
+            .is_none()
+        {
+            return (
+                RegisterPkResponse {
+                    result: register_pk_response::Result::ServerError as i32,
+                    keep_alive: 0,
+                },
+                None,
+            );
+        }
         // Official RustDesk `rendezvous_mediator.rs` multiplies `keep_alive` by 1000 (seconds -> ms).
         let keep_alive = if via_tcp {
             self.config.tcp_keep_alive_secs as i32
@@ -310,7 +329,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 result: register_pk_response::Result::Ok as i32,
                 keep_alive,
             },
-            Some(rk.id),
+            Some((rk.id, binding)),
         )
     }
 
@@ -827,14 +846,25 @@ impl<P: PeerStore, A: AdmissionHook> SignalServer<P, A> {
     }
 
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), SignalError> {
+        /// RAII guard guaranteeing the UDP child task is aborted immediately if `SignalServer::run`
+        /// is cancelled or aborted during forced Phase A shutdown timeout (no orphaned UDP task).
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+
         let state_udp = Arc::clone(&self.state);
         let shutdown_udp = shutdown.clone();
-        let udp_task = tokio::spawn(run_udp_loop(
+        let mut udp_guard = AbortOnDrop(Some(tokio::spawn(run_udp_loop(
             state_udp,
             self.udp_socket,
             self.udp_rx,
             shutdown_udp,
-        ));
+        ))));
 
         let mut tasks = tokio::task::JoinSet::new();
         let mut prune_interval = tokio::time::interval(std::time::Duration::from_secs(15));
@@ -884,7 +914,9 @@ impl<P: PeerStore, A: AdmissionHook> SignalServer<P, A> {
             }
         }
 
-        let _ = udp_task.await;
+        if let Some(udp_task) = udp_guard.0.take() {
+            let _ = udp_task.await;
+        }
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while tasks.join_next().await.is_some() {}
         })

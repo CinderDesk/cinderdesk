@@ -394,17 +394,18 @@ fn resolve_public_host_and_relays(
 }
 
 async fn flush_runtime_state(hub: &RuntimeHub, store: &Store) -> Result<(), String> {
-    // F11: Cancel-safe RAII guard ensures drained presence IDs are requeued into `hub`
-    // even if an outer `tokio::time::timeout` cancels this future mid-DB write.
+    // F11 / R01: Cancel-safe RAII guard ensures drained DirtyPresence entries (preserving exact
+    // `(device_id, binding_version)`) are requeued into `hub` even if an outer timeout cancels
+    // this future mid-DB write.
     struct PresenceRequeueGuard<'a> {
         hub: &'a RuntimeHub,
-        ids: Vec<String>,
+        entries: Vec<cinder_core::DirtyPresence>,
         disarmed: bool,
     }
     impl Drop for PresenceRequeueGuard<'_> {
         fn drop(&mut self) {
-            if !self.disarmed && !self.ids.is_empty() {
-                self.hub.requeue_dirty_presence(&self.ids);
+            if !self.disarmed && !self.entries.is_empty() {
+                self.hub.requeue_dirty_presence(&self.entries);
             }
         }
     }
@@ -414,7 +415,7 @@ async fn flush_runtime_state(hub: &RuntimeHub, store: &Store) -> Result<(), Stri
     if !dirty_presence.is_empty() {
         let mut guard = PresenceRequeueGuard {
             hub,
-            ids: dirty_presence.iter().map(|(id, _, _)| id.clone()).collect(),
+            entries: dirty_presence.clone(),
             disarmed: false,
         };
         match store.flush_presence_batch(&dirty_presence).await {
@@ -820,36 +821,46 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 pg_lock_handle,
                 || flush_runtime_state(&hub, &store),
                 || async {
+                    let mut report = StorageFinalizeReport::default();
                     match store.wal_checkpoint_truncate().await {
-                        Ok(Some(report)) => {
-                            if report.busy != 0 || report.checkpointed_frames < report.log_frames {
+                        Ok(Some(cp)) => {
+                            if cp.busy != 0 || cp.checkpointed_frames < cp.log_frames {
+                                report.checkpoint_busy = true;
                                 warn!(
-                                    busy = report.busy,
-                                    log_frames = report.log_frames,
-                                    checkpointed_frames = report.checkpointed_frames,
+                                    busy = cp.busy,
+                                    log_frames = cp.log_frames,
+                                    checkpointed_frames = cp.checkpointed_frames,
                                     "WAL checkpoint completed partially or reported busy reader (committed transactions remain durable in WAL)"
                                 );
                             } else {
                                 info!(
-                                    log_frames = report.log_frames,
-                                    checkpointed_frames = report.checkpointed_frames,
+                                    log_frames = cp.log_frames,
+                                    checkpointed_frames = cp.checkpointed_frames,
                                     "WAL checkpoint(TRUNCATE) completed cleanly"
                                 );
                             }
                         }
                         Ok(None) => {}
                         Err(err) => {
+                            report.checkpoint_error = Some(err.to_string());
                             warn!(error = %err, "WAL checkpoint(TRUNCATE) failed during shutdown");
                         }
                     }
                     // N07: Always close DB connection pool BEFORE releasing the PG leader lock so
                     // no pooled DB statement from this process can overlap with a promoted standby.
                     store.close().await;
+                    report
                 },
             )
             .await
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct StorageFinalizeReport {
+    checkpoint_busy: bool,
+    checkpoint_error: Option<String>,
 }
 
 struct ShutdownTasks<E1, E2, E3, E4> {
@@ -908,7 +919,7 @@ where
     FFlush: FnOnce() -> FutFlush,
     FutFlush: std::future::Future<Output = Result<(), String>>,
     FClose: FnOnce() -> FutClose,
-    FutClose: std::future::Future<Output = ()>,
+    FutClose: std::future::Future<Output = StorageFinalizeReport>,
 {
     let mut sig_slot = Some(tasks.signal);
     let mut rel_slot = Some(tasks.relay);
@@ -987,37 +998,94 @@ where
         }
     }
 
+    // R05: Freeze RuntimeHub presence writes BEFORE Phase B final drain so no late in-flight
+    // signaling handler can enqueue new dirty presence updates after final persistence starts.
+    hub.freeze_presence_writes();
+
     // Phase B: Final persistence flush separated from WAL checkpoint, DB pool close & PG lock release
     info!("Phase B flushing pending presence & relay audits and finalizing storage");
     let flush_outcome = tokio::time::timeout(budgets.phase_b_flush, flush_fn()).await;
     let remaining_audits = hub.pending_completed_sessions().len();
     let remaining_presence = hub.dirty_presence_len();
-    // F05/N07: Approve voluntary early PG leader-lock release ONLY when Phase A drained cleanly
-    // AND Phase B final persistence succeeded (`Ok(Ok(()))`) with zero unpersisted items remaining.
-    let clean_for_early_lock_release = !triggered_by_lock_loss
+    // F05/N07: Approve voluntary early PG leader-lock release ONLY when Phase A drained cleanly,
+    // Phase B final persistence succeeded (`Ok(Ok(()))`) with zero unpersisted items remaining,
+    // AND storage pool close confirmed within budget.
+    let clean_before_close = !triggered_by_lock_loss
         && !phase_a_incomplete
         && matches!(flush_outcome, Ok(Ok(())))
         && remaining_audits == 0
         && remaining_presence == 0;
 
-    let _ = tokio::time::timeout(budgets.phase_b_finalize, async {
-        close_fn().await;
-        if clean_for_early_lock_release {
-            pg_lock_release.cancel();
-            if let Some(lock_task) = pg_lock_handle {
-                let _ = lock_task.await;
-            }
-        } else if !triggered_by_lock_loss && pg_lock_handle.is_some() {
+    let finalize_started = std::time::Instant::now();
+    let close_outcome = tokio::time::timeout(budgets.phase_b_finalize, close_fn()).await;
+    let (pool_close_timed_out, storage_report) = match close_outcome {
+        Ok(report) => (false, report),
+        Err(_) => {
             warn!(
-                phase_a_incomplete,
-                flush_ok = matches!(flush_outcome, Ok(Ok(()))),
-                remaining_audits,
-                remaining_presence,
-                "skipping early PG leader lock release after incomplete or failed shutdown; lock will release on process exit"
+                budget = ?budgets.phase_b_finalize,
+                "Phase B storage finalization/pool close timed out"
             );
+            (true, StorageFinalizeReport::default())
         }
-    })
-    .await;
+    };
+
+    let mut pg_lock_handoff_issue: Option<String> = None;
+    let pg_lock_status: &'static str;
+    if clean_before_close && !pool_close_timed_out {
+        pg_lock_release.cancel();
+        if let Some(lock_task) = pg_lock_handle {
+            let remaining_budget = budgets
+                .phase_b_finalize
+                .saturating_sub(finalize_started.elapsed())
+                .max(Duration::from_millis(50));
+            match tokio::time::timeout(remaining_budget, lock_task).await {
+                Ok(Ok(())) => {
+                    pg_lock_status = "released_cleanly";
+                }
+                Ok(Err(join_err)) => {
+                    pg_lock_status = "join_error";
+                    warn!(error = ?join_err, "PG leader lock monitor task failed during shutdown handoff");
+                    pg_lock_handoff_issue =
+                        Some(format!("PG leader lock handoff task failed: {join_err}"));
+                }
+                Err(_) => {
+                    pg_lock_status = "timed_out";
+                    warn!(
+                        budget = ?remaining_budget,
+                        "PG leader lock monitor task timed out during shutdown handoff"
+                    );
+                    pg_lock_handoff_issue =
+                        Some("PG leader lock handoff timed out before confirmation".to_owned());
+                }
+            }
+        } else {
+            pg_lock_status = "not_applicable";
+        }
+    } else if !triggered_by_lock_loss && pg_lock_handle.is_some() {
+        pg_lock_status = "skipped_deferred_to_exit";
+        warn!(
+            phase_a_incomplete,
+            flush_ok = matches!(flush_outcome, Ok(Ok(()))),
+            pool_close_timed_out,
+            remaining_audits,
+            remaining_presence,
+            "skipping early PG leader lock release after incomplete or failed shutdown; lock will release on process exit"
+        );
+    } else {
+        pg_lock_status = if triggered_by_lock_loss {
+            "lost"
+        } else {
+            "not_applicable"
+        };
+    }
+
+    let checkpoint_status = if storage_report.checkpoint_error.is_some() {
+        "error"
+    } else if storage_report.checkpoint_busy {
+        "busy_wal_durable"
+    } else {
+        "clean_or_na"
+    };
 
     if triggered_by_lock_loss {
         return Err("exiting fail-closed due to PostgreSQL leader lock loss".into());
@@ -1025,21 +1093,35 @@ where
 
     match flush_outcome {
         Err(_) => Err(format!(
-            "Phase B persistence flush timed out ({remaining_audits} unpersisted relay audits, {remaining_presence} pending presence updates remaining)"
+            "Phase B persistence flush timed out ({remaining_audits} unpersisted relay audits, {remaining_presence} pending presence updates remaining; pool_close_timed_out={pool_close_timed_out}, pg_lock={pg_lock_status})"
         )
         .into()),
         Ok(Err(err)) => Err(format!(
-            "Phase B persistence flush failed ({remaining_audits} unpersisted relay audits, {remaining_presence} pending presence updates remaining): {err}"
+            "Phase B persistence flush failed ({remaining_audits} unpersisted relay audits, {remaining_presence} pending presence updates remaining; pool_close_timed_out={pool_close_timed_out}, pg_lock={pg_lock_status}): {err}"
         )
         .into()),
         Ok(Ok(())) if remaining_audits > 0 || remaining_presence > 0 || phase_a_incomplete => {
             Err(format!(
-                "shutdown finished with incomplete drain (phase_a_incomplete={phase_a_incomplete}, remaining_audits={remaining_audits}, remaining_presence={remaining_presence})"
+                "shutdown finished with incomplete drain (phase_a_incomplete={phase_a_incomplete}, remaining_audits={remaining_audits}, remaining_presence={remaining_presence}, pool_close_timed_out={pool_close_timed_out}, pg_lock={pg_lock_status})"
             )
             .into())
         }
+        Ok(Ok(())) if pool_close_timed_out => Err(format!(
+            "Phase B storage pool close timed out (checkpoint={checkpoint_status}, pg_lock={pg_lock_status})"
+        )
+        .into()),
+        Ok(Ok(())) if pg_lock_handoff_issue.is_some() => Err(format!(
+            "Phase B shutdown failed to confirm PG leader lock handoff (checkpoint={checkpoint_status}): {}",
+            pg_lock_handoff_issue.unwrap_or_default()
+        )
+        .into()),
         Ok(Ok(())) => {
-            info!("Phase B shutdown complete");
+            info!(
+                checkpoint = checkpoint_status,
+                pool_close = "clean",
+                pg_lock = pg_lock_status,
+                "Phase B shutdown complete"
+            );
             Ok(())
         }
     }
@@ -1330,6 +1412,7 @@ mod tests {
             },
             move || async move {
                 close_called_cb.store(true, Ordering::SeqCst);
+                StorageFinalizeReport::default()
             },
         )
         .await;
@@ -1380,7 +1463,7 @@ mod tests {
                 pg_lock_release.clone(),
                 Some(pg_lock_handle),
                 || async { Err("simulated DB write failure".to_owned()) },
-                || async {},
+                || async { StorageFinalizeReport::default() },
             )
             .await;
 
@@ -1428,6 +1511,7 @@ mod tests {
                 || async { Ok(()) },
                 move || async move {
                     db_closed_cb.store(true, Ordering::SeqCst);
+                    StorageFinalizeReport::default()
                 },
             )
             .await;
@@ -1437,6 +1521,285 @@ mod tests {
             assert!(
                 lock_saw_db_closed.load(Ordering::SeqCst),
                 "N07: DB pool must close BEFORE PG leader lock is released"
+            );
+        }
+    }
+
+    /// R05: An in-flight UDP RegisterPeer awaiting slow storage across a Phase A forced abort
+    /// MUST NOT enqueue dirty presence records or send a late UDP success reply after Phase B drain.
+    #[tokio::test]
+    async fn shutdown_abort_prevents_late_udp_write_or_reply_after_phase_b_drain() {
+        use cinder_core::{
+            AllowAllHook, CoreError, PeerBinding, PeerRecord, PeerStore, RegisterPkOutcome,
+            ServerKeys, SignalConfig,
+        };
+        use cinder_proto::pb::{RegisterPeer, RendezvousMessage, rendezvous_message};
+        use cinder_signal::SignalServer;
+        use prost::Message as _;
+        use tokio::net::UdpSocket;
+        use tokio::sync::Notify;
+
+        struct BlockingPeerStore {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            record: PeerRecord,
+        }
+        impl PeerStore for BlockingPeerStore {
+            async fn get_peer(&self, peer_id: &str) -> Result<Option<PeerRecord>, CoreError> {
+                if peer_id == self.record.peer_id {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    return Ok(Some(self.record.clone()));
+                }
+                Ok(None)
+            }
+            async fn upsert_peer(&self, _record: PeerRecord) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn register_peer_pk(
+                &self,
+                _record: PeerRecord,
+            ) -> Result<RegisterPkOutcome, CoreError> {
+                Ok(RegisterPkOutcome::Ok)
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let store = Arc::new(BlockingPeerStore {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            record: PeerRecord {
+                peer_id: "900100001".to_owned(),
+                binding: Some(PeerBinding {
+                    device_id: "dev-900100001".to_owned(),
+                    binding_version: 1,
+                }),
+                hw_uuid: b"hw-9001".to_vec(),
+                pk: vec![0x42; 32],
+                last_ip: "127.0.0.1".to_owned(),
+                updated_at: chrono::Utc::now(),
+            },
+        });
+
+        let hub = Arc::new(RuntimeHub::new());
+        let keys = ServerKeys::generate();
+        let cfg = SignalConfig {
+            bind_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            nat_port: 0,
+            rendezvous_port: 0,
+            ..SignalConfig::default()
+        };
+        let signal_server =
+            SignalServer::bind(cfg, keys, Arc::clone(&hub), store, Arc::new(AllowAllHook))
+                .await
+                .unwrap();
+        let udp_addr = signal_server.udp_addr().unwrap();
+
+        let shutdown = CancellationToken::new();
+        let sig_handle = tokio::spawn(signal_server.run(shutdown.clone()));
+
+        // Send a UDP RegisterPeer datagram that enters BlockingPeerStore::get_peer and blocks
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let req = RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPeer(RegisterPeer {
+                id: "900100001".to_owned(),
+                serial: 0,
+            })),
+        };
+        client_sock
+            .send_to(&req.encode_to_vec(), udp_addr)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("UDP handler should enter slow peer store");
+
+        // Trigger shutdown + simulate a slow sibling task that forces Phase A timeout/abort
+        shutdown.cancel();
+        let pg_lock_release = CancellationToken::new();
+        let pg_release_bg = pg_lock_release.clone();
+        let pg_lock_handle = tokio::spawn(async move {
+            pg_release_bg.cancelled().await;
+        });
+
+        let hub_for_flush = Arc::clone(&hub);
+        let release_after_phase_a = Arc::clone(&release);
+        let res = run_shutdown_sequence(
+            ShutdownTasks {
+                signal: sig_handle,
+                relay: tokio::spawn(async {
+                    std::future::pending::<Result<(), &'static str>>().await
+                }),
+                api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                flush: tokio::spawn(async {}),
+                metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
+            },
+            ShutdownBudgets {
+                phase_a: Duration::from_millis(40),
+                abort_grace: Duration::from_millis(50),
+                phase_b_flush: Duration::from_millis(200),
+                phase_b_finalize: Duration::from_millis(200),
+            },
+            false,
+            Arc::clone(&hub),
+            pg_lock_release.clone(),
+            Some(pg_lock_handle),
+            move || async move {
+                // Release the blocked storage call DURING Phase B final drain
+                release_after_phase_a.notify_waiters();
+                let _ = hub_for_flush.drain_dirty_presence();
+                Ok(())
+            },
+            || async { StorageFinalizeReport::default() },
+        )
+        .await;
+
+        assert!(res.is_err(), "forced Phase A timeout must exit non-zero");
+        assert!(
+            !pg_lock_release.is_cancelled(),
+            "PG lock must NOT be released early after Phase A timeout"
+        );
+        assert!(
+            hub.is_presence_writes_frozen(),
+            "R05: hub writes must be frozen before Phase B final drain"
+        );
+        // Even if anything still woke up after release, no dirty presence or UDP reply may appear
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            hub.dirty_presence_len(),
+            0,
+            "R05: no late dirty presence record may appear after Phase B final drain"
+        );
+        let mut buf = [0u8; 512];
+        let late_reply =
+            tokio::time::timeout(Duration::from_millis(80), client_sock.recv_from(&mut buf)).await;
+        assert!(
+            late_reply.is_err(),
+            "R05: no late UDP success response may be sent after shutdown abort/freeze"
+        );
+    }
+
+    /// R08: Storage pool close timeout and PG lock handoff timeout MUST fail shutdown with
+    /// explicit stage attribution; SQLite checkpoint-busy (WAL durable) remains clean exit 0.
+    #[tokio::test]
+    async fn shutdown_sequence_reports_finalize_and_lock_handoff_timeouts_explicitly() {
+        // Case 1: Pool close timeout -> non-zero exit mentioning storage pool close & skips PG release
+        {
+            let hub = Arc::new(RuntimeHub::new());
+            let pg_lock_release = CancellationToken::new();
+            let release_bg = pg_lock_release.clone();
+            let pg_lock_handle = tokio::spawn(async move {
+                release_bg.cancelled().await;
+            });
+
+            let err = run_shutdown_sequence(
+                ShutdownTasks {
+                    signal: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    flush: tokio::spawn(async {}),
+                    metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
+                },
+                ShutdownBudgets {
+                    phase_a: Duration::from_millis(200),
+                    abort_grace: Duration::from_millis(50),
+                    phase_b_flush: Duration::from_millis(200),
+                    phase_b_finalize: Duration::from_millis(40),
+                },
+                false,
+                hub,
+                pg_lock_release.clone(),
+                Some(pg_lock_handle),
+                || async { Ok(()) },
+                || async { std::future::pending::<StorageFinalizeReport>().await },
+            )
+            .await
+            .expect_err("R08: storage pool close timeout must exit non-zero");
+
+            assert!(
+                err.to_string().contains("pool close timed out"),
+                "unexpected error message: {err}"
+            );
+            assert!(
+                !pg_lock_release.is_cancelled(),
+                "R08: PG lock must NOT be voluntarily released when DB pool close timed out"
+            );
+        }
+
+        // Case 2: PG lock handoff task hangs -> non-zero exit mentioning PG leader lock handoff
+        {
+            let hub = Arc::new(RuntimeHub::new());
+            let pg_lock_release = CancellationToken::new();
+            let pg_lock_handle = tokio::spawn(async move {
+                std::future::pending::<()>().await;
+            });
+
+            let err = run_shutdown_sequence(
+                ShutdownTasks {
+                    signal: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    flush: tokio::spawn(async {}),
+                    metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
+                },
+                ShutdownBudgets {
+                    phase_a: Duration::from_millis(200),
+                    abort_grace: Duration::from_millis(50),
+                    phase_b_flush: Duration::from_millis(200),
+                    phase_b_finalize: Duration::from_millis(60),
+                },
+                false,
+                hub,
+                pg_lock_release.clone(),
+                Some(pg_lock_handle),
+                || async { Ok(()) },
+                || async { StorageFinalizeReport::default() },
+            )
+            .await
+            .expect_err("R08: PG leader lock handoff timeout must exit non-zero");
+
+            assert!(
+                err.to_string().contains("PG leader lock handoff"),
+                "unexpected error message: {err}"
+            );
+        }
+
+        // Case 3: SQLite WAL checkpoint busy (committed transactions durable) + clean close -> Ok(())
+        {
+            let hub = Arc::new(RuntimeHub::new());
+            let pg_lock_release = CancellationToken::new();
+            let res = run_shutdown_sequence(
+                ShutdownTasks {
+                    signal: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                    flush: tokio::spawn(async {}),
+                    metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
+                },
+                ShutdownBudgets {
+                    phase_a: Duration::from_millis(200),
+                    abort_grace: Duration::from_millis(50),
+                    phase_b_flush: Duration::from_millis(200),
+                    phase_b_finalize: Duration::from_millis(200),
+                },
+                false,
+                hub,
+                pg_lock_release,
+                None,
+                || async { Ok(()) },
+                || async {
+                    StorageFinalizeReport {
+                        checkpoint_busy: true,
+                        checkpoint_error: None,
+                    }
+                },
+            )
+            .await;
+
+            assert!(
+                res.is_ok(),
+                "R08: SQLite busy checkpoint after durable commit + clean close must still exit 0: {res:?}"
             );
         }
     }

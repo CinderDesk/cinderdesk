@@ -2,7 +2,7 @@ use crate::error::StoreError;
 use crate::models::{Device, DeviceGroupItem, ImportHbbsSummary, Page, SysinfoTelemetry, User};
 use crate::postgres::{PgStore, is_pg_unique_violation, parse_uuid};
 use chrono::{DateTime, Utc};
-use cinder_core::{PeerRecord, RegisterPkOutcome};
+use cinder_core::{DirtyPresence, PeerBinding, PeerRecord, RegisterPkOutcome};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
@@ -28,7 +28,9 @@ async fn lock_peer_id_tx(
 
 #[derive(Debug)]
 struct PgPeerCoreRow {
+    id: Uuid,
     peer_id: String,
+    peer_id_binding_version: i64,
     legacy_guid: Option<Vec<u8>>,
     hw_uuid: Option<Vec<u8>>,
     pk: Option<Vec<u8>>,
@@ -39,7 +41,9 @@ struct PgPeerCoreRow {
 impl<'r> FromRow<'r, PgRow> for PgPeerCoreRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
+            id: row.try_get("id")?,
             peer_id: row.try_get("peer_id")?,
+            peer_id_binding_version: row.try_get("peer_id_binding_version")?,
             legacy_guid: row.try_get("legacy_guid")?,
             hw_uuid: row.try_get("hw_uuid")?,
             pk: row.try_get("pk")?,
@@ -203,7 +207,7 @@ impl<'r> FromRow<'r, PgRow> for ExistingImportDevice {
 impl PgStore {
     pub async fn get_peer_record(&self, peer_id: &str) -> Result<Option<PeerRecord>, StoreError> {
         let row: Option<PgPeerCoreRow> = sqlx::query_as(
-            "SELECT peer_id, legacy_guid, hw_uuid, pk, last_ip, updated_at
+            "SELECT id, peer_id, peer_id_binding_version, legacy_guid, hw_uuid, pk, last_ip, updated_at
              FROM devices WHERE peer_id = $1",
         )
         .bind(peer_id)
@@ -212,6 +216,10 @@ impl PgStore {
 
         Ok(row.map(|r| PeerRecord {
             peer_id: r.peer_id,
+            binding: Some(PeerBinding {
+                device_id: r.id.to_string(),
+                binding_version: r.peer_id_binding_version,
+            }),
             hw_uuid: r.hw_uuid.unwrap_or_default(),
             pk: r.pk.unwrap_or_default(),
             last_ip: r.last_ip.unwrap_or_default(),
@@ -271,6 +279,14 @@ impl PgStore {
         &self,
         record: PeerRecord,
     ) -> Result<RegisterPkOutcome, StoreError> {
+        let (outcome, _) = self.register_peer_pk_atomic_bound(record).await?;
+        Ok(outcome)
+    }
+
+    pub async fn register_peer_pk_atomic_bound(
+        &self,
+        record: PeerRecord,
+    ) -> Result<(RegisterPkOutcome, Option<PeerBinding>), StoreError> {
         let now = record.updated_at;
         let new_id = Uuid::now_v7();
         let hw_uuid = if record.hw_uuid.is_empty() {
@@ -294,7 +310,7 @@ impl PgStore {
         lock_peer_id_tx(&mut tx, &record.peer_id).await?;
 
         let existing: Option<PgPeerCoreRow> = sqlx::query_as(
-            "SELECT peer_id, legacy_guid, hw_uuid, pk, last_ip, updated_at
+            "SELECT id, peer_id, peer_id_binding_version, legacy_guid, hw_uuid, pk, last_ip, updated_at
              FROM devices WHERE peer_id = $1 FOR UPDATE",
         )
         .bind(&record.peer_id)
@@ -310,7 +326,7 @@ impl PgStore {
             if verified_binding {
                 if old_uuid != record.hw_uuid.as_slice() {
                     tx.rollback().await?;
-                    return Ok(RegisterPkOutcome::UuidMismatch);
+                    return Ok((RegisterPkOutcome::UuidMismatch, None));
                 }
                 if let Some(old_pk) = old.pk.as_deref()
                     && old_pk.len() == 32
@@ -318,12 +334,12 @@ impl PgStore {
                     && old_pk != record.pk.as_slice()
                 {
                     tx.rollback().await?;
-                    return Ok(RegisterPkOutcome::UuidMismatch);
+                    return Ok((RegisterPkOutcome::UuidMismatch, None));
                 }
             }
         }
 
-        sqlx::query(
+        let (device_id, binding_version): (Uuid, i64) = sqlx::query_as(
             "INSERT INTO devices (
                 id, peer_id, hw_uuid, pk, last_ip, last_seen_at, created_at, updated_at
              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -332,7 +348,8 @@ impl PgStore {
                 pk = COALESCE(EXCLUDED.pk, devices.pk),
                 last_ip = COALESCE(EXCLUDED.last_ip, devices.last_ip),
                 last_seen_at = GREATEST(COALESCE(devices.last_seen_at, EXCLUDED.last_seen_at), EXCLUDED.last_seen_at),
-                updated_at = GREATEST(devices.updated_at, EXCLUDED.updated_at)",
+                updated_at = GREATEST(devices.updated_at, EXCLUDED.updated_at)
+             RETURNING id, peer_id_binding_version",
         )
         .bind(new_id)
         .bind(&record.peer_id)
@@ -342,11 +359,17 @@ impl PgStore {
         .bind(now)
         .bind(now)
         .bind(now)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
 
         tx.commit().await?;
-        Ok(RegisterPkOutcome::Ok)
+        Ok((
+            RegisterPkOutcome::Ok,
+            Some(PeerBinding {
+                device_id: device_id.to_string(),
+                binding_version,
+            }),
+        ))
     }
 
     pub async fn get_device_by_peer_id(&self, peer_id: &str) -> Result<Option<Device>, StoreError> {
@@ -444,28 +467,37 @@ impl PgStore {
 
     pub async fn flush_presence_batch(
         &self,
-        updates: &[(String, String, DateTime<Utc>)],
+        updates: &[DirtyPresence],
     ) -> Result<usize, StoreError> {
         if updates.is_empty() {
             return Ok(0);
         }
         let mut tx = self.pool.begin().await?;
         let mut count = 0usize;
-        for (peer_id, last_ip, last_seen) in updates {
+        for entry in updates {
+            let Some(binding) = &entry.binding else {
+                continue;
+            };
+            let Ok(device_uuid) = Uuid::parse_str(binding.device_id.trim()) else {
+                continue;
+            };
             let res = sqlx::query(
                 "UPDATE devices
                  SET last_ip = $1,
                      last_seen_at = $2,
                      updated_at = GREATEST(updated_at, $3)
-                 WHERE peer_id = $4
-                   AND created_at <= $5
-                   AND (last_seen_at IS NULL OR last_seen_at <= $5)",
+                 WHERE id = $4
+                   AND peer_id = $5
+                   AND peer_id_binding_version = $6
+                   AND (last_seen_at IS NULL OR last_seen_at <= $7)",
             )
-            .bind(last_ip)
-            .bind(last_seen)
-            .bind(last_seen)
-            .bind(peer_id)
-            .bind(last_seen)
+            .bind(&entry.last_ip)
+            .bind(entry.last_seen_utc)
+            .bind(entry.last_seen_utc)
+            .bind(device_uuid)
+            .bind(&entry.peer_id)
+            .bind(binding.binding_version)
+            .bind(entry.last_seen_utc)
             .execute(&mut *tx)
             .await?;
             count += res.rows_affected() as usize;
@@ -896,19 +928,22 @@ impl PgStore {
                             break;
                         }
 
+                        let binding_bump: i64 = i64::from(is_rename);
                         let res = sqlx::query(
                             "UPDATE devices
                              SET peer_id = $1,
-                                 legacy_guid = $2,
-                                 hw_uuid = $3,
-                                 pk = $4,
-                                 last_ip = $5,
-                                 info_json = $6,
-                                 note = $7,
-                                 updated_at = GREATEST(updated_at, $8)
-                             WHERE id = $9",
+                                 peer_id_binding_version = peer_id_binding_version + $2,
+                                 legacy_guid = $3,
+                                 hw_uuid = $4,
+                                 pk = $5,
+                                 last_ip = $6,
+                                 info_json = $7,
+                                 note = $8,
+                                 updated_at = GREATEST(updated_at, $9)
+                             WHERE id = $10",
                         )
                         .bind(&next_peer_id)
+                        .bind(binding_bump)
                         .bind(&next_legacy_guid)
                         .bind(&next_hw_uuid)
                         .bind(&next_pk)

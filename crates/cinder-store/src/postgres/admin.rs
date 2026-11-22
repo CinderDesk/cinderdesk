@@ -6,11 +6,11 @@ use crate::models::{
 use crate::postgres::devices::PgDeviceJoinedRow;
 use crate::postgres::{PgStore, is_pg_unique_violation, parse_uuid};
 use chrono::{DateTime, Utc};
-use cinder_core::{Principal, normalize_identifier};
+use cinder_core::{PeerBinding, Principal, normalize_identifier};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -206,6 +206,157 @@ impl PgStore {
         Ok((id.to_string(), family_id))
     }
 
+    async fn lock_refresh_family_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        lock_id: &str,
+    ) -> Result<(), StoreError> {
+        let family_lock_key = format!("cinderdesk:refresh_family:{lock_id}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&family_lock_key)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn collect_refresh_chain_pg_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        root_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(HashSet<Uuid>, BTreeSet<String>), StoreError> {
+        let mut chain_ids: HashSet<Uuid> = HashSet::new();
+        let mut families: BTreeSet<String> = BTreeSet::new();
+        chain_ids.insert(root_id);
+
+        let down: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+            "WITH RECURSIVE chain(id, family_id, replaced_by_id, depth) AS (
+                 SELECT id, family_id, replaced_by_id, 0
+                 FROM access_tokens
+                 WHERE id = $1 AND user_id = $2 AND scope = 'admin_refresh'
+                 UNION ALL
+                 SELECT t.id, t.family_id, t.replaced_by_id, c.depth + 1
+                 FROM access_tokens t
+                 JOIN chain c ON t.id::text = c.replaced_by_id
+                 WHERE c.depth < 64
+                   AND t.user_id = $2
+                   AND t.scope = 'admin_refresh'
+             )
+             SELECT id, family_id FROM chain",
+        )
+        .bind(root_id)
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (id, fam) in down {
+            chain_ids.insert(id);
+            if let Some(f) = fam {
+                families.insert(f);
+            }
+        }
+
+        let up: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+            "WITH RECURSIVE chain(id, family_id, depth) AS (
+                 SELECT id, family_id, 0
+                 FROM access_tokens
+                 WHERE id = $1 AND user_id = $2 AND scope = 'admin_refresh'
+                 UNION ALL
+                 SELECT t.id, t.family_id, c.depth + 1
+                 FROM access_tokens t
+                 JOIN chain c ON t.replaced_by_id = c.id::text
+                 WHERE c.depth < 64
+                   AND t.user_id = $2
+                   AND t.scope = 'admin_refresh'
+             )
+             SELECT id, family_id FROM chain",
+        )
+        .bind(root_id)
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (id, fam) in up {
+            chain_ids.insert(id);
+            if let Some(f) = fam {
+                families.insert(f);
+            }
+        }
+
+        Ok((chain_ids, families))
+    }
+
+    /// Revokes an admin refresh token family AND any verified `replaced_by_id` ancestor/descendant
+    /// chain strictly scoped to `(user_id, scope = 'admin_refresh')` while serializing on every
+    /// discovered family lock key (R06).
+    async fn revoke_refresh_chain_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        root_id: Uuid,
+        user_id: Uuid,
+        known_family_id: Option<&str>,
+        already_locked_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        let mut locked: HashSet<String> = HashSet::new();
+        locked.insert(already_locked_id.to_owned());
+
+        let (mut chain_ids, mut families) =
+            Self::collect_refresh_chain_pg_tx(tx, root_id, user_id).await?;
+        if let Some(fam) = known_family_id {
+            families.insert(fam.to_owned());
+        }
+
+        // Acquire advisory locks on any newly discovered distinct family IDs (only possible for
+        // pre-existing split historical chains), then re-scan once under those locks so no
+        // concurrent descendant rotation slips through under READ COMMITTED.
+        let extra_locks: Vec<String> = families
+            .iter()
+            .filter(|f| !locked.contains(*f))
+            .cloned()
+            .collect();
+        if !extra_locks.is_empty() {
+            for fam in &extra_locks {
+                Self::lock_refresh_family_tx(tx, fam).await?;
+                locked.insert(fam.clone());
+            }
+            let (fresh_ids, fresh_fams) =
+                Self::collect_refresh_chain_pg_tx(tx, root_id, user_id).await?;
+            chain_ids.extend(fresh_ids);
+            families.extend(fresh_fams);
+        }
+
+        let mut affected = 0u64;
+        if !families.is_empty() {
+            let fam_list: Vec<String> = families.into_iter().collect();
+            affected += sqlx::query(
+                "UPDATE access_tokens SET revoked_at = $1
+                 WHERE family_id = ANY($2)
+                   AND user_id = $3
+                   AND scope = 'admin_refresh'
+                   AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(&fam_list)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+        }
+        let id_list: Vec<Uuid> = chain_ids.into_iter().collect();
+        if !id_list.is_empty() {
+            affected += sqlx::query(
+                "UPDATE access_tokens SET revoked_at = $1
+                 WHERE id = ANY($2)
+                   AND user_id = $3
+                   AND scope = 'admin_refresh'
+                   AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(&id_list)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+        }
+        Ok(affected)
+    }
+
     pub async fn rotate_admin_refresh_token(
         &self,
         old_token_hash: &str,
@@ -244,14 +395,11 @@ impl PgStore {
         .fetch_optional(&mut *tx)
         .await?;
 
-        let family_lock_key = format!(
-            "cinderdesk:refresh_family:{}",
-            hint_family_id.as_deref().unwrap_or(&hint_id.to_string())
-        );
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(&family_lock_key)
-            .execute(&mut *tx)
-            .await?;
+        let initial_lock_id = hint_family_id
+            .as_deref()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| hint_id.to_string());
+        Self::lock_refresh_family_tx(&mut tx, &initial_lock_id).await?;
 
         // Re-read token row under the family-level advisory lock so cross-generation
         // rotation, replay revocation, and logout are strictly serialized.
@@ -271,16 +419,15 @@ impl PgStore {
         };
 
         if tok.revoked_at.is_some() || tok.replaced_by_id.is_some() {
-            if let Some(fam) = &tok.family_id {
-                sqlx::query(
-                    "UPDATE access_tokens SET revoked_at = $1
-                     WHERE family_id = $2 AND revoked_at IS NULL",
-                )
-                .bind(now)
-                .bind(fam)
-                .execute(&mut *tx)
-                .await?;
-            }
+            Self::revoke_refresh_chain_tx(
+                &mut tx,
+                tok.id,
+                tok.user_id,
+                tok.family_id.as_deref(),
+                &initial_lock_id,
+                now,
+            )
+            .await?;
             tx.commit().await?;
             return Err(StoreError::Forbidden(
                 "refresh token reuse detected; session family revoked".to_owned(),
@@ -302,21 +449,23 @@ impl PgStore {
             return Err(StoreError::Forbidden("user no longer exists".to_owned()));
         };
         if !user_row.is_active {
-            if let Some(fam) = &tok.family_id {
-                sqlx::query(
-                    "UPDATE access_tokens SET revoked_at = $1
-                     WHERE family_id = $2 AND revoked_at IS NULL",
-                )
-                .bind(now)
-                .bind(fam)
-                .execute(&mut *tx)
-                .await?;
-            }
+            Self::revoke_refresh_chain_tx(
+                &mut tx,
+                tok.id,
+                tok.user_id,
+                tok.family_id.as_deref(),
+                &initial_lock_id,
+                now,
+            )
+            .await?;
             tx.commit().await?;
             return Err(StoreError::Forbidden("user account is disabled".to_owned()));
         }
 
-        let family_id = tok.family_id.unwrap_or_else(|| Uuid::now_v7().to_string());
+        // R06: For legacy NULL-family roots, promote the stable root `tok.id` as `family_id`
+        // so generation 1, generation 2+, and concurrent revocations all hash the exact same
+        // `cinderdesk:refresh_family:<root_id>` advisory lock key.
+        let family_id = tok.family_id.unwrap_or_else(|| tok.id.to_string());
 
         sqlx::query(
             "UPDATE access_tokens
@@ -358,30 +507,27 @@ impl PgStore {
     ) -> Result<bool, StoreError> {
         let now = Utc::now();
         let mut tx = self.pool.begin().await?;
-        let hint: Option<(Uuid, Option<String>)> = sqlx::query_as(
-            "SELECT id, family_id FROM access_tokens
+        let hint: Option<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT id, user_id, family_id FROM access_tokens
              WHERE token_hash = $1 AND scope = 'admin_refresh'",
         )
         .bind(token_hash)
         .fetch_optional(&mut *tx)
         .await?;
 
-        let Some((id, family_id)) = hint else {
+        let Some((id, user_id, family_id)) = hint else {
             tx.rollback().await?;
             return Ok(false);
         };
 
-        // N02: Serialize family revocation with any in-flight cross-generation rotation, then
-        // re-read `family_id` inside the lock so a legacy NULL-family token rotated while waiting
-        // still revokes its newly created descendant family.
-        let family_lock_key = format!(
-            "cinderdesk:refresh_family:{}",
-            family_id.as_deref().unwrap_or(&id.to_string())
-        );
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(&family_lock_key)
-            .execute(&mut *tx)
-            .await?;
+        // N02 / R06: Serialize family revocation with any in-flight cross-generation rotation,
+        // re-read `family_id` inside the lock, and walk verified `replaced_by_id` chains strictly
+        // within `(user_id, scope = 'admin_refresh')` while locking any discovered family keys.
+        let initial_lock_id = family_id
+            .as_deref()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| id.to_string());
+        Self::lock_refresh_family_tx(&mut tx, &initial_lock_id).await?;
 
         let current_family_id: Option<String> =
             sqlx::query_scalar("SELECT family_id FROM access_tokens WHERE id = $1 FOR UPDATE")
@@ -390,26 +536,16 @@ impl PgStore {
                 .await?
                 .flatten();
 
-        let affected = if let Some(fam) = current_family_id.or(family_id) {
-            sqlx::query(
-                "UPDATE access_tokens SET revoked_at = $1
-                 WHERE family_id = $2 AND revoked_at IS NULL",
-            )
-            .bind(now)
-            .bind(&fam)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-        } else {
-            sqlx::query(
-                "UPDATE access_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL",
-            )
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-        };
+        let effective_family = current_family_id.or(family_id);
+        let affected = Self::revoke_refresh_chain_tx(
+            &mut tx,
+            id,
+            user_id,
+            effective_family.as_deref(),
+            &initial_lock_id,
+            now,
+        )
+        .await?;
         tx.commit().await?;
         Ok(affected > 0)
     }
@@ -705,19 +841,50 @@ impl PgStore {
         Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
-    pub async fn list_owned_peer_created_at(
+    pub async fn list_owned_peer_bindings(
         &self,
         user_id: &str,
-    ) -> Result<std::collections::HashMap<String, DateTime<Utc>>, StoreError> {
+    ) -> Result<HashMap<String, PeerBinding>, StoreError> {
         let Ok(uid) = Uuid::parse_str(user_id.trim()) else {
-            return Ok(std::collections::HashMap::new());
+            return Ok(HashMap::new());
         };
-        let rows: Vec<(String, DateTime<Utc>)> =
-            sqlx::query_as("SELECT peer_id, created_at FROM devices WHERE owner_user_id = $1")
-                .bind(uid)
+        let rows: Vec<(String, Uuid, i64)> = sqlx::query_as(
+            "SELECT peer_id, id, peer_id_binding_version FROM devices WHERE owner_user_id = $1",
+        )
+        .bind(uid)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(peer_id, device_id, binding_version)| {
+                (
+                    peer_id,
+                    PeerBinding {
+                        device_id: device_id.to_string(),
+                        binding_version,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    pub async fn list_all_peer_bindings(&self) -> Result<HashMap<String, PeerBinding>, StoreError> {
+        let rows: Vec<(String, Uuid, i64)> =
+            sqlx::query_as("SELECT peer_id, id, peer_id_binding_version FROM devices")
                 .fetch_all(&self.pool)
                 .await?;
-        Ok(rows.into_iter().collect())
+        Ok(rows
+            .into_iter()
+            .map(|(peer_id, device_id, binding_version)| {
+                (
+                    peer_id,
+                    PeerBinding {
+                        device_id: device_id.to_string(),
+                        binding_version,
+                    },
+                )
+            })
+            .collect())
     }
 
     pub async fn device_summary_counts(

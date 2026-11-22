@@ -282,6 +282,7 @@ async fn f08_always_use_relay_strips_webrtc_sdp_offer() {
         .peer_store()
         .upsert_peer(PeerRecord {
             peer_id: "host_webrtc".to_owned(),
+            binding: None,
             hw_uuid: b"w-uuid".to_vec(),
             pk: vec![0x44; 32],
             last_ip: "198.51.100.40".to_owned(),

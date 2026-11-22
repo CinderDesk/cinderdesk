@@ -7,7 +7,9 @@ pub mod users;
 use crate::error::StoreError;
 use crate::models::{CanaryCheckStatus, WalCheckpointReport};
 use chrono::{DateTime, Utc};
-use cinder_core::{CoreError, CryptoEnvelope, PeerRecord, PeerStore, RegisterPkOutcome};
+use cinder_core::{
+    CoreError, CryptoEnvelope, PeerBinding, PeerRecord, PeerStore, RegisterPkOutcome,
+};
 use sqlx::SqlitePool;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -72,6 +74,14 @@ fn sqlite_migrator() -> Migrator {
                 Cow::Borrowed("m2_audit_hardening"),
                 MigrationType::Simple,
                 include_str!("../../../../migrations/sqlite/0003_m2_audit_hardening.sql")
+                    .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                4,
+                Cow::Borrowed("m3_binding_version"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/sqlite/0004_m3_binding_version.sql")
                     .into_sql_str(),
                 false,
             ),
@@ -499,6 +509,15 @@ impl PeerStore for SqliteStore {
 
     async fn register_peer_pk(&self, record: PeerRecord) -> Result<RegisterPkOutcome, CoreError> {
         self.register_peer_pk_atomic(record)
+            .await
+            .map_err(|e| CoreError::Store(e.to_string()))
+    }
+
+    async fn register_peer_pk_with_binding(
+        &self,
+        record: PeerRecord,
+    ) -> Result<(RegisterPkOutcome, Option<PeerBinding>), CoreError> {
+        self.register_peer_pk_atomic_bound(record)
             .await
             .map_err(|e| CoreError::Store(e.to_string()))
     }

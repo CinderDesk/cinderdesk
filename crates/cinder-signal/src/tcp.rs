@@ -1,6 +1,6 @@
 use crate::error::SignalError;
 use crate::server::SignalState;
-use cinder_core::{AdmissionHook, PeerStore};
+use cinder_core::{AdmissionHook, PeerBinding, PeerStore};
 use cinder_proto::pb::{RendezvousMessage, rendezvous_message};
 use cinder_proto::{FramedStream, ServerKeyExchange};
 use prost::Message as _;
@@ -16,6 +16,7 @@ struct TcpSessionCleanup<P: PeerStore, A: AdmissionHook> {
     norm_addr: SocketAddr,
     tx: mpsc::Sender<RendezvousMessage>,
     registered_peer_id: Option<String>,
+    registered_binding: Option<PeerBinding>,
 }
 
 impl<P: PeerStore, A: AdmissionHook> Drop for TcpSessionCleanup<P, A> {
@@ -57,6 +58,7 @@ where
         norm_addr,
         tx,
         registered_peer_id: None,
+        registered_binding: None,
     };
 
     let mut framed = FramedStream::new(stream, state.config().max_packet_length);
@@ -148,7 +150,12 @@ where
                     if let Some(peer_id) = &cleanup.registered_peer_id {
                         // Refresh online TTL upon receiving host heartbeat reply without
                         // echoing back (prevents ping-pong loop).
-                        state.hub().record_peer_seen(peer_id, norm_addr, true);
+                        let _ = state.hub().try_record_peer_seen_bound(
+                            peer_id,
+                            cleanup.registered_binding.clone(),
+                            norm_addr,
+                            true,
+                        );
                     } else {
                         framed.send_heartbeat().await?;
                     }
@@ -227,10 +234,11 @@ where
             Ok(false)
         }
         Some(rendezvous_message::Union::RegisterPk(rk)) => {
-            let (resp, registered_id) = state.handle_register_pk(rk, norm_addr, true).await;
-            if let Some(peer_id) = registered_id {
+            let (resp, registered) = state.handle_register_pk(rk, norm_addr, true).await;
+            if let Some((peer_id, binding)) = registered {
                 state.register_tcp_peer(peer_id.clone(), cleanup.tx.clone());
                 cleanup.registered_peer_id = Some(peer_id);
+                cleanup.registered_binding = binding;
             }
             let reply = RendezvousMessage {
                 union: Some(rendezvous_message::Union::RegisterPkResponse(resp)),

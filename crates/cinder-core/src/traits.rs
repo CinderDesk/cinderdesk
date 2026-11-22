@@ -1,4 +1,4 @@
-use crate::{AttemptId, CoreError, UserId};
+use crate::{AttemptId, CoreError, PeerBinding, UserId};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,8 @@ use std::net::SocketAddr;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
     pub peer_id: String,
+    #[serde(default)]
+    pub binding: Option<PeerBinding>,
     pub hw_uuid: Vec<u8>,
     pub pk: Vec<u8>,
     pub last_ip: String,
@@ -36,6 +38,25 @@ pub trait PeerStore: Send + Sync + 'static {
         &self,
         record: PeerRecord,
     ) -> impl Future<Output = Result<RegisterPkOutcome, CoreError>> + Send;
+
+    /// Atomically validates `hw_uuid` / `(last_ip, pk)` invariants, registers or updates a peer,
+    /// and returns the resulting immutable `(device_id, binding_version)` from the same transaction.
+    fn register_peer_pk_with_binding(
+        &self,
+        record: PeerRecord,
+    ) -> impl Future<Output = Result<(RegisterPkOutcome, Option<PeerBinding>), CoreError>> + Send
+    {
+        async move {
+            let peer_id = record.peer_id.clone();
+            let outcome = self.register_peer_pk(record).await?;
+            let binding = if outcome == RegisterPkOutcome::Ok {
+                self.get_peer(&peer_id).await?.and_then(|r| r.binding)
+            } else {
+                None
+            };
+            Ok((outcome, binding))
+        }
+    }
 }
 
 /// Lock-free in-memory `PeerStore` for M0 spike and protocol unit tests.
@@ -66,15 +87,36 @@ impl PeerStore for InMemoryPeerStore {
         Ok(self.peers.get(peer_id).map(|entry| entry.value().clone()))
     }
 
-    async fn upsert_peer(&self, record: PeerRecord) -> Result<(), CoreError> {
+    async fn upsert_peer(&self, mut record: PeerRecord) -> Result<(), CoreError> {
+        if record.binding.is_none() {
+            let existing = self
+                .peers
+                .get(&record.peer_id)
+                .and_then(|e| e.binding.clone());
+            record.binding = existing.or_else(|| {
+                Some(PeerBinding {
+                    device_id: format!("mem-{}", record.peer_id),
+                    binding_version: 1,
+                })
+            });
+        }
         self.peers.insert(record.peer_id.clone(), record);
         Ok(())
     }
 
-    async fn register_peer_pk(&self, record: PeerRecord) -> Result<RegisterPkOutcome, CoreError> {
+    async fn register_peer_pk(
+        &self,
+        mut record: PeerRecord,
+    ) -> Result<RegisterPkOutcome, CoreError> {
         use dashmap::mapref::entry::Entry;
         match self.peers.entry(record.peer_id.clone()) {
             Entry::Vacant(vac) => {
+                if record.binding.is_none() {
+                    record.binding = Some(PeerBinding {
+                        device_id: format!("mem-{}", record.peer_id),
+                        binding_version: 1,
+                    });
+                }
                 vac.insert(record);
                 Ok(RegisterPkOutcome::Ok)
             }
@@ -87,6 +129,14 @@ impl PeerStore for InMemoryPeerStore {
                     if old.pk.len() == 32 && old.last_ip != record.last_ip && old.pk != record.pk {
                         return Ok(RegisterPkOutcome::UuidMismatch);
                     }
+                }
+                if record.binding.is_none() {
+                    record.binding = old.binding.clone().or_else(|| {
+                        Some(PeerBinding {
+                            device_id: format!("mem-{}", record.peer_id),
+                            binding_version: 1,
+                        })
+                    });
                 }
                 occ.insert(record);
                 Ok(RegisterPkOutcome::Ok)

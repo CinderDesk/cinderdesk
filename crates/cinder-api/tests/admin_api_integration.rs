@@ -195,6 +195,15 @@ async fn admin_auth_rotating_refresh_replay_detection_and_token_version_revocati
     store.close().await;
 }
 
+async fn record_bound_peer_seen(hub: &RuntimeHub, store: &Store, peer_id: &str, addr: SocketAddr) {
+    let binding = store
+        .get_peer_record(peer_id)
+        .await
+        .unwrap()
+        .and_then(|r| r.binding);
+    hub.record_peer_seen_bound(peer_id, binding, addr, false);
+}
+
 #[tokio::test]
 async fn admin_rbac_sse_single_use_ticket_snapshot_and_crud_lifecycle() {
     let (_tmp, store, hub, router) = setup_admin_env().await;
@@ -228,11 +237,13 @@ async fn admin_rbac_sse_single_use_ticket_snapshot_and_crud_lifecycle() {
         )
         .await
         .unwrap();
-    hub.record_peer_seen(
+    record_bound_peer_seen(
+        &hub,
+        &store,
         "100100100",
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 21116)),
-        false,
-    );
+    )
+    .await;
 
     let login_as = |u: &'static str| {
         let r = router.clone();
@@ -557,8 +568,8 @@ async fn m2_audit_sse_authz_revocation_ownership_null_clear_overview_ab_dto_and_
 
     // Mark BOTH peers online
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 21116));
-    hub.record_peer_seen("100100101", addr, false);
-    hub.record_peer_seen("100100102", addr, false);
+    record_bound_peer_seen(&hub, &store, "100100101", addr).await;
+    record_bound_peer_seen(&hub, &store, "100100102", addr).await;
 
     // 1. M2-07: Non-loopback plaintext remote login MUST be rejected with 403 Forbidden
     let mut remote_req = Request::builder()
@@ -912,6 +923,7 @@ async fn sse_out_of_order_ownership_transfers_reload_authoritative_db_state() {
     store
         .upsert_peer_record(PeerRecord {
             peer_id: "100200300".to_owned(),
+            binding: None,
             hw_uuid: b"hw-abc".to_vec(),
             pk: vec![0x31; 32],
             last_ip: "10.0.0.10".to_owned(),
@@ -1006,11 +1018,13 @@ async fn sse_out_of_order_ownership_transfers_reload_authoritative_db_state() {
     }
 
     // Subsequent presence event for 100200300 MUST NOT leak to user B despite stale A -> B arriving last!
-    hub.record_peer_seen(
+    record_bound_peer_seen(
+        &hub,
+        &store,
         "100200300",
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 21116)),
-        false,
-    );
+    )
+    .await;
     let leaked = tokio::time::timeout(Duration::from_millis(150), body_stream.next()).await;
     assert!(
         leaked.is_err(),
@@ -1164,11 +1178,20 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename() {
         .await
         .unwrap();
 
-    let stale_old_obs_time = chrono::Utc::now() - chrono::Duration::seconds(5);
-    // Ensure a 2ms gap so new device created_at > stale_old_obs_time
+    let old_a_binding = store
+        .get_peer_record("700200002")
+        .await
+        .unwrap()
+        .and_then(|r| r.binding)
+        .map(|b| cinder_core::PeerBinding {
+            device_id: b.device_id,
+            binding_version: b.binding_version - 1,
+        });
+    let stale_old_obs_time = chrono::Utc::now();
     store
         .upsert_peer(PeerRecord {
             peer_id: "700100001".to_owned(),
+            binding: None,
             hw_uuid: b"other-device".to_vec(),
             pk: vec![0x99; 32],
             last_ip: "203.0.113.99".to_owned(),
@@ -1181,18 +1204,20 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename() {
         .await
         .unwrap();
 
-    // P2-1: A delayed presence flush from BEFORE Device B's row creation MUST NOT overwrite Device B's IP!
+    // P2-1 / R01: A delayed presence flush carrying Device A's old binding MUST NOT overwrite
+    // Device B's IP even with the exact same/newer timestamp!
     let stale_updated = store
-        .flush_presence_batch(&[(
-            "700100001".to_owned(),
-            "192.0.2.10".to_owned(),
-            stale_old_obs_time,
-        )])
+        .flush_presence_batch(&[cinder_core::DirtyPresence {
+            peer_id: "700100001".to_owned(),
+            binding: old_a_binding,
+            last_ip: "192.0.2.10".to_owned(),
+            last_seen_utc: stale_old_obs_time,
+        }])
         .await
         .unwrap();
     assert_eq!(
         stale_updated, 0,
-        "P2-1: delayed flush predating new device created_at must not overwrite reused peer_id"
+        "R01: delayed flush with previous holder binding must not overwrite reused peer_id"
     );
     let dev_b_after_flush = store
         .get_device_by_peer_id("700100001")
@@ -1202,11 +1227,13 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename() {
     assert_eq!(dev_b_after_flush.last_ip.as_deref(), Some("203.0.113.99"));
 
     // Now the other device comes online on 700100001 with IP 203.0.113.99
-    hub.record_peer_seen(
+    record_bound_peer_seen(
+        &hub,
+        &store,
         "700100001",
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 99), 21116)),
-        false,
-    );
+    )
+    .await;
 
     // User A's existing stream receives a `resync` (to clear stale online count in UI)
     // and MUST NEVER leak old peer_id 700100001's new status or IP 203.0.113.99!
@@ -1231,11 +1258,13 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename() {
     );
 
     // User A's renamed device 700200002 comes online -> MUST be delivered on the SAME live stream!
-    hub.record_peer_seen(
+    record_bound_peer_seen(
+        &hub,
+        &store,
         "700200002",
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 42), 21116)),
-        false,
-    );
+    )
+    .await;
     let renamed_evt = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
         .await
         .expect("P1-1: live SSE stream must receive renamed device 700200002")
@@ -1585,6 +1614,7 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename_postgres() {
     store
         .upsert_peer(PeerRecord {
             peer_id: "800100001".to_owned(),
+            binding: None,
             hw_uuid: b"pg-other-device".to_vec(),
             pk: vec![0x88; 32],
             last_ip: "203.0.113.88".to_owned(),
@@ -1596,11 +1626,13 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename_postgres() {
         .assign_device_admin_metadata("800100001", Some(&user_b.id), None, None, "approved", None)
         .await
         .unwrap();
-    hub.record_peer_seen(
+    record_bound_peer_seen(
+        &hub,
+        &store,
         "800100001",
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 88), 21116)),
-        false,
-    );
+    )
+    .await;
 
     // User A gets resync (no leak of 800100001 or 203.0.113.88), then receives renamed 800200002!
     let resync_evt = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
@@ -1618,11 +1650,13 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename_postgres() {
         "P1-1 PG: must not leak old peer_id 800100001"
     );
 
-    hub.record_peer_seen(
+    record_bound_peer_seen(
+        &hub,
+        &store,
         "800200002",
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 88), 21116)),
-        false,
-    );
+    )
+    .await;
     let renamed_evt = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
         .await
         .expect("P1-1 PG: must deliver renamed device 800200002")
@@ -1630,6 +1664,10 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename_postgres() {
         .unwrap();
     let payload = String::from_utf8_lossy(&renamed_evt);
     assert!(payload.contains("800200002") && payload.contains("198.51.100.88"));
+
+    // R01 on PostgreSQL 16: Pre-existing Device B takes over Device A's vacated peer_id while
+    // Device A's observation is STILL online and pending delayed flush!
+    verify_r01_existing_device_peer_id_takeover(&store, &hub, &router).await;
 
     store.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -1639,4 +1677,608 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename_postgres() {
     .await
     .expect("drop isolated api sse schema");
     admin_store.close().await;
+}
+
+/// R01 shared verifier (executed on BOTH SQLite and PostgreSQL 16):
+/// Two owners + two PRE-EXISTING device rows (old `created_at`). Device A is actively online on
+/// `710000001` with a queued dirty presence flush. Out-of-process `import-hbbs` moves A to
+/// `710000099` and moves pre-existing B (`710000002`) onto `710000001`.
+/// Verifies: before B's first heartbeat, B sees ZERO online items, ZERO overview count, NEVER sees
+/// A's IP, and delayed flush from A (even with identical/newer timestamp and NULL `last_seen_at`)
+/// affects 0 rows; after B's first heartbeat, B sees ONLY B's IP/status across snapshot, overview,
+/// SSE, and DB while A never sees B.
+async fn verify_r01_existing_device_peer_id_takeover(
+    store: &Store,
+    hub: &Arc<RuntimeHub>,
+    router: &axum::Router,
+) {
+    use futures_util::StreamExt;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let owner_a = store
+        .create_user(CreateUserInput {
+            username: "r01_owner_a".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("Pass!1234").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let owner_b = store
+        .create_user(CreateUserInput {
+            username: "r01_owner_b".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("Pass!1234").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    // Seed TWO pre-existing devices via hbbs import (so BOTH rows have old `created_at` and NULL `last_seen_at`)
+    let hbbs_init = NamedTempFile::new().unwrap();
+    let p_init = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(hbbs_init.path())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE peer (guid BLOB PRIMARY KEY, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+        .execute(&p_init)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+        .bind(b"r01-guid-a".as_slice())
+        .bind("710000001")
+        .bind(b"r01-uuid-a".as_slice())
+        .bind([0xA1u8; 32].as_slice())
+        .execute(&p_init)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+        .bind(b"r01-guid-b".as_slice())
+        .bind("710000002")
+        .bind(b"r01-uuid-b".as_slice())
+        .bind([0xB2u8; 32].as_slice())
+        .execute(&p_init)
+        .await
+        .unwrap();
+    p_init.close().await;
+    store
+        .import_hbbs_sqlite(hbbs_init.path(), false)
+        .await
+        .unwrap();
+
+    store
+        .assign_device_admin_metadata("710000001", Some(&owner_a.id), None, None, "approved", None)
+        .await
+        .unwrap();
+    store
+        .assign_device_admin_metadata("710000002", Some(&owner_b.id), None, None, "approved", None)
+        .await
+        .unwrap();
+
+    // Device A heartbeats on 710000001 (stays ONLINE in RuntimeHub & queued in dirty_peers!)
+    let dev_a_old_binding = store
+        .get_peer_record("710000001")
+        .await
+        .unwrap()
+        .unwrap()
+        .binding
+        .expect("Device A initial binding");
+    hub.record_peer_seen_bound(
+        "710000001",
+        Some(dev_a_old_binding.clone()),
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 11), 21116)),
+        false,
+    );
+    let delayed_dirty_a = hub.drain_dirty_presence();
+    assert_eq!(delayed_dirty_a.len(), 1);
+
+    // Log in as owner_b and open SSE stream BEFORE takeover
+    let (st, _, login_b_raw) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("host", "localhost")],
+        json!({"username": "r01_owner_b", "password": "Pass!1234"}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token_b = serde_json::from_str::<Value>(&login_b_raw).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st, _, ticket_b_raw) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/events/ticket",
+        Some(&token_b),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket_b = serde_json::from_str::<Value>(&ticket_b_raw).unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sse_resp_b = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/admin/api/events?ticket={ticket_b}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut stream_b = sse_resp_b.into_body().into_data_stream();
+    let hello_b = tokio::time::timeout(Duration::from_secs(2), stream_b.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&hello_b).contains("event: hello"));
+
+    // Now rename Device A (710000001 -> 710000099) and rename PRE-EXISTING Device B (710000002 -> 710000001)!
+    let hbbs_swap = NamedTempFile::new().unwrap();
+    let p_swap = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(hbbs_swap.path())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE peer (guid BLOB PRIMARY KEY, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+        .execute(&p_swap)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+        .bind(b"r01-guid-a".as_slice())
+        .bind("710000099")
+        .bind(b"r01-uuid-a".as_slice())
+        .bind([0xA1u8; 32].as_slice())
+        .execute(&p_swap)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+        .bind(b"r01-guid-b".as_slice())
+        .bind("710000001")
+        .bind(b"r01-uuid-b".as_slice())
+        .bind([0xB2u8; 32].as_slice())
+        .execute(&p_swap)
+        .await
+        .unwrap();
+    p_swap.close().await;
+    let swap_summary = store
+        .import_hbbs_sqlite(hbbs_swap.path(), false)
+        .await
+        .unwrap();
+    assert_eq!(swap_summary.renamed, 2);
+
+    // 1. Device A is STILL ONLINE in hub on 710000001, yet owner_b's snapshot & overview MUST NOT see A!
+    let (st, _, snap_b_raw) = req_full(
+        router,
+        Method::GET,
+        "/admin/api/presence/snapshot",
+        Some(&token_b),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_b: Value = serde_json::from_str(&snap_b_raw).unwrap();
+    assert!(
+        snap_b["items"].as_array().unwrap().is_empty(),
+        "R01: owner B must NOT see Device A's still-online observation after existing-row takeover: {snap_b}"
+    );
+
+    let (st, _, ov_b_raw) = req_full(
+        router,
+        Method::GET,
+        "/admin/api/overview",
+        Some(&token_b),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ov_b: Value = serde_json::from_str(&ov_b_raw).unwrap();
+    assert_eq!(
+        ov_b["online_devices"], 0,
+        "R01: owner B overview online_devices must be 0 before B's first heartbeat: {ov_b}"
+    );
+
+    // 2. Delayed flush of A's dirty presence (even with NULL last_seen_at on B and same/newer ts!)
+    // MUST affect 0 rows and NEVER write 192.0.2.11 onto Device B!
+    let flushed_stale = store.flush_presence_batch(&delayed_dirty_a).await.unwrap();
+    assert_eq!(
+        flushed_stale, 0,
+        "R01: delayed flush with Device A's binding must affect 0 rows after Device B took 710000001"
+    );
+    let dev_b_row = store
+        .get_device_by_peer_id("710000001")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        dev_b_row.last_ip.is_none(),
+        "R01: Device B's DB row must NOT receive Device A's IP: {:?}",
+        dev_b_row.last_ip
+    );
+
+    // 3. Device B sends its FIRST valid heartbeat with B's fresh binding and IP 198.51.100.22
+    record_bound_peer_seen(
+        hub,
+        store,
+        "710000001",
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 22), 21116)),
+    )
+    .await;
+
+    // Owner B's live SSE receives resync + B's own online event (198.51.100.22, never 192.0.2.11)
+    let b_evt1 = tokio::time::timeout(Duration::from_secs(2), stream_b.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&b_evt1).contains("event: resync"));
+    let b_evt2 = tokio::time::timeout(Duration::from_secs(2), stream_b.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let b_evt2_str = String::from_utf8_lossy(&b_evt2);
+    assert!(
+        b_evt2_str.contains("710000001") && b_evt2_str.contains("198.51.100.22"),
+        "R01: owner B SSE must receive B's own observation: {b_evt2_str}"
+    );
+    assert!(!b_evt2_str.contains("192.0.2.11"));
+
+    // Owner B's snapshot & overview now show ONLY B's observation (count == 1)
+    let (_, _, snap_b2_raw) = req_full(
+        router,
+        Method::GET,
+        "/admin/api/presence/snapshot",
+        Some(&token_b),
+        &[],
+        String::new(),
+    )
+    .await;
+    let snap_b2: Value = serde_json::from_str(&snap_b2_raw).unwrap();
+    let items_b2 = snap_b2["items"].as_array().unwrap();
+    assert_eq!(items_b2.len(), 1);
+    assert_eq!(items_b2[0]["peer_id"], "710000001");
+    assert_eq!(items_b2[0]["last_ip"], "198.51.100.22");
+
+    let (_, _, ov_b2_raw) = req_full(
+        router,
+        Method::GET,
+        "/admin/api/overview",
+        Some(&token_b),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&ov_b2_raw).unwrap()["online_devices"],
+        1
+    );
+
+    // Flushing B's dirty presence updates Device B cleanly with 198.51.100.22
+    let dirty_b = hub.drain_dirty_presence();
+    assert_eq!(store.flush_presence_batch(&dirty_b).await.unwrap(), 1);
+    let dev_b_final = store
+        .get_device_by_peer_id("710000001")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dev_b_final.last_ip.as_deref(), Some("198.51.100.22"));
+}
+
+#[tokio::test]
+async fn sqlite_r01_existing_device_peer_id_takeover_isolates_presence_and_flushes() {
+    let (_tmp, store, hub, router) = setup_admin_env().await;
+    verify_r01_existing_device_peer_id_takeover(&store, &hub, &router).await;
+    store.close().await;
+}
+
+/// R02: When an SSE stream emits `resync` and defers a pending presence event, revoking the
+/// user account OR transferring/renaming the device away before the next poll MUST prevent
+/// delivery of the pending frame.
+#[tokio::test]
+async fn sse_r02_pending_event_after_resync_blocks_revoked_and_retransferred_users() {
+    use cinder_core::AuthzEvent;
+    use cinder_store::UpdateUserAdminInput;
+    use futures_util::StreamExt;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let (_tmp, store, hub, router) = setup_admin_env().await;
+    let user_a = store
+        .create_user(CreateUserInput {
+            username: "r02_user_a".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("Pass!1234").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let user_b = store
+        .create_user(CreateUserInput {
+            username: "r02_user_b".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("Pass!1234").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    // Import two devices owned by user_a
+    let hbbs1 = NamedTempFile::new().unwrap();
+    let p1 = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(hbbs1.path())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE peer (guid BLOB PRIMARY KEY, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+        .execute(&p1)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+        .bind(b"r02-guid-1".as_slice())
+        .bind("720000001")
+        .bind(b"r02-uuid-1".as_slice())
+        .bind([0xC1u8; 32].as_slice())
+        .execute(&p1)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+        .bind(b"r02-guid-2".as_slice())
+        .bind("720000002")
+        .bind(b"r02-uuid-2".as_slice())
+        .bind([0xC2u8; 32].as_slice())
+        .execute(&p1)
+        .await
+        .unwrap();
+    p1.close().await;
+    store.import_hbbs_sqlite(hbbs1.path(), false).await.unwrap();
+    store
+        .assign_device_admin_metadata("720000001", Some(&user_a.id), None, None, "approved", None)
+        .await
+        .unwrap();
+    store
+        .assign_device_admin_metadata("720000002", Some(&user_a.id), None, None, "approved", None)
+        .await
+        .unwrap();
+
+    // Helper: open SSE stream for user_a and consume `hello`
+    let open_user_a_stream = || {
+        let r = router.clone();
+        async move {
+            let (st, _, login_raw) = req_full(
+                &r,
+                Method::POST,
+                "/admin/api/auth/login",
+                None,
+                &[("host", "localhost")],
+                json!({"username": "r02_user_a", "password": "Pass!1234"}).to_string(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let jwt = serde_json::from_str::<Value>(&login_raw).unwrap()["access_token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (st, _, t_raw) = req_full(
+                &r,
+                Method::POST,
+                "/admin/api/events/ticket",
+                Some(&jwt),
+                &[],
+                String::new(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let ticket = serde_json::from_str::<Value>(&t_raw).unwrap()["ticket"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let resp = r
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/admin/api/events?ticket={ticket}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut s = resp.into_body().into_data_stream();
+            let hello = tokio::time::timeout(Duration::from_secs(2), s.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&hello).contains("event: hello"));
+            s
+        }
+    };
+
+    // Sub-case 1: Ownership lost between `resync` and pending event delivery -> MUST NOT deliver pending IP!
+    {
+        let mut stream_a = open_user_a_stream().await;
+
+        // Rename 720000001 -> 720000011 (triggers identity_version bump, still owned by user_a)
+        let hbbs_r1 = NamedTempFile::new().unwrap();
+        let p = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(hbbs_r1.path())
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE peer (guid BLOB PRIMARY KEY, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+            .execute(&p)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+            .bind(b"r02-guid-1".as_slice())
+            .bind("720000011")
+            .bind(b"r02-uuid-1".as_slice())
+            .bind([0xC1u8; 32].as_slice())
+            .execute(&p)
+            .await
+            .unwrap();
+        p.close().await;
+        store
+            .import_hbbs_sqlite(hbbs_r1.path(), false)
+            .await
+            .unwrap();
+
+        // Trigger PeerOnline on 720000011 -> stream emits `resync` and queues pending PeerOnline!
+        record_bound_peer_seen(
+            &hub,
+            &store,
+            "720000011",
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 71), 21116)),
+        )
+        .await;
+        let resync = tokio::time::timeout(Duration::from_secs(2), stream_a.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&resync).contains("event: resync"));
+
+        // BEFORE next poll: transfer 720000011 away to user_b!
+        store
+            .assign_device_admin_metadata(
+                "720000011",
+                Some(&user_b.id),
+                None,
+                None,
+                "approved",
+                None,
+            )
+            .await
+            .unwrap();
+        hub.emit_authz(AuthzEvent::DeviceOwnershipChanged {
+            peer_id: "720000011".to_owned(),
+            prev_owner_user_id: Some(user_a.id.clone()),
+            next_owner_user_id: Some(user_b.id.clone()),
+        });
+
+        // Next frame may be a clean `resync`, but MUST NEVER contain 720000011's IP 198.51.100.71!
+        while let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(120), stream_a.next()).await
+        {
+            let s = String::from_utf8_lossy(&chunk);
+            assert!(
+                !s.contains("198.51.100.71") && !s.contains("peer.online"),
+                "R02: revoked device owner MUST NOT receive deferred pending frame: {s}"
+            );
+        }
+    }
+
+    // Sub-case 2: Account deactivated between `resync` and pending event delivery -> MUST close without sending!
+    {
+        let mut stream_a = open_user_a_stream().await;
+
+        // Rename 720000002 -> 720000022 (triggers identity_version bump, still owned by user_a)
+        let hbbs_r2 = NamedTempFile::new().unwrap();
+        let p = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(hbbs_r2.path())
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE peer (guid BLOB PRIMARY KEY, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+            .execute(&p)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+            .bind(b"r02-guid-2".as_slice())
+            .bind("720000022")
+            .bind(b"r02-uuid-2".as_slice())
+            .bind([0xC2u8; 32].as_slice())
+            .execute(&p)
+            .await
+            .unwrap();
+        p.close().await;
+        store
+            .import_hbbs_sqlite(hbbs_r2.path(), false)
+            .await
+            .unwrap();
+
+        record_bound_peer_seen(
+            &hub,
+            &store,
+            "720000022",
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 72), 21116)),
+        )
+        .await;
+        let resync = tokio::time::timeout(Duration::from_secs(2), stream_a.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&resync).contains("event: resync"));
+
+        // BEFORE next poll: deactivate user_a in DB AND emit UserChanged!
+        let updated = store
+            .update_user_admin(
+                &user_a.id,
+                UpdateUserAdminInput {
+                    is_active: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        hub.emit_authz(AuthzEvent::UserChanged {
+            user_id: updated.id,
+            token_version: updated.token_version,
+            is_active: updated.is_active,
+            role: updated.role,
+        });
+
+        // Next poll MUST close the stream (`None`) with ZERO pending presence data delivered!
+        let next = tokio::time::timeout(Duration::from_secs(2), stream_a.next())
+            .await
+            .expect("stream must terminate promptly after user deactivation");
+        assert!(
+            next.is_none(),
+            "R02: deactivated user MUST NOT receive deferred pending frame: {:?}",
+            next.map(|r| r.map(|b| String::from_utf8_lossy(&b).into_owned()))
+        );
+    }
+
+    store.close().await;
 }

@@ -31,9 +31,27 @@ pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Immutable identity binding a specific device row to a public `peer_id` generation.
+/// Changes whenever a device row is recreated (`device_id` changes) or an existing row
+/// is renamed to a different `peer_id` (`binding_version` increments).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PeerBinding {
+    pub device_id: String,
+    pub binding_version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyPresence {
+    pub peer_id: String,
+    pub binding: Option<PeerBinding>,
+    pub last_ip: String,
+    pub last_seen_utc: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerPresence {
     pub peer_id: String,
+    pub binding: Option<PeerBinding>,
     pub socket_addr: SocketAddr,
     pub via_tcp: bool,
     pub online: bool,
@@ -44,6 +62,8 @@ pub struct PeerPresence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerPresenceView {
     pub peer_id: String,
+    #[serde(skip)]
+    pub binding: Option<PeerBinding>,
     pub last_ip: String,
     pub online: bool,
     pub last_seen_utc: DateTime<Utc>,
@@ -76,11 +96,15 @@ pub enum AuthzEvent {
 pub enum RuntimeEvent {
     PeerOnline {
         peer_id: String,
+        #[serde(default)]
+        binding: Option<PeerBinding>,
         last_ip: String,
         observed_at: DateTime<Utc>,
     },
     PeerOffline {
         peer_id: String,
+        #[serde(default)]
+        binding: Option<PeerBinding>,
         observed_at: DateTime<Utc>,
     },
     SessionOpened {
@@ -174,8 +198,9 @@ pub struct CompletedSession {
 #[derive(Debug, Default)]
 struct LinearizedState {
     seq: u64,
+    writes_frozen: bool,
     peers: HashMap<String, PeerPresence>,
-    dirty_peers: std::collections::HashSet<String>,
+    dirty_peers: HashMap<(String, Option<PeerBinding>), DirtyPresence>,
 }
 
 /// Shared in-process hub connecting `cinder-signal`, `cinder-relay`, and (from M2) `cinder-api`.
@@ -249,19 +274,47 @@ impl RuntimeHub {
         let _ = self.authz_tx.send(event);
     }
 
-    /// Atomically updates peer presence, assigns the next monotonic `seq`, and publishes
-    /// the event on `EventBus` under the same write lock so `presence_snapshot()` has a
-    /// strict linearization point with event delivery.
-    pub fn record_peer_seen(&self, peer_id: &str, socket_addr: SocketAddr, via_tcp: bool) -> u64 {
+    /// Freezes all further presence mutations under the linearized hub write lock.
+    /// Called immediately before Phase B final persistence drain so no late in-flight
+    /// signaling task can enqueue dirty presence records after final drain begins.
+    pub fn freeze_presence_writes(&self) {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.writes_frozen = true;
+    }
+
+    #[must_use]
+    pub fn is_presence_writes_frozen(&self) -> bool {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.writes_frozen
+    }
+
+    /// Atomically updates peer presence with its immutable `(device_id, binding_version)`,
+    /// assigns the next monotonic `seq`, and publishes on `EventBus` under the same write lock.
+    /// Returns `None` without mutating state if presence writes have been frozen for shutdown.
+    pub fn try_record_peer_seen_bound(
+        &self,
+        peer_id: &str,
+        binding: Option<PeerBinding>,
+        socket_addr: SocketAddr,
+        via_tcp: bool,
+    ) -> Option<u64> {
         let now_mono = Instant::now();
         let now_utc = Utc::now();
         let norm_addr = normalize_socket_addr(socket_addr);
+        let ip_str = norm_addr.ip().to_string();
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let was_online = guard.peers.get(peer_id).is_some_and(|p| p.online);
+        if guard.writes_frozen {
+            return None;
+        }
+        let was_online_same_binding = guard
+            .peers
+            .get(peer_id)
+            .is_some_and(|p| p.online && p.binding == binding);
         guard.peers.insert(
             peer_id.to_owned(),
             PeerPresence {
                 peer_id: peer_id.to_owned(),
+                binding: binding.clone(),
                 socket_addr: norm_addr,
                 via_tcp,
                 online: true,
@@ -269,8 +322,16 @@ impl RuntimeHub {
                 last_seen_utc: now_utc,
             },
         );
-        guard.dirty_peers.insert(peer_id.to_owned());
-        if !was_online {
+        guard.dirty_peers.insert(
+            (peer_id.to_owned(), binding.clone()),
+            DirtyPresence {
+                peer_id: peer_id.to_owned(),
+                binding: binding.clone(),
+                last_ip: ip_str.clone(),
+                last_seen_utc: now_utc,
+            },
+        );
+        if !was_online_same_binding {
             guard.seq = guard.seq.saturating_add(1);
             let seq = guard.seq;
             let online_total = guard.peers.values().filter(|p| p.online).count() as f64;
@@ -279,14 +340,36 @@ impl RuntimeHub {
                 seq,
                 event: RuntimeEvent::PeerOnline {
                     peer_id: peer_id.to_owned(),
-                    last_ip: norm_addr.ip().to_string(),
+                    binding,
+                    last_ip: ip_str,
                     observed_at: now_utc,
                 },
             });
-            seq
+            Some(seq)
         } else {
-            guard.seq
+            Some(guard.seq)
         }
+    }
+
+    pub fn record_peer_seen_bound(
+        &self,
+        peer_id: &str,
+        binding: Option<PeerBinding>,
+        socket_addr: SocketAddr,
+        via_tcp: bool,
+    ) -> u64 {
+        self.try_record_peer_seen_bound(peer_id, binding, socket_addr, via_tcp)
+            .unwrap_or_else(|| {
+                let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+                guard.seq
+            })
+    }
+
+    /// Atomically updates peer presence, assigns the next monotonic `seq`, and publishes
+    /// the event on `EventBus` under the same write lock so `presence_snapshot()` has a
+    /// strict linearization point with event delivery.
+    pub fn record_peer_seen(&self, peer_id: &str, socket_addr: SocketAddr, via_tcp: bool) -> u64 {
+        self.record_peer_seen_bound(peer_id, None, socket_addr, via_tcp)
     }
 
     pub fn mark_peer_offline(&self, peer_id: &str) -> u64 {
@@ -296,6 +379,7 @@ impl RuntimeHub {
             && entry.online
         {
             entry.online = false;
+            let binding = entry.binding.clone();
             guard.seq = guard.seq.saturating_add(1);
             let seq = guard.seq;
             let online_total = guard.peers.values().filter(|p| p.online).count() as f64;
@@ -304,6 +388,7 @@ impl RuntimeHub {
                 seq,
                 event: RuntimeEvent::PeerOffline {
                     peer_id: peer_id.to_owned(),
+                    binding,
                     observed_at: now_utc,
                 },
             });
@@ -338,29 +423,30 @@ impl RuntimeHub {
     fn expire_stale_peers_locked(&self, guard: &mut LinearizedState, ttl: Duration) -> usize {
         let now_mono = Instant::now();
         let now_utc = Utc::now();
-        let mut expired_ids = Vec::new();
+        let mut expired: Vec<(String, Option<PeerBinding>)> = Vec::new();
         for (peer_id, entry) in &mut guard.peers {
             if entry.online && now_mono.saturating_duration_since(entry.last_seen_mono) >= ttl {
                 entry.online = false;
-                expired_ids.push(peer_id.clone());
+                expired.push((peer_id.clone(), entry.binding.clone()));
             }
         }
-        for peer_id in &expired_ids {
+        for (peer_id, binding) in &expired {
             guard.seq = guard.seq.saturating_add(1);
             let seq = guard.seq;
             let _ = self.events_tx.send(SequencedEvent {
                 seq,
                 event: RuntimeEvent::PeerOffline {
                     peer_id: peer_id.clone(),
+                    binding: binding.clone(),
                     observed_at: now_utc,
                 },
             });
         }
-        if !expired_ids.is_empty() {
+        if !expired.is_empty() {
             let online_total = guard.peers.values().filter(|p| p.online).count() as f64;
             metrics::gauge!("cinder_peers_online").set(online_total);
         }
-        expired_ids.len()
+        expired.len()
     }
 
     #[must_use]
@@ -372,6 +458,7 @@ impl RuntimeHub {
             .values()
             .map(|p| PeerPresenceView {
                 peer_id: p.peer_id.clone(),
+                binding: p.binding.clone(),
                 last_ip: p.socket_addr.ip().to_string(),
                 online: p.online,
                 last_seen_utc: p.last_seen_utc,
@@ -613,34 +700,33 @@ impl RuntimeHub {
             .collect()
     }
 
-    /// Drains coalesced dirty presence snapshots `(peer_id, last_ip, last_seen_utc)`
+    /// Drains coalesced dirty presence snapshots bound to `(peer_id, device_id, binding_version)`
     /// for periodic batch persistence (60s cadence + Phase B shutdown).
     #[must_use]
-    pub fn drain_dirty_presence(&self) -> Vec<(String, String, DateTime<Utc>)> {
+    pub fn drain_dirty_presence(&self) -> Vec<DirtyPresence> {
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let dirty: Vec<String> = guard.dirty_peers.drain().collect();
-        dirty
-            .into_iter()
-            .filter_map(|peer_id| {
-                guard
-                    .peers
-                    .get(&peer_id)
-                    .map(|p| (peer_id, p.socket_addr.ip().to_string(), p.last_seen_utc))
-            })
-            .collect()
+        guard.dirty_peers.drain().map(|(_, v)| v).collect()
     }
 
-    /// Re-queues peer IDs into `dirty_peers` when a periodic DB presence batch flush fails,
-    /// ensuring silent devices are retried on the next flush cycle instead of being lost (F11).
-    pub fn requeue_dirty_presence(&self, peer_ids: &[String]) {
-        if peer_ids.is_empty() {
+    /// Re-queues dirty presence entries when a periodic DB presence batch flush fails or is cancelled,
+    /// preserving exact `(device_id, binding_version)` bindings and keeping any fresher observation
+    /// already recorded for the same binding (F11).
+    pub fn requeue_dirty_presence(&self, entries: &[DirtyPresence]) {
+        if entries.is_empty() {
             return;
         }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        for peer_id in peer_ids {
-            if guard.peers.contains_key(peer_id) {
-                guard.dirty_peers.insert(peer_id.clone());
-            }
+        for entry in entries {
+            let key = (entry.peer_id.clone(), entry.binding.clone());
+            guard
+                .dirty_peers
+                .entry(key)
+                .and_modify(|existing| {
+                    if entry.last_seen_utc > existing.last_seen_utc {
+                        *existing = entry.clone();
+                    }
+                })
+                .or_insert_with(|| entry.clone());
         }
     }
 
@@ -957,11 +1043,11 @@ mod tests {
         assert_eq!(ev3.seq, 3);
         assert!(matches!(ev3.event, RuntimeEvent::PeerOnline { .. }));
 
-        // Requeue dirty presence preserves failed peer IDs (F11)
+        // Requeue dirty presence preserves failed entries (F11)
         let drained = hub.drain_dirty_presence();
         assert_eq!(drained.len(), 1);
         assert!(hub.drain_dirty_presence().is_empty());
-        hub.requeue_dirty_presence(&["300000001".to_owned()]);
+        hub.requeue_dirty_presence(&drained);
         assert_eq!(hub.drain_dirty_presence().len(), 1);
     }
 }

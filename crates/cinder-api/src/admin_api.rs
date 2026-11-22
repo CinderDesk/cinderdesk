@@ -12,8 +12,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use chrono::{Duration as ChronoDuration, Utc};
 use cinder_core::{
-    AdminAction, AdminJwtClaims, AuthzEvent, Principal, Role, RuntimeEvent, generate_opaque_token,
-    hash_password, hash_token_sha256, verify_password,
+    AdminAction, AdminJwtClaims, AuthzEvent, PeerBinding, Principal, Role, RuntimeEvent,
+    generate_opaque_token, hash_password, hash_token_sha256, verify_password,
 };
 use cinder_store::{
     AddAbPeerInput, AddressBookPeer, CreateUserInput, Device, SecurityAuditInput,
@@ -21,9 +21,10 @@ use cinder_store::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tracing::{debug, warn};
 
 const ADMIN_JWT_TTL_SECS: i64 = 900; // 15 minutes
@@ -660,19 +661,25 @@ async fn presence_snapshot(
     auth.require(&state, AdminAction::ReadFleet)?;
     let mut snapshot = state.hub.presence_snapshot(state.presence_ttl);
 
-    // Non-operator/admin users only observe live online presence for devices they currently own
-    // whose observation was recorded at or after the device row was created, preventing a reused
-    // public `peer_id` from exposing a previous device's stale IP or last_seen_utc.
-    if !auth.principal.is_operator_or_admin() {
-        let owned_created = state
+    // R01: Strictly match live observations against immutable `(device_id, binding_version)`
+    // bindings from DB so a reused public `peer_id` (whether newly created OR renamed from an
+    // existing device row) can NEVER expose a previous device's IP or online state.
+    if auth.principal.is_operator_or_admin() {
+        let active_bindings = state.store.list_all_peer_bindings().await?;
+        snapshot.items.retain(|i| match &i.binding {
+            Some(b) => active_bindings.get(&i.peer_id) == Some(b),
+            None => true,
+        });
+    } else {
+        let owned_bindings = state
             .store
-            .list_owned_peer_created_at(&auth.principal.user_id)
+            .list_owned_peer_bindings(&auth.principal.user_id)
             .await?;
         snapshot.items.retain(|i| {
             i.online
-                && owned_created
-                    .get(&i.peer_id)
-                    .is_some_and(|created_at| i.last_seen_utc >= *created_at)
+                && i.binding
+                    .as_ref()
+                    .is_some_and(|b| owned_bindings.get(&i.peer_id) == Some(b))
         });
     }
 
@@ -745,17 +752,18 @@ async fn events_stream(
     }
 
     let is_operator_or_admin = matches!(ticket.role, Role::Admin | Role::Operator);
-    // P1-1: Capture cross-process device identity version BEFORE loading owned_peer_ids so any
-    // concurrent out-of-process rename (e.g. `cinderdesk import-hbbs`) forces a fresh reload.
-    let initial_identity_version = if is_operator_or_admin {
-        0
-    } else {
-        state.store.get_device_identity_version().await?
-    };
-    let owned_peer_ids: Option<std::collections::HashSet<String>> = if is_operator_or_admin {
+    // P1-1 / R01: Capture cross-process device identity version BEFORE loading owned bindings
+    // so any concurrent out-of-process rename (e.g. `cinderdesk import-hbbs`) forces a reload.
+    let initial_identity_version = state.store.get_device_identity_version().await?;
+    let owned_bindings: Option<HashMap<String, PeerBinding>> = if is_operator_or_admin {
         None
     } else {
-        Some(state.store.list_owned_peer_ids(&ticket.user_id).await?)
+        Some(
+            state
+                .store
+                .list_owned_peer_bindings(&ticket.user_id)
+                .await?,
+        )
     };
 
     let shutdown = state.shutdown.clone();
@@ -783,23 +791,19 @@ async fn events_stream(
         role: Role,
         token_version: i64,
         is_op: bool,
-        owned_ids: Option<std::collections::HashSet<String>>,
+        owned_bindings: Option<HashMap<String, PeerBinding>>,
         identity_version: i64,
-        pending_event: Option<Event>,
+        pending_event: Option<cinder_core::SequencedEvent>,
         sent_hello: bool,
         _conn_guard: SseConnGuard,
     }
 
     impl StreamCtx {
-        /// P1-1: Verifies whether an out-of-process write (such as online `import-hbbs` renaming
-        /// a device's public `peer_id`) bumped `authz.device_identity_version`, reloading the
-        /// authoritative `owned_ids` set from DB before filtering presence events.
-        /// Returns `Ok(true)` if this user's owned `peer_id` set changed so the stream emits a
-        /// `resync` frame to reconcile frontend online counts and device lists.
+        /// P1-1 / R01: Verifies whether an out-of-process write (such as online `import-hbbs`
+        /// renaming a device's public `peer_id`) bumped `authz.device_identity_version`, reloading
+        /// authoritative `(device_id, binding_version)` bindings from DB before filtering events.
+        /// Returns `Ok(true)` if this user's owned bindings changed so the stream emits `resync`.
         async fn sync_owned_if_identity_changed(&mut self) -> Result<bool, ()> {
-            let Some(ref mut set) = self.owned_ids else {
-                return Ok(false);
-            };
             let current_ver = match self.store.get_device_identity_version().await {
                 Ok(v) => v,
                 Err(err) => {
@@ -812,24 +816,205 @@ async fn events_stream(
                 }
             };
             if current_ver != self.identity_version {
-                match self.store.list_owned_peer_ids(&self.user_id).await {
-                    Ok(fresh_owned) => {
-                        let changed = *set != fresh_owned;
-                        *set = fresh_owned;
-                        self.identity_version = current_ver;
-                        return Ok(changed);
+                if let Some(ref mut map) = self.owned_bindings {
+                    match self.store.list_owned_peer_bindings(&self.user_id).await {
+                        Ok(fresh_owned) => {
+                            let changed = *map != fresh_owned;
+                            *map = fresh_owned;
+                            self.identity_version = current_ver;
+                            return Ok(changed);
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                user_id = %self.user_id,
+                                "failed to reload SSE owned_bindings after identity version bump; closing stream fail-closed"
+                            );
+                            return Err(());
+                        }
                     }
+                } else {
+                    self.identity_version = current_ver;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        async fn is_peer_event_allowed(
+            &self,
+            peer_id: &str,
+            binding: Option<&PeerBinding>,
+        ) -> Result<bool, ()> {
+            if let Some(ref map) = self.owned_bindings {
+                Ok(binding.is_some_and(|b| map.get(peer_id) == Some(b)))
+            } else if let Some(b) = binding {
+                match self.store.get_peer_record(peer_id).await {
+                    Ok(Some(rec)) => Ok(rec.binding.as_ref() == Some(b)),
+                    Ok(None) => Ok(false),
                     Err(err) => {
                         warn!(
                             error = %err,
                             user_id = %self.user_id,
-                            "failed to reload SSE owned_peer_ids after identity version bump; closing stream fail-closed"
+                            "failed to verify peer binding for operator SSE; closing stream fail-closed"
+                        );
+                        Err(())
+                    }
+                }
+            } else {
+                Ok(true)
+            }
+        }
+
+        /// R02: Before emitting any deferred event after `resync`, check shutdown, drain all
+        /// pending `authz_rx` notifications, re-verify the user account in DB, and reload any
+        /// further device-identity changes fail-closed.
+        async fn verify_before_pending_delivery(&mut self) -> Result<bool, ()> {
+            if self.shutdown.is_cancelled() {
+                return Err(());
+            }
+            let mut ownership_changed = false;
+            loop {
+                match self.authz_rx.try_recv() {
+                    Ok(AuthzEvent::UserChanged {
+                        user_id,
+                        token_version,
+                        is_active,
+                        role,
+                    }) => {
+                        if user_id == self.user_id
+                            && (!is_active
+                                || token_version != self.token_version
+                                || Role::parse(&role) != Some(self.role))
+                        {
+                            debug!(
+                                user_id = %self.user_id,
+                                "closing live SSE stream before pending frame after account/permission change"
+                            );
+                            return Err(());
+                        }
+                    }
+                    Ok(AuthzEvent::DeviceOwnershipChanged {
+                        peer_id,
+                        prev_owner_user_id,
+                        next_owner_user_id,
+                    }) => {
+                        if let Some(ref mut map) = self.owned_bindings {
+                            let was_mine =
+                                prev_owner_user_id.as_deref() == Some(self.user_id.as_str());
+                            let is_mine =
+                                next_owner_user_id.as_deref() == Some(self.user_id.as_str());
+                            if was_mine || is_mine || map.contains_key(&peer_id) {
+                                let latest_ver = self
+                                    .store
+                                    .get_device_identity_version()
+                                    .await
+                                    .unwrap_or(self.identity_version);
+                                match self.store.list_owned_peer_bindings(&self.user_id).await {
+                                    Ok(fresh_owned) => {
+                                        if *map != fresh_owned {
+                                            ownership_changed = true;
+                                        }
+                                        *map = fresh_owned;
+                                        self.identity_version = latest_ver;
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            error = %err,
+                                            user_id = %self.user_id,
+                                            "failed to reload SSE owned_bindings before pending delivery; closing stream fail-closed"
+                                        );
+                                        return Err(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Lagged(skipped)) => {
+                        warn!(
+                            skipped,
+                            user_id = %self.user_id,
+                            "SSE authz channel lagged before pending delivery; closing stream fail-closed"
                         );
                         return Err(());
                     }
+                    Err(TryRecvError::Closed) => return Err(()),
                 }
             }
-            Ok(false)
+
+            // Authoritative DB check catches even out-of-process deactivation or demotion.
+            match self.store.get_user_by_id(&self.user_id).await {
+                Ok(Some(user))
+                    if user.is_active
+                        && user.token_version == self.token_version
+                        && Role::parse(&user.role) == Some(self.role) => {}
+                Ok(_) => {
+                    debug!(
+                        user_id = %self.user_id,
+                        "closing live SSE stream before pending frame: user revoked or demoted"
+                    );
+                    return Err(());
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        user_id = %self.user_id,
+                        "failed to re-verify user before pending SSE delivery; closing fail-closed"
+                    );
+                    return Err(());
+                }
+            }
+
+            if self.sync_owned_if_identity_changed().await? {
+                ownership_changed = true;
+            }
+            Ok(ownership_changed)
+        }
+    }
+
+    fn encode_presence_sse(seq_evt: &cinder_core::SequencedEvent) -> Option<Event> {
+        let seq = seq_evt.seq;
+        match &seq_evt.event {
+            RuntimeEvent::PeerOnline {
+                peer_id,
+                last_ip,
+                observed_at,
+                ..
+            } => {
+                let data = json!({
+                    "seq": seq,
+                    "type": "peer.online",
+                    "peer_id": peer_id,
+                    "last_ip": last_ip,
+                    "observed_at": observed_at.to_rfc3339(),
+                });
+                Some(
+                    Event::default()
+                        .event("presence")
+                        .id(seq.to_string())
+                        .data(data.to_string()),
+                )
+            }
+            RuntimeEvent::PeerOffline {
+                peer_id,
+                observed_at,
+                ..
+            } => {
+                let data = json!({
+                    "seq": seq,
+                    "type": "peer.offline",
+                    "peer_id": peer_id,
+                    "observed_at": observed_at.to_rfc3339(),
+                });
+                Some(
+                    Event::default()
+                        .event("presence")
+                        .id(seq.to_string())
+                        .data(data.to_string()),
+                )
+            }
+            _ => None,
         }
     }
 
@@ -843,7 +1028,7 @@ async fn events_stream(
         role: stream_role,
         token_version: stream_tv,
         is_op: is_operator_or_admin,
-        owned_ids: owned_peer_ids,
+        owned_bindings,
         identity_version: initial_identity_version,
         pending_event: None,
         sent_hello: false,
@@ -858,10 +1043,44 @@ async fn events_stream(
                 .data(json!({ "boot_id": ctx.boot_id }).to_string());
             return Some((Ok::<Event, Infallible>(ev), ctx));
         }
-        if let Some(ev) = ctx.pending_event.take() {
-            return Some((Ok::<Event, Infallible>(ev), ctx));
-        }
         loop {
+            if let Some(pending) = ctx.pending_event.take() {
+                let Ok(ownership_changed_again) = ctx.verify_before_pending_delivery().await else {
+                    return None;
+                };
+                let allowed = match &pending.event {
+                    RuntimeEvent::PeerOnline {
+                        peer_id, binding, ..
+                    }
+                    | RuntimeEvent::PeerOffline {
+                        peer_id, binding, ..
+                    } => match ctx.is_peer_event_allowed(peer_id, binding.as_ref()).await {
+                        Ok(ok) => ok,
+                        Err(()) => return None,
+                    },
+                    _ => false,
+                };
+                if !allowed {
+                    if ownership_changed_again {
+                        let resync = Event::default()
+                            .event("resync")
+                            .data(json!({ "reason": "ownership_changed" }).to_string());
+                        return Some((Ok(resync), ctx));
+                    }
+                    continue;
+                }
+                if ownership_changed_again {
+                    ctx.pending_event = Some(pending);
+                    let resync = Event::default()
+                        .event("resync")
+                        .data(json!({ "reason": "ownership_changed" }).to_string());
+                    return Some((Ok(resync), ctx));
+                }
+                if let Some(ev) = encode_presence_sse(&pending) {
+                    return Some((Ok::<Event, Infallible>(ev), ctx));
+                }
+                continue;
+            }
             tokio::select! {
                 biased;
                 () = ctx.shutdown.cancelled() => {
@@ -880,25 +1099,24 @@ async fn events_stream(
                             }
                         }
                         Ok(AuthzEvent::DeviceOwnershipChanged { peer_id, prev_owner_user_id, next_owner_user_id }) => {
-                            if let Some(ref mut set) = ctx.owned_ids {
+                            if let Some(ref mut map) = ctx.owned_bindings {
                                 let was_mine = prev_owner_user_id.as_deref() == Some(ctx.user_id.as_str());
                                 let is_mine = next_owner_user_id.as_deref() == Some(ctx.user_id.as_str());
-                                // M2-01: Reload authoritative ownership set from DB instead of applying
-                                // incremental add/remove deltas so out-of-order concurrent transfers
-                                // (e.g., A->B->C) can never re-add a revoked device to `owned_ids`.
-                                if was_mine || is_mine || set.contains(&peer_id) {
+                                // M2-01 / R01: Reload authoritative ownership bindings from DB so
+                                // out-of-order transfers can never re-add a revoked device or stale binding.
+                                if was_mine || is_mine || map.contains_key(&peer_id) {
                                     let latest_ver =
                                         ctx.store.get_device_identity_version().await.unwrap_or(ctx.identity_version);
-                                    match ctx.store.list_owned_peer_ids(&ctx.user_id).await {
+                                    match ctx.store.list_owned_peer_bindings(&ctx.user_id).await {
                                         Ok(fresh_owned) => {
-                                            *set = fresh_owned;
+                                            *map = fresh_owned;
                                             ctx.identity_version = latest_ver;
                                         }
                                         Err(err) => {
                                             warn!(
                                                 error = %err,
                                                 user_id = %ctx.user_id,
-                                                "failed to reload SSE owned_peer_ids; closing stream fail-closed"
+                                                "failed to reload SSE owned_bindings; closing stream fail-closed"
                                             );
                                             return None;
                                         }
@@ -923,15 +1141,18 @@ async fn events_stream(
                     match recv {
                         Ok(seq_evt) => {
                             let seq = seq_evt.seq;
-                            match seq_evt.event {
-                                RuntimeEvent::PeerOnline { peer_id, last_ip, observed_at } => {
+                            match &seq_evt.event {
+                                RuntimeEvent::PeerOnline { peer_id, binding, .. }
+                                | RuntimeEvent::PeerOffline { peer_id, binding, .. } => {
                                     let Ok(owned_changed) = ctx.sync_owned_if_identity_changed().await else {
                                         return None;
                                     };
-                                    let allowed = ctx
-                                        .owned_ids
-                                        .as_ref()
-                                        .is_none_or(|set| set.contains(&peer_id));
+                                    let Ok(allowed) = ctx
+                                        .is_peer_event_allowed(peer_id, binding.as_ref())
+                                        .await
+                                    else {
+                                        return None;
+                                    };
                                     if !allowed {
                                         if owned_changed {
                                             let resync = Event::default()
@@ -941,61 +1162,19 @@ async fn events_stream(
                                         }
                                         continue;
                                     }
-                                    let data = json!({
-                                        "seq": seq,
-                                        "type": "peer.online",
-                                        "peer_id": peer_id,
-                                        "last_ip": last_ip,
-                                        "observed_at": observed_at.to_rfc3339(),
-                                    });
-                                    let ev = Event::default()
-                                        .event("presence")
-                                        .id(seq.to_string())
-                                        .data(data.to_string());
                                     if owned_changed {
-                                        ctx.pending_event = Some(ev);
+                                        // R02: Store raw event with binding metadata and re-check
+                                        // revocation + ownership before delivering on the next poll.
+                                        ctx.pending_event = Some(seq_evt);
                                         let resync = Event::default()
                                             .event("resync")
                                             .data(json!({ "reason": "ownership_changed" }).to_string());
                                         return Some((Ok(resync), ctx));
                                     }
-                                    return Some((Ok(ev), ctx));
-                                }
-                                RuntimeEvent::PeerOffline { peer_id, observed_at } => {
-                                    let Ok(owned_changed) = ctx.sync_owned_if_identity_changed().await else {
-                                        return None;
-                                    };
-                                    let allowed = ctx
-                                        .owned_ids
-                                        .as_ref()
-                                        .is_none_or(|set| set.contains(&peer_id));
-                                    if !allowed {
-                                        if owned_changed {
-                                            let resync = Event::default()
-                                                .event("resync")
-                                                .data(json!({ "reason": "ownership_changed" }).to_string());
-                                            return Some((Ok(resync), ctx));
-                                        }
-                                        continue;
+                                    if let Some(ev) = encode_presence_sse(&seq_evt) {
+                                        return Some((Ok(ev), ctx));
                                     }
-                                    let data = json!({
-                                        "seq": seq,
-                                        "type": "peer.offline",
-                                        "peer_id": peer_id,
-                                        "observed_at": observed_at.to_rfc3339(),
-                                    });
-                                    let ev = Event::default()
-                                        .event("presence")
-                                        .id(seq.to_string())
-                                        .data(data.to_string());
-                                    if owned_changed {
-                                        ctx.pending_event = Some(ev);
-                                        let resync = Event::default()
-                                            .event("resync")
-                                            .data(json!({ "reason": "ownership_changed" }).to_string());
-                                        return Some((Ok(resync), ctx));
-                                    }
-                                    return Some((Ok(ev), ctx));
+                                    continue;
                                 }
                                 RuntimeEvent::SessionOpened {
                                     session_id,
@@ -1104,23 +1283,33 @@ async fn overview(State(state): State<ApiState>, auth: AdminAuth) -> Result<Json
     auth.require(&state, AdminAction::ReadOverview)?;
     let device_counts = state.store.device_summary_counts(&auth.principal).await?;
     let snapshot = state.hub.presence_snapshot(state.presence_ttl);
-    // M2-09: Non-operator/admin users only see online counts for devices they currently own
-    // with observations recorded at or after device creation.
+    // M2-09 / R01: Match online observations strictly by immutable `(device_id, binding_version)`.
     let online_devices = if auth.principal.is_operator_or_admin() {
-        snapshot.items.iter().filter(|p| p.online).count() as u64
+        let active_bindings = state.store.list_all_peer_bindings().await?;
+        snapshot
+            .items
+            .iter()
+            .filter(|p| {
+                p.online
+                    && match &p.binding {
+                        Some(b) => active_bindings.get(&p.peer_id) == Some(b),
+                        None => true,
+                    }
+            })
+            .count() as u64
     } else {
-        let owned_created = state
+        let owned_bindings = state
             .store
-            .list_owned_peer_created_at(&auth.principal.user_id)
+            .list_owned_peer_bindings(&auth.principal.user_id)
             .await?;
         snapshot
             .items
             .iter()
             .filter(|p| {
                 p.online
-                    && owned_created
-                        .get(&p.peer_id)
-                        .is_some_and(|created_at| p.last_seen_utc >= *created_at)
+                    && p.binding
+                        .as_ref()
+                        .is_some_and(|b| owned_bindings.get(&p.peer_id) == Some(b))
             })
             .count() as u64
     };

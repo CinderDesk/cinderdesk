@@ -5,11 +5,11 @@ use crate::models::{
 };
 use crate::sqlite::{SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms};
 use chrono::{DateTime, Utc};
-use cinder_core::{Principal, normalize_identifier};
+use cinder_core::{PeerBinding, Principal, normalize_identifier};
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{FromRow, Row};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -312,11 +312,109 @@ impl SqliteStore {
         Ok((id, family_id))
     }
 
+    /// Revokes an admin refresh token family AND any verified `replaced_by_id` ancestor/descendant
+    /// chain strictly scoped to the same `(user_id, scope = 'admin_refresh')` (R06).
+    async fn revoke_refresh_chain_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        root_id: &str,
+        user_id: &str,
+        known_family_id: Option<&str>,
+        now: i64,
+    ) -> Result<u64, StoreError> {
+        let mut chain_ids: HashSet<String> = HashSet::new();
+        let mut families: HashSet<String> = HashSet::new();
+        chain_ids.insert(root_id.to_owned());
+        if let Some(fam) = known_family_id {
+            families.insert(fam.to_owned());
+        }
+
+        let down: Vec<(String, Option<String>)> = sqlx::query_as(
+            "WITH RECURSIVE chain(id, family_id, replaced_by_id, depth) AS (
+                 SELECT id, family_id, replaced_by_id, 0
+                 FROM access_tokens
+                 WHERE id = ? AND user_id = ? AND scope = 'admin_refresh'
+                 UNION ALL
+                 SELECT t.id, t.family_id, t.replaced_by_id, c.depth + 1
+                 FROM access_tokens t
+                 JOIN chain c ON t.id = c.replaced_by_id
+                 WHERE c.depth < 64
+                   AND t.user_id = ?
+                   AND t.scope = 'admin_refresh'
+             )
+             SELECT id, family_id FROM chain",
+        )
+        .bind(root_id)
+        .bind(user_id)
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (id, fam) in down {
+            chain_ids.insert(id);
+            if let Some(f) = fam {
+                families.insert(f);
+            }
+        }
+
+        let up: Vec<(String, Option<String>)> = sqlx::query_as(
+            "WITH RECURSIVE chain(id, family_id, depth) AS (
+                 SELECT id, family_id, 0
+                 FROM access_tokens
+                 WHERE id = ? AND user_id = ? AND scope = 'admin_refresh'
+                 UNION ALL
+                 SELECT t.id, t.family_id, c.depth + 1
+                 FROM access_tokens t
+                 JOIN chain c ON t.replaced_by_id = c.id
+                 WHERE c.depth < 64
+                   AND t.user_id = ?
+                   AND t.scope = 'admin_refresh'
+             )
+             SELECT id, family_id FROM chain",
+        )
+        .bind(root_id)
+        .bind(user_id)
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (id, fam) in up {
+            chain_ids.insert(id);
+            if let Some(f) = fam {
+                families.insert(f);
+            }
+        }
+
+        let mut affected = 0u64;
+        for fam in &families {
+            affected += sqlx::query(
+                "UPDATE access_tokens SET revoked_at = ?
+                 WHERE family_id = ? AND user_id = ? AND scope = 'admin_refresh' AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(fam)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+        }
+        for id in &chain_ids {
+            affected += sqlx::query(
+                "UPDATE access_tokens SET revoked_at = ?
+                 WHERE id = ? AND user_id = ? AND scope = 'admin_refresh' AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(id)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+        }
+        Ok(affected)
+    }
+
     /// Atomically rotates an admin refresh token.
     ///
     /// Security invariant: if a previously rotated or revoked refresh token is presented
-    /// again (replay/theft), the ENTIRE `family_id` is immediately revoked and `Forbidden`
-    /// is returned.
+    /// again (replay/theft), the ENTIRE `family_id` (and any legacy replacement chain) is
+    /// immediately revoked and `Forbidden` is returned.
     pub async fn rotate_admin_refresh_token(
         &self,
         old_token_hash: &str,
@@ -343,18 +441,16 @@ impl SqliteStore {
             return Err(StoreError::NotFound("refresh token not found".to_owned()));
         };
 
-        // Replay detection: already revoked or already replaced -> revoke whole family!
+        // Replay detection: already revoked or already replaced -> revoke whole family & chain!
         if tok.revoked_at.is_some() || tok.replaced_by_id.is_some() {
-            if let Some(fam) = &tok.family_id {
-                sqlx::query(
-                    "UPDATE access_tokens SET revoked_at = ?
-                     WHERE family_id = ? AND revoked_at IS NULL",
-                )
-                .bind(now)
-                .bind(fam)
-                .execute(&mut *tx)
-                .await?;
-            }
+            Self::revoke_refresh_chain_tx(
+                &mut tx,
+                &tok.id,
+                &tok.user_id,
+                tok.family_id.as_deref(),
+                now,
+            )
+            .await?;
             tx.commit().await?;
             return Err(StoreError::Forbidden(
                 "refresh token reuse detected; session family revoked".to_owned(),
@@ -385,21 +481,21 @@ impl SqliteStore {
             return Err(StoreError::Forbidden("user no longer exists".to_owned()));
         };
         if user_row.is_active == 0 {
-            if let Some(fam) = &tok.family_id {
-                sqlx::query(
-                    "UPDATE access_tokens SET revoked_at = ?
-                     WHERE family_id = ? AND revoked_at IS NULL",
-                )
-                .bind(now)
-                .bind(fam)
-                .execute(&mut *tx)
-                .await?;
-            }
+            Self::revoke_refresh_chain_tx(
+                &mut tx,
+                &tok.id,
+                &tok.user_id,
+                tok.family_id.as_deref(),
+                now,
+            )
+            .await?;
             tx.commit().await?;
             return Err(StoreError::Forbidden("user account is disabled".to_owned()));
         }
 
-        let family_id = tok.family_id.unwrap_or_else(|| Uuid::now_v7().to_string());
+        // R06: For legacy NULL-family roots, promote the stable root `tok.id` as `family_id`
+        // so every generation and concurrent revocation derives the exact same family identity.
+        let family_id = tok.family_id.unwrap_or_else(|| tok.id.clone());
 
         sqlx::query(
             "UPDATE access_tokens
@@ -441,35 +537,20 @@ impl SqliteStore {
     ) -> Result<bool, StoreError> {
         let now = now_ms();
         let mut tx = self.begin_write().await?;
-        let found: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT id, family_id FROM access_tokens
+        let found: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, user_id, family_id FROM access_tokens
              WHERE token_hash = ? AND scope = 'admin_refresh'",
         )
         .bind(token_hash)
         .fetch_optional(&mut *tx)
         .await?;
 
-        let Some((id, family_id)) = found else {
+        let Some((id, user_id, family_id)) = found else {
             tx.rollback().await?;
             return Ok(false);
         };
 
-        if let Some(fam) = family_id {
-            sqlx::query(
-                "UPDATE access_tokens SET revoked_at = ?
-                 WHERE family_id = ? AND revoked_at IS NULL",
-            )
-            .bind(now)
-            .bind(&fam)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query("UPDATE access_tokens SET revoked_at = ? WHERE id = ?")
-                .bind(now)
-                .bind(&id)
-                .execute(&mut *tx)
-                .await?;
-        }
+        Self::revoke_refresh_chain_tx(&mut tx, &id, &user_id, family_id.as_deref(), now).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -752,21 +833,51 @@ impl SqliteStore {
         Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
-    /// Returns `(peer_id -> created_at)` for every device owned by `user_id` so presence
-    /// snapshots & overview counts reject stale in-memory observations recorded before a
-    /// reused `peer_id` was created for this device.
-    pub async fn list_owned_peer_created_at(
+    /// Returns `(peer_id -> PeerBinding)` for every device owned by `user_id` so presence
+    /// snapshots, overview counts, and SSE streams verify immutable `(device_id, binding_version)`
+    /// identity rather than mutable `peer_id` or `created_at` (R01).
+    pub async fn list_owned_peer_bindings(
         &self,
         user_id: &str,
-    ) -> Result<std::collections::HashMap<String, DateTime<Utc>>, StoreError> {
-        let rows: Vec<(String, i64)> =
-            sqlx::query_as("SELECT peer_id, created_at FROM devices WHERE owner_user_id = ?")
-                .bind(user_id)
+    ) -> Result<HashMap<String, PeerBinding>, StoreError> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT peer_id, id, peer_id_binding_version FROM devices WHERE owner_user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_all(&self.read_pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(peer_id, device_id, binding_version)| {
+                (
+                    peer_id,
+                    PeerBinding {
+                        device_id,
+                        binding_version,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// Returns `(peer_id -> PeerBinding)` for all devices so operator/admin presence snapshots
+    /// and overview counts also exclude stale observations from previous holders of a reused `peer_id`.
+    pub async fn list_all_peer_bindings(&self) -> Result<HashMap<String, PeerBinding>, StoreError> {
+        let rows: Vec<(String, String, i64)> =
+            sqlx::query_as("SELECT peer_id, id, peer_id_binding_version FROM devices")
                 .fetch_all(&self.read_pool)
                 .await?;
         Ok(rows
             .into_iter()
-            .map(|(id, created_ms)| (id, ms_to_dt(created_ms)))
+            .map(|(peer_id, device_id, binding_version)| {
+                (
+                    peer_id,
+                    PeerBinding {
+                        device_id,
+                        binding_version,
+                    },
+                )
+            })
             .collect())
     }
 

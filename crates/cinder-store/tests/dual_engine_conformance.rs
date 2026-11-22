@@ -1,7 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use cinder_core::{
-    AttemptId, CompletedSession, MasterKey, PeerRecord, Principal, RegisterPkOutcome, Role,
-    SessionId, hash_password,
+    AttemptId, CompletedSession, DirtyPresence, MasterKey, PeerRecord, Principal,
+    RegisterPkOutcome, Role, SessionId, hash_password,
 };
 use cinder_store::{
     AddAbPeerInput, ConnAuditInput, CreateTokenInput, CreateUserInput, PgLeaderLock,
@@ -32,15 +32,15 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         .with_timezone(&Utc);
     let p1 = PeerRecord {
         peer_id: "500000001".to_owned(),
+        binding: None,
         hw_uuid: b"hw-dual-01".to_vec(),
         pk: vec![0x11; 32],
         last_ip: "198.51.100.11".to_owned(),
         updated_at: precise_ts,
     };
-    assert_eq!(
-        store.register_peer_pk_atomic(p1).await.unwrap(),
-        RegisterPkOutcome::Ok
-    );
+    let (p1_outcome, p1_binding) = store.register_peer_pk_atomic_bound(p1).await.unwrap();
+    assert_eq!(p1_outcome, RegisterPkOutcome::Ok);
+    assert!(p1_binding.is_some());
     let dev1 = store
         .get_device_by_peer_id("500000001")
         .await
@@ -127,6 +127,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
     let (r1, r2) = tokio::join!(
         s1.register_peer_pk_atomic(PeerRecord {
             peer_id: "500000002".to_owned(),
+            binding: None,
             hw_uuid: b"hw-alpha".to_vec(),
             pk: vec![0xAA; 32],
             last_ip: "198.51.100.21".to_owned(),
@@ -134,6 +135,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         }),
         s2.register_peer_pk_atomic(PeerRecord {
             peer_id: "500000002".to_owned(),
+            binding: None,
             hw_uuid: b"hw-beta".to_vec(),
             pk: vec![0xBB; 32],
             last_ip: "198.51.100.22".to_owned(),
@@ -204,14 +206,34 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
 
     // Delayed presence batch older than last_seen_at must not regress
     let regressed = store
-        .flush_presence_batch(&[(
-            "500000001".to_owned(),
-            "10.0.0.1".to_owned(),
-            precise_ts - Duration::seconds(60),
-        )])
+        .flush_presence_batch(&[DirtyPresence {
+            peer_id: "500000001".to_owned(),
+            binding: p1_binding.clone(),
+            last_ip: "10.0.0.1".to_owned(),
+            last_seen_utc: precise_ts - Duration::seconds(60),
+        }])
         .await
         .unwrap();
     assert_eq!(regressed, 0);
+
+    // Delayed presence batch with stale binding_version MUST NOT overwrite even with fresher ts!
+    let stale_binding = p1_binding.as_ref().map(|b| cinder_core::PeerBinding {
+        device_id: b.device_id.clone(),
+        binding_version: b.binding_version + 99,
+    });
+    let mismatched_binding_rows = store
+        .flush_presence_batch(&[DirtyPresence {
+            peer_id: "500000001".to_owned(),
+            binding: stale_binding,
+            last_ip: "10.0.0.9".to_owned(),
+            last_seen_utc: Utc::now() + Duration::seconds(60),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatched_binding_rows, 0,
+        "R01: mismatched binding_version must never update device row"
+    );
 
     // Unbounded owned peer set
     let owned = store.list_owned_peer_ids(&alice.id).await.unwrap();
@@ -914,6 +936,387 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         s2_open_after.duration_ms
     );
 
+    // 14. R06: Legacy NULL-family refresh roots & split replacement chains (SQLite + PostgreSQL)
+    {
+        let admin_fresh = store.get_user_by_id(&admin.id).await.unwrap().unwrap();
+        let alice_fresh = store.get_user_by_id(&alice.id).await.unwrap().unwrap();
+        // Control: normal non-null family + another user must remain untouched
+        let (_, normal_fam) = store
+            .create_admin_refresh_token(
+                &admin_fresh.id,
+                admin_fresh.token_version,
+                "r06-normal-tok",
+                Some("127.0.0.1"),
+                Utc::now() + Duration::days(7),
+                None,
+            )
+            .await
+            .unwrap();
+        let (_, other_user_fam) = store
+            .create_admin_refresh_token(
+                &alice_fresh.id,
+                alice_fresh.token_version,
+                "r06-alice-tok",
+                Some("127.0.0.1"),
+                Utc::now() + Duration::days(7),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(normal_fam, other_user_fam);
+
+        // Case A: Legacy NULL-family root rotated first time -> family_id MUST equal root.id
+        // so generation 1, generation 2+, and concurrent revocations use the exact same lock key!
+        let null_root_id = Uuid::now_v7();
+        let exp_dt = Utc::now() + Duration::days(7);
+        let now_dt = Utc::now();
+        match store {
+            Store::Sqlite(sq) => {
+                sqlx::query(
+                    "INSERT INTO access_tokens (
+                        id, user_id, token_hash, scope, family_id, expires_at, created_at
+                     ) VALUES (?, ?, ?, 'admin_refresh', NULL, ?, ?)",
+                )
+                .bind(null_root_id.to_string())
+                .bind(&admin.id)
+                .bind("r06-null-root-1")
+                .bind(exp_dt.timestamp_millis())
+                .bind(now_dt.timestamp_millis())
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+            }
+            Store::Postgres(pg) => {
+                sqlx::query(
+                    "INSERT INTO access_tokens (
+                        id, user_id, token_hash, scope, family_id, expires_at, created_at
+                     ) VALUES ($1, $2, $3, 'admin_refresh', NULL, $4, $5)",
+                )
+                .bind(null_root_id)
+                .bind(Uuid::parse_str(&admin.id).unwrap())
+                .bind("r06-null-root-1")
+                .bind(exp_dt)
+                .bind(now_dt)
+                .execute(pg.pool())
+                .await
+                .unwrap();
+            }
+        }
+        store
+            .rotate_admin_refresh_token(
+                "r06-null-root-1",
+                "r06-null-gen2",
+                Some("127.0.0.1"),
+                exp_dt,
+            )
+            .await
+            .expect("legacy NULL root first rotation must succeed");
+        // Verify promoted family_id == null_root_id.to_string()
+        let promoted_fam: Option<String> = match store {
+            Store::Sqlite(sq) => sqlx::query_scalar(
+                "SELECT family_id FROM access_tokens WHERE token_hash = 'r06-null-gen2'",
+            )
+            .fetch_one(sq.read_pool())
+            .await
+            .unwrap(),
+            Store::Postgres(pg) => sqlx::query_scalar(
+                "SELECT family_id FROM access_tokens WHERE token_hash = 'r06-null-gen2'",
+            )
+            .fetch_one(pg.pool())
+            .await
+            .unwrap(),
+        };
+        assert_eq!(
+            promoted_fam.as_deref(),
+            Some(null_root_id.to_string().as_str()),
+            "R06: legacy NULL root must promote its own stable id as family_id"
+        );
+
+        // Interleave gen2 rotation and root revocation concurrently -> no refreshable descendant!
+        let s_rot = store.clone();
+        let s_rev = store.clone();
+        let (rot_res, rev_res) = tokio::join!(
+            s_rot.rotate_admin_refresh_token(
+                "r06-null-gen2",
+                "r06-null-gen3",
+                Some("127.0.0.1"),
+                exp_dt
+            ),
+            s_rev.revoke_admin_refresh_family_by_hash("r06-null-root-1"),
+        );
+        assert!(rev_res.is_ok());
+        // If gen2 happened before revoke, revoke MUST have killed gen3; if revoke ran first, gen2 failed!
+        let gen3_try = store
+            .rotate_admin_refresh_token("r06-null-gen3", "r06-null-gen4", Some("127.0.0.1"), exp_dt)
+            .await;
+        assert!(
+            gen3_try.is_err(),
+            "R06: no descendant of revoked legacy NULL root may remain refreshable (gen2={rot_res:?})"
+        );
+        // Verify gen2 is also unrefreshable
+        let gen2_retry = store
+            .rotate_admin_refresh_token(
+                "r06-null-gen2",
+                "r06-null-gen2b",
+                Some("127.0.0.1"),
+                exp_dt,
+            )
+            .await;
+        assert!(gen2_retry.is_err());
+
+        // Case B: Pre-existing split historical chain (NULL ancestor already replaced_by a child
+        // with a different or NULL family_id) -> revoking ancestor MUST revoke descendant chain!
+        let hist_root = Uuid::now_v7();
+        let hist_child = Uuid::now_v7();
+        let hist_leaf = Uuid::now_v7();
+        let hist_child_fam = Uuid::now_v7().to_string();
+        match store {
+            Store::Sqlite(sq) => {
+                sqlx::query(
+                    "INSERT INTO access_tokens (
+                        id, user_id, token_hash, scope, family_id, replaced_by_id, revoked_at, expires_at, created_at
+                     ) VALUES (?, ?, 'r06-hist-root', 'admin_refresh', NULL, ?, ?, ?, ?)",
+                )
+                .bind(hist_root.to_string())
+                .bind(&admin.id)
+                .bind(hist_child.to_string())
+                .bind(now_dt.timestamp_millis())
+                .bind(exp_dt.timestamp_millis())
+                .bind(now_dt.timestamp_millis())
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO access_tokens (
+                        id, user_id, token_hash, scope, family_id, replaced_by_id, revoked_at, expires_at, created_at
+                     ) VALUES (?, ?, 'r06-hist-child', 'admin_refresh', ?, ?, ?, ?, ?)",
+                )
+                .bind(hist_child.to_string())
+                .bind(&admin.id)
+                .bind(&hist_child_fam)
+                .bind(hist_leaf.to_string())
+                .bind(now_dt.timestamp_millis())
+                .bind(exp_dt.timestamp_millis())
+                .bind(now_dt.timestamp_millis())
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO access_tokens (
+                        id, user_id, token_hash, scope, family_id, replaced_by_id, revoked_at, expires_at, created_at
+                     ) VALUES (?, ?, 'r06-hist-leaf', 'admin_refresh', ?, NULL, NULL, ?, ?)",
+                )
+                .bind(hist_leaf.to_string())
+                .bind(&admin.id)
+                .bind(&hist_child_fam)
+                .bind(exp_dt.timestamp_millis())
+                .bind(now_dt.timestamp_millis())
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+            }
+            Store::Postgres(pg) => {
+                let admin_uid = Uuid::parse_str(&admin.id).unwrap();
+                sqlx::query(
+                    "INSERT INTO access_tokens (
+                        id, user_id, token_hash, scope, family_id, replaced_by_id, revoked_at, expires_at, created_at
+                     ) VALUES ($1, $2, 'r06-hist-root', 'admin_refresh', NULL, $3, $4, $5, $6)",
+                )
+                .bind(hist_root)
+                .bind(admin_uid)
+                .bind(hist_child.to_string())
+                .bind(now_dt)
+                .bind(exp_dt)
+                .bind(now_dt)
+                .execute(pg.pool())
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO access_tokens (
+                        id, user_id, token_hash, scope, family_id, replaced_by_id, revoked_at, expires_at, created_at
+                     ) VALUES ($1, $2, 'r06-hist-child', 'admin_refresh', $3, $4, $5, $6, $7)",
+                )
+                .bind(hist_child)
+                .bind(admin_uid)
+                .bind(&hist_child_fam)
+                .bind(hist_leaf.to_string())
+                .bind(now_dt)
+                .bind(exp_dt)
+                .bind(now_dt)
+                .execute(pg.pool())
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO access_tokens (
+                        id, user_id, token_hash, scope, family_id, replaced_by_id, revoked_at, expires_at, created_at
+                     ) VALUES ($1, $2, 'r06-hist-leaf', 'admin_refresh', $3, NULL, NULL, $4, $5)",
+                )
+                .bind(hist_leaf)
+                .bind(admin_uid)
+                .bind(&hist_child_fam)
+                .bind(exp_dt)
+                .bind(now_dt)
+                .execute(pg.pool())
+                .await
+                .unwrap();
+            }
+        }
+        // Replay or revoke on the replaced NULL ancestor MUST revoke the live descendant leaf!
+        let replay_err = store
+            .rotate_admin_refresh_token("r06-hist-root", "r06-hist-evil", Some("127.0.0.1"), exp_dt)
+            .await
+            .unwrap_err();
+        assert!(matches!(replay_err, StoreError::Forbidden(_)));
+        let leaf_err = store
+            .rotate_admin_refresh_token(
+                "r06-hist-leaf",
+                "r06-hist-leaf2",
+                Some("127.0.0.1"),
+                exp_dt,
+            )
+            .await;
+        assert!(
+            leaf_err.is_err(),
+            "R06: live descendant of replaced NULL ancestor must be revoked"
+        );
+
+        // Unrelated normal family for same user AND other user's family MUST remain valid!
+        store
+            .rotate_admin_refresh_token(
+                "r06-normal-tok",
+                "r06-normal-tok-2",
+                Some("127.0.0.1"),
+                exp_dt,
+            )
+            .await
+            .expect("R06: unrelated family of same user must remain valid");
+        store
+            .rotate_admin_refresh_token(
+                "r06-alice-tok",
+                "r06-alice-tok-2",
+                Some("127.0.0.1"),
+                exp_dt,
+            )
+            .await
+            .expect("R06: other user's family must remain valid");
+    }
+
+    // 15. R07: Session-less connection_audits concurrency & conn_id reuse never seals later sessions
+    {
+        // Ambiguous sessionless: 2 stage rows without 'new' -> close keeps duration unknown
+        for n in ["r07-amb-1", "r07-amb-2"] {
+            store
+                .record_conn_audit(ConnAuditInput {
+                    target_peer_id: "500000977".to_owned(),
+                    target_hw_uuid: None,
+                    conn_id: Some("conn-amb".to_owned()),
+                    session_id: None,
+                    client_nonce: Some(n.to_owned()),
+                    conn_type: Some(0),
+                    action: Some("file".to_owned()),
+                    source_peer_id: Some("ctl-1".to_owned()),
+                    source_name: None,
+                    source_ip: None,
+                    info_json: None,
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .record_conn_audit(ConnAuditInput {
+                target_peer_id: "500000977".to_owned(),
+                target_hw_uuid: None,
+                conn_id: Some("conn-amb".to_owned()),
+                session_id: None,
+                client_nonce: Some("r07-amb-close".to_owned()),
+                conn_type: Some(0),
+                action: Some("close".to_owned()),
+                source_peer_id: Some("ctl-1".to_owned()),
+                source_name: None,
+                source_ip: None,
+                info_json: None,
+            })
+            .await
+            .unwrap();
+        let amb_rows = store.list_conn_audits(Some("500000977"), 10).await.unwrap();
+        let amb_close = amb_rows
+            .iter()
+            .find(|r| r.action.as_deref() == Some("close"))
+            .unwrap();
+        assert!(
+            amb_close.duration_ms.is_none(),
+            "R07: ambiguous multi-stage sessionless close must keep duration unknown"
+        );
+
+        // Concurrent close + immediate conn_id reuse (new session) on the same target/conn_id:
+        // Outcome must match a valid serial order (either close ran before new -> new stays open;
+        // or new ran before close -> 2 open 'new' rows so close leaves duration unknown and seals neither!)
+        for iter in 0..8 {
+            let pid = format!("5000097{iter:02}");
+            store
+                .record_conn_audit(ConnAuditInput {
+                    target_peer_id: pid.clone(),
+                    target_hw_uuid: None,
+                    conn_id: Some("reuse-42".to_owned()),
+                    session_id: None,
+                    client_nonce: Some(format!("r07-open1-{iter}")),
+                    conn_type: None,
+                    action: Some("new".to_owned()),
+                    source_peer_id: Some("ctl-1".to_owned()),
+                    source_name: None,
+                    source_ip: None,
+                    info_json: None,
+                })
+                .await
+                .unwrap();
+
+            let s_close = store.clone();
+            let s_reuse = store.clone();
+            let pid_c = pid.clone();
+            let pid_r = pid.clone();
+            let (c_res, r_res) = tokio::join!(
+                s_close.record_conn_audit(ConnAuditInput {
+                    target_peer_id: pid_c,
+                    target_hw_uuid: None,
+                    conn_id: Some("reuse-42".to_owned()),
+                    session_id: None,
+                    client_nonce: Some(format!("r07-close1-{iter}")),
+                    conn_type: Some(0),
+                    action: Some("close".to_owned()),
+                    source_peer_id: Some("ctl-1".to_owned()),
+                    source_name: None,
+                    source_ip: None,
+                    info_json: None,
+                }),
+                s_reuse.record_conn_audit(ConnAuditInput {
+                    target_peer_id: pid_r,
+                    target_hw_uuid: None,
+                    conn_id: Some("reuse-42".to_owned()),
+                    session_id: None,
+                    client_nonce: Some(format!("r07-open2-{iter}")),
+                    conn_type: None,
+                    action: Some("new".to_owned()),
+                    source_peer_id: Some("ctl-2".to_owned()),
+                    source_name: None,
+                    source_ip: None,
+                    info_json: None,
+                }),
+            );
+            assert!(c_res.unwrap());
+            assert!(r_res.unwrap());
+
+            let rows = store.list_conn_audits(Some(&pid), 10).await.unwrap();
+            let open2 = rows
+                .iter()
+                .find(|r| r.source_peer_id.as_deref() == Some("ctl-2"))
+                .expect("second session open row");
+            assert!(
+                open2.closed_at.is_none(),
+                "R07: subsequent reused-conn_id session row MUST NEVER be falsely sealed by prior close (iter={iter}, rows={rows:?})"
+            );
+        }
+    }
+
     // Verify historical encrypted secret remains readable with shared master_key
     let fresh_env = master_key.db_envelope().unwrap();
     assert!(
@@ -1094,6 +1497,18 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
             ..sqlx::migrate::Migrator::DEFAULT
         };
         legacy_m2_migrator.run(&raw_pool).await.unwrap();
+        // Seed representative rows with MAC addresses inside info_json to verify backfill on upgrade
+        let now_ms = Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO devices (id, peer_id, mac_address, info_json, created_at, updated_at)
+             VALUES (?, '888000111', NULL, '{\"cpu\":\"Intel\",\"mac\":\"11:22:33:44:55:66\"}', ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&raw_pool)
+        .await
+        .unwrap();
         raw_pool.close().await;
 
         let mk = MasterKey::generate();
@@ -1104,6 +1519,16 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
             .migrate()
             .await
             .expect("F02: DB with legacy M2 0003 checksum MUST upgrade cleanly");
+        let migrated_dev = store
+            .get_device_by_peer_id("888000111")
+            .await
+            .unwrap()
+            .expect("representative device row preserved");
+        assert_eq!(
+            migrated_dev.mac_address.as_deref(),
+            Some("11:22:33:44:55:66"),
+            "F02: legacy 0003 upgrade must backfill preserved MAC from info_json"
+        );
         store.close().await;
 
         let store2 = Store::connect_sqlite_file(file.path(), mk.db_envelope().unwrap())
@@ -1116,7 +1541,8 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
         store2.close().await;
     }
 
-    // Path 4: Unknown/tampered 0003 checksum MUST still be strictly rejected!
+    // Path 4: Unknown/tampered 0003 checksum MUST still be strictly rejected with VersionMismatch(3)
+    // and leave existing data & migration ledger untouched!
     {
         let file = NamedTempFile::new().unwrap();
         let mk = MasterKey::generate();
@@ -1124,8 +1550,20 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
             .await
             .unwrap();
         store.migrate().await.unwrap();
+        store
+            .upsert_peer_record(PeerRecord {
+                peer_id: "888000222".to_owned(),
+                binding: None,
+                hw_uuid: b"keep-me".to_vec(),
+                pk: vec![0x77; 32],
+                last_ip: "198.51.100.88".to_owned(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
         store.close().await;
 
+        let tampered_checksum = [0xABu8; 48];
         let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(file.path());
         let raw_pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -1133,7 +1571,7 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
             .await
             .unwrap();
         sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 3")
-            .bind([0xABu8; 48].as_slice())
+            .bind(tampered_checksum.as_slice())
             .execute(&raw_pool)
             .await
             .unwrap();
@@ -1142,9 +1580,33 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
         let tampered_store = Store::connect_sqlite_file(file.path(), mk.db_envelope().unwrap())
             .await
             .unwrap();
+        let err = tampered_store
+            .migrate()
+            .await
+            .expect_err("F02: unknown/tampered migration 0003 checksum MUST still be rejected");
         assert!(
-            tampered_store.migrate().await.is_err(),
-            "F02: unknown/tampered migration 0003 checksum MUST still be rejected"
+            matches!(
+                err,
+                StoreError::Migrate(sqlx::migrate::MigrateError::VersionMismatch(3))
+            ),
+            "F02: expected MigrateError::VersionMismatch(3), got: {err:?}"
+        );
+        // Existing data and migration ledger must remain unchanged
+        let dev = tampered_store
+            .get_device_by_peer_id("888000222")
+            .await
+            .unwrap()
+            .expect("existing device row must remain untouched");
+        assert_eq!(dev.last_ip.as_deref(), Some("198.51.100.88"));
+        let ledger_checksum: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = 3")
+                .fetch_one(tampered_store.as_sqlite().unwrap().read_pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            ledger_checksum.as_slice(),
+            tampered_checksum.as_slice(),
+            "F02: unknown checksum in _sqlx_migrations must not be modified on rejection"
         );
         tampered_store.close().await;
     }
@@ -1403,6 +1865,7 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
             let p_path = hbbs_file.path().to_path_buf();
             let rec = PeerRecord {
                 peer_id: pid.clone(),
+                binding: None,
                 hw_uuid: sig_hw.clone(),
                 pk: sig_pk.clone(),
                 last_ip: "198.51.100.77".to_owned(),

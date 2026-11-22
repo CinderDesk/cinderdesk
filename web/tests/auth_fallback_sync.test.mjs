@@ -1,0 +1,384 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { build } from "vite";
+
+const WEB_ROOT = resolve(import.meta.dirname, "..");
+
+/**
+ * Bundles `src/lib/api.ts` + `src/store/auth.ts` once into an isolated ESM bundle via Vite
+ * so each test can evaluate a fresh browser-tab instance with Web Locks & BroadcastChannel disabled.
+ */
+async function createBundledHarness() {
+  const dir = mkdtempSync(join(tmpdir(), "cinderdesk-web-auth-test-"));
+  const entryFile = join(dir, "entry.ts");
+  writeFileSync(
+    entryFile,
+    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
+  );
+  await build({
+    root: WEB_ROOT,
+    configFile: false,
+    logLevel: "silent",
+    build: {
+      outDir: dir,
+      emptyOutDir: false,
+      minify: false,
+      lib: {
+        entry: entryFile,
+        formats: ["es"],
+        fileName: () => "bundle.mjs",
+      },
+    },
+  });
+  return { dir, outFile: join(dir, "bundle.mjs") };
+}
+
+function makeFakeBrowserEnv({ storageThrows = false } = {}) {
+  const backing = new Map();
+  const listeners = new Map();
+
+  const localStorage = {
+    getItem(key) {
+      if (storageThrows) throw new Error("SecurityError: storage disabled");
+      return backing.has(key) ? backing.get(key) : null;
+    },
+    setItem(key, value) {
+      if (storageThrows) throw new Error("QuotaExceededError: storage disabled");
+      backing.set(key, String(value));
+    },
+    removeItem(key) {
+      if (storageThrows) throw new Error("SecurityError: storage disabled");
+      backing.delete(key);
+    },
+  };
+
+  const windowObj = {
+    setInterval,
+    clearInterval,
+    addEventListener(type, fn) {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    dispatchStorage(key, newValue) {
+      for (const fn of listeners.get("storage") ?? []) {
+        fn({ key, newValue });
+      }
+    },
+  };
+
+  // Install globals with BOTH Web Locks and BroadcastChannel absent
+  globalThis.window = windowObj;
+  globalThis.document = {
+    documentElement: {
+      classList: {
+        toggle() {},
+        add() {},
+        remove() {},
+      },
+    },
+  };
+  globalThis.localStorage = localStorage;
+  Object.defineProperty(globalThis, "navigator", {
+    value: {},
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "BroadcastChannel", {
+    value: undefined,
+    configurable: true,
+    writable: true,
+  });
+
+  return { backing, windowObj, localStorage };
+}
+
+const USER_1 = {
+  id: "u-1",
+  username: "alice",
+  email: null,
+  display_name: "Alice",
+  role: "user",
+  is_active: true,
+  totp_enabled: false,
+  note: null,
+  last_login_at: null,
+  created_at: "2026-11-22T00:00:00Z",
+};
+
+const USER_2 = {
+  id: "u-2",
+  username: "bob",
+  email: null,
+  display_name: "Bob",
+  role: "user",
+  is_active: true,
+  totp_enabled: false,
+  note: null,
+  last_login_at: null,
+  created_at: "2026-11-22T00:00:00Z",
+};
+
+const harness = await createBundledHarness();
+
+test.after(() => {
+  rmSync(harness.dir, { recursive: true, force: true });
+});
+
+test("R03: fallback lock serializes across lease renewals (>10s equivalent) and fails closed on timeout", async () => {
+  const { backing, windowObj } = makeFakeBrowserEnv();
+  let fetchCount = 0;
+  const order = [];
+  globalThis.fetch = async (url) => {
+    fetchCount += 1;
+    order.push(`fetch:${url}`);
+    return new Response(
+      JSON.stringify({
+        kind: "authenticated",
+        access_token: "tok-bob",
+        expires_in: 900,
+        user: USER_2,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=r03-timeout`);
+  // Scale 8s lease / 2s renew / 60s wait down proportionally for fast deterministic test
+  mod.__setFallbackLockTimingsForTests({
+    leaseMs: 100,
+    renewMs: 30,
+    waitBudgetMs: 350,
+  });
+
+  // 1. Another tab holds the lock and renews it beyond leaseMs (160ms > 100ms lease)
+  const remoteOwner = "other-tab:1";
+  backing.set(
+    "cinderdesk_auth_session_lock",
+    JSON.stringify({ owner: remoteOwner, expiresAt: Date.now() + 100 }),
+  );
+  const remoteRenew = setInterval(() => {
+    backing.set(
+      "cinderdesk_auth_session_lock",
+      JSON.stringify({ owner: remoteOwner, expiresAt: Date.now() + 100 }),
+    );
+  }, 30);
+
+  const loginPromise = mod.adminApi.login("bob", "Pass!1234").then((res) => {
+    order.push("tabA:login-done");
+    return res;
+  });
+
+  await new Promise((r) => setTimeout(r, 150));
+  // Tab A MUST still be waiting — ZERO cookie-mutating fetch issued while remote tab holds lock!
+  assert.equal(fetchCount, 0, "R03: must not issue fetch while another tab holds renewed lock");
+
+  // Remote tab releases lock -> Tab A acquires in strict serial order
+  clearInterval(remoteRenew);
+  order.push("remote:released");
+  backing.delete("cinderdesk_auth_session_lock");
+
+  const loginRes = await loginPromise;
+  assert.equal(loginRes.kind, "authenticated");
+  assert.deepEqual(order, [
+    "remote:released",
+    "fetch:/admin/api/auth/login",
+    "tabA:login-done",
+  ]);
+  assert.equal(mod.useAuthStore.getState().user?.id, "u-2");
+
+  // 2. Hard timeout exceeded -> MUST fail closed (AuthLockError) with ZERO cookie mutation!
+  mod.__setFallbackLockTimingsForTests({
+    leaseMs: 100,
+    renewMs: 30,
+    waitBudgetMs: 120,
+  });
+  backing.set(
+    "cinderdesk_auth_session_lock",
+    JSON.stringify({ owner: "stuck-live-tab", expiresAt: Date.now() + 5_000 }),
+  );
+  const beforeFetches = fetchCount;
+  await assert.rejects(
+    () => mod.adminApi.login("alice", "Pass!1234"),
+    (err) => err instanceof mod.AuthLockError && err.reason === "timeout" && err.retryable === true,
+  );
+  assert.equal(
+    fetchCount,
+    beforeFetches,
+    "R03: timed-out login MUST NOT execute cookie-mutating fetch unlocked",
+  );
+
+  // refreshSession on lock timeout returns null without calling fetch or writing logout marker
+  const markerBefore = backing.get("cinderdesk_auth_sync_marker");
+  const refreshed = await mod.refreshSession();
+  assert.equal(refreshed, null);
+  assert.equal(fetchCount, beforeFetches);
+  assert.equal(backing.get("cinderdesk_auth_sync_marker"), markerBefore);
+  void windowObj;
+});
+
+test("R03: storage unavailable fails closed with predictable recovery and zero unlocked cookie writes", async () => {
+  makeFakeBrowserEnv({ storageThrows: true });
+  let fetchCount = 0;
+  globalThis.fetch = async () => {
+    fetchCount += 1;
+    return new Response("{}", { status: 200 });
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=r03-storage`);
+  await assert.rejects(
+    () => mod.adminApi.login("alice", "Pass!1234"),
+    (err) =>
+      err instanceof mod.AuthLockError &&
+      err.reason === "storage_unavailable" &&
+      err.retryable === true,
+  );
+  assert.equal(fetchCount, 0, "R03: login must not bypass lock when storage throws");
+
+  const tok = await mod.refreshSession();
+  assert.equal(tok, null);
+  assert.equal(fetchCount, 0, "R03: refreshSession must not bypass lock when storage throws");
+  assert.equal(mod.useAuthStore.getState().bootstrapped, true);
+});
+
+test("R04: without BroadcastChannel, queued refresh converges to new principal after storage switch", async () => {
+  const { backing, windowObj } = makeFakeBrowserEnv();
+  let currentCookieUser = USER_1;
+  let refreshCalls = 0;
+
+  globalThis.fetch = async (url, init) => {
+    if (url === "/admin/api/auth/refresh") {
+      refreshCalls += 1;
+      const u = currentCookieUser;
+      return new Response(
+        JSON.stringify({
+          kind: "authenticated",
+          access_token: `tok-${u.id}-${refreshCalls}`,
+          expires_in: 900,
+          user: u,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url === "/admin/api/auth/me") {
+      const auth = new Headers(init?.headers).get("Authorization");
+      return new Response(JSON.stringify({ ...currentCookieUser, seenAuth: auth }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=r04-queued`);
+  mod.__setFallbackLockTimingsForTests({ leaseMs: 200, renewMs: 50, waitBudgetMs: 2000 });
+  mod.useAuthStore.getState().setSession("tok-u1-initial", USER_1);
+
+  // Another tab holds the lock while switching account from USER_1 -> USER_2
+  backing.set(
+    "cinderdesk_auth_session_lock",
+    JSON.stringify({ owner: "tab-b", expiresAt: Date.now() + 500 }),
+  );
+
+  // Tab A's refresh is ALREADY QUEUED waiting for the fallback lock
+  const pendingRefresh = mod.refreshSession();
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Tab B finishes switching the shared HttpOnly cookie to USER_2, writes sync marker, releases lock
+  currentCookieUser = USER_2;
+  const markerStr = JSON.stringify({
+    type: "session",
+    ts: Date.now() + 100,
+    tabId: "tab-b",
+    userId: USER_2.id,
+  });
+  backing.set("cinderdesk_auth_sync_marker", markerStr);
+  windowObj.dispatchStorage("cinderdesk_auth_sync_marker", markerStr);
+  backing.delete("cinderdesk_auth_session_lock");
+
+  const finalToken = await pendingRefresh;
+  assert.ok(finalToken && finalToken.startsWith("tok-u-2-"), `expected user-2 token, got ${finalToken}`);
+  assert.equal(
+    mod.useAuthStore.getState().user?.id,
+    USER_2.id,
+    "R04: queued refresh MUST converge to new principal USER_2 instead of returning null",
+  );
+  const me = await mod.adminApi.me();
+  assert.equal(me.id, USER_2.id);
+});
+
+test("R04: without BroadcastChannel, in-flight refresh converges to new principal after storage switch", async () => {
+  const { backing, windowObj } = makeFakeBrowserEnv();
+  let callNum = 0;
+  let releaseFirstFetch;
+  const firstFetchEntered = new Promise((resolve) => {
+    releaseFirstFetch = resolve;
+  });
+  let resolveFirstResponse;
+
+  globalThis.fetch = async (url) => {
+    if (url === "/admin/api/auth/refresh") {
+      callNum += 1;
+      if (callNum === 1) {
+        releaseFirstFetch();
+        await new Promise((r) => {
+          resolveFirstResponse = r;
+        });
+        // Stale USER_1 response arriving after storage event switched to USER_2
+        return new Response(
+          JSON.stringify({
+            kind: "authenticated",
+            access_token: "stale-tok-u1",
+            expires_in: 900,
+            user: USER_1,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      // Follow-up refresh sees the new shared HttpOnly cookie for USER_2
+      return new Response(
+        JSON.stringify({
+          kind: "authenticated",
+          access_token: "fresh-tok-u2",
+          expires_in: 900,
+          user: USER_2,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=r04-inflight`);
+  mod.__setFallbackLockTimingsForTests({ leaseMs: 200, renewMs: 50, waitBudgetMs: 2000 });
+  mod.useAuthStore.getState().setSession("tok-u1-initial", USER_1);
+
+  const pendingRefresh = mod.refreshSession();
+  await firstFetchEntered;
+
+  // Account switches to USER_2 while Tab A's first refresh fetch is already in flight!
+  const markerStr = JSON.stringify({
+    type: "session",
+    ts: Date.now() + 200,
+    tabId: "tab-b",
+    userId: USER_2.id,
+  });
+  backing.set("cinderdesk_auth_sync_marker", markerStr);
+  windowObj.dispatchStorage("cinderdesk_auth_sync_marker", markerStr);
+
+  // Release stale USER_1 response
+  resolveFirstResponse();
+
+  const finalToken = await pendingRefresh;
+  assert.equal(finalToken, "fresh-tok-u2");
+  assert.equal(
+    mod.useAuthStore.getState().user?.id,
+    USER_2.id,
+    "R04: in-flight refresh MUST discard stale USER_1 and converge to USER_2 automatically",
+  );
+  assert.equal(callNum, 2);
+});

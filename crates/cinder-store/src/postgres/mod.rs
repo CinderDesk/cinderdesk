@@ -7,7 +7,9 @@ pub mod users;
 use crate::error::StoreError;
 use crate::models::CanaryCheckStatus;
 use chrono::Utc;
-use cinder_core::{CoreError, CryptoEnvelope, PeerRecord, PeerStore, RegisterPkOutcome};
+use cinder_core::{
+    CoreError, CryptoEnvelope, PeerBinding, PeerRecord, PeerStore, RegisterPkOutcome,
+};
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};
@@ -49,13 +51,24 @@ const PG_LEADER_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 fn pg_migrator() -> Migrator {
     use sqlx::SqlSafeStr;
     Migrator {
-        migrations: Cow::Owned(vec![Migration::new(
-            1,
-            Cow::Borrowed("initial_schema"),
-            MigrationType::Simple,
-            include_str!("../../../../migrations/postgres/0001_initial_schema.sql").into_sql_str(),
-            false,
-        )]),
+        migrations: Cow::Owned(vec![
+            Migration::new(
+                1,
+                Cow::Borrowed("initial_schema"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/postgres/0001_initial_schema.sql")
+                    .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                2,
+                Cow::Borrowed("m3_binding_version"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/postgres/0002_m3_binding_version.sql")
+                    .into_sql_str(),
+                false,
+            ),
+        ]),
         ..Migrator::DEFAULT
     }
 }
@@ -608,6 +621,15 @@ impl PeerStore for PgStore {
 
     async fn register_peer_pk(&self, record: PeerRecord) -> Result<RegisterPkOutcome, CoreError> {
         self.register_peer_pk_atomic(record)
+            .await
+            .map_err(|e| CoreError::Store(e.to_string()))
+    }
+
+    async fn register_peer_pk_with_binding(
+        &self,
+        record: PeerRecord,
+    ) -> Result<(RegisterPkOutcome, Option<PeerBinding>), CoreError> {
+        self.register_peer_pk_atomic_bound(record)
             .await
             .map_err(|e| CoreError::Store(e.to_string()))
     }

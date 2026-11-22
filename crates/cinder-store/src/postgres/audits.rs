@@ -160,7 +160,23 @@ impl PgStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let mut should_seal_sessionless = false;
+        let mut sessionless_seal_ids: Vec<Uuid> = Vec::new();
+
+        // R07: Serialize all session-less (`session_id IS NULL`) client_report writes sharing
+        // the same `(target_peer_id, conn_id)` so concurrent open/classify/close commits observe
+        // a strict serializable order and a close never seals later reused-conn_id rows.
+        if close_sid.is_none()
+            && let Some(cid) = input.conn_id.as_deref()
+        {
+            let lock_key = format!(
+                "cinderdesk:audit_sessionless:{}:{}",
+                input.target_peer_id, cid
+            );
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(&lock_key)
+                .execute(&mut *tx)
+                .await?;
+        }
 
         if is_close && let Some(cid) = input.conn_id.as_deref() {
             let prior: Option<(Uuid, DateTime<Utc>)> = if let Some(sid) = close_sid {
@@ -184,44 +200,43 @@ impl PgStore {
                 .fetch_optional(&mut *tx)
                 .await?
             } else {
-                let (open_new_count, open_total_count): (i64, i64) = sqlx::query_as(
-                    "SELECT COALESCE(SUM(CASE WHEN action = 'new' THEN 1 ELSE 0 END), 0)::bigint,
-                            COUNT(*)
+                // Single-snapshot `FOR UPDATE` fetch of the exact candidate set; count ambiguity
+                // and collect the exact IDs to seal from this single locked set (R07).
+                let candidates: Vec<(Uuid, Option<String>, DateTime<Utc>)> = sqlx::query_as(
+                    "SELECT id, action, opened_at
                      FROM connection_audits
                      WHERE source = 'client_report'
                        AND target_peer_id = $1
                        AND conn_id = $2
                        AND session_id IS NULL
                        AND COALESCE(action, '') != 'close'
-                       AND closed_at IS NULL",
+                       AND closed_at IS NULL
+                     ORDER BY CASE WHEN action = 'new' THEN 0 ELSE 1 END ASC,
+                              opened_at DESC
+                     FOR UPDATE",
                 )
                 .bind(&input.target_peer_id)
                 .bind(cid)
-                .fetch_one(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await?;
+
+                let open_total_count = candidates.len();
+                let open_new_count = candidates
+                    .iter()
+                    .filter(|(_, action, _)| action.as_deref() == Some("new"))
+                    .count();
 
                 if open_new_count > 1 || (open_new_count == 0 && open_total_count > 1) {
                     None
+                } else if let Some((first_id, _, first_opened_at)) = candidates.first() {
+                    sessionless_seal_ids = candidates
+                        .iter()
+                        .skip(1)
+                        .map(|(row_id, _, _)| *row_id)
+                        .collect();
+                    Some((*first_id, *first_opened_at))
                 } else {
-                    should_seal_sessionless = true;
-                    sqlx::query_as(
-                        "SELECT id, opened_at
-                         FROM connection_audits
-                         WHERE source = 'client_report'
-                           AND target_peer_id = $1
-                           AND conn_id = $2
-                           AND session_id IS NULL
-                           AND COALESCE(action, '') != 'close'
-                           AND closed_at IS NULL
-                         ORDER BY CASE WHEN action = 'new' THEN 0 ELSE 1 END ASC,
-                                  opened_at DESC
-                         LIMIT 1
-                         FOR UPDATE",
-                    )
-                    .bind(&input.target_peer_id)
-                    .bind(cid)
-                    .fetch_optional(&mut *tx)
-                    .await?
+                    None
                 }
             };
 
@@ -296,22 +311,15 @@ impl PgStore {
                         .bind(id)
                         .execute(&mut *tx)
                         .await?;
-                    } else if should_seal_sessionless {
+                    } else if !sessionless_seal_ids.is_empty() {
                         sqlx::query(
                             "UPDATE connection_audits
                              SET closed_at = $1
-                             WHERE source = 'client_report'
-                               AND target_peer_id = $2
-                               AND conn_id = $3
-                               AND session_id IS NULL
-                               AND COALESCE(action, '') != 'close'
-                               AND closed_at IS NULL
-                               AND id != $4",
+                             WHERE id = ANY($2)
+                               AND closed_at IS NULL",
                         )
                         .bind(c_at)
-                        .bind(&input.target_peer_id)
-                        .bind(cid)
-                        .bind(id)
+                        .bind(&sessionless_seal_ids)
                         .execute(&mut *tx)
                         .await?;
                     }

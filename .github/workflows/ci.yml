@@ -27,6 +27,7 @@ jobs:
       - run: pnpm --dir web install --frozen-lockfile
       - run: pnpm --dir web typecheck
       - run: pnpm --dir web lint
+      - run: pnpm --dir web test
       - run: pnpm --dir web build
       - name: Enforce < 150 KB gzipped initial JS bundle budget
         run: |
@@ -117,12 +118,21 @@ jobs:
           ASSET=$(curl -fsS http://127.0.0.1:21114/ | grep -oE '/assets/index-[^"]+\.js' | head -n 1)
           test -n "$ASSET"
           curl -fsSI "http://127.0.0.1:21114${ASSET}"
-          docker stop cinderdesk_ci_run && docker rm cinderdesk_ci_run
+          docker stop cinderdesk_ci_run
+          FIRST_EXIT=$(docker inspect -f '{{.State.ExitCode}}' cinderdesk_ci_run)
+          echo "First SIGTERM shutdown exit code: ${FIRST_EXIT}"
+          test "$FIRST_EXIT" -eq 0
+          docker rm cinderdesk_ci_run
           # Restart against persisted DB + verify read-only master-key canary decryption
           docker run --rm -v cinderdesk_ci_smoke:/data cinderdesk:ci-smoke doctor --skip-port-checks
           docker run -d --name cinderdesk_ci_run -v cinderdesk_ci_smoke:/data -p 127.0.0.1:21114:21114 cinderdesk:ci-smoke serve
           sleep 2
           curl -fsS http://127.0.0.1:21114/readyz
+          docker stop cinderdesk_ci_run
+          SECOND_EXIT=$(docker inspect -f '{{.State.ExitCode}}' cinderdesk_ci_run)
+          echo "Second SIGTERM shutdown exit code: ${SECOND_EXIT}"
+          test "$SECOND_EXIT" -eq 0
+          docker rm cinderdesk_ci_run
       - name: Verify Compose templates (SQLite default & PostgreSQL overlay password guard)
         run: |
           # P1-3: Default SQLite Compose template MUST parse with zero PostgreSQL env vars

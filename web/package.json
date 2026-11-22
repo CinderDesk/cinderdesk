@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",
+    "test": "node --test tests/auth_fallback_sync.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

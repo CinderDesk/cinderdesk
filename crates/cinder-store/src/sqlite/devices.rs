@@ -1,8 +1,7 @@
 use crate::error::StoreError;
 use crate::models::{Device, DeviceGroupItem, ImportHbbsSummary, Page, SysinfoTelemetry, User};
 use crate::sqlite::{SqliteStore, dt_to_ms, ms_to_dt, now_ms};
-use chrono::{DateTime, Utc};
-use cinder_core::{PeerRecord, RegisterPkOutcome};
+use cinder_core::{DirtyPresence, PeerBinding, PeerRecord, RegisterPkOutcome};
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{FromRow, Row};
@@ -11,7 +10,9 @@ use uuid::Uuid;
 
 #[derive(Debug)]
 struct PeerCoreRow {
+    id: String,
     peer_id: String,
+    peer_id_binding_version: i64,
     legacy_guid: Option<Vec<u8>>,
     hw_uuid: Option<Vec<u8>>,
     pk: Option<Vec<u8>>,
@@ -22,7 +23,9 @@ struct PeerCoreRow {
 impl<'r> FromRow<'r, SqliteRow> for PeerCoreRow {
     fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
+            id: row.try_get("id")?,
             peer_id: row.try_get("peer_id")?,
+            peer_id_binding_version: row.try_get("peer_id_binding_version")?,
             legacy_guid: row.try_get("legacy_guid")?,
             hw_uuid: row.try_get("hw_uuid")?,
             pk: row.try_get("pk")?,
@@ -204,7 +207,7 @@ impl<'r> FromRow<'r, SqliteRow> for ExistingImportRow {
 impl SqliteStore {
     pub async fn get_peer_record(&self, peer_id: &str) -> Result<Option<PeerRecord>, StoreError> {
         let row: Option<PeerCoreRow> = sqlx::query_as(
-            "SELECT peer_id, legacy_guid, hw_uuid, pk, last_ip, updated_at
+            "SELECT id, peer_id, peer_id_binding_version, legacy_guid, hw_uuid, pk, last_ip, updated_at
              FROM devices WHERE peer_id = ?",
         )
         .bind(peer_id)
@@ -213,6 +216,10 @@ impl SqliteStore {
 
         Ok(row.map(|r| PeerRecord {
             peer_id: r.peer_id,
+            binding: Some(PeerBinding {
+                device_id: r.id,
+                binding_version: r.peer_id_binding_version,
+            }),
             hw_uuid: r.hw_uuid.unwrap_or_default(),
             pk: r.pk.unwrap_or_default(),
             last_ip: r.last_ip.unwrap_or_default(),
@@ -271,6 +278,14 @@ impl SqliteStore {
         &self,
         record: PeerRecord,
     ) -> Result<RegisterPkOutcome, StoreError> {
+        let (outcome, _) = self.register_peer_pk_atomic_bound(record).await?;
+        Ok(outcome)
+    }
+
+    pub async fn register_peer_pk_atomic_bound(
+        &self,
+        record: PeerRecord,
+    ) -> Result<(RegisterPkOutcome, Option<PeerBinding>), StoreError> {
         let now = dt_to_ms(record.updated_at);
         let new_id = Uuid::now_v7().to_string();
         let hw_uuid = if record.hw_uuid.is_empty() {
@@ -291,7 +306,7 @@ impl SqliteStore {
 
         let mut tx = self.begin_write().await?;
         let existing: Option<PeerCoreRow> = sqlx::query_as(
-            "SELECT peer_id, legacy_guid, hw_uuid, pk, last_ip, updated_at
+            "SELECT id, peer_id, peer_id_binding_version, legacy_guid, hw_uuid, pk, last_ip, updated_at
              FROM devices WHERE peer_id = ?",
         )
         .bind(&record.peer_id)
@@ -309,7 +324,7 @@ impl SqliteStore {
             if verified_binding {
                 if old_uuid != record.hw_uuid.as_slice() {
                     tx.rollback().await?;
-                    return Ok(RegisterPkOutcome::UuidMismatch);
+                    return Ok((RegisterPkOutcome::UuidMismatch, None));
                 }
                 if let Some(old_pk) = old.pk.as_deref()
                     && old_pk.len() == 32
@@ -317,12 +332,12 @@ impl SqliteStore {
                     && old_pk != record.pk.as_slice()
                 {
                     tx.rollback().await?;
-                    return Ok(RegisterPkOutcome::UuidMismatch);
+                    return Ok((RegisterPkOutcome::UuidMismatch, None));
                 }
             }
         }
 
-        sqlx::query(
+        let (device_id, binding_version): (String, i64) = sqlx::query_as(
             "INSERT INTO devices (
                 id, peer_id, hw_uuid, pk, last_ip, last_seen_at, created_at, updated_at
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -331,7 +346,8 @@ impl SqliteStore {
                 pk = COALESCE(excluded.pk, devices.pk),
                 last_ip = COALESCE(excluded.last_ip, devices.last_ip),
                 last_seen_at = MAX(COALESCE(devices.last_seen_at, 0), excluded.last_seen_at),
-                updated_at = MAX(devices.updated_at, excluded.updated_at)",
+                updated_at = MAX(devices.updated_at, excluded.updated_at)
+             RETURNING id, peer_id_binding_version",
         )
         .bind(&new_id)
         .bind(&record.peer_id)
@@ -341,11 +357,17 @@ impl SqliteStore {
         .bind(now)
         .bind(now)
         .bind(now)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
 
         tx.commit().await?;
-        Ok(RegisterPkOutcome::Ok)
+        Ok((
+            RegisterPkOutcome::Ok,
+            Some(PeerBinding {
+                device_id,
+                binding_version,
+            }),
+        ))
     }
 
     pub async fn get_device_by_peer_id(&self, peer_id: &str) -> Result<Option<Device>, StoreError> {
@@ -452,33 +474,41 @@ impl SqliteStore {
     /// Coalesced batch flush of dirty in-memory `RuntimeHub` signaling presence records
     /// (60s cadence + Phase B shutdown).
     ///
-    /// Monotonicity invariant (F11): never regresses `last_seen_at`, `last_ip`, or `updated_at`
-    /// when a delayed batch arrives after a fresher observation or admin edit.
+    /// Identity & monotonicity invariants (F11 / R01):
+    /// - Strictly requires an immutable `(device_id, peer_id, peer_id_binding_version)` match so
+    ///   a delayed flush from a previous holder of a reused `peer_id` can NEVER overwrite a newer
+    ///   or renamed device's row even with identical timestamps.
+    /// - Never regresses `last_seen_at`, `last_ip`, or `updated_at`.
     pub async fn flush_presence_batch(
         &self,
-        updates: &[(String, String, DateTime<Utc>)],
+        updates: &[DirtyPresence],
     ) -> Result<usize, StoreError> {
         if updates.is_empty() {
             return Ok(0);
         }
         let mut tx = self.begin_write().await?;
         let mut count = 0usize;
-        for (peer_id, last_ip, last_seen) in updates {
-            let ms = dt_to_ms(*last_seen);
+        for entry in updates {
+            let Some(binding) = &entry.binding else {
+                continue;
+            };
+            let ms = dt_to_ms(entry.last_seen_utc);
             let res = sqlx::query(
                 "UPDATE devices
                  SET last_ip = ?,
                      last_seen_at = ?,
                      updated_at = MAX(updated_at, ?)
-                 WHERE peer_id = ?
-                   AND created_at <= ?
+                 WHERE id = ?
+                   AND peer_id = ?
+                   AND peer_id_binding_version = ?
                    AND (last_seen_at IS NULL OR last_seen_at <= ?)",
             )
-            .bind(last_ip)
+            .bind(&entry.last_ip)
             .bind(ms)
             .bind(ms)
-            .bind(peer_id)
-            .bind(ms)
+            .bind(&binding.device_id)
+            .bind(&entry.peer_id)
+            .bind(binding.binding_version)
             .bind(ms)
             .execute(&mut *tx)
             .await?;
@@ -898,9 +928,11 @@ impl SqliteStore {
                         continue;
                     }
 
+                    let binding_bump: i64 = i64::from(is_rename);
                     sqlx::query(
                         "UPDATE devices
                          SET peer_id = ?,
+                             peer_id_binding_version = peer_id_binding_version + ?,
                              legacy_guid = ?,
                              hw_uuid = ?,
                              pk = ?,
@@ -911,6 +943,7 @@ impl SqliteStore {
                          WHERE id = ?",
                     )
                     .bind(&next_peer_id)
+                    .bind(binding_bump)
                     .bind(&next_legacy_guid)
                     .bind(&next_hw_uuid)
                     .bind(&next_pk)

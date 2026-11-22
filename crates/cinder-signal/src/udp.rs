@@ -47,7 +47,11 @@ pub async fn run_udp_loop<P, A>(
                     debug!(%from_addr, len, "ignoring malformed UDP datagram");
                     continue;
                 };
-                handle_udp_message(&state, &socket, msg, from_addr).await;
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    () = handle_udp_message(&state, &socket, msg, from_addr) => {}
+                }
             }
         }
     }
@@ -65,12 +69,18 @@ async fn handle_udp_message<P, A>(
     match msg.union {
         Some(rendezvous_message::Union::RegisterPeer(rp)) => {
             for reply in state.handle_register_peer(rp, from_addr).await {
+                if state.hub().is_presence_writes_frozen() {
+                    return;
+                }
                 let bytes = reply.encode_to_vec();
                 let _ = socket.send_to(&bytes, from_addr).await;
             }
         }
         Some(rendezvous_message::Union::RegisterPk(rk)) => {
             let (resp, _) = state.handle_register_pk(rk, from_addr, false).await;
+            if state.hub().is_presence_writes_frozen() {
+                return;
+            }
             let reply = RendezvousMessage {
                 union: Some(rendezvous_message::Union::RegisterPkResponse(resp)),
             };

@@ -165,13 +165,13 @@ impl SqliteStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let mut should_seal_sessionless = false;
+        let mut sessionless_seal_ids: Vec<String> = Vec::new();
 
         if is_close && let Some(cid) = input.conn_id.as_deref() {
-            // F13: Honor session_id when present so concurrent/overlapping sessions reusing the
-            // same conn_id never cross-correlate or seal each other. For session-less closes,
-            // only match session_id IS NULL rows and leave duration unknown if multiple
-            // concurrent unclosed 'new' openings make matching ambiguous.
+            // F13 / R07: Honor session_id when present so concurrent/overlapping sessions reusing
+            // the same conn_id never cross-correlate or seal each other. For session-less closes,
+            // fetch the exact candidate set once, leave duration unknown if ambiguous, and seal
+            // strictly the correlated IDs from that snapshot.
             let prior: Option<(String, i64)> = if let Some(sid) = close_sid {
                 sqlx::query_as(
                     "SELECT id, opened_at
@@ -192,46 +192,40 @@ impl SqliteStore {
                 .fetch_optional(&mut *tx)
                 .await?
             } else {
-                let (open_new_count, open_total_count): (i64, i64) = sqlx::query_as(
-                    "SELECT COALESCE(SUM(CASE WHEN action = 'new' THEN 1 ELSE 0 END), 0),
-                            COUNT(*)
+                let candidates: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+                    "SELECT id, action, opened_at
                      FROM connection_audits
                      WHERE source = 'client_report'
                        AND target_peer_id = ?
                        AND conn_id = ?
                        AND session_id IS NULL
                        AND COALESCE(action, '') != 'close'
-                       AND closed_at IS NULL",
+                       AND closed_at IS NULL
+                     ORDER BY CASE WHEN action = 'new' THEN 0 ELSE 1 END ASC,
+                              opened_at DESC",
                 )
                 .bind(&input.target_peer_id)
                 .bind(cid)
-                .fetch_one(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await?;
 
-                // F13: Leave duration unknown when multiple unclosed 'new' openings exist,
-                // OR when no 'new' opening exists and multiple unclosed stage rows cannot be
-                // reliably distinguished.
+                let open_total_count = candidates.len();
+                let open_new_count = candidates
+                    .iter()
+                    .filter(|(_, action, _)| action.as_deref() == Some("new"))
+                    .count();
+
                 if open_new_count > 1 || (open_new_count == 0 && open_total_count > 1) {
                     None
+                } else if let Some((first_id, _, first_opened_at)) = candidates.first() {
+                    sessionless_seal_ids = candidates
+                        .iter()
+                        .skip(1)
+                        .map(|(row_id, _, _)| row_id.clone())
+                        .collect();
+                    Some((first_id.clone(), *first_opened_at))
                 } else {
-                    should_seal_sessionless = true;
-                    sqlx::query_as(
-                        "SELECT id, opened_at
-                         FROM connection_audits
-                         WHERE source = 'client_report'
-                           AND target_peer_id = ?
-                           AND conn_id = ?
-                           AND session_id IS NULL
-                           AND COALESCE(action, '') != 'close'
-                           AND closed_at IS NULL
-                         ORDER BY CASE WHEN action = 'new' THEN 0 ELSE 1 END ASC,
-                                  opened_at DESC
-                         LIMIT 1",
-                    )
-                    .bind(&input.target_peer_id)
-                    .bind(cid)
-                    .fetch_optional(&mut *tx)
-                    .await?
+                    None
                 }
             };
 
@@ -306,24 +300,18 @@ impl SqliteStore {
                         .bind(&id)
                         .execute(&mut *tx)
                         .await?;
-                    } else if should_seal_sessionless {
-                        sqlx::query(
-                            "UPDATE connection_audits
-                             SET closed_at = ?
-                             WHERE source = 'client_report'
-                               AND target_peer_id = ?
-                               AND conn_id = ?
-                               AND session_id IS NULL
-                               AND COALESCE(action, '') != 'close'
-                               AND closed_at IS NULL
-                               AND id != ?",
-                        )
-                        .bind(c_at)
-                        .bind(&input.target_peer_id)
-                        .bind(cid)
-                        .bind(&id)
-                        .execute(&mut *tx)
-                        .await?;
+                    } else if !sessionless_seal_ids.is_empty() {
+                        for seal_id in &sessionless_seal_ids {
+                            sqlx::query(
+                                "UPDATE connection_audits
+                                 SET closed_at = ?
+                                 WHERE id = ? AND closed_at IS NULL",
+                            )
+                            .bind(c_at)
+                            .bind(seal_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
                     }
                 }
                 tx.commit().await?;
