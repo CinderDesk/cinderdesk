@@ -1,7 +1,5 @@
 use bytes::Bytes;
-use cinder_core::{
-    AllowAllHook, InMemoryPeerStore, PeerRecord, PeerStore, RuntimeHub, ServerKeys, SignalConfig,
-};
+use cinder_core::{AllowAllHook, InMemoryPeerStore, RuntimeHub, ServerKeys, SignalConfig};
 use cinder_proto::FramedStream;
 use cinder_proto::crypto::client_respond_key_exchange;
 use cinder_proto::pb::{
@@ -278,21 +276,20 @@ async fn f08_always_use_relay_strips_webrtc_sdp_offer() {
     let (state, mut udp_rx) = test_state(cfg);
 
     let host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 40), 40020));
-    state
-        .peer_store()
-        .upsert_peer(PeerRecord {
-            peer_id: "host_webrtc".to_owned(),
-            binding: None,
-            hw_uuid: b"w-uuid".to_vec(),
-            pk: vec![0x44; 32],
-            last_ip: "198.51.100.40".to_owned(),
-            updated_at: chrono::Utc::now(),
-        })
-        .await
-        .unwrap();
-    state
-        .hub()
-        .record_peer_seen("host_webrtc", host_addr, false);
+    let (reg_resp, _) = state
+        .handle_register_pk(
+            RegisterPk {
+                id: "host_webrtc".to_owned(),
+                uuid: Bytes::from_static(b"w-uuid"),
+                pk: Bytes::from(vec![0x44; 32]),
+                old_id: String::new(),
+                no_register_device: false,
+            },
+            host_addr,
+            false,
+        )
+        .await;
+    assert_eq!(reg_resp.result, register_pk_response::Result::Ok as i32);
 
     let caller_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 40), 50020));
     let immediate = state
@@ -329,7 +326,20 @@ async fn f10_duplicate_active_relay_uuid_is_rejected_and_does_not_reset_quota() 
     let (state, _udp_rx) = test_state(cfg);
 
     let host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 50), 40030));
-    state.hub().record_peer_seen("host_dup", host_addr, false);
+    let (reg_resp, _) = state
+        .handle_register_pk(
+            RegisterPk {
+                id: "host_dup".to_owned(),
+                uuid: Bytes::from_static(b"dup-uuid"),
+                pk: Bytes::from(vec![0x55; 32]),
+                old_id: String::new(),
+                no_register_device: false,
+            },
+            host_addr,
+            false,
+        )
+        .await;
+    assert_eq!(reg_resp.result, register_pk_response::Result::Ok as i32);
     let caller_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 60), 55030));
 
     // Attempt 1 mints ticket and claims 1 leg
