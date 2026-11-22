@@ -39,33 +39,31 @@ pub(crate) async fn bump_device_identity_version_tx(
 }
 
 fn sqlite_migrator() -> Migrator {
+    use sqlx::SqlSafeStr;
     Migrator {
         migrations: Cow::Owned(vec![
             Migration::new(
                 1,
                 Cow::Borrowed("initial_schema"),
                 MigrationType::Simple,
-                Cow::Borrowed(include_str!(
-                    "../../../../migrations/sqlite/0001_initial_schema.sql"
-                )),
+                include_str!("../../../../migrations/sqlite/0001_initial_schema.sql")
+                    .into_sql_str(),
                 false,
             ),
             Migration::new(
                 2,
                 Cow::Borrowed("m1_audit_hardening"),
                 MigrationType::Simple,
-                Cow::Borrowed(include_str!(
-                    "../../../../migrations/sqlite/0002_m1_audit_hardening.sql"
-                )),
+                include_str!("../../../../migrations/sqlite/0002_m1_audit_hardening.sql")
+                    .into_sql_str(),
                 false,
             ),
             Migration::new(
                 3,
                 Cow::Borrowed("m2_audit_hardening"),
                 MigrationType::Simple,
-                Cow::Borrowed(include_str!(
-                    "../../../../migrations/sqlite/0003_m2_audit_hardening.sql"
-                )),
+                include_str!("../../../../migrations/sqlite/0003_m2_audit_hardening.sql")
+                    .into_sql_str(),
                 false,
             ),
         ]),

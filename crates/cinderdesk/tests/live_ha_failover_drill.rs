@@ -133,7 +133,7 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
             .await
             .expect("connect admin pg");
     let admin_pg = admin_store.as_postgres().expect("pg");
-    sqlx::query(&format!("CREATE SCHEMA {test_schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {test_schema}")))
         .execute(admin_pg.pool())
         .await
         .expect("create drill schema");
@@ -489,9 +489,11 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
     );
 
     store_a.close().await;
-    sqlx::query(&format!("DROP SCHEMA {test_schema} CASCADE"))
-        .execute(admin_pg.pool())
-        .await
-        .expect("drop drill schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {test_schema} CASCADE"
+    )))
+    .execute(admin_pg.pool())
+    .await
+    .expect("drop drill schema");
     admin_store.close().await;
 }

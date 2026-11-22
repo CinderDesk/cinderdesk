@@ -543,7 +543,7 @@ impl SqliteStore {
 
         if requester.is_admin() {
             let count_sql = format!("SELECT COUNT(*) FROM devices d WHERE {status_clause}");
-            let (total,): (i64,) = sqlx::query_as(&count_sql)
+            let (total,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(count_sql))
                 .fetch_one(&self.read_pool)
                 .await?;
 
@@ -561,7 +561,7 @@ impl SqliteStore {
                  ORDER BY d.peer_id ASC
                  LIMIT ? OFFSET ?"
             );
-            let rows: Vec<DeviceJoinedRow> = sqlx::query_as(&list_sql)
+            let rows: Vec<DeviceJoinedRow> = sqlx::query_as(sqlx::AssertSqlSafe(list_sql))
                 .bind(limit)
                 .bind(offset)
                 .fetch_all(&self.read_pool)
@@ -585,7 +585,7 @@ impl SqliteStore {
                        )
                    )"
             );
-            let (total,): (i64,) = sqlx::query_as(&count_sql)
+            let (total,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(count_sql))
                 .bind(&requester.id)
                 .bind(&requester.id)
                 .bind(&requester.id)
@@ -616,7 +616,7 @@ impl SqliteStore {
                  ORDER BY d.peer_id ASC
                  LIMIT ? OFFSET ?"
             );
-            let rows: Vec<DeviceJoinedRow> = sqlx::query_as(&list_sql)
+            let rows: Vec<DeviceJoinedRow> = sqlx::query_as(sqlx::AssertSqlSafe(list_sql))
                 .bind(&requester.id)
                 .bind(&requester.id)
                 .bind(&requester.id)

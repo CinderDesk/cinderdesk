@@ -47,14 +47,13 @@ const PG_LEADER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const PG_LEADER_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn pg_migrator() -> Migrator {
+    use sqlx::SqlSafeStr;
     Migrator {
         migrations: Cow::Owned(vec![Migration::new(
             1,
             Cow::Borrowed("initial_schema"),
             MigrationType::Simple,
-            Cow::Borrowed(include_str!(
-                "../../../../migrations/postgres/0001_initial_schema.sql"
-            )),
+            include_str!("../../../../migrations/postgres/0001_initial_schema.sql").into_sql_str(),
             false,
         )]),
         ..Migrator::DEFAULT

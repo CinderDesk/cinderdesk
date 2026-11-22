@@ -10,7 +10,7 @@ COPY web/ ./
 RUN pnpm typecheck && pnpm lint && pnpm build
 
 # Stage 2: Build static Linux musl single binary with embedded SPA
-FROM rust:1.90-alpine AS rust-builder
+FROM rust:1.94-alpine AS rust-builder
 WORKDIR /src
 RUN apk add --no-cache musl-dev protobuf-dev
 COPY Cargo.toml Cargo.lock ./

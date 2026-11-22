@@ -829,7 +829,7 @@ impl SqliteStore {
         let count_sql = format!(
             "SELECT COUNT(*) FROM devices d WHERE ({owner_clause}) AND ({status_clause}) AND ({search_clause})"
         );
-        let mut count_q = sqlx::query_as::<_, (i64,)>(&count_sql);
+        let mut count_q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(count_sql));
         if !principal.is_operator_or_admin() {
             count_q = count_q.bind(&principal.user_id);
         }
@@ -857,7 +857,7 @@ impl SqliteStore {
              ORDER BY COALESCE(d.last_seen_at, d.http_last_seen_at, d.created_at) DESC, d.peer_id ASC
              LIMIT ? OFFSET ?"
         );
-        let mut list_q = sqlx::query_as::<_, AdminDeviceRow>(&list_sql);
+        let mut list_q = sqlx::query_as::<_, AdminDeviceRow>(sqlx::AssertSqlSafe(list_sql));
         if !principal.is_operator_or_admin() {
             list_q = list_q.bind(&principal.user_id);
         }

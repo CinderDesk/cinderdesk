@@ -1031,7 +1031,7 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
             .await
             .expect("connect postgres admin");
     let admin_pg = admin_store.as_postgres().expect("pg");
-    sqlx::query(&format!("CREATE SCHEMA {test_schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {test_schema}")))
         .execute(admin_pg.pool())
         .await
         .expect("create isolated test schema");
@@ -1048,7 +1048,7 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
     // --- N01: Empty-schema concurrent mismatched-key canary init + NULL canary rejection ---
     {
         let n01_schema = format!("cinder_n01_{}", Uuid::now_v7().simple());
-        sqlx::query(&format!("CREATE SCHEMA {n01_schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {n01_schema}")))
             .execute(admin_pg.pool())
             .await
             .unwrap();
@@ -1096,10 +1096,12 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
 
         store_a.close().await;
         store_b.close().await;
-        sqlx::query(&format!("DROP SCHEMA {n01_schema} CASCADE"))
-            .execute(admin_pg.pool())
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {n01_schema} CASCADE"
+        )))
+        .execute(admin_pg.pool())
+        .await
+        .unwrap();
     }
 
     // --- N02: Cross-generation concurrent refresh rotation vs replay/logout ---
@@ -1596,9 +1598,11 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
     store.close().await;
 
     // N13: Clean up ONLY our isolated temporary schema
-    sqlx::query(&format!("DROP SCHEMA {test_schema} CASCADE"))
-        .execute(admin_pg.pool())
-        .await
-        .expect("drop isolated test schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {test_schema} CASCADE"
+    )))
+    .execute(admin_pg.pool())
+    .await
+    .expect("drop isolated test schema");
     admin_store.close().await;
 }
