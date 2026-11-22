@@ -379,13 +379,74 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
         let sig_b_handle = tokio::spawn(signal_b.run(shutdown_b.clone()));
         let sig_b_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sig_b);
 
-        // Standby admits the existing client immediately
-        let rep = udp_register_peer(sig_b_addr, "600111222")
+        // Standby admits the returning client via real RegisterPeer -> request_pk=true ->
+        // RegisterPk -> subsequent RegisterPeer (request_pk=false) flow (#3).
+        let returning_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let rp_msg = RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPeer(RegisterPeer {
+                id: "600111222".to_owned(),
+                serial: 0,
+            })),
+        };
+        returning_sock
+            .send_to(&rp_msg.encode_to_vec(), sig_b_addr)
             .await
-            .expect("Standby Node B admits returning client");
-        let t_first_admit_b = Instant::now();
+            .unwrap();
+        let mut rp_buf = vec![0u8; 2048];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_millis(800),
+            returning_sock.recv_from(&mut rp_buf),
+        )
+        .await
+        .expect("Standby Node B replies to initial RegisterPeer")
+        .unwrap();
+        let rep_initial = RendezvousMessage::decode(&rp_buf[..n]).unwrap();
         assert!(matches!(
-            rep.union,
+            rep_initial.union,
+            Some(rendezvous_message::Union::RegisterPeerResponse(r)) if r.request_pk
+        ));
+
+        let rk_msg = RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: "600111222".to_owned(),
+                uuid: b"hw-ha-01".to_vec().into(),
+                pk: vec![0x5A; 32].into(),
+                ..Default::default()
+            })),
+        };
+        returning_sock
+            .send_to(&rk_msg.encode_to_vec(), sig_b_addr)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(
+            Duration::from_millis(800),
+            returning_sock.recv_from(&mut rp_buf),
+        )
+        .await
+        .expect("Standby Node B admits returning client RegisterPk")
+        .unwrap();
+        let t_first_admit_b = Instant::now();
+        let rep_pk = RendezvousMessage::decode(&rp_buf[..n]).unwrap();
+        assert!(matches!(
+            rep_pk.union,
+            Some(rendezvous_message::Union::RegisterPkResponse(r)) if r.result == 0
+        ));
+
+        // Confirmed endpoint keepalive now succeeds with request_pk = false
+        returning_sock
+            .send_to(&rp_msg.encode_to_vec(), sig_b_addr)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(
+            Duration::from_millis(800),
+            returning_sock.recv_from(&mut rp_buf),
+        )
+        .await
+        .expect("Standby Node B confirms subsequent RegisterPeer keepalive")
+        .unwrap();
+        let rep_keepalive = RendezvousMessage::decode(&rp_buf[..n]).unwrap();
+        assert!(matches!(
+            rep_keepalive.union,
             Some(rendezvous_message::Union::RegisterPeerResponse(r)) if !r.request_pk
         ));
 
