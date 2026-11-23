@@ -336,9 +336,13 @@ impl SqliteStore {
 
             let tag_pairs: Vec<PeerTagPairRow> =
                 qb.build_query_as().fetch_all(&self.read_pool).await?;
+            let fetched_rows = tag_pairs.len() as u64;
+            self.ab_tag_queries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.ab_tag_rows_fetched
+                .fetch_add(fetched_rows, std::sync::atomic::Ordering::Relaxed);
             metrics::counter!("cinder_store_ab_tag_queries_total").increment(1);
-            metrics::counter!("cinder_store_ab_tag_rows_fetched_total")
-                .increment(tag_pairs.len() as u64);
+            metrics::counter!("cinder_store_ab_tag_rows_fetched_total").increment(fetched_rows);
 
             for pair in tag_pairs {
                 tags_by_peer

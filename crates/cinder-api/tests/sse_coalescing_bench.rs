@@ -352,9 +352,11 @@ async fn perf2_multi_subscriber_sse_1_5_10_benchmark_and_security() {
             rec_elapsed.as_secs_f64() * 1000.0,
         );
         if sub_count == 10 {
+            // Strict in-flight-only singleflight (zero post-completion cache window):
+            // 10 concurrent subscribers must still achieve substantial DB query coalescing (< 4,000).
             assert!(
-                id_q + pr_q <= 800,
-                "Perf #2: 10-subscriber SSE coalescing expected <=800 DB queries, got {}",
+                id_q + pr_q < 3_000,
+                "Perf #2: 10-subscriber in-flight SSE coalescing expected <3000 DB queries vs 4000 baseline, got {}",
                 id_q + pr_q
             );
         }
@@ -472,7 +474,34 @@ async fn perf2_multi_subscriber_sse_1_5_10_benchmark_and_security() {
         "revoked user SSE stream must close immediately"
     );
 
-    // Peer rename (identity_version bump) -> admin must see `resync` and stale binding must be dropped!
+    // Controlled P2 freshness regression:
+    // Open TWO admin streams (admin_s1 and admin_s2). Emit ONE event `seq = S` for `880000888`.
+    // 1) `admin_s1` polls and receives `880000888` FIRST (completing its verification for `seq = S`).
+    // 2) BEFORE `admin_s2` polls `seq = S`, commit out-of-process `import_hbbs_sqlite` renaming
+    //    `880000888 -> 880000999` (bumping `device_identity_version` & changing `peer_id`).
+    // 3) `admin_s2` now polls the EXACT SAME old `seq = S`: with strict in-flight-only singleflight
+    //    (zero post-completion cache window), `admin_s2` MUST NOT reuse `admin_s1`'s stale result —
+    //    it MUST emit `resync` and MUST drop stale `880000888`!
+    // 4) Emit a NEW event `seq = S+1` for renamed `880000999` with its new binding -> both streams
+    //    converge cleanly on `880000999`.
+    let (mut admin_s1, _) = open_sse(admin_jwt.clone()).await;
+    let (mut admin_s2, _) = open_sse(admin_jwt.clone()).await;
+
+    hub.record_peer_seen_bound("880000888", Some(old_b.clone()), addr, true);
+
+    // Step 1: admin_s1 consumes seq = S BEFORE rename commits
+    let s1_before = tokio::time::timeout(Duration::from_secs(2), admin_s1.next())
+        .await
+        .expect("admin_s1 pre-rename event")
+        .unwrap()
+        .unwrap();
+    let s1_before_str = String::from_utf8_lossy(&s1_before);
+    assert!(
+        s1_before_str.contains("880000888") && s1_before_str.contains("\"peer.online\""),
+        "admin_s1 must receive pre-rename 880000888: {s1_before_str}"
+    );
+
+    // Step 2: Commit out-of-process rename `880000888 -> 880000999` BEFORE admin_s2 polls seq = S
     let hbbs_tmp = NamedTempFile::new().unwrap();
     {
         let p_imp = SqlitePoolOptions::new()
@@ -503,23 +532,76 @@ async fn perf2_multi_subscriber_sse_1_5_10_benchmark_and_security() {
         .await
         .unwrap();
 
-    hub.record_peer_seen_bound("880000888", Some(old_b), addr, true);
-    let r_chunk = tokio::time::timeout(Duration::from_secs(2), admin_s.next())
+    // Step 3: admin_s2 now polls the EXACT SAME old seq = S -> MUST emit `resync`, NEVER stale 880000888!
+    let s2_after = tokio::time::timeout(Duration::from_secs(2), admin_s2.next())
         .await
-        .expect("admin_s resync timeout")
+        .expect("admin_s2 post-rename resync on same old seq")
         .unwrap()
         .unwrap();
-    let r_str = String::from_utf8_lossy(&r_chunk);
+    let s2_after_str = String::from_utf8_lossy(&s2_after);
     assert!(
-        r_str.contains("event: resync"),
-        "identity_version bump must emit resync even with coalescing: {r_str}"
+        s2_after_str.contains("event: resync") && !s2_after_str.contains("880000888"),
+        "P2 freshness: second subscriber polling same old seq after rename MUST resync and drop stale binding: {s2_after_str}"
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(120), admin_s.next())
+        tokio::time::timeout(Duration::from_millis(120), admin_s2.next())
             .await
             .is_err(),
-        "stale binding after rename must be dropped"
+        "P2 freshness: stale 880000888 frame must not follow resync on admin_s2"
     );
+
+    // Step 4: New event seq = S+1 for renamed `880000999` with authoritative new binding succeeds on both!
+    let new_b = store
+        .get_peer_record("880000999")
+        .await
+        .unwrap()
+        .unwrap()
+        .binding
+        .expect("renamed 880000999 binding");
+    hub.record_peer_seen_bound("880000999", Some(new_b), addr, true);
+
+    // admin_s1 sees resync (its identity_version bumped) followed by 880000999
+    let s1_r = tokio::time::timeout(Duration::from_secs(2), admin_s1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&s1_r).contains("event: resync"));
+    let s1_new = tokio::time::timeout(Duration::from_secs(2), admin_s1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&s1_new).contains("880000999"));
+
+    // admin_s2 already synced identity_version on step 3 -> directly receives 880000999
+    let s2_new = tokio::time::timeout(Duration::from_secs(2), admin_s2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&s2_new).contains("880000999"));
+
+    // Also verify original admin_s (subscribed throughout) sees resync + valid 880000999, NEVER stale 880000888!
+    let mut admin_s_frames = String::new();
+    while let Ok(Some(Ok(chunk))) =
+        tokio::time::timeout(Duration::from_millis(120), admin_s.next()).await
+    {
+        admin_s_frames.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(
+        admin_s_frames.contains("event: resync"),
+        "admin_s must receive resync on identity_version bump: {admin_s_frames}"
+    );
+    assert!(
+        admin_s_frames.contains("880000999"),
+        "admin_s must receive valid renamed 880000999: {admin_s_frames}"
+    );
+    assert!(
+        !admin_s_frames.contains("880000888"),
+        "admin_s MUST NEVER receive stale 880000888 after rename: {admin_s_frames}"
+    );
+    let _ = old_b;
 
     store.close().await;
 }

@@ -141,6 +141,10 @@ pub struct SequencedEvent {
 pub struct PendingConnectionIntent {
     pub attempt_id: AttemptId,
     pub controller_addr: SocketAddr,
+    /// Monotonic server-assigned TCP connection instance ID (`Some(id)` for TCP signaling
+    /// connections, `None` for stateless UDP). Ensures reverse replies and disconnect cleanup
+    /// can never cross over or delete a newly installed TCP connection sharing `controller_addr`.
+    pub controller_conn_id: Option<u64>,
     pub source_peer_id: Option<String>,
     pub target_peer_id: String,
     pub target_binding: Option<PeerBinding>,
@@ -578,6 +582,33 @@ impl RuntimeHub {
     pub fn remove_intent(&self, controller_addr: SocketAddr) {
         let key = normalize_socket_addr(controller_addr);
         self.pending_intents.remove(&key);
+    }
+
+    /// Removes the pending intent for `controller_addr` ONLY IF it belongs to `conn_id`.
+    /// Prevents a superseded TCP connection exiting during handover from deleting a newly
+    /// installed TCP connection's negotiation intent on the same `SocketAddr`.
+    pub fn remove_intent_if_conn(&self, controller_addr: SocketAddr, conn_id: u64) -> bool {
+        let key = normalize_socket_addr(controller_addr);
+        self.pending_intents
+            .remove_if(&key, |_, intent| intent.controller_conn_id == Some(conn_id))
+            .is_some()
+    }
+
+    /// Marks the pending intent for `controller_addr` as terminated ONLY IF it belongs to
+    /// `expected_conn_id`, preventing a stale connection from poisoning a newer connection's intent.
+    pub fn terminate_intent_if_conn(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        new_expires_at: Instant,
+    ) {
+        let key = normalize_socket_addr(controller_addr);
+        if let Some(mut entry) = self.pending_intents.get_mut(&key)
+            && entry.controller_conn_id == expected_conn_id
+        {
+            entry.terminated = true;
+            entry.expires_at = new_expires_at;
+        }
     }
 
     /// Mints a relay ticket for `ticket.relay_uuid`.

@@ -8,13 +8,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::warn;
 
-/// Maximum age for reusing a resolved per-`seq` SSE verification lookup across concurrent
-/// subscribers. Live fan-out across subscribers waking on the same broadcast `seq` completes in
-/// sub-millisecond time; a lagging subscriber older than this window queries the DB fresh.
-const MAX_COALESCE_AGE: Duration = Duration::from_millis(250);
-
-/// Hard upper bound on retained singleflight slots so memory stays strictly O(1).
-const MAX_CACHED_SLOTS: usize = 1024;
+/// Maximum elapsed time between a leader completing an in-flight DB read and a woken waiter
+/// consuming that result. Normal Tokio wakeup is sub-millisecond; if a waiter was starved by
+/// scheduling beyond this bound, it re-queries the DB fresh rather than trusting an aged wake.
+const MAX_WAIT_WAKE_LAG: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 enum SlotState<T> {
@@ -47,8 +44,17 @@ struct LeaderGuard<'a, K: Eq + Hash + Clone, T: Clone> {
 }
 
 impl<'a, K: Eq + Hash + Clone, T: Clone> LeaderGuard<'a, K, T> {
+    fn detach_slot(&self) {
+        let _ = self
+            .map
+            .remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.slot));
+    }
+
     fn finish_ok(mut self, val: T) {
         self.armed = false;
+        // Detach BEFORE publishing Ready so no caller arriving after completion can ever reuse
+        // this result (zero post-completion cache window; strict in-flight-only singleflight).
+        self.detach_slot();
         let _ = self
             .slot
             .tx
@@ -57,22 +63,17 @@ impl<'a, K: Eq + Hash + Clone, T: Clone> LeaderGuard<'a, K, T> {
 
     fn finish_err(mut self) {
         self.armed = false;
+        self.detach_slot();
         let _ = self.slot.tx.send_replace(SlotState::Failed);
-        // Never retain failed entries so subsequent requests/subscribers retry fresh.
-        let _ = self
-            .map
-            .remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.slot));
     }
 }
 
 impl<K: Eq + Hash + Clone, T: Clone> Drop for LeaderGuard<'_, K, T> {
     fn drop(&mut self) {
         if self.armed {
-            // Leader subscriber disconnected mid-query: notify waiters to retry as a new leader.
+            // Leader subscriber disconnected mid-query: detach and wake waiters to elect a new leader.
+            self.detach_slot();
             let _ = self.slot.tx.send_replace(SlotState::Cancelled);
-            let _ = self
-                .map
-                .remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.slot));
         }
     }
 }
@@ -81,8 +82,17 @@ impl<K: Eq + Hash + Clone, T: Clone> Drop for LeaderGuard<'_, K, T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SseCoalesceError;
 
-/// Coalesces identical per-event (`seq`) database verification queries across concurrent admin
-/// SSE subscribers while preserving strict fail-closed semantics and per-user authorization.
+/// Strict **in-flight-only** singleflight coalescer for identical per-event (`seq`) database
+/// verification queries across concurrent admin SSE subscribers.
+///
+/// Security & memory invariants:
+/// - **Zero post-completion caching**: every completed slot is removed from the map before
+///   notifying in-flight waiters. A subscriber arriving after an out-of-process device rename
+///   commits always performs a fresh DB read, even for an older event `seq`.
+/// - **Bounded memory**: each map holds only currently active in-flight queries (at most one slot
+///   per concurrently executing DB lookup).
+/// - **Strict fail-closed**: DB errors propagate to in-flight waiters and are never retained;
+///   leader cancellation wakes waiters to retry transparently.
 #[derive(Default)]
 pub struct SseEventCoalescer {
     identity_versions: DashMap<u64, Arc<SingleflightSlot<i64>>>,
@@ -95,38 +105,10 @@ impl SseEventCoalescer {
         Self::default()
     }
 
-    fn prune_identity_if_needed(&self, current_seq: u64) {
-        if self.identity_versions.len() < MAX_CACHED_SLOTS {
-            return;
-        }
-        let cutoff = current_seq.saturating_sub((MAX_CACHED_SLOTS / 2) as u64);
-        self.identity_versions.retain(|&seq, slot| {
-            if seq < cutoff {
-                return false;
-            }
-            match &*slot.tx.borrow() {
-                SlotState::Ready(_, at) => at.elapsed() <= MAX_COALESCE_AGE,
-                SlotState::Pending => true,
-                SlotState::Failed | SlotState::Cancelled => false,
-            }
-        });
-    }
-
-    fn prune_peer_bindings_if_needed(&self, current_seq: u64) {
-        if self.peer_bindings.len() < MAX_CACHED_SLOTS {
-            return;
-        }
-        let cutoff = current_seq.saturating_sub((MAX_CACHED_SLOTS / 2) as u64);
-        self.peer_bindings.retain(|(seq, _), slot| {
-            if *seq < cutoff {
-                return false;
-            }
-            match &*slot.tx.borrow() {
-                SlotState::Ready(_, at) => at.elapsed() <= MAX_COALESCE_AGE,
-                SlotState::Pending => true,
-                SlotState::Failed | SlotState::Cancelled => false,
-            }
-        });
+    /// Number of currently in-flight lookup slots across both maps (for diagnostics/tests).
+    #[must_use]
+    pub fn in_flight_slots(&self) -> usize {
+        self.identity_versions.len() + self.peer_bindings.len()
     }
 
     async fn coalesce<K, T, F, Fut>(
@@ -142,7 +124,6 @@ impl SseEventCoalescer {
     {
         loop {
             enum Action<T> {
-                Hit(T),
                 Wait(watch::Receiver<SlotState<T>>),
                 Lead(Arc<SingleflightSlot<T>>),
             }
@@ -150,12 +131,10 @@ impl SseEventCoalescer {
             let action = match map.entry(key.clone()) {
                 Entry::Occupied(mut occ) => {
                     let existing = Arc::clone(occ.get());
-                    let state = existing.tx.borrow().clone();
-                    match state {
-                        SlotState::Ready(val, at) if at.elapsed() <= MAX_COALESCE_AGE => {
-                            Action::Hit(val)
-                        }
+                    match &*existing.tx.borrow() {
                         SlotState::Pending => Action::Wait(existing.subscribe()),
+                        // Defensive fallback if an entry was somehow not yet detached:
+                        // never reuse a completed/failed/cancelled slot; start a fresh read.
                         SlotState::Ready(_, _) | SlotState::Failed | SlotState::Cancelled => {
                             let fresh = Arc::new(SingleflightSlot::new());
                             occ.insert(Arc::clone(&fresh));
@@ -171,11 +150,16 @@ impl SseEventCoalescer {
             };
 
             match action {
-                Action::Hit(val) => return Ok(val),
                 Action::Wait(mut rx) => loop {
                     let state = rx.borrow_and_update().clone();
                     match state {
-                        SlotState::Ready(val, _) => return Ok(val),
+                        SlotState::Ready(val, completed_at) => {
+                            if completed_at.elapsed() <= MAX_WAIT_WAKE_LAG {
+                                return Ok(val);
+                            }
+                            // Waiter was stalled too long after leader completion: re-verify fresh.
+                            break;
+                        }
                         SlotState::Failed => return Err(SseCoalesceError),
                         SlotState::Cancelled => break, // retry loop to elect new leader
                         SlotState::Pending => {
@@ -212,7 +196,6 @@ impl SseEventCoalescer {
         seq: u64,
         store: &Store,
     ) -> Result<i64, SseCoalesceError> {
-        self.prune_identity_if_needed(seq);
         Self::coalesce(&self.identity_versions, seq, || async {
             metrics::counter!("cinder_sse_db_identity_version_queries_total").increment(1);
             match store.get_device_identity_version().await {
@@ -236,7 +219,6 @@ impl SseEventCoalescer {
         peer_id: &str,
         store: &Store,
     ) -> Result<Option<PeerBinding>, SseCoalesceError> {
-        self.prune_peer_bindings_if_needed(seq);
         let key = (seq, peer_id.to_owned());
         Self::coalesce(&self.peer_bindings, key, || async {
             metrics::counter!("cinder_sse_db_peer_record_queries_total").increment(1);
@@ -264,21 +246,67 @@ mod tests {
     use tokio::sync::Notify;
 
     #[tokio::test]
-    async fn singleflight_zero_waiter_hit_leader_cancel_and_error_non_caching() {
+    async fn singleflight_coalesces_inflight_never_caches_post_completion_and_recovers_on_cancel() {
         let map: Arc<DashMap<u64, Arc<SingleflightSlot<u64>>>> = Arc::new(DashMap::new());
         let calls = Arc::new(AtomicUsize::new(0));
 
-        // 1. Leader finishes with 0 waiters -> subsequent caller hits Ready immediately (no hang!)
-        let v1 = SseEventCoalescer::coalesce(&map, 1, || {
+        // 1. Concurrent in-flight callers on the same key share ONE DB fetch.
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut handles = Vec::new();
+        {
+            let m = Arc::clone(&map);
             let c = Arc::clone(&calls);
-            async move {
-                c.fetch_add(1, Ordering::SeqCst);
-                Ok(42)
-            }
-        })
-        .await
-        .unwrap();
-        let v2 = SseEventCoalescer::coalesce(&map, 1, || {
+            let s = Arc::clone(&started);
+            let r = Arc::clone(&release);
+            handles.push(tokio::spawn(async move {
+                SseEventCoalescer::coalesce(&m, 1, || {
+                    let c = Arc::clone(&c);
+                    let s = Arc::clone(&s);
+                    let r = Arc::clone(&r);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        s.notify_one();
+                        r.notified().await;
+                        Ok(42)
+                    }
+                })
+                .await
+            }));
+        }
+        started.notified().await;
+        for _ in 0..4 {
+            let m = Arc::clone(&map);
+            let c = Arc::clone(&calls);
+            handles.push(tokio::spawn(async move {
+                SseEventCoalescer::coalesce(&m, 1, || {
+                    let c = Arc::clone(&c);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(999)
+                    }
+                })
+                .await
+            }));
+        }
+        // Let the 4 followers attach to the in-flight slot before releasing leader
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        release.notify_waiters();
+        for h in handles {
+            assert_eq!(h.await.unwrap(), Ok(42));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "5 concurrent in-flight callers must share 1 DB fetch"
+        );
+        assert!(
+            map.is_empty(),
+            "completed slot must be detached immediately (0 retained entries)"
+        );
+
+        // 2. Subsequent caller AFTER completion MUST execute a fresh DB read (0ms post-completion cache!)
+        let v_after = SseEventCoalescer::coalesce(&map, 1, || {
             let c = Arc::clone(&calls);
             async move {
                 c.fetch_add(1, Ordering::SeqCst);
@@ -287,15 +315,20 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!((v1, v2), (42, 42));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(v_after, 99);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "caller after completion must NOT reuse completed result"
+        );
+        assert!(map.is_empty());
 
-        // 2. Leader cancelled mid-flight -> waiting subscriber transparently takes over & succeeds
-        let started = Arc::new(Notify::new());
-        let block = Arc::new(Notify::new());
+        // 3. Leader cancelled mid-flight -> waiting subscriber transparently takes over & succeeds
+        let started2 = Arc::new(Notify::new());
+        let block2 = Arc::new(Notify::new());
         let map_l = Arc::clone(&map);
-        let s_l = Arc::clone(&started);
-        let b_l = Arc::clone(&block);
+        let s_l = Arc::clone(&started2);
+        let b_l = Arc::clone(&block2);
         let leader = tokio::spawn(async move {
             let _ = SseEventCoalescer::coalesce(&map_l, 2, || {
                 let s = Arc::clone(&s_l);
@@ -308,13 +341,13 @@ mod tests {
             })
             .await;
         });
-        started.notified().await;
+        started2.notified().await;
 
         let map_w = Arc::clone(&map);
         let waiter = tokio::spawn(async move {
             SseEventCoalescer::coalesce(&map_w, 2, || async { Ok(200) }).await
         });
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
         leader.abort();
         let _ = leader.await;
 
@@ -324,12 +357,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(waiter_res, 200);
+        assert!(map.is_empty());
 
-        // 3. DB failure fails closed AND is never cached for subsequent retries
+        // 4. DB failure fails closed AND is never cached for subsequent retries
         let fail_res =
             SseEventCoalescer::coalesce(&map, 3, || async { Err(SseCoalesceError) }).await;
         assert!(fail_res.is_err());
+        assert!(map.is_empty());
         let retry_res = SseEventCoalescer::coalesce(&map, 3, || async { Ok(303) }).await;
         assert_eq!(retry_res, Ok(303));
+        assert!(map.is_empty());
     }
 }

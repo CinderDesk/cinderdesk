@@ -77,6 +77,15 @@ impl Store {
         }
     }
 
+    /// Returns per-store `(tag_queries_executed, tag_rows_fetched)` counts for `list_ab_peers`.
+    #[must_use]
+    pub fn ab_tag_query_stats(&self) -> (u64, u64) {
+        match self {
+            Self::Sqlite(s) => s.ab_tag_query_stats(),
+            Self::Postgres(p) => p.ab_tag_query_stats(),
+        }
+    }
+
     #[must_use]
     pub fn is_postgres(&self) -> bool {
         matches!(self, Self::Postgres(_))

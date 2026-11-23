@@ -19,7 +19,7 @@ use cinder_proto::{AddrMangle, sign_id_pk, try_into_v4};
 use dashmap::DashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
@@ -35,13 +35,20 @@ struct TcpPeerEntry {
     binding: Option<PeerBinding>,
 }
 
+#[derive(Clone)]
+struct TcpSessionEntry {
+    conn_id: u64,
+    tx: mpsc::Sender<RendezvousMessage>,
+}
+
 /// Target identity constraint pinned to a single controller TCP connection instance (audit item A).
 ///
 /// Lifetime is strictly bound to the TCP connection itself — independent of `PendingConnectionIntent`
 /// TTL expiration in `RuntimeHub`. Once a TCP connection negotiates toward `(target_peer_id,
-/// target_binding, target_pk)`, any subsequent request on the same connection that switches targets
-/// or observes a changed DB binding / rotated public key permanently terminates the pin for that
-/// connection instance and forces a fresh TCP connection.
+/// target_binding, target_pk)`, any subsequent request on the same connection that targets a
+/// different `peer_id` (whether online, offline, or non-existent) or observes a changed DB binding
+/// / rotated public key permanently marks this connection pin terminated and forces a fresh TCP
+/// connection.
 #[derive(Debug, Clone)]
 pub(crate) struct PinnedTargetIdentity {
     pub target_peer_id: String,
@@ -57,7 +64,8 @@ pub struct SignalState<P: PeerStore, A: AdmissionHook> {
     peer_store: Arc<P>,
     admission: Arc<A>,
     udp_tx: mpsc::Sender<(RendezvousMessage, SocketAddr)>,
-    tcp_sessions: DashMap<SocketAddr, mpsc::Sender<RendezvousMessage>>,
+    tcp_sessions: DashMap<SocketAddr, TcpSessionEntry>,
+    next_tcp_conn_id: AtomicU64,
     tcp_peers: DashMap<String, TcpPeerEntry>,
     relay_rotation: AtomicUsize,
     send_key_exchange: AtomicBool,
@@ -81,6 +89,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             admission,
             udp_tx,
             tcp_sessions: DashMap::new(),
+            next_tcp_conn_id: AtomicU64::new(1),
             tcp_peers: DashMap::new(),
             relay_rotation: AtomicUsize::new(0),
             send_key_exchange: AtomicBool::new(true),
@@ -124,27 +133,30 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         remote_addr: SocketAddr,
     ) -> (
         SocketAddr,
+        u64,
         mpsc::Sender<RendezvousMessage>,
         mpsc::Receiver<RendezvousMessage>,
     ) {
         let norm = try_into_v4(remote_addr);
+        let conn_id = self.next_tcp_conn_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        self.tcp_sessions.insert(norm, tx.clone());
-        (norm, tx, rx)
+        self.tcp_sessions.insert(
+            norm,
+            TcpSessionEntry {
+                conn_id,
+                tx: tx.clone(),
+            },
+        );
+        (norm, conn_id, tx, rx)
     }
 
-    pub(crate) fn unregister_tcp_session(
-        &self,
-        norm_addr: SocketAddr,
-        tx: &mpsc::Sender<RendezvousMessage>,
-    ) {
-        let removed = self
+    pub(crate) fn unregister_tcp_session(&self, norm_addr: SocketAddr, conn_id: u64) {
+        let _ = self
             .tcp_sessions
-            .remove_if(&norm_addr, |_, existing| existing.same_channel(tx))
-            .is_some();
-        if removed {
-            self.hub.remove_intent(norm_addr);
-        }
+            .remove_if(&norm_addr, |_, existing| existing.conn_id == conn_id);
+        // Remove hub intent ONLY IF it belongs to this exact connection instance so an exiting
+        // old TCP connection can never clear a newly installed connection's negotiation intent.
+        let _ = self.hub.remove_intent_if_conn(norm_addr, conn_id);
     }
 
     pub(crate) fn register_tcp_peer(
@@ -339,11 +351,44 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         prefer_udp: bool,
     ) -> bool {
         let norm = try_into_v4(controller_addr);
-        if !prefer_udp && let Some(tx) = self.tcp_sessions.get(&norm).map(|e| e.value().clone()) {
-            return tx.send(msg).await.is_ok();
+        if !prefer_udp && let Some(entry) = self.tcp_sessions.get(&norm).map(|e| e.value().clone())
+        {
+            return entry.tx.send(msg).await.is_ok();
         }
         self.send_udp(msg, norm).await;
         true
+    }
+
+    /// Delivers a reverse host reply strictly to the controller instance that owns `intent`.
+    ///
+    /// When `intent.controller_conn_id` is `Some(expected_cid)` (TCP negotiation), delivery is
+    /// permitted ONLY if the currently installed `tcp_sessions` entry for `controller_addr` still
+    /// has `conn_id == expected_cid`. If a newer TCP connection replaced the address or the old
+    /// connection closed, the stale reverse reply is dropped rather than crossing into the new
+    /// connection or falling back to UDP.
+    async fn send_to_controller_for_intent(
+        &self,
+        intent: &PendingConnectionIntent,
+        msg: RendezvousMessage,
+        prefer_udp: bool,
+    ) -> bool {
+        if let Some(expected_cid) = intent.controller_conn_id {
+            let norm = try_into_v4(intent.controller_addr);
+            if let Some(entry) = self.tcp_sessions.get(&norm).map(|e| e.value().clone())
+                && entry.conn_id == expected_cid
+            {
+                return entry.tx.send(msg).await.is_ok();
+            }
+            debug!(
+                %norm,
+                expected_conn_id = expected_cid,
+                target_peer_id = %intent.target_peer_id,
+                "dropping reverse signaling reply: owning TCP connection closed or replaced"
+            );
+            return false;
+        }
+        self.send_to_controller(intent.controller_addr, msg, prefer_udp)
+            .await
     }
 
     pub async fn sign_peer_pk(&self, version: &str, peer_id: &str) -> Bytes {
@@ -546,19 +591,44 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         )
     }
 
+    /// Checks the TCP connection-level target pin BEFORE looking up peer existence or presence so
+    /// switching to ANY second target (online, offline, or non-existent) on a pinned TCP connection
+    /// immediately terminates the pin and poisons only this connection's hub intent.
+    fn check_early_tcp_target_pin(
+        &self,
+        pinned_conn: Option<(u64, &mut Option<PinnedTargetIdentity>)>,
+        norm_caller: SocketAddr,
+        target_peer_id: &str,
+        now: Instant,
+    ) -> bool {
+        if let Some((conn_id, pinned_slot)) = pinned_conn
+            && let Some(pin) = pinned_slot.as_mut()
+            && (pin.terminated || pin.target_peer_id != target_peer_id)
+        {
+            pin.terminated = true;
+            self.hub.terminate_intent_if_conn(
+                norm_caller,
+                Some(conn_id),
+                now + self.config.intent_ttl,
+            );
+            return false;
+        }
+        true
+    }
+
     /// Shared negotiation identity-pinning and intent lifecycle decision used by both
     /// `PunchHoleRequest` and `RequestRelay` (audit item A).
     ///
-    /// - When `pinned_conn` is `Some` (TCP signaling connection), target identity pinning lives on
-    ///   the connection instance for its entire lifetime, even if the hub's TTL-bounded
-    ///   `PendingConnectionIntent` expires while the connection stays alive. Switching targets or
-    ///   observing a binding/PK change permanently marks the connection pin terminated.
+    /// - When `pinned_conn` is `Some((conn_id, slot))` (TCP signaling connection), target identity
+    ///   pinning lives on the connection instance for its entire lifetime, even if the hub's
+    ///   TTL-bounded `PendingConnectionIntent` expires while the connection stays alive. Switching
+    ///   targets or observing a binding/PK change permanently marks the connection pin terminated.
     /// - When `pinned_conn` is `None` (stateless UDP or direct callers), enforces identity lock on
-    ///   any active hub intent for `norm_caller`.
+    ///   any active UDP hub intent for `norm_caller`.
     #[allow(clippy::too_many_arguments)]
     fn bind_or_verify_negotiation_target(
         &self,
-        pinned_conn: Option<&mut Option<PinnedTargetIdentity>>,
+        pinned_conn: Option<(u64, &mut Option<PinnedTargetIdentity>)>,
         norm_caller: SocketAddr,
         attempt_id: AttemptId,
         source_peer_id: Option<String>,
@@ -566,7 +636,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         peer_record: &PeerRecord,
         now: Instant,
     ) -> Option<(Option<PeerBinding>, Vec<u8>)> {
-        if let Some(pinned_slot) = pinned_conn {
+        if let Some((conn_id, pinned_slot)) = pinned_conn {
             if let Some(pin) = pinned_slot.as_mut() {
                 let identity_violation = pin.terminated
                     || pin.target_peer_id != target_peer_id
@@ -574,21 +644,21 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     || peer_record.pk != pin.target_pk;
                 if identity_violation {
                     pin.terminated = true;
-                    // Also poison any active hub intent for this socket so late reverse host
-                    // replies or trickled ICE candidates cannot be delivered on this connection.
-                    if let Some(mut existing) = self.hub.match_intent(norm_caller, None) {
-                        existing.terminated = true;
-                        existing.expires_at = now + self.config.intent_ttl;
-                        self.hub.register_intent(existing);
-                    }
+                    // Poison ONLY this connection's hub intent so late reverse host replies or
+                    // trickled ICE cannot be delivered on this connection (and never touch a
+                    // newer TCP connection's intent if this address was handed over).
+                    self.hub.terminate_intent_if_conn(
+                        norm_caller,
+                        Some(conn_id),
+                        now + self.config.intent_ttl,
+                    );
                     return None;
                 }
                 let kept_binding = pin.target_binding.clone();
                 let kept_pk = pin.target_pk.clone();
-                // Refresh or recreate the TTL-bounded hub negotiation intent using the pinned
-                // identity (preserving original attempt_id if still active, or using fresh
-                // attempt_id if the prior hub intent expired while the connection stayed open).
+                // Refresh or recreate the TTL-bounded hub negotiation intent for this conn_id.
                 if let Some(mut existing) = self.hub.match_intent(norm_caller, Some(target_peer_id))
+                    && existing.controller_conn_id == Some(conn_id)
                 {
                     if existing.terminated {
                         pin.terminated = true;
@@ -600,6 +670,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     self.hub.register_intent(PendingConnectionIntent {
                         attempt_id,
                         controller_addr: norm_caller,
+                        controller_conn_id: Some(conn_id),
                         source_peer_id,
                         target_peer_id: target_peer_id.to_owned(),
                         target_binding: kept_binding.clone(),
@@ -624,6 +695,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             self.hub.register_intent(PendingConnectionIntent {
                 attempt_id,
                 controller_addr: norm_caller,
+                controller_conn_id: Some(conn_id),
                 source_peer_id,
                 target_peer_id: target_peer_id.to_owned(),
                 target_binding: fresh_binding.clone(),
@@ -635,8 +707,10 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             return Some((fresh_binding, fresh_pk));
         }
 
-        // Stateless / UDP path: enforce identity lock on any active hub intent for this socket.
-        if let Some(mut existing) = self.hub.match_intent(norm_caller, Some(target_peer_id)) {
+        // Stateless / UDP path: enforce identity lock on any active UDP hub intent for this socket.
+        if let Some(mut existing) = self.hub.match_intent(norm_caller, Some(target_peer_id))
+            && existing.controller_conn_id.is_none()
+        {
             let identity_changed = existing.terminated
                 || (existing.target_binding.is_some()
                     && peer_record.binding != existing.target_binding)
@@ -658,6 +732,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             self.hub.register_intent(PendingConnectionIntent {
                 attempt_id,
                 controller_addr: norm_caller,
+                controller_conn_id: None,
                 source_peer_id,
                 target_peer_id: target_peer_id.to_owned(),
                 target_binding: fresh_binding.clone(),
@@ -684,9 +759,10 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         &self,
         ph: PunchHoleRequest,
         caller_addr: SocketAddr,
+        conn_id: u64,
         pinned_target: &mut Option<PinnedTargetIdentity>,
     ) -> Option<RendezvousMessage> {
-        self.handle_punch_hole_request_inner(ph, caller_addr, false, Some(pinned_target))
+        self.handle_punch_hole_request_inner(ph, caller_addr, false, Some((conn_id, pinned_target)))
             .await
     }
 
@@ -695,7 +771,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         ph: PunchHoleRequest,
         caller_addr: SocketAddr,
         _from_udp: bool,
-        pinned_target: Option<&mut Option<PinnedTargetIdentity>>,
+        mut pinned_target: Option<(u64, &mut Option<PinnedTargetIdentity>)>,
     ) -> Option<RendezvousMessage> {
         metrics::counter!("cinder_signal_requests_total", "kind" => "punch_hole").increment(1);
         let norm_caller = try_into_v4(caller_addr);
@@ -732,6 +808,29 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 union: Some(rendezvous_message::Union::PunchHoleResponse(
                     PunchHoleResponse {
                         other_failure: reason,
+                        ..Default::default()
+                    },
+                )),
+            });
+        }
+
+        if !self.check_early_tcp_target_pin(
+            pinned_target
+                .as_mut()
+                .map(|(cid, slot)| (*cid, &mut **slot)),
+            norm_caller,
+            &ph.id,
+            Instant::now(),
+        ) {
+            warn!(
+                %norm_caller,
+                target_peer_id = %ph.id,
+                "terminating PunchHoleRequest on reused TCP connection: target peer switched or pin terminated"
+            );
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleResponse(
+                    PunchHoleResponse {
+                        failure: punch_hole_response::Failure::Offline as i32,
                         ..Default::default()
                     },
                 )),
@@ -891,9 +990,10 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         &self,
         rf: RequestRelay,
         caller_addr: SocketAddr,
+        conn_id: u64,
         pinned_target: &mut Option<PinnedTargetIdentity>,
     ) -> Option<RendezvousMessage> {
-        self.handle_request_relay_inner(rf, caller_addr, Some(pinned_target))
+        self.handle_request_relay_inner(rf, caller_addr, Some((conn_id, pinned_target)))
             .await
     }
 
@@ -901,7 +1001,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         &self,
         rf: RequestRelay,
         caller_addr: SocketAddr,
-        pinned_target: Option<&mut Option<PinnedTargetIdentity>>,
+        mut pinned_target: Option<(u64, &mut Option<PinnedTargetIdentity>)>,
     ) -> Option<RendezvousMessage> {
         let norm_caller = try_into_v4(caller_addr);
         if rf.id.is_empty() || rf.uuid.is_empty() {
@@ -934,6 +1034,27 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
                     refuse_reason: reason,
+                    ..Default::default()
+                })),
+            });
+        }
+
+        if !self.check_early_tcp_target_pin(
+            pinned_target
+                .as_mut()
+                .map(|(cid, slot)| (*cid, &mut **slot)),
+            norm_caller,
+            &rf.id,
+            Instant::now(),
+        ) {
+            warn!(
+                %norm_caller,
+                target_peer_id = %rf.id,
+                "terminating RequestRelay on reused TCP connection: target peer switched or pin terminated"
+            );
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
+                    refuse_reason: "Remote desktop is offline".to_owned(),
                     ..Default::default()
                 })),
             });
@@ -1092,7 +1213,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             if !self.hub.mint_relay_ticket(RelayTicket {
                 relay_uuid: rr.uuid.clone(),
                 attempt_id: intent.attempt_id,
-                source_peer_id: intent.source_peer_id,
+                source_peer_id: intent.source_peer_id.clone(),
                 source_remote_addr: intent.controller_addr,
                 target_peer_id: intent.target_peer_id.clone(),
                 created_at: now,
@@ -1118,7 +1239,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             union: Some(rendezvous_message::Union::RelayResponse(rr)),
         };
         let _ = self
-            .send_to_controller(controller_addr, msg_out, false)
+            .send_to_controller_for_intent(&intent, msg_out, false)
             .await;
     }
 
@@ -1158,7 +1279,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             )),
         };
         let _ = self
-            .send_to_controller(controller_addr, msg_out, false)
+            .send_to_controller_for_intent(&intent, msg_out, false)
             .await;
     }
 
@@ -1192,7 +1313,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             )),
         };
         let _ = self
-            .send_to_controller(controller_addr, msg_out, false)
+            .send_to_controller_for_intent(&intent, msg_out, false)
             .await;
     }
 
@@ -1205,9 +1326,10 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         &self,
         ice: IceCandidate,
         sender_addr: SocketAddr,
+        conn_id: u64,
         pinned_target: Option<&PinnedTargetIdentity>,
     ) {
-        self.handle_ice_candidate_inner(ice, sender_addr, pinned_target)
+        self.handle_ice_candidate_inner(ice, sender_addr, Some((conn_id, pinned_target)))
             .await;
     }
 
@@ -1215,14 +1337,17 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         &self,
         ice: IceCandidate,
         sender_addr: SocketAddr,
-        pinned_target: Option<&PinnedTargetIdentity>,
+        tcp_ctx: Option<(u64, Option<&PinnedTargetIdentity>)>,
     ) {
         let norm_sender = try_into_v4(sender_addr);
         if !ice.id.is_empty() {
             // Controller -> Host (#1-A / item A): Require both connection-level pinned identity
-            // (when present) and an active, non-terminated PendingConnectionIntent so a switched
-            // target, expired/rebound identity, or mid-negotiation key rotation never leaks ICE.
+            // (when present) and an active, non-terminated PendingConnectionIntent owned by this
+            // exact TCP connection ID so a switched target, expired/rebound identity, or handover
+            // never leaks ICE.
             let target_id = ice.id.clone();
+            let pinned_target = tcp_ctx.and_then(|(_, pin)| pin);
+            let expected_conn_id = tcp_ctx.map(|(cid, _)| cid);
             if let Some(pin) = pinned_target
                 && (pin.terminated || pin.target_peer_id != target_id)
             {
@@ -1245,12 +1370,14 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 );
                 return;
             };
-            if intent.terminated {
+            if intent.terminated
+                || (expected_conn_id.is_some() && intent.controller_conn_id != expected_conn_id)
+            {
                 debug!(
                     %norm_sender,
                     target_peer_id = %target_id,
                     session_key = %ice.session_key,
-                    "dropping IceCandidate controller -> host: negotiation terminated after binding change"
+                    "dropping IceCandidate controller -> host: negotiation terminated or owned by another connection"
                 );
                 return;
             }
@@ -1284,20 +1411,16 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 .await;
         } else if !ice.socket_addr.is_empty() {
             // Host -> Controller (#1-A): Require active non-terminated intent whose DB binding
-            // & public key still match negotiation start before forwarding reverse ICE.
+            // & public key still match negotiation start AND route strictly to the owning conn_id.
             let controller_addr = try_into_v4(AddrMangle::decode(&ice.socket_addr));
-            if self
-                .verify_reverse_intent(controller_addr, None)
-                .await
-                .is_none()
-            {
+            let Some(intent) = self.verify_reverse_intent(controller_addr, None).await else {
                 debug!(
                     %controller_addr,
                     session_key = %ice.session_key,
                     "dropping IceCandidate host -> controller: no active matching negotiation intent or binding changed"
                 );
                 return;
-            }
+            };
             debug!(
                 %controller_addr,
                 session_key = %ice.session_key,
@@ -1306,7 +1429,9 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             let msg = RendezvousMessage {
                 union: Some(rendezvous_message::Union::IceCandidate(ice)),
             };
-            let _ = self.send_to_controller(controller_addr, msg, false).await;
+            let _ = self
+                .send_to_controller_for_intent(&intent, msg, false)
+                .await;
         }
     }
 

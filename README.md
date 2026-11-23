@@ -63,7 +63,8 @@ pnpm --dir web build
 # 2. Build the single release binary
 cargo build --release --bin cinderdesk
 
-# 3. Run diagnostics and start the server (default SQLite in ./data)
+# 3. Create the data directory, run pre-flight diagnostics, and start the server (default SQLite in ./data)
+mkdir -p ./data
 ./target/release/cinderdesk doctor --data-dir ./data --skip-port-checks
 ./target/release/cinderdesk serve --data-dir ./data --public-host rd.example.com
 ```
@@ -86,7 +87,7 @@ Health checks: `GET /healthz` (process liveness) and `GET /readyz` (storage read
 ### Importing Existing `hbbs` SQLite Data
 
 ```bash
-cinderdesk import-hbbs --data-dir /data --source /path/to/db_v2.sqlite3
+cinderdesk import-hbbs --data-dir /data /path/to/db_v2.sqlite3
 ```
 
 ### Backup & Restore (Critical Keys + Database)
@@ -102,8 +103,14 @@ Always back up **both** the database **and** the cryptographic material inside `
 After restoring keys and database into a fresh node, verify integrity before opening traffic:
 
 ```bash
+# SQLite restore check (verify identity_key public key & master_key_canary both report [ OK ])
 cinderdesk doctor --data-dir /data --skip-port-checks
+
+# PostgreSQL restore check (pass the restored database URL explicitly)
+cinderdesk doctor --data-dir /data --database-url "$CINDER_DATABASE_URL" --skip-port-checks
 ```
+
+> Note: On an empty database, `doctor` reports `master_key_canary` as uninitialized. Confirming a real restore requires verifying that `identity_key` prints the expected public key, `master_key_canary` confirms decryption of the stored canary (not uninitialized), and an existing encrypted record (e.g., a saved address-book entry password) decrypts cleanly after startup.
 
 ### PostgreSQL Active-Standby Failover
 

@@ -15,6 +15,8 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};
 use std::borrow::Cow;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -370,6 +372,8 @@ pub struct PgStore {
     pool: PgPool,
     envelope: CryptoEnvelope,
     database_url: String,
+    pub(crate) ab_tag_queries: Arc<AtomicU64>,
+    pub(crate) ab_tag_rows_fetched: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for PgStore {
@@ -391,7 +395,17 @@ impl PgStore {
             pool,
             envelope,
             database_url: database_url.to_owned(),
+            ab_tag_queries: Arc::new(AtomicU64::new(0)),
+            ab_tag_rows_fetched: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    #[must_use]
+    pub fn ab_tag_query_stats(&self) -> (u64, u64) {
+        (
+            self.ab_tag_queries.load(Ordering::Relaxed),
+            self.ab_tag_rows_fetched.load(Ordering::Relaxed),
+        )
     }
 
     #[must_use]

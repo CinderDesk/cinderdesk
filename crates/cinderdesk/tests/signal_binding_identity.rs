@@ -1175,10 +1175,153 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             "rotated P1 MUST NOT receive PunchHole from expired-intent long-lived TCP"
         );
 
-        // Case A2: Same TCP connection switching target (P1 -> P2) is rejected & terminates pin
+        drop((tcp_p1, tcp_p2, tcp_ctl_a1));
+        short_shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_p1).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_p2).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_a1).await;
+
+        // Cases A2 & A3 run under a long `intent_ttl = 5s` so NO late-reply drop assertion can
+        // ever pass accidentally due to natural TTL expiry!
+        let long_cfg = SignalConfig {
+            intent_ttl: Duration::from_secs(5),
+            tcp_idle_timeout: Duration::from_secs(10),
+            ..SignalConfig::default()
+        };
+        let long_hub = Arc::new(RuntimeHub::new());
+        let (long_sig, _long_udp_rx) = SignalState::new(
+            long_cfg,
+            signal.keys().clone(),
+            Arc::clone(&long_hub),
+            Arc::new(store.clone()),
+            Arc::new(AllowAllHook),
+        );
+        let long_sig = Arc::new(long_sig);
+        let long_shutdown = CancellationToken::new();
+
+        let (mut l_tcp_p1, l_task_p1) =
+            spawn_tcp_peer_stream(Arc::clone(&long_sig), addr_p1, long_shutdown.clone());
+        let (mut l_tcp_p2, l_task_p2) =
+            spawn_tcp_peer_stream(Arc::clone(&long_sig), addr_p2, long_shutdown.clone());
+        for (tcp_stream, pid, hw, pk) in [
+            (&mut l_tcp_p1, p1_id, b"hw-itema-p1".as_slice(), p1_pk_rot),
+            (&mut l_tcp_p2, p2_id, b"hw-itema-p2".as_slice(), p2_pk),
+        ] {
+            tcp_stream
+                .send_message(&RendezvousMessage {
+                    union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                        id: pid.to_owned(),
+                        uuid: Bytes::copy_from_slice(hw),
+                        pk: Bytes::copy_from_slice(&pk),
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+            let reg = recv_non_kx_msg(tcp_stream, Duration::from_secs(2))
+                .await
+                .expect("RegisterPkResponse on long_sig");
+            assert!(matches!(
+                reg.union,
+                Some(rendezvous_message::Union::RegisterPkResponse(r))
+                    if r.result == register_pk_response::Result::Ok as i32
+            ));
+        }
+
+        // Case A2a: Switching to a MISSING/non-existent second target MUST immediately terminate
+        // the TCP connection pin (before peer lookup) and poison the hub intent well within 5s TTL.
+        let addr_ctl_a2a = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 84), 55004));
+        let (mut tcp_ctl_a2a, task_ctl_a2a) =
+            spawn_tcp_peer_stream(Arc::clone(&long_sig), addr_ctl_a2a, long_shutdown.clone());
+        tcp_ctl_a2a
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: p1_id.to_owned(),
+                        licence_key: pub_key.clone(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
+                .await
+                .expect("P1 receives initial PunchHole from ctl_a2a")
+                .union,
+            Some(rendezvous_message::Union::PunchHole(_))
+        ));
+        // Switch to non-existent peer "999999999" -> rejected with Offline & pin permanently terminated
+        tcp_ctl_a2a
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: "999999999".to_owned(),
+                        licence_key: pub_key.clone(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let miss_switch_resp = recv_non_kx_msg(&mut tcp_ctl_a2a, Duration::from_secs(1))
+            .await
+            .expect("switch to missing target must return Offline immediately");
+        assert!(matches!(
+            miss_switch_resp.union,
+            Some(rendezvous_message::Union::PunchHoleResponse(r))
+                if r.failure == punch_hole_response::Failure::Offline as i32
+        ));
+        // Retrying original P1 on the now-terminated connection MUST ALSO fail with Offline!
+        tcp_ctl_a2a
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: p1_id.to_owned(),
+                        licence_key: pub_key.clone(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let retry_after_miss = recv_non_kx_msg(&mut tcp_ctl_a2a, Duration::from_secs(1))
+            .await
+            .expect("retry back to P1 after switching to missing target must fail closed");
+        assert!(matches!(
+            retry_after_miss.union,
+            Some(rendezvous_message::Union::PunchHoleResponse(r))
+                if r.failure == punch_hole_response::Failure::Offline as i32
+        ));
+        // Late reverse reply from P1 well within 5s TTL MUST be dropped (poisoned intent, NOT TTL!)
+        let active_intent_a2a = long_hub
+            .match_intent(addr_ctl_a2a, Some(p1_id))
+            .expect("intent still within 5s TTL");
+        assert!(active_intent_a2a.terminated);
+        long_sig
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(addr_ctl_a2a)),
+                    id: p1_id.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                addr_p1,
+                false,
+            )
+            .await;
+        assert!(
+            recv_non_kx_msg(&mut tcp_ctl_a2a, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "late P1 reply within 5s TTL must be dropped after missing-target switch terminated pin"
+        );
+
+        // Case A2b: Same TCP connection switching target (P1 -> online P2) within 5s TTL
         let addr_ctl_a2 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 82), 55002));
         let (mut tcp_ctl_a2, task_ctl_a2) =
-            spawn_tcp_peer_stream(Arc::clone(&short_sig), addr_ctl_a2, short_shutdown.clone());
+            spawn_tcp_peer_stream(Arc::clone(&long_sig), addr_ctl_a2, long_shutdown.clone());
         tcp_ctl_a2
             .send_message(&RendezvousMessage {
                 union: Some(rendezvous_message::Union::PunchHoleRequest(
@@ -1192,14 +1335,13 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             .await
             .unwrap();
         assert!(matches!(
-            recv_non_kx_msg(&mut tcp_p1, Duration::from_secs(1))
+            recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
                 .await
                 .expect("P1 receives initial PunchHole from ctl_a2")
                 .union,
             Some(rendezvous_message::Union::PunchHole(_))
         ));
 
-        // Now switch target to P2 on the SAME TCP connection -> MUST fail closed!
         tcp_ctl_a2
             .send_message(&RendezvousMessage {
                 union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
@@ -1219,13 +1361,17 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             Some(rendezvous_message::Union::RelayResponse(r)) if !r.refuse_reason.is_empty()
         ));
         assert!(
-            recv_non_kx_msg(&mut tcp_p2, Duration::from_millis(120))
+            recv_non_kx_msg(&mut l_tcp_p2, Duration::from_millis(120))
                 .await
                 .is_none(),
             "P2 MUST NOT receive RequestRelay when controller switched target on same TCP"
         );
-        // Late reverse reply from P1 MUST also be dropped because target-switch poisoned the intent!
-        short_sig
+        // Intent is STILL alive within 5s TTL and explicitly marked `terminated = true`!
+        let active_intent_a2 = long_hub
+            .match_intent(addr_ctl_a2, Some(p1_id))
+            .expect("intent still within 5s TTL");
+        assert!(active_intent_a2.terminated);
+        long_sig
             .handle_punch_hole_sent(
                 PunchHoleSent {
                     socket_addr: Bytes::from(AddrMangle::encode(addr_ctl_a2)),
@@ -1241,26 +1387,81 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             recv_non_kx_msg(&mut tcp_ctl_a2, Duration::from_millis(120))
                 .await
                 .is_none(),
-            "late P1 reply must be dropped after target-switch terminated pin"
+            "late P1 reply within 5s TTL must be dropped after target-switch terminated pin"
         );
 
-        // Case A3: Controlled overlapping TCP handover on the same SocketAddr:
-        //   Old TCP exits AFTER new TCP has installed itself -> new TCP's session & intent survive!
+        // Case A3: Controlled overlapping same-address TCP handover within 5s TTL:
+        //   1) Old TCP establishes a real negotiation intent to P2 (verified by P2 receiving PunchHole).
+        //   2) New TCP installs on the exact same `SocketAddr` BEFORE old TCP exits.
+        //   3) Late reverse reply from P2 for old TCP's intent MUST be dropped (NEVER delivered to
+        //      new TCP because `intent.controller_conn_id != new_conn_id`).
+        //   4) New TCP negotiates P1, then old TCP exits cleanly (`task_old` joins `Ok(Ok(()))`):
+        //      old TCP's cleanup MUST NOT evict new TCP's session OR delete new TCP's intent!
+        //   5) Host P1 replies -> new TCP receives signed PunchHoleResponse with rotated PK!
         let shared_ctl_addr =
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 83), 55003));
-        let (tcp_old, task_old) = spawn_tcp_peer_stream(
-            Arc::clone(&short_sig),
+        let (mut tcp_old, task_old) = spawn_tcp_peer_stream(
+            Arc::clone(&long_sig),
             shared_ctl_addr,
-            short_shutdown.clone(),
+            long_shutdown.clone(),
         );
-        // Wait briefly so old TCP registers in `tcp_sessions`
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        // Install new TCP on the exact same `SocketAddr` BEFORE closing old TCP
+        tcp_old
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: p2_id.to_owned(),
+                        licence_key: pub_key.clone(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_non_kx_msg(&mut l_tcp_p2, Duration::from_secs(1))
+                .await
+                .expect("P2 receives PunchHole from old TCP")
+                .union,
+            Some(rendezvous_message::Union::PunchHole(_))
+        ));
+        let old_intent = long_hub
+            .match_intent(shared_ctl_addr, Some(p2_id))
+            .expect("old TCP intent must be registered");
+        let old_conn_id = old_intent
+            .controller_conn_id
+            .expect("TCP intent must record controller_conn_id");
+
+        // Step 2: Install new TCP on the exact same `SocketAddr` BEFORE closing old TCP
         let (mut tcp_new, task_new) = spawn_tcp_peer_stream(
-            Arc::clone(&short_sig),
+            Arc::clone(&long_sig),
             shared_ctl_addr,
-            short_shutdown.clone(),
+            long_shutdown.clone(),
         );
+        // Synchronize: wait for new TCP to finish initial KeyExchange send so its `register_tcp_session`
+        // has definitely overwritten `tcp_sessions[shared_ctl_addr]`.
+        let _kx_first = tcp_new.recv_frame_timeout(Duration::from_secs(1)).await;
+
+        // Step 3: Late reverse reply from P2 for old TCP's intent MUST NOT cross into new TCP!
+        long_sig
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(shared_ctl_addr)),
+                    id: p2_id.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                addr_p2,
+                false,
+            )
+            .await;
+        assert!(
+            recv_non_kx_msg(&mut tcp_new, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "stale reverse reply owned by old_conn_id MUST NOT cross into newly installed TCP session"
+        );
+
+        // Step 4: New TCP initiates negotiation to P1; verify new conn_id != old_conn_id; then close old TCP!
         tcp_new
             .send_message(&RendezvousMessage {
                 union: Some(rendezvous_message::Union::PunchHoleRequest(
@@ -1274,17 +1475,33 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             .await
             .unwrap();
         assert!(matches!(
-            recv_non_kx_msg(&mut tcp_p1, Duration::from_secs(1))
+            recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
                 .await
                 .expect("P1 receives PunchHole from new TCP")
                 .union,
             Some(rendezvous_message::Union::PunchHole(_))
         ));
-        // Now drop old TCP -> its cleanup MUST NOT evict new TCP's route OR remove new TCP's intent!
-        drop(tcp_old);
-        let _ = tokio::time::timeout(Duration::from_secs(2), task_old).await;
+        let new_intent = long_hub
+            .match_intent(shared_ctl_addr, Some(p1_id))
+            .expect("new TCP intent must be registered");
+        assert_ne!(new_intent.controller_conn_id, Some(old_conn_id));
 
-        short_sig
+        // Drop old TCP and assert old handler exits cleanly without removing new session/intent!
+        drop(tcp_old);
+        tokio::time::timeout(Duration::from_secs(2), task_old)
+            .await
+            .expect("old TCP task must exit promptly")
+            .expect("old TCP task must not panic");
+        assert_eq!(
+            long_hub
+                .match_intent(shared_ctl_addr, Some(p1_id))
+                .and_then(|i| i.controller_conn_id),
+            new_intent.controller_conn_id,
+            "old TCP cleanup must preserve new TCP's hub intent"
+        );
+
+        // Step 5: Host P1 replies -> new TCP receives signed PunchHoleResponse with rotated PK!
+        long_sig
             .handle_punch_hole_sent(
                 PunchHoleSent {
                     socket_addr: Bytes::from(AddrMangle::encode(shared_ctl_addr)),
@@ -1309,11 +1526,11 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             "fresh TCP connection after rotation must receive signature with rotated PK"
         );
 
-        drop((tcp_p1, tcp_p2, tcp_ctl_a1, tcp_ctl_a2, tcp_new));
-        short_shutdown.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(2), task_p1).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), task_p2).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_a1).await;
+        drop((l_tcp_p1, l_tcp_p2, tcp_ctl_a2a, tcp_ctl_a2, tcp_new));
+        long_shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), l_task_p1).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), l_task_p2).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_a2a).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_a2).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), task_new).await;
     }

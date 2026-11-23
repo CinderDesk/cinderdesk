@@ -14,6 +14,7 @@ use tracing::debug;
 struct TcpSessionCleanup<P: PeerStore, A: AdmissionHook> {
     state: Arc<SignalState<P, A>>,
     norm_addr: SocketAddr,
+    conn_id: u64,
     tx: mpsc::Sender<RendezvousMessage>,
     registered_peer_id: Option<String>,
     registered_binding: Option<PeerBinding>,
@@ -23,7 +24,8 @@ struct TcpSessionCleanup<P: PeerStore, A: AdmissionHook> {
 
 impl<P: PeerStore, A: AdmissionHook> Drop for TcpSessionCleanup<P, A> {
     fn drop(&mut self) {
-        self.state.unregister_tcp_session(self.norm_addr, &self.tx);
+        self.state
+            .unregister_tcp_session(self.norm_addr, self.conn_id);
         if let Some(peer_id) = &self.registered_peer_id {
             self.state.unregister_tcp_peer(
                 peer_id,
@@ -59,10 +61,11 @@ where
     P: PeerStore,
     A: AdmissionHook,
 {
-    let (norm_addr, tx, mut outbound_rx) = state.register_tcp_session(remote_addr);
+    let (norm_addr, conn_id, tx, mut outbound_rx) = state.register_tcp_session(remote_addr);
     let mut cleanup = TcpSessionCleanup {
         state: Arc::clone(&state),
         norm_addr,
+        conn_id,
         tx,
         registered_peer_id: None,
         registered_binding: None,
@@ -215,7 +218,12 @@ where
     match msg.union {
         Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
             if let Some(immediate_reply) = state
-                .handle_punch_hole_request_on_tcp(ph, norm_addr, &mut cleanup.pinned_target)
+                .handle_punch_hole_request_on_tcp(
+                    ph,
+                    norm_addr,
+                    cleanup.conn_id,
+                    &mut cleanup.pinned_target,
+                )
                 .await
             {
                 framed.send_message(&immediate_reply).await?;
@@ -224,7 +232,12 @@ where
         }
         Some(rendezvous_message::Union::RequestRelay(rf)) => {
             if let Some(immediate_reply) = state
-                .handle_request_relay_on_tcp(rf, norm_addr, &mut cleanup.pinned_target)
+                .handle_request_relay_on_tcp(
+                    rf,
+                    norm_addr,
+                    cleanup.conn_id,
+                    &mut cleanup.pinned_target,
+                )
                 .await
             {
                 framed.send_message(&immediate_reply).await?;
@@ -245,7 +258,12 @@ where
         }
         Some(rendezvous_message::Union::IceCandidate(ice)) => {
             state
-                .handle_ice_candidate_on_tcp(ice, norm_addr, cleanup.pinned_target.as_ref())
+                .handle_ice_candidate_on_tcp(
+                    ice,
+                    norm_addr,
+                    cleanup.conn_id,
+                    cleanup.pinned_target.as_ref(),
+                )
                 .await;
             // Keep candidate-carrying TCP connections open so one lazily-opened
             // connection serves the entire WebRTC trickle (matching 1.5.0 mediator).

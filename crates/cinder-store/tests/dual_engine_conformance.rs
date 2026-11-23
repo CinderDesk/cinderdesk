@@ -10,90 +10,9 @@ use cinder_store::{
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-struct AbTagMetricsRecorder {
-    tag_queries: AtomicU64,
-    tag_rows_fetched: AtomicU64,
-}
-
-struct AtomicCounterHandle(&'static AtomicU64);
-
-impl metrics::CounterFn for AtomicCounterHandle {
-    fn increment(&self, value: u64) {
-        self.0.fetch_add(value, Ordering::Relaxed);
-    }
-    fn absolute(&self, value: u64) {
-        self.0.store(value, Ordering::Relaxed);
-    }
-}
-
-impl metrics::Recorder for &'static AbTagMetricsRecorder {
-    fn describe_counter(
-        &self,
-        _key: metrics::KeyName,
-        _unit: Option<metrics::Unit>,
-        _description: metrics::SharedString,
-    ) {
-    }
-    fn describe_gauge(
-        &self,
-        _key: metrics::KeyName,
-        _unit: Option<metrics::Unit>,
-        _description: metrics::SharedString,
-    ) {
-    }
-    fn describe_histogram(
-        &self,
-        _key: metrics::KeyName,
-        _unit: Option<metrics::Unit>,
-        _description: metrics::SharedString,
-    ) {
-    }
-    fn register_counter(
-        &self,
-        key: &metrics::Key,
-        _metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Counter {
-        match key.name() {
-            "cinder_store_ab_tag_queries_total" => {
-                metrics::Counter::from_arc(Arc::new(AtomicCounterHandle(&self.tag_queries)))
-            }
-            "cinder_store_ab_tag_rows_fetched_total" => {
-                metrics::Counter::from_arc(Arc::new(AtomicCounterHandle(&self.tag_rows_fetched)))
-            }
-            _ => metrics::Counter::noop(),
-        }
-    }
-    fn register_gauge(
-        &self,
-        _key: &metrics::Key,
-        _metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Gauge {
-        metrics::Gauge::noop()
-    }
-    fn register_histogram(
-        &self,
-        _key: &metrics::Key,
-        _metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Histogram {
-        metrics::Histogram::noop()
-    }
-}
-
-fn ab_tag_metrics() -> &'static AbTagMetricsRecorder {
-    static RECORDER: OnceLock<AbTagMetricsRecorder> = OnceLock::new();
-    let rec = RECORDER.get_or_init(|| AbTagMetricsRecorder {
-        tag_queries: AtomicU64::new(0),
-        tag_rows_fetched: AtomicU64::new(0),
-    });
-    let _ = metrics::set_global_recorder(rec);
-    rec
-}
 
 async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
     store.migrate().await.expect("migrate");
@@ -2206,7 +2125,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
 
         // 9. Perf #1: Page-scoped AB tag batch query loads constant rows for page 1 as AB grows,
         //    preserves alphabetical tag ordering, and skips tag query on empty pages.
-        let ab_metrics = ab_tag_metrics();
+        //    Uses per-Store counters so parallel SQLite and PG16 tests never interfere.
         let ab_guid = store.get_or_create_personal_ab(&u_owner).await.unwrap();
         for (idx, (pid, tags)) in [
             ("819000001", vec!["zeta".to_owned(), "alpha".to_owned()]),
@@ -2239,16 +2158,14 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
 
-        let q_before_small = ab_metrics.tag_queries.load(Ordering::Relaxed);
-        let r_before_small = ab_metrics.tag_rows_fetched.load(Ordering::Relaxed);
+        let (q_before_small, r_before_small) = store.ab_tag_query_stats();
         let small_p1 = store.list_ab_peers(&u_owner, &ab_guid, 1, 2).await.unwrap();
-        let q_delta_small = ab_metrics.tag_queries.load(Ordering::Relaxed) - q_before_small;
-        let r_delta_small = ab_metrics.tag_rows_fetched.load(Ordering::Relaxed) - r_before_small;
+        let (q_after_small, r_after_small) = store.ab_tag_query_stats();
         assert_eq!(small_p1.total, 2);
         assert_eq!(small_p1.data[0].tags, vec!["alpha", "zeta"]);
         assert_eq!(small_p1.data[1].tags, vec!["mid"]);
-        assert_eq!(q_delta_small, 1);
-        assert_eq!(r_delta_small, 3);
+        assert_eq!(q_after_small - q_before_small, 1);
+        assert_eq!(r_after_small - r_before_small, 3);
 
         // Grow AB with 20 additional peers on later pages, each carrying 3 tags (+60 tag rows).
         for i in 0..20u32 {
@@ -2279,39 +2196,35 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 .unwrap();
         }
 
-        let q_before_large = ab_metrics.tag_queries.load(Ordering::Relaxed);
-        let r_before_large = ab_metrics.tag_rows_fetched.load(Ordering::Relaxed);
+        let (q_before_large, r_before_large) = store.ab_tag_query_stats();
         let large_p1 = store.list_ab_peers(&u_owner, &ab_guid, 1, 2).await.unwrap();
-        let q_delta_large = ab_metrics.tag_queries.load(Ordering::Relaxed) - q_before_large;
-        let r_delta_large = ab_metrics.tag_rows_fetched.load(Ordering::Relaxed) - r_before_large;
+        let (q_after_large, r_after_large) = store.ab_tag_query_stats();
         assert_eq!(large_p1.total, 22);
         assert_eq!(large_p1.data[0].tags, vec!["alpha", "zeta"]);
         assert_eq!(large_p1.data[1].tags, vec!["mid"]);
-        assert_eq!(q_delta_large, 1);
+        assert_eq!(q_after_large - q_before_large, 1);
         assert_eq!(
-            r_delta_large, 3,
+            r_after_large - r_before_large,
+            3,
             "Perf #1: page-1 tag rows fetched must stay constant (3), not grow with other pages (63)"
         );
 
         // Empty page & overflow page must skip the tag query completely (0 queries, 0 rows)
         for empty_page in [99u64, u64::MAX] {
-            let q_before_empty = ab_metrics.tag_queries.load(Ordering::Relaxed);
-            let r_before_empty = ab_metrics.tag_rows_fetched.load(Ordering::Relaxed);
+            let (q_before_empty, r_before_empty) = store.ab_tag_query_stats();
             let empty_res = store
                 .list_ab_peers(&u_owner, &ab_guid, empty_page, 2)
                 .await
                 .unwrap();
+            let (q_after_empty, r_after_empty) = store.ab_tag_query_stats();
             assert_eq!(empty_res.total, 22);
             assert!(empty_res.data.is_empty());
             assert_eq!(
-                ab_metrics.tag_queries.load(Ordering::Relaxed) - q_before_empty,
+                q_after_empty - q_before_empty,
                 0,
                 "Perf #1: empty/overflow AB page {empty_page} must skip tag query"
             );
-            assert_eq!(
-                ab_metrics.tag_rows_fetched.load(Ordering::Relaxed) - r_before_empty,
-                0
-            );
+            assert_eq!(r_after_empty - r_before_empty, 0);
         }
     }
 

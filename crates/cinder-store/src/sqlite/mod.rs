@@ -15,6 +15,8 @@ use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tracing::info;
 
@@ -116,6 +118,8 @@ pub struct SqliteStore {
     write_pool: SqlitePool,
     read_pool: SqlitePool,
     envelope: CryptoEnvelope,
+    pub(crate) ab_tag_queries: Arc<AtomicU64>,
+    pub(crate) ab_tag_rows_fetched: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -166,7 +170,17 @@ impl SqliteStore {
             write_pool,
             read_pool,
             envelope,
+            ab_tag_queries: Arc::new(AtomicU64::new(0)),
+            ab_tag_rows_fetched: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    #[must_use]
+    pub fn ab_tag_query_stats(&self) -> (u64, u64) {
+        (
+            self.ab_tag_queries.load(Ordering::Relaxed),
+            self.ab_tag_rows_fetched.load(Ordering::Relaxed),
+        )
     }
 
     pub async fn migrate(&self) -> Result<(), StoreError> {
