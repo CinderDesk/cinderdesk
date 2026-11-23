@@ -818,7 +818,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         }
 
         let now = Instant::now();
-        let (effective_attempt_id, locked_binding) =
+        let locked_binding =
             if let Some(mut existing) = self.hub.match_intent(norm_caller, Some(&rf.id)) {
                 let binding_changed = existing.terminated
                     || (existing.target_binding.is_some()
@@ -841,10 +841,9 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     });
                 }
                 existing.expires_at = now + self.config.intent_ttl;
-                let kept_attempt = existing.attempt_id;
                 let kept_binding = existing.target_binding.clone();
                 self.hub.register_intent(existing);
-                (kept_attempt, kept_binding)
+                kept_binding
             } else {
                 let fresh_binding = peer_record.binding.clone();
                 let intent = PendingConnectionIntent {
@@ -860,14 +859,14 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     expires_at: now + self.config.intent_ttl,
                 };
                 self.hub.register_intent(intent);
-                (attempt_id, fresh_binding)
+                fresh_binding
             };
 
         // Path 1 (Controller-initiated relay): mint RelayTicket immediately before forwarding.
         // Reject duplicate active relay_uuid reuse from distinct attempts (F10).
         if !self.hub.mint_relay_ticket(RelayTicket {
             relay_uuid: rf.uuid.clone(),
-            attempt_id: effective_attempt_id,
+            attempt_id,
             source_peer_id: caller.verified_peer_id().map(ToOwned::to_owned),
             source_remote_addr: norm_caller,
             target_peer_id: rf.id.clone(),
@@ -875,7 +874,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             expires_at: now + self.config.intent_ttl,
         }) {
             warn!(
-                attempt_id = %effective_attempt_id,
+                attempt_id = %attempt_id,
                 relay_uuid = %rf.uuid,
                 target_peer_id = %rf.id,
                 "rejecting RequestRelay: duplicate active relay_uuid"
