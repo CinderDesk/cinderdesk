@@ -354,14 +354,18 @@ impl SqliteStore {
         current: u64,
         page_size: u64,
     ) -> Result<Page<User>, StoreError> {
-        let page = current.max(1);
-        let limit = page_size.clamp(1, 200) as i64;
-        let offset = ((page - 1) * page_size.clamp(1, 200)) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 200);
 
         if requester.is_admin() {
             let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE is_active = 1")
                 .fetch_one(&self.read_pool)
                 .await?;
+            let Some(offset) = pagination.offset else {
+                return Ok(Page {
+                    total: total.max(0) as u64,
+                    data: Vec::new(),
+                });
+            };
             let rows: Vec<UserRow> = sqlx::query_as(
                 "SELECT id, username, email, display_name, password_hash, role, is_active,
                         totp_enabled, token_version, note, last_login_at, created_at, updated_at
@@ -370,7 +374,7 @@ impl SqliteStore {
                  ORDER BY username_norm ASC
                  LIMIT ? OFFSET ?",
             )
-            .bind(limit)
+            .bind(pagination.limit)
             .bind(offset)
             .fetch_all(&self.read_pool)
             .await?;
@@ -379,7 +383,7 @@ impl SqliteStore {
                 data: rows.into_iter().map(Into::into).collect(),
             })
         } else {
-            let data = if page == 1 {
+            let data = if pagination.page == 1 {
                 vec![requester.clone()]
             } else {
                 Vec::new()

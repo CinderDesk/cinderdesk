@@ -10,9 +10,90 @@ use cinder_store::{
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+struct AbTagMetricsRecorder {
+    tag_queries: AtomicU64,
+    tag_rows_fetched: AtomicU64,
+}
+
+struct AtomicCounterHandle(&'static AtomicU64);
+
+impl metrics::CounterFn for AtomicCounterHandle {
+    fn increment(&self, value: u64) {
+        self.0.fetch_add(value, Ordering::Relaxed);
+    }
+    fn absolute(&self, value: u64) {
+        self.0.store(value, Ordering::Relaxed);
+    }
+}
+
+impl metrics::Recorder for &'static AbTagMetricsRecorder {
+    fn describe_counter(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+    fn register_counter(
+        &self,
+        key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Counter {
+        match key.name() {
+            "cinder_store_ab_tag_queries_total" => {
+                metrics::Counter::from_arc(Arc::new(AtomicCounterHandle(&self.tag_queries)))
+            }
+            "cinder_store_ab_tag_rows_fetched_total" => {
+                metrics::Counter::from_arc(Arc::new(AtomicCounterHandle(&self.tag_rows_fetched)))
+            }
+            _ => metrics::Counter::noop(),
+        }
+    }
+    fn register_gauge(
+        &self,
+        _key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+    fn register_histogram(
+        &self,
+        _key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+fn ab_tag_metrics() -> &'static AbTagMetricsRecorder {
+    static RECORDER: OnceLock<AbTagMetricsRecorder> = OnceLock::new();
+    let rec = RECORDER.get_or_init(|| AbTagMetricsRecorder {
+        tag_queries: AtomicU64::new(0),
+        tag_rows_fetched: AtomicU64::new(0),
+    });
+    let _ = metrics::set_global_recorder(rec);
+    rec
+}
 
 async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
     store.migrate().await.expect("migrate");
@@ -1602,6 +1683,634 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
             assert_eq!(
                 rows[0].closed_at.unwrap().timestamp_millis(),
                 closed_at.timestamp_millis()
+            );
+        }
+    }
+
+    // --- Stage 1 Dual-Engine Conformance: Item C (Device-Group ACL parity), Item D (Checked
+    // Pagination), Stable Admin User Ordering, and Perf #1 (Page-Scoped AB Tag Batch Query) ---
+    {
+        let pwd = hash_password("Stage1Pass!123").unwrap();
+        let u_owner = store
+            .create_user(CreateUserInput {
+                username: "s1_acl_owner".to_owned(),
+                email: None,
+                display_name: None,
+                password_hash: Some(pwd.clone()),
+                role: "user".to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+        let u_direct = store
+            .create_user(CreateUserInput {
+                username: "s1_acl_direct".to_owned(),
+                email: None,
+                display_name: None,
+                password_hash: Some(pwd.clone()),
+                role: "user".to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+        let u_group = store
+            .create_user(CreateUserInput {
+                username: "s1_acl_group".to_owned(),
+                email: None,
+                display_name: None,
+                password_hash: Some(pwd.clone()),
+                role: "user".to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+        let u_none = store
+            .create_user(CreateUserInput {
+                username: "s1_acl_none".to_owned(),
+                email: None,
+                display_name: None,
+                password_hash: Some(pwd.clone()),
+                role: "user".to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+
+        // Register 4 distinct devices with predictable peer_id ordering:
+        // 810000001 -> owned by u_owner (approved)
+        // 810000002 -> in DG-Personal (direct user ACL to u_direct, approved)
+        // 810000003 -> in DG-Group (user_group ACL to u_group, approved)
+        // 810000004 -> in DG-Personal (blocked, for status_filter parity)
+        let acl_peers = [
+            ("810000001", b"hw-s1-01".as_slice(), 0xA1u8),
+            ("810000002", b"hw-s1-02".as_slice(), 0xA2u8),
+            ("810000003", b"hw-s1-03".as_slice(), 0xA3u8),
+            ("810000004", b"hw-s1-04".as_slice(), 0xA4u8),
+        ];
+        for (pid, hw, pk_byte) in acl_peers {
+            let (out, _) = store
+                .register_peer_pk_atomic_bound(PeerRecord {
+                    peer_id: pid.to_owned(),
+                    binding: None,
+                    hw_uuid: hw.to_vec(),
+                    pk: vec![pk_byte; 32],
+                    last_ip: "198.51.100.81".to_owned(),
+                    updated_at: Utc::now(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(out, RegisterPkOutcome::Ok);
+        }
+        store
+            .update_device_admin(
+                "810000001",
+                UpdateDeviceAdminInput {
+                    owner_user_id: Some(Some(u_owner.id.clone())),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .update_device_admin(
+                "810000004",
+                UpdateDeviceAdminInput {
+                    status: Some("blocked".to_owned()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Seed device groups, user group, membership, ACLs, and device group bindings on both engines.
+        let dg_personal_id = Uuid::now_v7();
+        let dg_group_id = Uuid::now_v7();
+        let ug_ops_id = Uuid::now_v7();
+        let acl_direct_id = Uuid::now_v7();
+        let acl_group_id = Uuid::now_v7();
+        let now_utc = Utc::now();
+        let now_ms = now_utc.timestamp_millis();
+
+        if let Some(sq) = store.as_sqlite() {
+            sqlx::query(
+                "INSERT INTO device_groups (id, name, name_norm, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(dg_personal_id.to_string())
+            .bind("Beta Personal Group")
+            .bind("beta personal group")
+            .bind(now_ms)
+            .bind(now_ms)
+            .execute(sq.write_pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO device_groups (id, name, name_norm, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(dg_group_id.to_string())
+            .bind("alpha Ops Group")
+            .bind("alpha ops group")
+            .bind(now_ms)
+            .bind(now_ms)
+            .execute(sq.write_pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO user_groups (id, name, name_norm, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(ug_ops_id.to_string())
+            .bind("Ops Team")
+            .bind("ops team")
+            .bind(now_ms)
+            .bind(now_ms)
+            .execute(sq.write_pool())
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO user_group_members (user_group_id, user_id) VALUES (?, ?)")
+                .bind(ug_ops_id.to_string())
+                .bind(&u_group.id)
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO device_group_acls (id, device_group_id, principal_type, principal_id, permission)
+                 VALUES (?, ?, 'user', ?, 'ro')",
+            )
+            .bind(acl_direct_id.to_string())
+            .bind(dg_personal_id.to_string())
+            .bind(&u_direct.id)
+            .execute(sq.write_pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO device_group_acls (id, device_group_id, principal_type, principal_id, permission)
+                 VALUES (?, ?, 'user_group', ?, 'rw')",
+            )
+            .bind(acl_group_id.to_string())
+            .bind(dg_group_id.to_string())
+            .bind(ug_ops_id.to_string())
+            .execute(sq.write_pool())
+            .await
+            .unwrap();
+            sqlx::query("UPDATE devices SET device_group_id = ? WHERE peer_id IN ('810000002', '810000004')")
+                .bind(dg_personal_id.to_string())
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE devices SET device_group_id = ? WHERE peer_id = '810000003'")
+                .bind(dg_group_id.to_string())
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+        } else if let Some(pg) = store.as_postgres() {
+            let u_direct_uid = Uuid::parse_str(&u_direct.id).unwrap();
+            let u_group_uid = Uuid::parse_str(&u_group.id).unwrap();
+            sqlx::query(
+                "INSERT INTO device_groups (id, name, name_norm, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(dg_personal_id)
+            .bind("Beta Personal Group")
+            .bind("beta personal group")
+            .bind(now_utc)
+            .bind(now_utc)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO device_groups (id, name, name_norm, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(dg_group_id)
+            .bind("alpha Ops Group")
+            .bind("alpha ops group")
+            .bind(now_utc)
+            .bind(now_utc)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO user_groups (id, name, name_norm, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(ug_ops_id)
+            .bind("Ops Team")
+            .bind("ops team")
+            .bind(now_utc)
+            .bind(now_utc)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO user_group_members (user_group_id, user_id) VALUES ($1, $2)")
+                .bind(ug_ops_id)
+                .bind(u_group_uid)
+                .execute(pg.pool())
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO device_group_acls (id, device_group_id, principal_type, principal_id, permission)
+                 VALUES ($1, $2, 'user', $3, 'ro')",
+            )
+            .bind(acl_direct_id)
+            .bind(dg_personal_id)
+            .bind(u_direct_uid)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO device_group_acls (id, device_group_id, principal_type, principal_id, permission)
+                 VALUES ($1, $2, 'user_group', $3, 'rw')",
+            )
+            .bind(acl_group_id)
+            .bind(dg_group_id)
+            .bind(ug_ops_id)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+            sqlx::query("UPDATE devices SET device_group_id = $1 WHERE peer_id IN ('810000002', '810000004')")
+                .bind(dg_personal_id)
+                .execute(pg.pool())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE devices SET device_group_id = $1 WHERE peer_id = '810000003'")
+                .bind(dg_group_id)
+                .execute(pg.pool())
+                .await
+                .unwrap();
+        }
+
+        // 1. Owner sees own device only
+        let owner_peers = store
+            .list_accessible_peers(&u_owner, 1, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(owner_peers.total, 1);
+        assert_eq!(
+            owner_peers
+                .data
+                .iter()
+                .map(|d| d.peer_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["810000001"]
+        );
+
+        // 2. Direct device-group ACL user sees both devices in DG-Personal (ordered by peer_id ASC),
+        //    respects pagination page 1 / page 2 / status_filter, and cannot see other devices.
+        let direct_all = store
+            .list_accessible_peers(&u_direct, 1, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            direct_all.total, 2,
+            "C: direct device-group ACL must include total=2"
+        );
+        assert_eq!(
+            direct_all
+                .data
+                .iter()
+                .map(|d| d.peer_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["810000002", "810000004"]
+        );
+        let direct_p1 = store
+            .list_accessible_peers(&u_direct, 1, 1, None)
+            .await
+            .unwrap();
+        let direct_p2 = store
+            .list_accessible_peers(&u_direct, 2, 1, None)
+            .await
+            .unwrap();
+        let direct_p3 = store
+            .list_accessible_peers(&u_direct, 3, 1, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (direct_p1.total, direct_p1.data[0].peer_id.as_str()),
+            (2, "810000002")
+        );
+        assert_eq!(
+            (direct_p2.total, direct_p2.data[0].peer_id.as_str()),
+            (2, "810000004")
+        );
+        assert_eq!((direct_p3.total, direct_p3.data.len()), (2, 0));
+
+        let direct_active = store
+            .list_accessible_peers(&u_direct, 1, 10, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(direct_active.total, 1);
+        assert_eq!(direct_active.data[0].peer_id, "810000002");
+        let direct_blocked = store
+            .list_accessible_peers(&u_direct, 1, 10, Some(0))
+            .await
+            .unwrap();
+        assert_eq!(direct_blocked.total, 1);
+        assert_eq!(direct_blocked.data[0].peer_id, "810000004");
+
+        // 3. User-group device-group ACL user sees DG-Group device and group
+        let group_peers = store
+            .list_accessible_peers(&u_group, 1, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            group_peers.total, 1,
+            "C: user_group ACL must expose DG-Group device"
+        );
+        assert_eq!(group_peers.data[0].peer_id, "810000003");
+        let group_dgs = store
+            .list_accessible_device_groups(&u_group, 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(group_dgs.total, 1);
+        assert_eq!(group_dgs.data[0].name, "alpha Ops Group");
+
+        // 4. Unprivileged user sees 0 devices and 0 groups
+        let none_peers = store
+            .list_accessible_peers(&u_none, 1, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(none_peers.total, 0);
+        assert!(none_peers.data.is_empty());
+        let none_dgs = store
+            .list_accessible_device_groups(&u_none, 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(none_dgs.total, 0);
+
+        // 5. Admin device-groups & peers ordering is deterministic (`name_norm ASC`, `peer_id ASC`)
+        let admin_dgs = store
+            .list_accessible_device_groups(&admin, 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_dgs
+                .data
+                .iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha Ops Group", "Beta Personal Group"],
+            "device groups must sort case-insensitively by name_norm ASC on both engines"
+        );
+        let admin_peers = store
+            .list_accessible_peers(&admin, 1, 200, None)
+            .await
+            .unwrap();
+        let peer_ids: Vec<&str> = admin_peers
+            .data
+            .iter()
+            .map(|d| d.peer_id.as_str())
+            .collect();
+        let mut sorted_peer_ids = peer_ids.clone();
+        sorted_peer_ids.sort_unstable();
+        assert_eq!(
+            peer_ids, sorted_peer_ids,
+            "list_accessible_peers must sort deterministically by peer_id ASC on both engines"
+        );
+
+        // 6. Revoke ACL and user_group membership -> visibility drops immediately to 0
+        if let Some(sq) = store.as_sqlite() {
+            sqlx::query("DELETE FROM device_group_acls WHERE id = ?")
+                .bind(acl_direct_id.to_string())
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM user_group_members WHERE user_group_id = ? AND user_id = ?")
+                .bind(ug_ops_id.to_string())
+                .bind(&u_group.id)
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+        } else if let Some(pg) = store.as_postgres() {
+            let u_group_uid = Uuid::parse_str(&u_group.id).unwrap();
+            sqlx::query("DELETE FROM device_group_acls WHERE id = $1")
+                .bind(acl_direct_id)
+                .execute(pg.pool())
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM user_group_members WHERE user_group_id = $1 AND user_id = $2")
+                .bind(ug_ops_id)
+                .bind(u_group_uid)
+                .execute(pg.pool())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .list_accessible_peers(&u_direct, 1, 10, None)
+                .await
+                .unwrap()
+                .total,
+            0
+        );
+        assert_eq!(
+            store
+                .list_accessible_peers(&u_group, 1, 10, None)
+                .await
+                .unwrap()
+                .total,
+            0
+        );
+
+        // 7. Reverse creation-vs-username ordering fixture for `list_users_admin`:
+        //    `ord_a_early` is created strictly BEFORE `ord_z_late`, so `created_at DESC` would put
+        //    `ord_z_late` first while `username_norm ASC` puts `ord_a_early` first on BOTH engines.
+        let _u_ord_a = store
+            .create_user(CreateUserInput {
+                username: "s1_ord_a_early".to_owned(),
+                email: None,
+                display_name: None,
+                password_hash: Some(pwd.clone()),
+                role: "user".to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let _u_ord_z = store
+            .create_user(CreateUserInput {
+                username: "s1_ord_z_late".to_owned(),
+                email: None,
+                display_name: None,
+                password_hash: Some(pwd.clone()),
+                role: "user".to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+        let ord_p1 = store.list_users_admin(Some("s1_ord_"), 1, 1).await.unwrap();
+        let ord_p2 = store.list_users_admin(Some("s1_ord_"), 2, 1).await.unwrap();
+        assert_eq!(ord_p1.total, 2);
+        assert_eq!(ord_p1.data[0].username, "s1_ord_a_early");
+        assert_eq!(ord_p2.data[0].username, "s1_ord_z_late");
+
+        // 8. Item D: Huge / boundary `u64` pagination pages never error or wrap negative on either engine
+        let admin_principal = Principal {
+            user_id: admin.id.clone(),
+            username: admin.username.clone(),
+            email: admin.email.clone(),
+            display_name: admin.display_name.clone(),
+            role: Role::Admin,
+            token_version: admin.token_version,
+        };
+        let huge_pages = [
+            (i64::MAX as u64) / 200 + 1,
+            (i64::MAX as u64) / 200 + 2,
+            u64::MAX,
+        ];
+        for huge in huge_pages {
+            let p_users = store.list_users_admin(None, huge, 200).await.unwrap();
+            assert!(p_users.total >= 2);
+            assert!(
+                p_users.data.is_empty(),
+                "D: huge page {huge} must return empty users page"
+            );
+
+            let p_devs = store
+                .list_devices_admin(&admin_principal, None, None, huge, 5000)
+                .await
+                .unwrap();
+            assert!(p_devs.total >= 4);
+            assert!(
+                p_devs.data.is_empty(),
+                "D: huge page {huge} must return empty devices page"
+            );
+
+            let p_peers = store
+                .list_accessible_peers(&admin, huge, 200, None)
+                .await
+                .unwrap();
+            assert!(p_peers.total >= 4);
+            assert!(
+                p_peers.data.is_empty(),
+                "D: huge page {huge} must return empty peers page"
+            );
+
+            let p_dgs = store
+                .list_accessible_device_groups(&admin, huge, 200)
+                .await
+                .unwrap();
+            assert!(p_dgs.total >= 2);
+            assert!(
+                p_dgs.data.is_empty(),
+                "D: huge page {huge} must return empty groups page"
+            );
+
+            let p_acc_u = store
+                .list_accessible_users(&admin, huge, 200)
+                .await
+                .unwrap();
+            assert!(p_acc_u.total >= 2);
+            assert!(
+                p_acc_u.data.is_empty(),
+                "D: huge page {huge} must return empty acc users page"
+            );
+        }
+
+        // 9. Perf #1: Page-scoped AB tag batch query loads constant rows for page 1 as AB grows,
+        //    preserves alphabetical tag ordering, and skips tag query on empty pages.
+        let ab_metrics = ab_tag_metrics();
+        let ab_guid = store.get_or_create_personal_ab(&u_owner).await.unwrap();
+        for (idx, (pid, tags)) in [
+            ("819000001", vec!["zeta".to_owned(), "alpha".to_owned()]),
+            ("819000002", vec!["mid".to_owned()]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .add_ab_peer(
+                    &u_owner,
+                    &ab_guid,
+                    AddAbPeerInput {
+                        peer_id: pid.to_owned(),
+                        alias: Some(format!("Page1 Peer {idx}")),
+                        username: None,
+                        hostname: None,
+                        platform: None,
+                        password_hash: None,
+                        password_plain: None,
+                        force_always_relay: false,
+                        rdp_port: None,
+                        rdp_username: None,
+                        note: None,
+                        tags,
+                    },
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let q_before_small = ab_metrics.tag_queries.load(Ordering::Relaxed);
+        let r_before_small = ab_metrics.tag_rows_fetched.load(Ordering::Relaxed);
+        let small_p1 = store.list_ab_peers(&u_owner, &ab_guid, 1, 2).await.unwrap();
+        let q_delta_small = ab_metrics.tag_queries.load(Ordering::Relaxed) - q_before_small;
+        let r_delta_small = ab_metrics.tag_rows_fetched.load(Ordering::Relaxed) - r_before_small;
+        assert_eq!(small_p1.total, 2);
+        assert_eq!(small_p1.data[0].tags, vec!["alpha", "zeta"]);
+        assert_eq!(small_p1.data[1].tags, vec!["mid"]);
+        assert_eq!(q_delta_small, 1);
+        assert_eq!(r_delta_small, 3);
+
+        // Grow AB with 20 additional peers on later pages, each carrying 3 tags (+60 tag rows).
+        for i in 0..20u32 {
+            store
+                .add_ab_peer(
+                    &u_owner,
+                    &ab_guid,
+                    AddAbPeerInput {
+                        peer_id: format!("8190001{i:02}"),
+                        alias: Some(format!("Later Peer {i}")),
+                        username: None,
+                        hostname: None,
+                        platform: None,
+                        password_hash: None,
+                        password_plain: None,
+                        force_always_relay: false,
+                        rdp_port: None,
+                        rdp_username: None,
+                        note: None,
+                        tags: vec![
+                            "extra-c".to_owned(),
+                            "extra-a".to_owned(),
+                            "extra-b".to_owned(),
+                        ],
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let q_before_large = ab_metrics.tag_queries.load(Ordering::Relaxed);
+        let r_before_large = ab_metrics.tag_rows_fetched.load(Ordering::Relaxed);
+        let large_p1 = store.list_ab_peers(&u_owner, &ab_guid, 1, 2).await.unwrap();
+        let q_delta_large = ab_metrics.tag_queries.load(Ordering::Relaxed) - q_before_large;
+        let r_delta_large = ab_metrics.tag_rows_fetched.load(Ordering::Relaxed) - r_before_large;
+        assert_eq!(large_p1.total, 22);
+        assert_eq!(large_p1.data[0].tags, vec!["alpha", "zeta"]);
+        assert_eq!(large_p1.data[1].tags, vec!["mid"]);
+        assert_eq!(q_delta_large, 1);
+        assert_eq!(
+            r_delta_large, 3,
+            "Perf #1: page-1 tag rows fetched must stay constant (3), not grow with other pages (63)"
+        );
+
+        // Empty page & overflow page must skip the tag query completely (0 queries, 0 rows)
+        for empty_page in [99u64, u64::MAX] {
+            let q_before_empty = ab_metrics.tag_queries.load(Ordering::Relaxed);
+            let r_before_empty = ab_metrics.tag_rows_fetched.load(Ordering::Relaxed);
+            let empty_res = store
+                .list_ab_peers(&u_owner, &ab_guid, empty_page, 2)
+                .await
+                .unwrap();
+            assert_eq!(empty_res.total, 22);
+            assert!(empty_res.data.is_empty());
+            assert_eq!(
+                ab_metrics.tag_queries.load(Ordering::Relaxed) - q_before_empty,
+                0,
+                "Perf #1: empty/overflow AB page {empty_page} must skip tag query"
+            );
+            assert_eq!(
+                ab_metrics.tag_rows_fetched.load(Ordering::Relaxed) - r_before_empty,
+                0
             );
         }
     }

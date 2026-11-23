@@ -1,5 +1,5 @@
 use crate::error::SignalError;
-use crate::server::SignalState;
+use crate::server::{PinnedTargetIdentity, SignalState};
 use cinder_core::{AdmissionHook, PeerBinding, PeerStore};
 use cinder_proto::pb::{RendezvousMessage, rendezvous_message};
 use cinder_proto::{FramedStream, ServerKeyExchange};
@@ -17,6 +17,8 @@ struct TcpSessionCleanup<P: PeerStore, A: AdmissionHook> {
     tx: mpsc::Sender<RendezvousMessage>,
     registered_peer_id: Option<String>,
     registered_binding: Option<PeerBinding>,
+    /// Target identity pinned for the lifetime of this controller TCP connection (audit item A).
+    pinned_target: Option<PinnedTargetIdentity>,
 }
 
 impl<P: PeerStore, A: AdmissionHook> Drop for TcpSessionCleanup<P, A> {
@@ -64,6 +66,7 @@ where
         tx,
         registered_peer_id: None,
         registered_binding: None,
+        pinned_target: None,
     };
 
     let mut framed = FramedStream::new(stream, state.config().max_packet_length);
@@ -211,15 +214,19 @@ where
 {
     match msg.union {
         Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
-            if let Some(immediate_reply) =
-                state.handle_punch_hole_request(ph, norm_addr, false).await
+            if let Some(immediate_reply) = state
+                .handle_punch_hole_request_on_tcp(ph, norm_addr, &mut cleanup.pinned_target)
+                .await
             {
                 framed.send_message(&immediate_reply).await?;
             }
             Ok(true)
         }
         Some(rendezvous_message::Union::RequestRelay(rf)) => {
-            if let Some(immediate_reply) = state.handle_request_relay(rf, norm_addr).await {
+            if let Some(immediate_reply) = state
+                .handle_request_relay_on_tcp(rf, norm_addr, &mut cleanup.pinned_target)
+                .await
+            {
                 framed.send_message(&immediate_reply).await?;
             }
             Ok(true)
@@ -237,7 +244,9 @@ where
             Ok(false)
         }
         Some(rendezvous_message::Union::IceCandidate(ice)) => {
-            state.handle_ice_candidate(ice, norm_addr).await;
+            state
+                .handle_ice_candidate_on_tcp(ice, norm_addr, cleanup.pinned_target.as_ref())
+                .await;
             // Keep candidate-carrying TCP connections open so one lazily-opened
             // connection serves the entire WebRTC trickle (matching 1.5.0 mediator).
             Ok(true)

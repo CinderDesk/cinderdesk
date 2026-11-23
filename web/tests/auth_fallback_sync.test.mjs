@@ -17,7 +17,7 @@ async function createBundledHarness() {
   const entryFile = join(dir, "entry.ts");
   writeFileSync(
     entryFile,
-    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/presenceQueue.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/store/presence.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
+    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/fleetFocus.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/presenceQueue.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/store/presence.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
   );
   await build({
     root: WEB_ROOT,
@@ -952,4 +952,82 @@ test("WEB-1 P3: slow-snapshot coalesced buffer preserves newest post-snapshot la
   assert.equal(rec2.online, false);
   assert.equal(rec2.last_ip, "192.0.2.10", "WEB-1 P3: pre-snapshot IP (seq=9) must not overwrite newer snapshot IP (seq=10)");
   assert.equal(store.getState().lastSeq, 12);
+});
+
+test("Item B: Fleet return focus guard blocks cold-cache & queued rAF focus stealing when user takes focus outside list", async (t) => {
+  const harness = await createBundledHarness();
+  t.after(() => rmSync(harness.dir, { recursive: true, force: true }));
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=item-b-fleet-focus`);
+
+  const body = { id: "body" };
+  const searchInput = { id: "search-input" };
+  const listRow = { id: "row-1" };
+  const listContainer = {
+    contains: (node) => node === listRow,
+  };
+
+  // 1. Normal uninterrupted return (focus on body, not cancelled) -> allowed
+  assert.equal(
+    mod.canApplyFleetFocusRestore({
+      returnFocusCancelled: false,
+      listOwnsFocus: mod.doesListOwnActiveFocus(body, body, listContainer),
+    }),
+    true,
+  );
+
+  // 2. Focus already inside list -> allowed (e.g. live SSE row removal fallback)
+  assert.equal(
+    mod.canApplyFleetFocusRestore({
+      returnFocusCancelled: false,
+      listOwnsFocus: mod.doesListOwnActiveFocus(listRow, body, listContainer),
+    }),
+    true,
+  );
+
+  // 3. Cold-cache return: user focused search input while devicesQuery was still loading -> BLOCKED
+  assert.equal(
+    mod.doesListOwnActiveFocus(searchInput, body, listContainer),
+    false,
+  );
+  assert.equal(
+    mod.canApplyFleetFocusRestore({
+      returnFocusCancelled: false,
+      listOwnsFocus: mod.doesListOwnActiveFocus(searchInput, body, listContainer),
+    }),
+    false,
+  );
+  assert.equal(
+    mod.canApplyFleetFocusRestore({
+      returnFocusCancelled: true,
+      listOwnsFocus: mod.doesListOwnActiveFocus(body, body, listContainer),
+    }),
+    false,
+  );
+
+  // 4. Queued rAF retry: user Tabbed or clicked outside before rAF fired -> BLOCKED even if element later mounts
+  let returnFocusCancelled = false;
+  let activeElement = body;
+  let focusedEl = null;
+  const runTryFocus = (mountedRow) => {
+    const allowed = mod.canApplyFleetFocusRestore({
+      returnFocusCancelled,
+      listOwnsFocus: mod.doesListOwnActiveFocus(activeElement, body, listContainer),
+    });
+    if (!allowed) return false;
+    if (mountedRow) {
+      focusedEl = mountedRow;
+      activeElement = mountedRow;
+      return true;
+    }
+    return false;
+  };
+  // Attempt 1: row not yet mounted
+  assert.equal(runTryFocus(null), false);
+  // Before next rAF, user focuses search input (cancelling return focus)
+  returnFocusCancelled = true;
+  activeElement = searchInput;
+  // Attempt 2: row is now mounted, but rAF MUST NOT steal focus!
+  assert.equal(runTryFocus(listRow), false);
+  assert.equal(focusedEl, null);
+  assert.equal(activeElement, searchInput);
 });

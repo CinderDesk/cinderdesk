@@ -7,6 +7,7 @@ pub mod extract;
 pub mod metrics_server;
 pub mod server;
 pub mod spa;
+pub mod sse_coalesce;
 
 pub use error::ApiError;
 pub use metrics_server::{MetricsServer, build_metrics_router, install_prometheus_recorder};

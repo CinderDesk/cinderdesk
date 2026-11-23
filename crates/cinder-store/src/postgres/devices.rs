@@ -520,10 +520,7 @@ impl PgStore {
         page_size: u64,
         status_filter: Option<i32>,
     ) -> Result<Page<Device>, StoreError> {
-        let page = current.max(1);
-        let clamped_size = page_size.clamp(1, 200);
-        let limit = clamped_size as i64;
-        let offset = ((page - 1) * clamped_size) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 200);
         let is_admin = requester.is_admin();
         let req_uid = parse_uuid(&requester.id, "requester.id")?;
         let status_mode: i32 = match status_filter {
@@ -535,7 +532,17 @@ impl PgStore {
         let (total,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*)
              FROM devices d
-             WHERE ($1 OR d.owner_user_id = $2)
+             WHERE (
+                 $1
+                 OR d.owner_user_id = $2
+                 OR d.device_group_id IN (
+                     SELECT a.device_group_id FROM device_group_acls a
+                     WHERE (a.principal_type = 'user' AND a.principal_id = $2)
+                        OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                            SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $2
+                        ))
+                 )
+             )
                AND (
                    $3 = -1
                    OR ($3 = 1 AND d.status != 'blocked')
@@ -547,6 +554,12 @@ impl PgStore {
         .bind(status_mode)
         .fetch_one(&self.pool)
         .await?;
+        let Some(offset) = pagination.offset else {
+            return Ok(Page {
+                total: total.max(0) as u64,
+                data: Vec::new(),
+            });
+        };
 
         let rows: Vec<PgDeviceJoinedRow> = sqlx::query_as(
             "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
@@ -558,19 +571,29 @@ impl PgStore {
              FROM devices d
              LEFT JOIN users u ON u.id = d.owner_user_id
              LEFT JOIN device_groups dg ON dg.id = d.device_group_id
-             WHERE ($1 OR d.owner_user_id = $2)
+             WHERE (
+                 $1
+                 OR d.owner_user_id = $2
+                 OR d.device_group_id IN (
+                     SELECT a.device_group_id FROM device_group_acls a
+                     WHERE (a.principal_type = 'user' AND a.principal_id = $2)
+                        OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                            SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $2
+                        ))
+                 )
+             )
                AND (
                    $3 = -1
                    OR ($3 = 1 AND d.status != 'blocked')
                    OR ($3 = 0 AND d.status = 'blocked')
                )
-             ORDER BY d.updated_at DESC, d.peer_id ASC
+             ORDER BY d.peer_id ASC
              LIMIT $4 OFFSET $5",
         )
         .bind(is_admin)
         .bind(req_uid)
         .bind(status_mode)
-        .bind(limit)
+        .bind(pagination.limit)
         .bind(offset)
         .fetch_all(&self.pool)
         .await?;
@@ -587,19 +610,22 @@ impl PgStore {
         current: u64,
         page_size: u64,
     ) -> Result<Page<DeviceGroupItem>, StoreError> {
-        let page = current.max(1);
-        let clamped_size = page_size.clamp(1, 200);
-        let limit = clamped_size as i64;
-        let offset = ((page - 1) * clamped_size) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 200);
 
         if requester.is_admin() {
             let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM device_groups")
                 .fetch_one(&self.pool)
                 .await?;
+            let Some(offset) = pagination.offset else {
+                return Ok(Page {
+                    total: total.max(0) as u64,
+                    data: Vec::new(),
+                });
+            };
             let rows: Vec<(Uuid, String)> = sqlx::query_as(
                 "SELECT id, name FROM device_groups ORDER BY name_norm ASC LIMIT $1 OFFSET $2",
             )
-            .bind(limit)
+            .bind(pagination.limit)
             .bind(offset)
             .fetch_all(&self.pool)
             .await?;
@@ -616,32 +642,40 @@ impl PgStore {
         } else {
             let uid = parse_uuid(&requester.id, "requester.id")?;
             let (total,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(DISTINCT dg.id)
+                "SELECT COUNT(*)
                  FROM device_groups dg
-                 INNER JOIN device_group_acls acl ON acl.device_group_id = dg.id
-                 WHERE (acl.principal_type = 'user' AND acl.principal_id = $1)
-                    OR (acl.principal_type = 'user_group' AND acl.principal_id IN (
-                        SELECT user_group_id FROM user_group_members WHERE user_id = $2
-                    ))",
+                 WHERE dg.id IN (
+                     SELECT acl.device_group_id FROM device_group_acls acl
+                     WHERE (acl.principal_type = 'user' AND acl.principal_id = $1)
+                        OR (acl.principal_type = 'user_group' AND acl.principal_id IN (
+                            SELECT user_group_id FROM user_group_members WHERE user_id = $1
+                        ))
+                 )",
             )
-            .bind(uid)
             .bind(uid)
             .fetch_one(&self.pool)
             .await?;
+            let Some(offset) = pagination.offset else {
+                return Ok(Page {
+                    total: total.max(0) as u64,
+                    data: Vec::new(),
+                });
+            };
             let rows: Vec<(Uuid, String)> = sqlx::query_as(
-                "SELECT DISTINCT dg.id, dg.name
+                "SELECT dg.id, dg.name
                  FROM device_groups dg
-                 INNER JOIN device_group_acls acl ON acl.device_group_id = dg.id
-                 WHERE (acl.principal_type = 'user' AND acl.principal_id = $1)
-                    OR (acl.principal_type = 'user_group' AND acl.principal_id IN (
-                        SELECT user_group_id FROM user_group_members WHERE user_id = $2
-                    ))
-                 ORDER BY dg.name ASC
-                 LIMIT $3 OFFSET $4",
+                 WHERE dg.id IN (
+                     SELECT acl.device_group_id FROM device_group_acls acl
+                     WHERE (acl.principal_type = 'user' AND acl.principal_id = $1)
+                        OR (acl.principal_type = 'user_group' AND acl.principal_id IN (
+                            SELECT user_group_id FROM user_group_members WHERE user_id = $1
+                        ))
+                 )
+                 ORDER BY dg.name_norm ASC
+                 LIMIT $2 OFFSET $3",
             )
             .bind(uid)
-            .bind(uid)
-            .bind(limit)
+            .bind(pagination.limit)
             .bind(offset)
             .fetch_all(&self.pool)
             .await?;

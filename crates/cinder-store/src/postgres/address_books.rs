@@ -148,10 +148,7 @@ impl PgStore {
         page_size: u64,
     ) -> Result<Page<AddressBookProfile>, StoreError> {
         let uid = parse_uuid(&user.id, "user.id")?;
-        let page = current.max(1);
-        let clamped_size = page_size.clamp(1, 200);
-        let limit = clamped_size as i64;
-        let offset = ((page - 1) * clamped_size) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 200);
 
         let (total,): (i64,) = sqlx::query_as(
             "SELECT COUNT(DISTINCT ab.id)
@@ -170,6 +167,12 @@ impl PgStore {
         .bind(uid)
         .fetch_one(&self.pool)
         .await?;
+        let Some(offset) = pagination.offset else {
+            return Ok(Page {
+                total: total.max(0) as u64,
+                data: Vec::new(),
+            });
+        };
 
         let rows: Vec<PgAbProfileRow> = sqlx::query_as(
             "SELECT ab.id AS guid, ab.name, COALESCE(u.username, '') AS owner, ab.note,
@@ -195,7 +198,7 @@ impl PgStore {
         )
         .bind(uid)
         .bind(uid)
-        .bind(limit)
+        .bind(pagination.limit)
         .bind(offset)
         .fetch_all(&self.pool)
         .await?;
@@ -283,16 +286,19 @@ impl PgStore {
         let _ = self.authorize_ab_access(user, ab_guid).await?;
         let ab_id = parse_uuid(ab_guid, "ab_guid")?;
 
-        let page = current.max(1);
-        let clamped_size = page_size.clamp(1, 200);
-        let limit = clamped_size as i64;
-        let offset = ((page - 1) * clamped_size) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 200);
 
         let (total,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM address_book_peers WHERE ab_id = $1")
                 .bind(ab_id)
                 .fetch_one(&self.pool)
                 .await?;
+        let Some(offset) = pagination.offset else {
+            return Ok(Page {
+                total: total.max(0) as u64,
+                data: Vec::new(),
+            });
+        };
 
         let rows: Vec<PgAbPeerRow> = sqlx::query_as(
             "SELECT p.id, p.peer_id, p.alias,
@@ -309,28 +315,35 @@ impl PgStore {
              LIMIT $2 OFFSET $3",
         )
         .bind(ab_id)
-        .bind(limit)
+        .bind(pagination.limit)
         .bind(offset)
         .fetch_all(&self.pool)
         .await?;
 
-        let tag_pairs: Vec<PgPeerTagPairRow> = sqlx::query_as(
-            "SELECT pt.ab_peer_id, t.name AS tag_name
-             FROM address_book_peer_tags pt
-             INNER JOIN address_book_tags t ON t.ab_id = pt.ab_id AND t.id = pt.tag_id
-             WHERE pt.ab_id = $1
-             ORDER BY t.name ASC",
-        )
-        .bind(ab_id)
-        .fetch_all(&self.pool)
-        .await?;
-
         let mut tags_by_peer: HashMap<Uuid, Vec<String>> = HashMap::new();
-        for pair in tag_pairs {
-            tags_by_peer
-                .entry(pair.ab_peer_id)
-                .or_default()
-                .push(pair.tag_name);
+        if !rows.is_empty() {
+            let page_peer_ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+            let tag_pairs: Vec<PgPeerTagPairRow> = sqlx::query_as(
+                "SELECT pt.ab_peer_id, t.name AS tag_name
+                 FROM address_book_peer_tags pt
+                 INNER JOIN address_book_tags t ON t.ab_id = pt.ab_id AND t.id = pt.tag_id
+                 WHERE pt.ab_id = $1 AND pt.ab_peer_id = ANY($2)
+                 ORDER BY t.name ASC",
+            )
+            .bind(ab_id)
+            .bind(&page_peer_ids)
+            .fetch_all(&self.pool)
+            .await?;
+            metrics::counter!("cinder_store_ab_tag_queries_total").increment(1);
+            metrics::counter!("cinder_store_ab_tag_rows_fetched_total")
+                .increment(tag_pairs.len() as u64);
+
+            for pair in tag_pairs {
+                tags_by_peer
+                    .entry(pair.ab_peer_id)
+                    .or_default()
+                    .push(pair.tag_name);
+            }
         }
 
         let mut data = Vec::with_capacity(rows.len());

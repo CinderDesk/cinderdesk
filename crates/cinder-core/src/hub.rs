@@ -206,6 +206,7 @@ pub struct CompletedSession {
 struct LinearizedState {
     seq: u64,
     writes_frozen: bool,
+    online_count: usize,
     peers: HashMap<String, PeerPresence>,
     dirty_peers: HashMap<(String, Option<PeerBinding>), DirtyPresence>,
 }
@@ -313,10 +314,10 @@ impl RuntimeHub {
         if guard.writes_frozen {
             return None;
         }
-        let was_online_same_binding = guard
-            .peers
-            .get(peer_id)
-            .is_some_and(|p| p.online && p.binding == binding);
+        let (was_online, was_online_same_binding) =
+            guard.peers.get(peer_id).map_or((false, false), |p| {
+                (p.online, p.online && p.binding == binding)
+            });
         guard.peers.insert(
             peer_id.to_owned(),
             PeerPresence {
@@ -329,6 +330,9 @@ impl RuntimeHub {
                 last_seen_utc: now_utc,
             },
         );
+        if !was_online {
+            guard.online_count = guard.online_count.saturating_add(1);
+        }
         guard.dirty_peers.insert(
             (peer_id.to_owned(), binding.clone()),
             DirtyPresence {
@@ -341,8 +345,7 @@ impl RuntimeHub {
         if !was_online_same_binding {
             guard.seq = guard.seq.saturating_add(1);
             let seq = guard.seq;
-            let online_total = guard.peers.values().filter(|p| p.online).count() as f64;
-            metrics::gauge!("cinder_peers_online").set(online_total);
+            metrics::gauge!("cinder_peers_online").set(guard.online_count as f64);
             let _ = self.events_tx.send(SequencedEvent {
                 seq,
                 event: RuntimeEvent::PeerOnline {
@@ -447,10 +450,10 @@ impl RuntimeHub {
         {
             entry.online = false;
             let binding = entry.binding.clone();
+            guard.online_count = guard.online_count.saturating_sub(1);
             guard.seq = guard.seq.saturating_add(1);
             let seq = guard.seq;
-            let online_total = guard.peers.values().filter(|p| p.online).count() as f64;
-            metrics::gauge!("cinder_peers_online").set(online_total);
+            metrics::gauge!("cinder_peers_online").set(guard.online_count as f64);
             let _ = self.events_tx.send(SequencedEvent {
                 seq,
                 event: RuntimeEvent::PeerOffline {
@@ -510,10 +513,17 @@ impl RuntimeHub {
             });
         }
         if !expired.is_empty() {
-            let online_total = guard.peers.values().filter(|p| p.online).count() as f64;
-            metrics::gauge!("cinder_peers_online").set(online_total);
+            guard.online_count = guard.online_count.saturating_sub(expired.len());
+            metrics::gauge!("cinder_peers_online").set(guard.online_count as f64);
         }
         expired.len()
+    }
+
+    /// Returns the incrementally maintained count of currently online peers in O(1).
+    #[must_use]
+    pub fn online_count(&self) -> usize {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.online_count
     }
 
     #[must_use]
@@ -1143,5 +1153,121 @@ mod tests {
         assert!(hub.drain_dirty_presence().is_empty());
         hub.requeue_dirty_presence(&drained);
         assert_eq!(hub.drain_dirty_presence().len(), 1);
+    }
+
+    #[test]
+    fn perf3_hub_online_count_invariants_and_5k_write_lock_bench() {
+        let hub = RuntimeHub::new();
+        let addr1 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 21116));
+        let addr2 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 2), 21116));
+
+        // 1. Bulk 5,000 devices online
+        let t_online = Instant::now();
+        for i in 0..5_000u32 {
+            let pid = format!("91000{i:04}");
+            let b = PeerBinding {
+                device_id: format!("dev-{i:04}"),
+                binding_version: 1,
+            };
+            hub.record_peer_seen_bound(&pid, Some(b), addr1, true);
+        }
+        let d_online = t_online.elapsed();
+
+        let snap1 = hub.presence_snapshot(Duration::from_secs(300));
+        assert_eq!(snap1.items.iter().filter(|p| p.online).count(), 5_000);
+        assert_eq!(hub.online_count(), 5_000);
+
+        // 2. Duplicate re-registrations with same binding (must keep online count == 5,000)
+        for i in 0..500u32 {
+            let pid = format!("91000{i:04}");
+            let b = PeerBinding {
+                device_id: format!("dev-{i:04}"),
+                binding_version: 1,
+            };
+            hub.record_peer_seen_bound(&pid, Some(b), addr1, true);
+        }
+        assert_eq!(hub.online_count(), 5_000);
+
+        // 3. Binding swaps on already-online peers (must emit event yet keep online count == 5,000!)
+        let t_rebind = Instant::now();
+        for i in 0..5_000u32 {
+            let pid = format!("91000{i:04}");
+            let b2 = PeerBinding {
+                device_id: format!("dev-rebind-{i:04}"),
+                binding_version: 2,
+            };
+            hub.record_peer_seen_bound(&pid, Some(b2), addr2, true);
+        }
+        let d_rebind = t_rebind.elapsed();
+        let snap2 = hub.presence_snapshot(Duration::from_secs(300));
+        assert_eq!(snap2.items.iter().filter(|p| p.online).count(), 5_000);
+        assert_eq!(hub.online_count(), 5_000);
+
+        // 4. Mismatched offline guards (wrong binding or wrong addr) must NOT change count
+        for i in 0..500u32 {
+            let pid = format!("91000{i:04}");
+            let stale_b = PeerBinding {
+                device_id: format!("dev-{i:04}"),
+                binding_version: 1,
+            };
+            hub.mark_peer_offline_bound(&pid, Some(&stale_b), true, Some(addr2));
+            hub.mark_peer_offline_bound(&pid, None, true, Some(addr1));
+        }
+        assert_eq!(hub.online_count(), 5_000);
+
+        // 5. Mark 2,500 peers offline cleanly
+        let t_offline = Instant::now();
+        for i in 0..2_500u32 {
+            let pid = format!("91000{i:04}");
+            let b2 = PeerBinding {
+                device_id: format!("dev-rebind-{i:04}"),
+                binding_version: 2,
+            };
+            hub.mark_peer_offline_bound(&pid, Some(&b2), true, Some(addr2));
+        }
+        let d_offline = t_offline.elapsed();
+        let snap3 = hub.presence_snapshot(Duration::from_secs(300));
+        assert_eq!(snap3.items.iter().filter(|p| p.online).count(), 2_500);
+        assert_eq!(hub.online_count(), 2_500);
+
+        // 6. Bulk TTL expiry for 1,000 of the remaining 2,500 online peers
+        {
+            let mut guard = hub.state.write().unwrap();
+            let old_mono = Instant::now()
+                .checked_sub(Duration::from_secs(600))
+                .unwrap_or_else(Instant::now);
+            for i in 2_500..3_500u32 {
+                let pid = format!("91000{i:04}");
+                if let Some(entry) = guard.peers.get_mut(&pid) {
+                    entry.last_seen_mono = old_mono;
+                }
+            }
+        }
+        let expired = hub.expire_stale_peers(Duration::from_secs(90));
+        assert_eq!(expired, 1_000);
+        let snap4 = hub.presence_snapshot(Duration::from_secs(300));
+        assert_eq!(snap4.items.iter().filter(|p| p.online).count(), 1_500);
+        assert_eq!(hub.online_count(), 1_500);
+
+        // 7. Re-online 500 previously offline peers -> 2,000 online
+        for i in 0..500u32 {
+            let pid = format!("91000{i:04}");
+            let b2 = PeerBinding {
+                device_id: format!("dev-rebind-{i:04}"),
+                binding_version: 2,
+            };
+            hub.record_peer_seen_bound(&pid, Some(b2), addr2, true);
+        }
+        let snap5 = hub.presence_snapshot(Duration::from_secs(300));
+        assert_eq!(snap5.items.iter().filter(|p| p.online).count(), 2_000);
+        assert_eq!(hub.online_count(), 2_000);
+
+        println!(
+            "[HUB BENCH 5K] online_5k={:.3}ms rebind_5k={:.3}ms offline_2.5k={:.3}ms total={:.3}ms",
+            d_online.as_secs_f64() * 1000.0,
+            d_rebind.as_secs_f64() * 1000.0,
+            d_offline.as_secs_f64() * 1000.0,
+            (d_online + d_rebind + d_offline).as_secs_f64() * 1000.0,
+        );
     }
 }

@@ -565,10 +565,7 @@ impl SqliteStore {
         page_size: u64,
         status_filter: Option<i32>,
     ) -> Result<Page<Device>, StoreError> {
-        let page = current.max(1);
-        let clamped_size = page_size.clamp(1, 200);
-        let limit = clamped_size as i64;
-        let offset = ((page - 1) * clamped_size) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 200);
 
         let status_clause = match status_filter {
             Some(1) => "d.status != 'blocked'",
@@ -581,6 +578,12 @@ impl SqliteStore {
             let (total,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(count_sql))
                 .fetch_one(&self.read_pool)
                 .await?;
+            let Some(offset) = pagination.offset else {
+                return Ok(Page {
+                    total: total.max(0) as u64,
+                    data: Vec::new(),
+                });
+            };
 
             let list_sql = format!(
                 "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
@@ -597,7 +600,7 @@ impl SqliteStore {
                  LIMIT ? OFFSET ?"
             );
             let rows: Vec<DeviceJoinedRow> = sqlx::query_as(sqlx::AssertSqlSafe(list_sql))
-                .bind(limit)
+                .bind(pagination.limit)
                 .bind(offset)
                 .fetch_all(&self.read_pool)
                 .await?;
@@ -626,6 +629,12 @@ impl SqliteStore {
                 .bind(&requester.id)
                 .fetch_one(&self.read_pool)
                 .await?;
+            let Some(offset) = pagination.offset else {
+                return Ok(Page {
+                    total: total.max(0) as u64,
+                    data: Vec::new(),
+                });
+            };
 
             let list_sql = format!(
                 "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
@@ -655,7 +664,7 @@ impl SqliteStore {
                 .bind(&requester.id)
                 .bind(&requester.id)
                 .bind(&requester.id)
-                .bind(limit)
+                .bind(pagination.limit)
                 .bind(offset)
                 .fetch_all(&self.read_pool)
                 .await?;
@@ -673,19 +682,22 @@ impl SqliteStore {
         current: u64,
         page_size: u64,
     ) -> Result<Page<DeviceGroupItem>, StoreError> {
-        let page = current.max(1);
-        let clamped_size = page_size.clamp(1, 200);
-        let limit = clamped_size as i64;
-        let offset = ((page - 1) * clamped_size) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 200);
 
         if requester.is_admin() {
             let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM device_groups")
                 .fetch_one(&self.read_pool)
                 .await?;
+            let Some(offset) = pagination.offset else {
+                return Ok(Page {
+                    total: total.max(0) as u64,
+                    data: Vec::new(),
+                });
+            };
             let rows: Vec<DeviceGroupRow> = sqlx::query_as(
                 "SELECT id, name FROM device_groups ORDER BY name_norm ASC LIMIT ? OFFSET ?",
             )
-            .bind(limit)
+            .bind(pagination.limit)
             .bind(offset)
             .fetch_all(&self.read_pool)
             .await?;
@@ -714,6 +726,12 @@ impl SqliteStore {
             .bind(&requester.id)
             .fetch_one(&self.read_pool)
             .await?;
+            let Some(offset) = pagination.offset else {
+                return Ok(Page {
+                    total: total.max(0) as u64,
+                    data: Vec::new(),
+                });
+            };
 
             let rows: Vec<DeviceGroupRow> = sqlx::query_as(
                 "SELECT id, name FROM device_groups
@@ -729,7 +747,7 @@ impl SqliteStore {
             )
             .bind(&requester.id)
             .bind(&requester.id)
-            .bind(limit)
+            .bind(pagination.limit)
             .bind(offset)
             .fetch_all(&self.read_pool)
             .await?;

@@ -563,10 +563,7 @@ impl PgStore {
         current: u64,
         page_size: u64,
     ) -> Result<Page<User>, StoreError> {
-        let page = current.max(1);
-        let clamped_size = page_size.clamp(1, 200);
-        let limit = clamped_size as i64;
-        let offset = ((page - 1) * clamped_size) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 200);
 
         let search_pat = search
             .map(str::trim)
@@ -586,6 +583,12 @@ impl PgStore {
                 .bind(&pat)
                 .fetch_one(&self.pool)
                 .await?;
+                let Some(offset) = pagination.offset else {
+                    return Ok(Page {
+                        total: t.max(0) as u64,
+                        data: Vec::new(),
+                    });
+                };
                 let r: Vec<PgAdminUserRow> = sqlx::query_as(
                     "SELECT id, username, email, display_name, password_hash, role, is_active,
                             totp_enabled, token_version, note, last_login_at, created_at, updated_at
@@ -593,13 +596,13 @@ impl PgStore {
                      WHERE username_norm LIKE $1
                         OR COALESCE(email_norm, '') LIKE $2
                         OR LOWER(COALESCE(display_name, '')) LIKE $3
-                     ORDER BY created_at DESC, username_norm ASC
+                     ORDER BY username_norm ASC
                      LIMIT $4 OFFSET $5",
                 )
                 .bind(&pat)
                 .bind(&pat)
                 .bind(&pat)
-                .bind(limit)
+                .bind(pagination.limit)
                 .bind(offset)
                 .fetch_all(&self.pool)
                 .await?;
@@ -609,14 +612,20 @@ impl PgStore {
                 let (t,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
                     .fetch_one(&self.pool)
                     .await?;
+                let Some(offset) = pagination.offset else {
+                    return Ok(Page {
+                        total: t.max(0) as u64,
+                        data: Vec::new(),
+                    });
+                };
                 let r: Vec<PgAdminUserRow> = sqlx::query_as(
                     "SELECT id, username, email, display_name, password_hash, role, is_active,
                             totp_enabled, token_version, note, last_login_at, created_at, updated_at
                      FROM users
-                     ORDER BY created_at DESC, username_norm ASC
+                     ORDER BY username_norm ASC
                      LIMIT $1 OFFSET $2",
                 )
-                .bind(limit)
+                .bind(pagination.limit)
                 .bind(offset)
                 .fetch_all(&self.pool)
                 .await?;
@@ -943,10 +952,7 @@ impl PgStore {
         current: u64,
         page_size: u64,
     ) -> Result<Page<Device>, StoreError> {
-        let page = current.max(1);
-        let clamped_size = page_size.clamp(1, 5000);
-        let limit = clamped_size as i64;
-        let offset = ((page - 1) * clamped_size) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 5000);
         let is_op = principal.is_operator_or_admin();
         let uid = if is_op {
             Uuid::nil()
@@ -983,6 +989,12 @@ impl PgStore {
         .bind(&search_pat)
         .fetch_one(&self.pool)
         .await?;
+        let Some(offset) = pagination.offset else {
+            return Ok(Page {
+                total: total.max(0) as u64,
+                data: Vec::new(),
+            });
+        };
 
         let rows: Vec<PgDeviceJoinedRow> = sqlx::query_as(
             "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
@@ -1013,7 +1025,7 @@ impl PgStore {
         .bind(uid)
         .bind(status_filter)
         .bind(&search_pat)
-        .bind(limit)
+        .bind(pagination.limit)
         .bind(offset)
         .fetch_all(&self.pool)
         .await?;

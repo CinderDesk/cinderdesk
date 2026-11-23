@@ -18,6 +18,10 @@ import {
   Server,
 } from "lucide-react";
 import { type AdminDevice, adminApi } from "../lib/api";
+import {
+  canApplyFleetFocusRestore,
+  doesListOwnActiveFocus,
+} from "../lib/fleetFocus";
 import { formatRelativeTime } from "../lib/format";
 import {
   AdmissionBadge,
@@ -129,6 +133,7 @@ function FleetRow({
  */
 function VirtualizedFleetList({
   containerRef,
+  returnFocusCancelledRef,
   devices,
   focusedPeerId,
   lastFocusedIndex,
@@ -141,6 +146,7 @@ function VirtualizedFleetList({
   onFocusPeer,
 }: {
   containerRef: RefObject<HTMLDivElement | null>;
+  returnFocusCancelledRef: RefObject<boolean>;
   devices: AdminDevice[];
   focusedPeerId: string | null;
   lastFocusedIndex: number;
@@ -213,6 +219,23 @@ function VirtualizedFleetList({
     let rafId: number | null = null;
     const tryFocus = () => {
       if (cancelled) return;
+      // Item B: Re-check right before focusing (and before fallback) so any user click,
+      // typing, or Tab outside the list that occurred while a rAF retry was queued wins.
+      const listOwnsFocus = doesListOwnActiveFocus(
+        document.activeElement,
+        document.body,
+        parentRef.current,
+      );
+      if (
+        !canApplyFleetFocusRestore({
+          returnFocusCancelled: returnFocusCancelledRef.current,
+          listOwnsFocus,
+        })
+      ) {
+        listHasFocusRef.current = false;
+        onClearPendingFocus();
+        return;
+      }
       const el = parentRef.current?.querySelector<HTMLButtonElement>(
         `button[data-peer-id="${CSS.escape(pendingPeerId)}"]`,
       );
@@ -228,7 +251,18 @@ function VirtualizedFleetList({
       } else {
         listHasFocusRef.current = false;
         onClearPendingFocus();
-        onFallbackFocus();
+        if (
+          canApplyFleetFocusRestore({
+            returnFocusCancelled: returnFocusCancelledRef.current,
+            listOwnsFocus: doesListOwnActiveFocus(
+              document.activeElement,
+              document.body,
+              parentRef.current,
+            ),
+          })
+        ) {
+          onFallbackFocus();
+        }
       }
     };
     tryFocus();
@@ -238,7 +272,14 @@ function VirtualizedFleetList({
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [parentRef, pendingPeerId, pendingIndex, onClearPendingFocus, onFallbackFocus]);
+  }, [
+    parentRef,
+    returnFocusCancelledRef,
+    pendingPeerId,
+    pendingIndex,
+    onClearPendingFocus,
+    onFallbackFocus,
+  ]);
 
   const virtualItems = virtualizer.getVirtualItems();
 
@@ -384,10 +425,51 @@ export function FleetView({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listContainerRef = useRef<HTMLDivElement>(null);
   const mountedReturnCheckedRef = useRef(false);
+  // Item B: Cancellable token shared across initial cold-cache return and queued rAF retries.
+  // Any user focus, pointerdown, typing, or Tab outside the virtualized list cancels pending
+  // automatic focus restoration so user input is never interrupted.
+  const returnFocusCancelledRef = useRef(false);
   const [pendingFocusTarget, setPendingFocusTarget] = useState<{
     peerId: string;
     index: number;
   } | null>(null);
+
+  const cancelReturnFocus = useCallback(() => {
+    returnFocusCancelledRef.current = true;
+    setPendingFocusTarget(null);
+  }, []);
+
+  useEffect(() => {
+    const isOutsideList = (target: EventTarget | null) =>
+      target instanceof Node && !listContainerRef.current?.contains(target);
+
+    const onFocusIn = (ev: FocusEvent) => {
+      if (isOutsideList(ev.target)) {
+        returnFocusCancelledRef.current = true;
+        setPendingFocusTarget(null);
+      }
+    };
+    const onPointerDown = (ev: PointerEvent) => {
+      if (isOutsideList(ev.target)) {
+        returnFocusCancelledRef.current = true;
+        setPendingFocusTarget(null);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Tab" && isOutsideList(ev.target)) {
+        returnFocusCancelledRef.current = true;
+        setPendingFocusTarget(null);
+      }
+    };
+    document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, []);
 
   const byPeerId = usePresenceStore((s) =>
     onlineFilter === "all" ? null : s.byPeerId,
@@ -474,14 +556,18 @@ export function FleetView({
   useEffect(() => {
     if (!focusResolution) return;
     const isInitialReturn = !mountedReturnCheckedRef.current;
-    const active = document.activeElement;
-    // Never steal DOM focus away from search input, filter buttons, or any control outside
-    // the virtualized list when user typing/filtering excludes the remembered peer row.
-    const listOwnsFocus =
-      !active ||
-      active === document.body ||
-      Boolean(listContainerRef.current?.contains(active));
-    const canMoveDomFocus = isInitialReturn || listOwnsFocus;
+    // Item B: Never steal DOM focus away from search input, filter buttons, or any control
+    // outside the virtualized list — including on cold-cache return when the user began typing
+    // or Tabbing while `devicesQuery` was still loading.
+    const listOwnsFocus = doesListOwnActiveFocus(
+      document.activeElement,
+      document.body,
+      listContainerRef.current,
+    );
+    const canMoveDomFocus = canApplyFleetFocusRestore({
+      returnFocusCancelled: returnFocusCancelledRef.current,
+      listOwnsFocus,
+    });
 
     if (focusResolution.kind === "present") {
       if (focusResolution.index !== lastFocusedIndex) {
@@ -489,17 +575,19 @@ export function FleetView({
       }
       if (isInitialReturn) {
         mountedReturnCheckedRef.current = true;
-        setPendingFocusTarget({
-          peerId: focusResolution.peerId,
-          index: focusResolution.index,
-        });
+        if (canMoveDomFocus) {
+          setPendingFocusTarget({
+            peerId: focusResolution.peerId,
+            index: focusResolution.index,
+          });
+        }
       }
       return;
     }
     mountedReturnCheckedRef.current = true;
     if (focusResolution.kind === "fallback") {
-      setFocusedPeer(focusResolution.peerId, focusResolution.index);
       if (canMoveDomFocus) {
+        setFocusedPeer(focusResolution.peerId, focusResolution.index);
         setPendingFocusTarget({
           peerId: focusResolution.peerId,
           index: focusResolution.index,
@@ -507,8 +595,8 @@ export function FleetView({
       }
     } else {
       setPendingFocusTarget(null);
-      setFocusedPeer(null, -1);
       if (canMoveDomFocus) {
+        setFocusedPeer(null, -1);
         searchInputRef.current?.focus();
       }
     }
@@ -596,7 +684,11 @@ export function FleetView({
               ref={searchInputRef}
               type="search"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onFocus={cancelReturnFocus}
+              onChange={(e) => {
+                cancelReturnFocus();
+                setSearch(e.target.value);
+              }}
               placeholder="Filter by ID, alias, hostname, OS, or IP..."
               className="w-full bg-transparent text-sm outline-none"
             />
@@ -710,6 +802,7 @@ export function FleetView({
         ) : (
           <VirtualizedFleetList
             containerRef={listContainerRef}
+            returnFocusCancelledRef={returnFocusCancelledRef}
             devices={filteredDevices}
             focusedPeerId={focusedPeerId}
             lastFocusedIndex={lastFocusedIndex}
@@ -722,7 +815,10 @@ export function FleetView({
               setFocusedPeer(peerId, idx);
               onSelectDevice(peerId);
             }}
-            onFocusPeer={(peerId, idx) => setFocusedPeer(peerId, idx)}
+            onFocusPeer={(peerId, idx) => {
+              returnFocusCancelledRef.current = false;
+              setFocusedPeer(peerId, idx);
+            }}
           />
         )}
 

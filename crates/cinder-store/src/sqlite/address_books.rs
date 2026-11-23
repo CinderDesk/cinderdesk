@@ -146,10 +146,7 @@ impl SqliteStore {
         current: u64,
         page_size: u64,
     ) -> Result<Page<AddressBookProfile>, StoreError> {
-        let page = current.max(1);
-        let clamped_size = page_size.clamp(1, 200);
-        let limit = clamped_size as i64;
-        let offset = ((page - 1) * clamped_size) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 200);
 
         let (total,): (i64,) = sqlx::query_as(
             "SELECT COUNT(DISTINCT ab.id)
@@ -168,6 +165,12 @@ impl SqliteStore {
         .bind(&user.id)
         .fetch_one(&self.read_pool)
         .await?;
+        let Some(offset) = pagination.offset else {
+            return Ok(Page {
+                total: total.max(0) as u64,
+                data: Vec::new(),
+            });
+        };
 
         let rows: Vec<AbProfileRow> = sqlx::query_as(
             "SELECT ab.id AS guid, ab.name, COALESCE(u.username, '') AS owner, ab.note,
@@ -193,7 +196,7 @@ impl SqliteStore {
         )
         .bind(&user.id)
         .bind(&user.id)
-        .bind(limit)
+        .bind(pagination.limit)
         .bind(offset)
         .fetch_all(&self.read_pool)
         .await?;
@@ -278,16 +281,19 @@ impl SqliteStore {
     ) -> Result<Page<AddressBookPeer>, StoreError> {
         let _ = self.authorize_ab_access(user, ab_guid).await?;
 
-        let page = current.max(1);
-        let clamped_size = page_size.clamp(1, 200);
-        let limit = clamped_size as i64;
-        let offset = ((page - 1) * clamped_size) as i64;
+        let pagination = crate::resolve_pagination(current, page_size, 200);
 
         let (total,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM address_book_peers WHERE ab_id = ?")
                 .bind(ab_guid)
                 .fetch_one(&self.read_pool)
                 .await?;
+        let Some(offset) = pagination.offset else {
+            return Ok(Page {
+                total: total.max(0) as u64,
+                data: Vec::new(),
+            });
+        };
 
         // F14: For same-server peers, prefer fresh device telemetry (`devices.os_username`,
         // `devices.hostname`, `devices.platform`) while falling back to the AB copy when absent;
@@ -307,28 +313,39 @@ impl SqliteStore {
              LIMIT ? OFFSET ?",
         )
         .bind(ab_guid)
-        .bind(limit)
+        .bind(pagination.limit)
         .bind(offset)
         .fetch_all(&self.read_pool)
         .await?;
 
-        let tag_pairs: Vec<PeerTagPairRow> = sqlx::query_as(
-            "SELECT pt.ab_peer_id, t.name AS tag_name
-             FROM address_book_peer_tags pt
-             INNER JOIN address_book_tags t ON t.ab_id = pt.ab_id AND t.id = pt.tag_id
-             WHERE pt.ab_id = ?
-             ORDER BY t.name ASC",
-        )
-        .bind(ab_guid)
-        .fetch_all(&self.read_pool)
-        .await?;
-
         let mut tags_by_peer: HashMap<String, Vec<String>> = HashMap::new();
-        for pair in tag_pairs {
-            tags_by_peer
-                .entry(pair.ab_peer_id)
-                .or_default()
-                .push(pair.tag_name);
+        if !rows.is_empty() {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                "SELECT pt.ab_peer_id, t.name AS tag_name
+                 FROM address_book_peer_tags pt
+                 INNER JOIN address_book_tags t ON t.ab_id = pt.ab_id AND t.id = pt.tag_id
+                 WHERE pt.ab_id = ",
+            );
+            qb.push_bind(ab_guid);
+            qb.push(" AND pt.ab_peer_id IN (");
+            let mut separated = qb.separated(", ");
+            for r in &rows {
+                separated.push_bind(&r.id);
+            }
+            separated.push_unseparated(") ORDER BY t.name ASC");
+
+            let tag_pairs: Vec<PeerTagPairRow> =
+                qb.build_query_as().fetch_all(&self.read_pool).await?;
+            metrics::counter!("cinder_store_ab_tag_queries_total").increment(1);
+            metrics::counter!("cinder_store_ab_tag_rows_fetched_total")
+                .increment(tag_pairs.len() as u64);
+
+            for pair in tag_pairs {
+                tags_by_peer
+                    .entry(pair.ab_peer_id)
+                    .or_default()
+                    .push(pair.tag_name);
+            }
         }
 
         let mut data = Vec::with_capacity(rows.len());

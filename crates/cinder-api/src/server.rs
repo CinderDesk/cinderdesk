@@ -2,6 +2,7 @@ use crate::admin_api::admin_api_router;
 use crate::client_api::client_api_router;
 use crate::error::ApiError;
 use crate::spa::serve_spa;
+use crate::sse_coalesce::SseEventCoalescer;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Request, StatusCode};
@@ -42,6 +43,7 @@ pub struct ApiState {
     pub jwt_signer: AdminJwtSigner,
     pub authorizer: Arc<dyn Authorizer>,
     pub sse_tickets: Arc<DashMap<String, SseTicket>>,
+    pub sse_coalescer: Arc<SseEventCoalescer>,
     pub presence_ttl: Duration,
     pub setup_info: ServerSetupInfo,
     pub shutdown: CancellationToken,
@@ -65,6 +67,7 @@ impl ApiState {
             jwt_signer,
             authorizer: Arc::new(DefaultAuthorizer),
             sse_tickets: Arc::new(DashMap::new()),
+            sse_coalescer: Arc::new(SseEventCoalescer::new()),
             presence_ttl,
             setup_info,
             shutdown,

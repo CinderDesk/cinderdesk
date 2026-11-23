@@ -23,6 +23,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tracing::{debug, warn};
@@ -782,6 +783,7 @@ async fn events_stream(
 
     let shutdown = state.shutdown.clone();
     let store = state.store.clone();
+    let sse_coalescer = Arc::clone(&state.sse_coalescer);
     let boot_id = state.hub.boot_id().to_owned();
     let stream_user_id = ticket.user_id;
     let stream_role = ticket.role;
@@ -800,6 +802,7 @@ async fn events_stream(
         authz_rx: tokio::sync::broadcast::Receiver<AuthzEvent>,
         shutdown: tokio_util::sync::CancellationToken,
         store: cinder_store::Store,
+        sse_coalescer: Arc<crate::sse_coalesce::SseEventCoalescer>,
         boot_id: String,
         user_id: String,
         role: Role,
@@ -816,17 +819,32 @@ async fn events_stream(
         /// P1-1 / R01: Verifies whether an out-of-process write (such as online `import-hbbs`
         /// renaming a device's public `peer_id`) bumped `authz.device_identity_version`, reloading
         /// authoritative `(device_id, binding_version)` bindings from DB before filtering events.
+        /// When `coalesce_seq` is `Some(seq)`, concurrent live SSE subscribers share one DB lookup
+        /// per event sequence while keeping per-user binding reloads and fail-closed errors intact.
         /// Returns `Ok(true)` if this user's owned bindings changed so the stream emits `resync`.
-        async fn sync_owned_if_identity_changed(&mut self) -> Result<bool, ()> {
-            let current_ver = match self.store.get_device_identity_version().await {
-                Ok(v) => v,
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        user_id = %self.user_id,
-                        "failed to check device_identity_version for SSE; closing stream fail-closed"
-                    );
-                    return Err(());
+        async fn sync_owned_if_identity_changed(
+            &mut self,
+            coalesce_seq: Option<u64>,
+        ) -> Result<bool, ()> {
+            let current_ver = match coalesce_seq {
+                Some(seq) => self
+                    .sse_coalescer
+                    .get_device_identity_version(seq, &self.store)
+                    .await
+                    .map_err(|_| ())?,
+                None => {
+                    metrics::counter!("cinder_sse_db_identity_version_queries_total").increment(1);
+                    match self.store.get_device_identity_version().await {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                user_id = %self.user_id,
+                                "failed to check device_identity_version for SSE; closing stream fail-closed"
+                            );
+                            return Err(());
+                        }
+                    }
                 }
             };
             if current_ver != self.identity_version {
@@ -857,22 +875,36 @@ async fn events_stream(
 
         async fn is_peer_event_allowed(
             &self,
+            coalesce_seq: Option<u64>,
             peer_id: &str,
             binding: Option<&PeerBinding>,
         ) -> Result<bool, ()> {
             if let Some(ref map) = self.owned_bindings {
                 Ok(binding.is_some_and(|b| map.get(peer_id) == Some(b)))
             } else if let Some(b) = binding {
-                match self.store.get_peer_record(peer_id).await {
-                    Ok(Some(rec)) => Ok(rec.binding.as_ref() == Some(b)),
-                    Ok(None) => Ok(false),
-                    Err(err) => {
-                        warn!(
-                            error = %err,
-                            user_id = %self.user_id,
-                            "failed to verify peer binding for operator SSE; closing stream fail-closed"
-                        );
-                        Err(())
+                match coalesce_seq {
+                    Some(seq) => {
+                        let current_binding = self
+                            .sse_coalescer
+                            .get_peer_binding(seq, peer_id, &self.store)
+                            .await
+                            .map_err(|_| ())?;
+                        Ok(current_binding.as_ref() == Some(b))
+                    }
+                    None => {
+                        metrics::counter!("cinder_sse_db_peer_record_queries_total").increment(1);
+                        match self.store.get_peer_record(peer_id).await {
+                            Ok(Some(rec)) => Ok(rec.binding.as_ref() == Some(b)),
+                            Ok(None) => Ok(false),
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    user_id = %self.user_id,
+                                    "failed to verify peer binding for operator SSE; closing stream fail-closed"
+                                );
+                                Err(())
+                            }
+                        }
                     }
                 }
             } else {
@@ -980,7 +1012,7 @@ async fn events_stream(
                 }
             }
 
-            if self.sync_owned_if_identity_changed().await? {
+            if self.sync_owned_if_identity_changed(None).await? {
                 ownership_changed = true;
             }
             Ok(ownership_changed)
@@ -1037,6 +1069,7 @@ async fn events_stream(
         authz_rx,
         shutdown,
         store,
+        sse_coalescer,
         boot_id,
         user_id: stream_user_id,
         role: stream_role,
@@ -1068,7 +1101,10 @@ async fn events_stream(
                     }
                     | RuntimeEvent::PeerOffline {
                         peer_id, binding, ..
-                    } => match ctx.is_peer_event_allowed(peer_id, binding.as_ref()).await {
+                    } => match ctx
+                        .is_peer_event_allowed(None, peer_id, binding.as_ref())
+                        .await
+                    {
                         Ok(ok) => ok,
                         Err(()) => return None,
                     },
@@ -1158,11 +1194,11 @@ async fn events_stream(
                             match &seq_evt.event {
                                 RuntimeEvent::PeerOnline { peer_id, binding, .. }
                                 | RuntimeEvent::PeerOffline { peer_id, binding, .. } => {
-                                    let Ok(owned_changed) = ctx.sync_owned_if_identity_changed().await else {
+                                    let Ok(owned_changed) = ctx.sync_owned_if_identity_changed(Some(seq)).await else {
                                         return None;
                                     };
                                     let Ok(allowed) = ctx
-                                        .is_peer_event_allowed(peer_id, binding.as_ref())
+                                        .is_peer_event_allowed(Some(seq), peer_id, binding.as_ref())
                                         .await
                                     else {
                                         return None;

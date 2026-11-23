@@ -714,3 +714,303 @@ async fn f02_f12_f15_sysinfo_secret_scrub_peers_status_filter_and_file_audit_ip(
 
     store.close().await;
 }
+
+async fn verify_client_api_peers_acl_and_pagination(store: &Store, router: &axum::Router) {
+    use chrono::Utc;
+    use cinder_core::{PeerRecord, RegisterPkOutcome};
+    use uuid::Uuid;
+
+    let pwd = hash_password("ApiAclPass!123").unwrap();
+    let u_owner = store
+        .create_user(CreateUserInput {
+            username: "api_acl_owner".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(pwd.clone()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let u_direct = store
+        .create_user(CreateUserInput {
+            username: "api_acl_direct".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(pwd.clone()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let u_group = store
+        .create_user(CreateUserInput {
+            username: "api_acl_group".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(pwd.clone()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let u_none = store
+        .create_user(CreateUserInput {
+            username: "api_acl_none".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(pwd),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    for (pid, hw, pk_b) in [
+        ("940000001", b"hw-api-acl-1".as_slice(), 0xB1u8),
+        ("940000002", b"hw-api-acl-2".as_slice(), 0xB2u8),
+        ("940000003", b"hw-api-acl-3".as_slice(), 0xB3u8),
+    ] {
+        let (out, _) = store
+            .register_peer_pk_atomic_bound(PeerRecord {
+                peer_id: pid.to_owned(),
+                binding: None,
+                hw_uuid: hw.to_vec(),
+                pk: vec![pk_b; 32],
+                last_ip: "198.51.100.94".to_owned(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(out, RegisterPkOutcome::Ok);
+    }
+    store
+        .assign_device_admin_metadata("940000001", Some(&u_owner.id), None, None, "approved", None)
+        .await
+        .unwrap();
+
+    let dg_direct_id = Uuid::now_v7();
+    let dg_group_id = Uuid::now_v7();
+    let ug_id = Uuid::now_v7();
+    let acl_direct_id = Uuid::now_v7();
+    let acl_group_id = Uuid::now_v7();
+    let now_utc = Utc::now();
+    let now_ms = now_utc.timestamp_millis();
+
+    if let Some(sq) = store.as_sqlite() {
+        sqlx::query("INSERT INTO device_groups (id, name, name_norm, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(dg_direct_id.to_string()).bind("API Direct DG").bind("api direct dg").bind(now_ms).bind(now_ms)
+            .execute(sq.write_pool()).await.unwrap();
+        sqlx::query("INSERT INTO device_groups (id, name, name_norm, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(dg_group_id.to_string()).bind("API Group DG").bind("api group dg").bind(now_ms).bind(now_ms)
+            .execute(sq.write_pool()).await.unwrap();
+        sqlx::query("INSERT INTO user_groups (id, name, name_norm, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(ug_id.to_string()).bind("API Ops UG").bind("api ops ug").bind(now_ms).bind(now_ms)
+            .execute(sq.write_pool()).await.unwrap();
+        sqlx::query("INSERT INTO user_group_members (user_group_id, user_id) VALUES (?, ?)")
+            .bind(ug_id.to_string())
+            .bind(&u_group.id)
+            .execute(sq.write_pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO device_group_acls (id, device_group_id, principal_type, principal_id, permission) VALUES (?, ?, 'user', ?, 'ro')")
+            .bind(acl_direct_id.to_string()).bind(dg_direct_id.to_string()).bind(&u_direct.id)
+            .execute(sq.write_pool()).await.unwrap();
+        sqlx::query("INSERT INTO device_group_acls (id, device_group_id, principal_type, principal_id, permission) VALUES (?, ?, 'user_group', ?, 'rw')")
+            .bind(acl_group_id.to_string()).bind(dg_group_id.to_string()).bind(ug_id.to_string())
+            .execute(sq.write_pool()).await.unwrap();
+        sqlx::query("UPDATE devices SET device_group_id = ? WHERE peer_id = '940000002'")
+            .bind(dg_direct_id.to_string())
+            .execute(sq.write_pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE devices SET device_group_id = ? WHERE peer_id = '940000003'")
+            .bind(dg_group_id.to_string())
+            .execute(sq.write_pool())
+            .await
+            .unwrap();
+    } else if let Some(pg) = store.as_postgres() {
+        let u_direct_uid = Uuid::parse_str(&u_direct.id).unwrap();
+        let u_group_uid = Uuid::parse_str(&u_group.id).unwrap();
+        sqlx::query("INSERT INTO device_groups (id, name, name_norm, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)")
+            .bind(dg_direct_id).bind("API Direct DG").bind("api direct dg").bind(now_utc).bind(now_utc)
+            .execute(pg.pool()).await.unwrap();
+        sqlx::query("INSERT INTO device_groups (id, name, name_norm, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)")
+            .bind(dg_group_id).bind("API Group DG").bind("api group dg").bind(now_utc).bind(now_utc)
+            .execute(pg.pool()).await.unwrap();
+        sqlx::query("INSERT INTO user_groups (id, name, name_norm, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)")
+            .bind(ug_id).bind("API Ops UG").bind("api ops ug").bind(now_utc).bind(now_utc)
+            .execute(pg.pool()).await.unwrap();
+        sqlx::query("INSERT INTO user_group_members (user_group_id, user_id) VALUES ($1, $2)")
+            .bind(ug_id)
+            .bind(u_group_uid)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO device_group_acls (id, device_group_id, principal_type, principal_id, permission) VALUES ($1, $2, 'user', $3, 'ro')")
+            .bind(acl_direct_id).bind(dg_direct_id).bind(u_direct_uid)
+            .execute(pg.pool()).await.unwrap();
+        sqlx::query("INSERT INTO device_group_acls (id, device_group_id, principal_type, principal_id, permission) VALUES ($1, $2, 'user_group', $3, 'rw')")
+            .bind(acl_group_id).bind(dg_group_id).bind(ug_id)
+            .execute(pg.pool()).await.unwrap();
+        sqlx::query("UPDATE devices SET device_group_id = $1 WHERE peer_id = '940000002'")
+            .bind(dg_direct_id)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE devices SET device_group_id = $1 WHERE peer_id = '940000003'")
+            .bind(dg_group_id)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+    }
+
+    let login = |username: &str| {
+        let r = router.clone();
+        let u = username.to_owned();
+        async move {
+            let (st, raw) = send_req(
+                &r,
+                Method::POST,
+                "/api/login",
+                None,
+                Some("application/json"),
+                json!({
+                    "username": u,
+                    "password": "ApiAclPass!123",
+                    "id": "999000001",
+                    "uuid": format!("cli-uuid-{u}"),
+                })
+                .to_string(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            serde_json::from_str::<Value>(&raw).unwrap()["access_token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    let tok_owner = login("api_acl_owner").await;
+    let tok_direct = login("api_acl_direct").await;
+    let tok_group = login("api_acl_group").await;
+    let tok_none = login("api_acl_none").await;
+
+    for (tok, expected_ids, label) in [
+        (&tok_owner, vec!["940000001"], "owner"),
+        (&tok_direct, vec!["940000002"], "direct_acl"),
+        (&tok_group, vec!["940000003"], "group_acl"),
+        (&tok_none, vec![], "unprivileged"),
+    ] {
+        let (st, body) = send_req(
+            router,
+            Method::GET,
+            "/api/peers?current=1&pageSize=100",
+            Some(tok),
+            None,
+            String::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "GET /api/peers failed for {label}");
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            j["total"],
+            expected_ids.len() as u64,
+            "total mismatch for {label}"
+        );
+        let got: Vec<&str> = j["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, expected_ids, "peer IDs mismatch for {label}");
+    }
+
+    // Item D: Huge u64 page number through HTTP GET /api/peers returns 200 with real total and empty data
+    let (st, body) = send_req(
+        router,
+        Method::GET,
+        &format!("/api/peers?current={}&pageSize=200", u64::MAX),
+        Some(&tok_direct),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let huge: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(huge["total"], 1);
+    assert!(huge["data"].as_array().unwrap().is_empty());
+    let _ = u_none.id;
+}
+
+#[tokio::test]
+async fn client_api_peers_acl_and_pagination_overflow_sqlite() {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    let key = MasterKey::generate();
+    let store = open_store(tmp.path(), &key).await;
+    let router = build_router(test_api_state(store.clone(), &key));
+    verify_client_api_peers_acl_and_pagination(&store, &router).await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn client_api_peers_acl_and_pagination_overflow_postgres() {
+    let Ok(base_url) = std::env::var("CINDER_TEST_POSTGRES_URL") else {
+        println!("skipping PG client_api ACL test (set CINDER_TEST_POSTGRES_URL to enable)");
+        return;
+    };
+    let key = MasterKey::generate();
+    let admin_store = Store::connect_postgres(&base_url, key.db_envelope().unwrap())
+        .await
+        .expect("connect admin pg");
+    let admin_pg = admin_store.as_postgres().expect("pg");
+    let schema = format!("cinder_capi_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(admin_pg.pool())
+        .await
+        .expect("create schema");
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let pg_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+
+    let store = Store::connect_postgres(&pg_url, key.db_envelope().unwrap())
+        .await
+        .expect("connect scoped pg");
+    store.migrate().await.expect("pg migrate");
+    store
+        .verify_or_init_master_key_canary()
+        .await
+        .expect("pg canary");
+
+    let hub = Arc::new(RuntimeHub::new());
+    let state = ApiState::new(
+        ApiConfig::default(),
+        store.clone(),
+        hub,
+        key.admin_jwt_signer().unwrap(),
+        Duration::from_secs(90),
+        ServerSetupInfo {
+            public_host: Some("rd.example.com".to_owned()),
+            public_key: "TEST_PUBLIC_KEY_BASE64".to_owned(),
+            nat_port: 21115,
+            rendezvous_port: 21116,
+            relay_port: 21117,
+            api_port: 21114,
+            relay_servers: vec!["rd.example.com:21117".to_owned()],
+            always_use_relay: false,
+        },
+        CancellationToken::new(),
+    );
+    let router = build_router(state);
+
+    verify_client_api_peers_acl_and_pagination(&store, &router).await;
+    println!("[PG16 CLIENT API ACL & PAGINATION SUITE] PASS on isolated schema {schema}");
+
+    store.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(admin_pg.pool())
+        .await
+        .expect("drop schema");
+    admin_store.close().await;
+}
