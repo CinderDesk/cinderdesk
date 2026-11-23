@@ -744,36 +744,27 @@ async function executeRefreshLocked(
       credentials: "include",
       signal: lockCtx.signal,
     });
-    // #4: If our fallback lease was lost while the fetch was in flight, never commit or
-    // broadcast stale state over a newer tab's cookie operation.
-    if (lockCtx.signal.aborted) {
-      throw new AuthLockError(
-        "lease_lost",
-        "Session coordination lease was lost while refresh was in flight; please retry.",
-      );
-    }
+    // #4: Re-verify lease ownership synchronously right after fetch resolves (even if the
+    // response arrived before `renewTimer` ticked) so a superseded tab never commits/broadcasts.
+    lockCtx.assertLease();
     // Discard stale refresh result if login/logout/broadcast occurred while in flight.
     if (sessionEpoch !== epochAtFetch) {
       return useAuthStore.getState().accessToken;
     }
     if (!resp.ok) {
-      if (resp.status === 401 || resp.status === 403) {
+      if (resp.status === 401) {
         useAuthStore.getState().clearSession();
         broadcastLogout();
       } else {
-        // S2: Transient proxy/server errors (e.g. 502/503/504/429) must NEVER broadcast
-        // logout and evict other healthy signed-in tabs.
+        // S2: Non-401 errors (including 403 transport/proxy policy rejections and 502/503/504/429
+        // transient failures) must NEVER broadcast logout and evict other healthy signed-in tabs.
         useAuthStore.getState().setBootstrapped();
       }
       return null;
     }
     const data = (await resp.json()) as AdminLoginResult;
-    if (lockCtx.signal.aborted) {
-      throw new AuthLockError(
-        "lease_lost",
-        "Session coordination lease was lost before applying refresh response; please retry.",
-      );
-    }
+    // #4: Synchronous lease re-check immediately before committing session & broadcasting.
+    lockCtx.assertLease();
     if (sessionEpoch !== epochAtFetch) {
       return useAuthStore.getState().accessToken;
     }
@@ -930,12 +921,7 @@ export const adminApi = {
         },
         false,
       );
-      if (lockCtx.signal.aborted) {
-        throw new AuthLockError(
-          "lease_lost",
-          "Session coordination lease was lost during login; please retry.",
-        );
-      }
+      lockCtx.assertLease();
       if (res.kind === "authenticated") {
         useAuthStore.getState().setSession(res.access_token, res.user);
         broadcastSession(res.access_token, res.user);
@@ -950,12 +936,7 @@ export const adminApi = {
         { method: "POST", signal: lockCtx.signal },
         false,
       );
-      if (lockCtx.signal.aborted) {
-        throw new AuthLockError(
-          "lease_lost",
-          "Session coordination lease was lost during logout; please retry.",
-        );
-      }
+      lockCtx.assertLease();
       useAuthStore.getState().clearSession();
       broadcastLogout();
       return res;

@@ -100,7 +100,7 @@ async fn handle_udp_message<P, A>(
             state.handle_local_addr(la, true).await;
         }
         Some(rendezvous_message::Union::IceCandidate(ice)) => {
-            state.handle_ice_candidate(ice).await;
+            state.handle_ice_candidate(ice, from_addr).await;
         }
         Some(rendezvous_message::Union::TestNatRequest(tar)) => {
             let reply = state.build_test_nat_response(&tar, from_addr);

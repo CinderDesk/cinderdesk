@@ -143,6 +143,7 @@ pub struct PendingConnectionIntent {
     pub controller_addr: SocketAddr,
     pub source_peer_id: Option<String>,
     pub target_peer_id: String,
+    pub target_binding: Option<PeerBinding>,
     pub created_at: Instant,
     pub expires_at: Instant,
 }
@@ -349,6 +350,47 @@ impl RuntimeHub {
         } else {
             Some(guard.seq)
         }
+    }
+
+    /// Atomically refreshes an already-online TCP presence entry ONLY IF it is still
+    /// currently tracked as TCP (`via_tcp == true`) at the exact same `socket_addr` and
+    /// `PeerBinding` (#1-B). Prevents a late TCP heartbeat from overwriting a newer UDP
+    /// registration or newer TCP connection for the same device binding.
+    pub fn try_refresh_tcp_heartbeat_bound(
+        &self,
+        peer_id: &str,
+        expected_binding: Option<&PeerBinding>,
+        socket_addr: SocketAddr,
+    ) -> Option<u64> {
+        let now_mono = Instant::now();
+        let now_utc = Utc::now();
+        let norm_addr = normalize_socket_addr(socket_addr);
+        let ip_str = norm_addr.ip().to_string();
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if guard.writes_frozen {
+            return None;
+        }
+        let entry = guard.peers.get_mut(peer_id)?;
+        if !entry.online
+            || !entry.via_tcp
+            || entry.socket_addr != norm_addr
+            || (expected_binding.is_some() && entry.binding.as_ref() != expected_binding)
+        {
+            return None;
+        }
+        entry.last_seen_mono = now_mono;
+        entry.last_seen_utc = now_utc;
+        let binding = entry.binding.clone();
+        guard.dirty_peers.insert(
+            (peer_id.to_owned(), binding.clone()),
+            DirtyPresence {
+                peer_id: peer_id.to_owned(),
+                binding,
+                last_ip: ip_str,
+                last_seen_utc: now_utc,
+            },
+        );
+        Some(guard.seq)
     }
 
     pub fn record_peer_seen_bound(

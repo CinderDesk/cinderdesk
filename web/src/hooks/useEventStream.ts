@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { adminApi } from "../lib/api";
+import { createPresenceBatchQueue } from "../lib/presenceQueue";
 import { useAuthStore } from "../store/auth";
 import {
   type BufferedPresenceEvent,
@@ -32,44 +33,34 @@ export function useEventStream(): void {
     let source: EventSource | null = null;
     let activeAbort: AbortController | null = null;
     let reconnectTimer: number | null = null;
-    let presenceFlushRaf: number | null = null;
-    let pendingPresenceEvents: BufferedPresenceEvent[] = [];
     let attempt = 0;
     let hasConnectedOnce = false;
 
-    const flushPendingPresence = () => {
-      if (presenceFlushRaf !== null) {
-        window.cancelAnimationFrame(presenceFlushRaf);
-        presenceFlushRaf = null;
-      }
-      if (pendingPresenceEvents.length === 0) return;
-      const batch = pendingPresenceEvents;
-      pendingPresenceEvents = [];
-      usePresenceStore.getState().pushEventsBatch(batch);
+    const triggerActiveResync = () => {
+      if (disposed || !source) return;
+      usePresenceStore.getState().beginSync();
+      void hydrateSnapshot(connEpoch, false);
     };
 
-    const enqueuePresenceEvent = (evt: BufferedPresenceEvent) => {
-      pendingPresenceEvents.push(evt);
-      if (presenceFlushRaf === null) {
-        presenceFlushRaf = window.requestAnimationFrame(() => {
-          presenceFlushRaf = null;
-          if (disposed || pendingPresenceEvents.length === 0) {
-            pendingPresenceEvents = [];
-            return;
-          }
-          const batch = pendingPresenceEvents;
-          pendingPresenceEvents = [];
-          usePresenceStore.getState().pushEventsBatch(batch);
-        });
-      }
-    };
+    const presenceQueue = createPresenceBatchQueue({
+      isHidden: () =>
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden",
+      scheduleFrame: (cb) =>
+        window.requestAnimationFrame(() => {
+          if (disposed) return;
+          cb();
+        }),
+      cancelFrame: (id) => window.cancelAnimationFrame(id),
+      onFlushBatch: (batch) => {
+        if (disposed) return;
+        usePresenceStore.getState().pushEventsBatch(batch);
+      },
+      onOverflowResync: triggerActiveResync,
+    });
 
     const cleanupConnection = () => {
-      if (presenceFlushRaf !== null) {
-        window.cancelAnimationFrame(presenceFlushRaf);
-        presenceFlushRaf = null;
-      }
-      pendingPresenceEvents = [];
+      presenceQueue.reset();
       if (activeAbort) {
         activeAbort.abort();
         activeAbort = null;
@@ -122,7 +113,7 @@ export function useEventStream(): void {
           return;
         }
         // Flush any rAF-queued SSE presence deltas into the store buffer before replaying.
-        flushPendingPresence();
+        presenceQueue.flush();
         usePresenceStore
           .getState()
           .hydrateSnapshotAndReplay(
@@ -190,7 +181,7 @@ export function useEventStream(): void {
             const parsed = JSON.parse(
               (msg as MessageEvent<string>).data,
             ) as BufferedPresenceEvent;
-            enqueuePresenceEvent(parsed);
+            presenceQueue.enqueue(parsed);
           } catch {
             // Ignore malformed frame
           }
@@ -219,11 +210,7 @@ export function useEventStream(): void {
             void queryClient.invalidateQueries({ queryKey: ["device-audits", userId] });
             void queryClient.invalidateQueries({ queryKey: ["overview", userId] });
           }
-          if (presenceFlushRaf !== null) {
-            window.cancelAnimationFrame(presenceFlushRaf);
-            presenceFlushRaf = null;
-          }
-          pendingPresenceEvents = [];
+          presenceQueue.reset();
           usePresenceStore.getState().beginSync();
           void hydrateSnapshot(myConnEpoch, ownershipChanged);
         });
@@ -242,12 +229,26 @@ export function useEventStream(): void {
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (disposed) return;
+      presenceQueue.onVisibilityChange();
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
     void connect();
 
     return () => {
       disposed = true;
       connEpoch += 1;
       syncEpoch += 1;
+      if (typeof document !== "undefined") {
+        document.removeEventListener(
+          "visibilitychange",
+          handleVisibilityChange,
+        );
+      }
       cleanupConnection();
     };
   }, [userId, queryClient]);

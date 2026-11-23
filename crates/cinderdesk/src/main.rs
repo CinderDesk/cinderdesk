@@ -881,18 +881,23 @@ struct ShutdownTasks<E1, E2, E3, E4> {
 struct ShutdownBudgets {
     phase_a: Duration,
     abort_grace: Duration,
+    phase_b_total: Duration,
     phase_b_flush: Duration,
     phase_b_checkpoint: Duration,
     phase_b_finalize: Duration,
 }
 
 impl ShutdownBudgets {
+    // #8-B: Phase B sub-budgets strictly fit within the architectural 5-second total cap
+    // (`2.8s flush + 0.6s checkpoint + 1.6s finalize = 5.0s`), enforced via a single shared
+    // Phase B deadline so sequential slow stages can never exceed `phase_b_total`.
     const PRODUCTION: Self = Self {
         phase_a: Duration::from_secs(2),
         abort_grace: Duration::from_millis(250),
-        phase_b_flush: Duration::from_secs(3),
+        phase_b_total: Duration::from_secs(5),
+        phase_b_flush: Duration::from_millis(2_800),
         phase_b_checkpoint: Duration::from_millis(600),
-        phase_b_finalize: Duration::from_secs(2),
+        phase_b_finalize: Duration::from_millis(1_600),
     };
 }
 
@@ -1024,9 +1029,16 @@ where
     // signaling handler can enqueue new dirty presence updates after final persistence starts.
     hub.freeze_presence_writes();
 
-    // Phase B: Final persistence flush separated from WAL checkpoint, DB pool close & PG lock release
+    // Phase B (#8 / #8-B): Share a single overall `phase_b_total` deadline across final
+    // persistence flush, bounded WAL checkpoint, DB pool close, and PG lock release so
+    // sequential slow stages never exceed the architectural 5s Phase B ceiling.
     info!("Phase B flushing pending presence & relay audits and finalizing storage");
-    let flush_outcome = tokio::time::timeout(budgets.phase_b_flush, flush_fn()).await;
+    let phase_b_deadline = tokio::time::Instant::now() + budgets.phase_b_total;
+    let remaining_phase_b =
+        || phase_b_deadline.saturating_duration_since(tokio::time::Instant::now());
+
+    let flush_budget = budgets.phase_b_flush.min(remaining_phase_b());
+    let flush_outcome = tokio::time::timeout(flush_budget, flush_fn()).await;
     let remaining_audits = hub.pending_completed_sessions().len();
     let remaining_presence = hub.dirty_presence_len();
     // F05/N07: Approve voluntary early PG leader-lock release ONLY when Phase A drained cleanly,
@@ -1041,13 +1053,12 @@ where
     // #8: Give WAL checkpoint its own bounded sub-budget separate from pool close so a
     // long-running SQLite reader holding WAL frames never starves `store.close()` or forces
     // a spurious non-zero exit (committed transactions are already fsync-durable in WAL).
-    let storage_report = match tokio::time::timeout(budgets.phase_b_checkpoint, checkpoint_fn())
-        .await
-    {
+    let checkpoint_budget = budgets.phase_b_checkpoint.min(remaining_phase_b());
+    let storage_report = match tokio::time::timeout(checkpoint_budget, checkpoint_fn()).await {
         Ok(report) => report,
         Err(_) => {
             warn!(
-                budget = ?budgets.phase_b_checkpoint,
+                budget = ?checkpoint_budget,
                 "Phase B WAL checkpoint exceeded dedicated budget; proceeding to storage pool close (committed transactions remain durable in WAL)"
             );
             StorageFinalizeReport {
@@ -1058,17 +1069,17 @@ where
     };
 
     let finalize_started = std::time::Instant::now();
-    let pool_close_timed_out =
-        match tokio::time::timeout(budgets.phase_b_finalize, close_fn()).await {
-            Ok(()) => false,
-            Err(_) => {
-                warn!(
-                    budget = ?budgets.phase_b_finalize,
-                    "Phase B storage pool close timed out"
-                );
-                true
-            }
-        };
+    let close_budget = budgets.phase_b_finalize.min(remaining_phase_b());
+    let pool_close_timed_out = match tokio::time::timeout(close_budget, close_fn()).await {
+        Ok(()) => false,
+        Err(_) => {
+            warn!(
+                budget = ?close_budget,
+                "Phase B storage pool close timed out"
+            );
+            true
+        }
+    };
 
     let mut pg_lock_handoff_issue: Option<String> = None;
     let pg_lock_status: &'static str;
@@ -1078,7 +1089,7 @@ where
             let remaining_budget = budgets
                 .phase_b_finalize
                 .saturating_sub(finalize_started.elapsed())
-                .max(Duration::from_millis(50));
+                .min(remaining_phase_b());
             match tokio::time::timeout(remaining_budget, lock_task).await {
                 Ok(Ok(PgLockMonitorOutcome::ReleasedCleanly)) => {
                     pg_lock_status = "released_cleanly";
@@ -1471,6 +1482,7 @@ mod tests {
             ShutdownBudgets {
                 phase_a: Duration::from_millis(40),
                 abort_grace: Duration::from_millis(50),
+                phase_b_total: Duration::from_millis(600),
                 phase_b_flush: Duration::from_millis(200),
                 phase_b_checkpoint: Duration::from_millis(200),
                 phase_b_finalize: Duration::from_millis(200),
@@ -1529,6 +1541,7 @@ mod tests {
                 ShutdownBudgets {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
+                    phase_b_total: Duration::from_millis(600),
                     phase_b_flush: Duration::from_millis(200),
                     phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(200),
@@ -1578,6 +1591,7 @@ mod tests {
                 ShutdownBudgets {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
+                    phase_b_total: Duration::from_millis(600),
                     phase_b_flush: Duration::from_millis(200),
                     phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(200),
@@ -1717,6 +1731,7 @@ mod tests {
             ShutdownBudgets {
                 phase_a: Duration::from_millis(40),
                 abort_grace: Duration::from_millis(50),
+                phase_b_total: Duration::from_millis(600),
                 phase_b_flush: Duration::from_millis(200),
                 phase_b_checkpoint: Duration::from_millis(200),
                 phase_b_finalize: Duration::from_millis(200),
@@ -1786,6 +1801,7 @@ mod tests {
                 ShutdownBudgets {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
+                    phase_b_total: Duration::from_millis(500),
                     phase_b_flush: Duration::from_millis(200),
                     phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(40),
@@ -1829,6 +1845,7 @@ mod tests {
                 ShutdownBudgets {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
+                    phase_b_total: Duration::from_millis(500),
                     phase_b_flush: Duration::from_millis(200),
                     phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(60),
@@ -1865,6 +1882,7 @@ mod tests {
                 ShutdownBudgets {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
+                    phase_b_total: Duration::from_millis(600),
                     phase_b_flush: Duration::from_millis(200),
                     phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(200),
@@ -1916,6 +1934,7 @@ mod tests {
                 ShutdownBudgets {
                     phase_a: Duration::from_millis(200),
                     abort_grace: Duration::from_millis(50),
+                    phase_b_total: Duration::from_millis(600),
                     phase_b_flush: Duration::from_millis(200),
                     phase_b_checkpoint: Duration::from_millis(200),
                     phase_b_finalize: Duration::from_millis(200),
@@ -1994,6 +2013,7 @@ mod tests {
             ShutdownBudgets {
                 phase_a: Duration::from_millis(200),
                 abort_grace: Duration::from_millis(50),
+                phase_b_total: Duration::from_millis(1200),
                 phase_b_flush: Duration::from_millis(200),
                 phase_b_checkpoint: Duration::from_millis(350),
                 phase_b_finalize: Duration::from_millis(500),
@@ -2128,5 +2148,64 @@ mod tests {
             "S6a: read-only doctor must never create missing .pub"
         );
         let _ = keys;
+    }
+
+    /// #8-B: Phase B production sub-budgets fit within the architectural 5-second total cap,
+    /// and a shared `phase_b_total` deadline caps cumulative elapsed time even when multiple
+    /// stages stall sequentially.
+    #[tokio::test]
+    async fn shutdown_sequence_enforces_shared_phase_b_total_budget_across_stalled_stages() {
+        assert_eq!(
+            ShutdownBudgets::PRODUCTION.phase_b_total,
+            Duration::from_secs(5)
+        );
+        assert!(
+            ShutdownBudgets::PRODUCTION.phase_b_flush
+                + ShutdownBudgets::PRODUCTION.phase_b_checkpoint
+                + ShutdownBudgets::PRODUCTION.phase_b_finalize
+                <= ShutdownBudgets::PRODUCTION.phase_b_total,
+            "#8-B: production Phase B sub-budgets must sum to <= phase_b_total (5s)"
+        );
+
+        let hub = Arc::new(RuntimeHub::new());
+        let pg_lock_release = CancellationToken::new();
+        let started = std::time::Instant::now();
+        let err = run_shutdown_sequence(
+            ShutdownTasks {
+                signal: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
+                flush: tokio::spawn(async {}),
+                metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
+            },
+            ShutdownBudgets {
+                phase_a: Duration::from_millis(200),
+                abort_grace: Duration::from_millis(50),
+                // Deliberately set sub-budgets whose sum (300ms) exceeds total cap (120ms)
+                phase_b_total: Duration::from_millis(120),
+                phase_b_flush: Duration::from_millis(100),
+                phase_b_checkpoint: Duration::from_millis(100),
+                phase_b_finalize: Duration::from_millis(100),
+            },
+            false,
+            hub,
+            pg_lock_release,
+            None,
+            || async { std::future::pending::<Result<(), String>>().await },
+            || async { std::future::pending::<StorageFinalizeReport>().await },
+            || async { std::future::pending::<()>().await },
+        )
+        .await
+        .expect_err("#8-B: stalled Phase B must exit non-zero");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(260),
+            "#8-B: shared phase_b_total deadline must prevent cumulative sub-budget overrun (elapsed={elapsed:?})"
+        );
+        assert!(
+            err.to_string().contains("persistence flush timed out"),
+            "#8-B: unexpected error attribution: {err}"
+        );
     }
 }

@@ -17,7 +17,7 @@ async function createBundledHarness() {
   const entryFile = join(dir, "entry.ts");
   writeFileSync(
     entryFile,
-    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
+    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/presenceQueue.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
   );
   await build({
     root: WEB_ROOT,
@@ -586,7 +586,7 @@ test("#6: BroadcastChannel-less sync recovers automatically after lock timeout a
   assert.equal(mod.useAuthStore.getState().user, null);
 });
 
-test("S2: transient 503 on refresh never broadcasts logout, while definitive 401 does", async (t) => {
+test("S2: transient 503 and transport-policy 403 never broadcast logout, while definitive 401 does", async (t) => {
   const harness = await createBundledHarness();
   t.after(() => rmSync(harness.dir, { recursive: true, force: true }));
 
@@ -602,7 +602,7 @@ test("S2: transient 503 on refresh never broadcasts logout, while definitive 401
     throw new Error(`unexpected url ${url}`);
   };
 
-  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=s2-transient-503`);
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=s2-transient-503-403`);
   mod.__setFallbackLockTimingsForTests({ leaseMs: 200, renewMs: 50, waitBudgetMs: 1000 });
 
   // Case 1: Transient 503 -> bootstrapped=true, NO logout broadcast marker written!
@@ -615,11 +615,176 @@ test("S2: transient 503 on refresh never broadcasts logout, while definitive 401
     "S2: transient 503 must NEVER write logout marker to evict other healthy tabs",
   );
 
-  // Case 2: Definitive 401 -> clears session AND writes logout marker!
+  // Case 2: Transport-policy 403 -> bootstrapped=true, NO logout broadcast marker written!
+  nextStatus = 403;
+  const tok403 = await mod.refreshSession();
+  assert.equal(tok403, null);
+  assert.equal(mod.useAuthStore.getState().bootstrapped, true);
+  assert.equal(
+    backing.get("cinderdesk_auth_sync_marker"),
+    undefined,
+    "S2: 403 transport/policy error must NEVER broadcast logout to other healthy tabs",
+  );
+
+  // Case 3: Definitive 401 -> clears session AND writes logout marker!
   nextStatus = 401;
   const tok401 = await mod.refreshSession();
   assert.equal(tok401, null);
   const rawMarker = backing.get("cinderdesk_auth_sync_marker");
   assert.ok(rawMarker, "S2: definitive 401 must broadcast logout marker");
   assert.equal(JSON.parse(rawMarker).type, "logout");
+});
+
+test("#4: fast refresh response resolving BEFORE renewTimer after lease theft never commits or broadcasts", async (t) => {
+  const harness = await createBundledHarness();
+  t.after(() => rmSync(harness.dir, { recursive: true, force: true }));
+
+  const { backing } = makeFakeBrowserEnv();
+  let resolveFetch;
+  let fetchEntered;
+  const enteredPromise = new Promise((r) => {
+    fetchEntered = r;
+  });
+
+  globalThis.fetch = async (url) => {
+    if (url === "/admin/api/auth/refresh") {
+      fetchEntered();
+      return new Promise((resolve) => {
+        resolveFetch = resolve;
+      });
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=issue4-fast-commit-race`);
+  // Set renewMs to 60s so renewTimer NEVER fires during this test — ONLY synchronous assertLease() catches it!
+  mod.__setFallbackLockTimingsForTests({ leaseMs: 5_000, renewMs: 60_000, waitBudgetMs: 1000 });
+
+  const refreshPromise = mod.refreshSession();
+  await enteredPromise;
+
+  // Another tab steals the lease BEFORE renewTimer ticks
+  backing.set(
+    "cinderdesk_auth_session_lock",
+    JSON.stringify({ owner: "other-tab-fast-steal", expiresAt: Date.now() + 10_000 }),
+  );
+
+  // Fetch immediately resolves with 200 OK before any interval tick
+  resolveFetch(
+    new Response(
+      JSON.stringify({
+        kind: "authenticated",
+        access_token: "stale-fast-response-token",
+        expires_in: 900,
+        user: USER_1,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+
+  const token = await refreshPromise;
+  assert.equal(token, null, "#4: superseded fast refresh must not return stale token");
+  assert.equal(
+    mod.useAuthStore.getState().accessToken,
+    null,
+    "#4: synchronous assertLease() must prevent stale token commit before renewTimer ticks",
+  );
+  assert.equal(
+    backing.get("cinderdesk_auth_sync_marker"),
+    undefined,
+    "#4: superseded fast refresh must never broadcast session or logout marker",
+  );
+});
+
+test("WEB-1: hidden-tab SSE presence queue stays strictly bounded and triggers one resync on visible", async (t) => {
+  const harness = await createBundledHarness();
+  t.after(() => rmSync(harness.dir, { recursive: true, force: true }));
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=web1-bounded-queue`);
+
+  let hidden = true;
+  let nextFrameId = 1;
+  const scheduled = new Map();
+  const flushedBatches = [];
+  let resyncCount = 0;
+
+  const queue = mod.createPresenceBatchQueue({
+    maxPending: 20,
+    isHidden: () => hidden,
+    scheduleFrame: (cb) => {
+      const id = nextFrameId++;
+      scheduled.set(id, cb);
+      return id;
+    },
+    cancelFrame: (id) => {
+      scheduled.delete(id);
+    },
+    onFlushBatch: (batch) => {
+      flushedBatches.push(batch);
+    },
+    onOverflowResync: () => {
+      resyncCount += 1;
+    },
+  });
+
+  // Simulate 2,000 SSE presence deltas arriving while tab is hidden (rAF paused)
+  let maxObservedPending = 0;
+  for (let i = 1; i <= 2000; i++) {
+    queue.enqueue({
+      seq: i,
+      boot_id: "boot-1",
+      peer_id: `90000${i}`,
+      last_ip: "127.0.0.1",
+      online: true,
+      last_seen_utc: "2026-11-23T00:00:00Z",
+    });
+    maxObservedPending = Math.max(maxObservedPending, queue.pendingCount());
+  }
+
+  assert.ok(
+    maxObservedPending <= 20,
+    `WEB-1: pending presence queue must stay strictly bounded (observed max=${maxObservedPending})`,
+  );
+  assert.equal(queue.pendingCount(), 0, "WEB-1: overflowed hidden queue must be cleared immediately");
+  assert.equal(queue.needsResync(), true, "WEB-1: overflow while hidden must latch needsResync");
+  assert.equal(resyncCount, 0, "WEB-1: hidden tab must defer snapshot resync until visible");
+  assert.equal(scheduled.size, 0, "WEB-1: paused rAF must be cancelled on overflow");
+
+  // Tab returns to visible -> triggers exactly ONE full snapshot resync
+  hidden = false;
+  queue.onVisibilityChange();
+  assert.equal(resyncCount, 1, "WEB-1: returning visible must trigger exactly one snapshot resync");
+  assert.equal(queue.needsResync(), false);
+
+  // Subsequent normal visible events batch normally via rAF
+  queue.enqueue({
+    seq: 2001,
+    boot_id: "boot-1",
+    peer_id: "900009999",
+    last_ip: "127.0.0.1",
+    online: false,
+    last_seen_utc: "2026-11-23T00:00:01Z",
+  });
+  assert.equal(scheduled.size, 1);
+  const [cb] = scheduled.values();
+  scheduled.clear();
+  cb();
+  assert.equal(flushedBatches.length, 1);
+  assert.equal(flushedBatches[0].length, 1);
+  assert.equal(flushedBatches[0][0].peer_id, "900009999");
+
+  // Visible-tab extreme burst (> maxPending within a single frame) drops the overflowed batch,
+  // triggers immediate resync, and keeps any subsequent post-overflow deltas bounded for replay.
+  for (let i = 2002; i <= 2030; i++) {
+    queue.enqueue({
+      seq: i,
+      boot_id: "boot-1",
+      peer_id: `90000${i}`,
+      last_ip: "127.0.0.1",
+      online: true,
+      last_seen_utc: "2026-11-23T00:00:02Z",
+    });
+  }
+  assert.equal(resyncCount, 2, "WEB-1: visible burst exceeding maxPending triggers immediate resync");
+  assert.equal(queue.pendingCount(), 8, "WEB-1: post-overflow deltas remain bounded for snapshot replay");
 });

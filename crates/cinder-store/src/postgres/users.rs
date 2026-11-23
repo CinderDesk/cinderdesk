@@ -232,10 +232,14 @@ impl PgStore {
 
     /// One-time headless bootstrap of initial admin account (e.g. from `CINDER_BOOTSTRAP_ADMIN_*`).
     ///
-    /// Persists `auth.bootstrap_admin_completed` in `system_settings` atomically so once
-    /// initialization has completed (or the username already exists on an upgraded DB),
-    /// deleting, disabling, demoting, or rotating the bootstrap admin will never recreate
-    /// or overwrite it on subsequent restarts (S3).
+    /// Persists `auth.bootstrap_admin_completed` in `system_settings` atomically:
+    /// - On a fresh database (0 users, no marker): creates the initial admin using
+    ///   `INSERT ... ON CONFLICT DO NOTHING RETURNING ...` so a concurrent CLI user creation
+    ///   never aborts the PostgreSQL transaction (S3-B), and writes the completion marker.
+    /// - On an existing/upgraded database (any user already exists, including when an earlier
+    ///   bootstrap admin was legitimately deleted before upgrading): records the completion marker
+    ///   without creating or overwriting any account (S3).
+    /// - On subsequent restarts with the marker present: returns `Ok(None)` immediately.
     pub async fn ensure_bootstrap_admin(
         &self,
         username: &str,
@@ -253,7 +257,10 @@ impl PgStore {
         let trimmed = username.trim();
         validate_username(trimmed)?;
         let norm = normalize_identifier(trimmed);
-        let password_hash = if self.get_user_by_username(trimmed).await?.is_none() {
+        let (pre_user_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+            .fetch_one(&self.pool)
+            .await?;
+        let password_hash = if pre_user_count == 0 {
             Some(hash_password(password)?)
         } else {
             None
@@ -280,12 +287,10 @@ impl PgStore {
             return Ok(None);
         }
 
-        let existing: Option<(Uuid,)> =
-            sqlx::query_as("SELECT id FROM users WHERE username_norm = $1")
-                .bind(&norm)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if existing.is_some() {
+        let (user_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *tx)
+            .await?;
+        if user_count > 0 {
             sqlx::query(
                 "INSERT INTO system_settings (key, value_json, updated_at)
                  VALUES ($1, $2, $3)
@@ -305,12 +310,17 @@ impl PgStore {
             None => hash_password(password)?,
         };
         let id = Uuid::now_v7();
-        let insert_res = sqlx::query(
+        // S3-B: Use ON CONFLICT DO NOTHING RETURNING so a concurrent user creation (e.g. CLI)
+        // never aborts the PostgreSQL transaction before writing `auth.bootstrap_admin_completed`.
+        let created: Option<PgUserRow> = sqlx::query_as(
             "INSERT INTO users (
                 id, username, username_norm, email, email_norm,
                 display_name, password_hash, role, is_active, totp_enabled,
                 token_version, note, created_at, updated_at
-             ) VALUES ($1, $2, $3, NULL, NULL, $4, $5, 'admin', TRUE, FALSE, 1, $6, $7, $8)",
+             ) VALUES ($1, $2, $3, NULL, NULL, $4, $5, 'admin', TRUE, FALSE, 1, $6, $7, $8)
+             ON CONFLICT DO NOTHING
+             RETURNING id, username, email, display_name, password_hash, role, is_active,
+                       totp_enabled, token_version, note, last_login_at, created_at, updated_at",
         )
         .bind(id)
         .bind(trimmed)
@@ -320,27 +330,8 @@ impl PgStore {
         .bind("Bootstrapped admin account")
         .bind(now)
         .bind(now)
-        .execute(&mut *tx)
-        .await;
-
-        if let Err(err) = insert_res {
-            if is_pg_unique_violation(&err) {
-                sqlx::query(
-                    "INSERT INTO system_settings (key, value_json, updated_at)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (key) DO NOTHING",
-                )
-                .bind(crate::postgres::BOOTSTRAP_ADMIN_COMPLETED_KEY)
-                .bind(&marker_json)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                return Ok(None);
-            }
-            tx.rollback().await?;
-            return Err(StoreError::Sqlx(err));
-        }
+        .fetch_optional(&mut *tx)
+        .await?;
 
         sqlx::query(
             "INSERT INTO system_settings (key, value_json, updated_at)
@@ -353,17 +344,8 @@ impl PgStore {
         .execute(&mut *tx)
         .await?;
 
-        let created: PgUserRow = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-
         tx.commit().await?;
-        Ok(Some(created.into()))
+        Ok(created.map(Into::into))
     }
 
     pub async fn list_accessible_users(

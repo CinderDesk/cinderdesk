@@ -5,21 +5,26 @@
 //!   after `peer_id` reuse, plus different-IP and legitimate migration control cases.
 
 use bytes::Bytes;
-use cinder_core::{AllowAllHook, MasterKey, RuntimeHub, ServerKeys, SignalConfig};
+use cinder_core::{
+    AllowAllHook, CoreError, MasterKey, PeerBinding, PeerRecord, PeerStore, RegisterPkOutcome,
+    RuntimeHub, ServerKeys, SignalConfig,
+};
 use cinder_proto::FramedStream;
 use cinder_proto::pb::{
-    PunchHoleRequest, RegisterPeer, RegisterPk, RendezvousMessage, register_pk_response,
-    rendezvous_message,
+    IceCandidate, PunchHoleRequest, RegisterPeer, RegisterPk, RendezvousMessage,
+    register_pk_response, rendezvous_message,
 };
 use cinder_signal::{SignalState, build_online_bitmap_verified, handle_tcp_signal_stream};
 use cinder_store::Store;
 use prost::Message as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tempfile::NamedTempFile;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -467,7 +472,467 @@ async fn run_signal_binding_identity_suite(store: &Store) {
         ));
     }
 
+    // =========================================================================
+    // #1-A (P1): Mid-negotiation WebRTC IceCandidate must not leak across peer_id reuse
+    // =========================================================================
+    {
+        let ice_pid = "610000010";
+        let addr_a_tcp = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 61), 44001));
+        let addr_b_tcp = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 62), 44002));
+        let addr_ctl_1 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 61), 54001));
+        let addr_ctl_2 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 62), 54002));
+
+        // Seed Device A with legacy_guid so import-hbbs can rename A away mid-negotiation
+        let hbbs_ice_init = NamedTempFile::new().unwrap();
+        let p = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(hbbs_ice_init.path())
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE peer (guid BLOB PRIMARY KEY, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+            .execute(&p)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+            .bind(b"p1-ice-guid-a".as_slice())
+            .bind(ice_pid)
+            .bind(b"p1-ice-uuid-a".as_slice())
+            .bind([0xE1u8; 32].as_slice())
+            .execute(&p)
+            .await
+            .unwrap();
+        p.close().await;
+        store
+            .import_hbbs_sqlite(hbbs_ice_init.path(), false)
+            .await
+            .unwrap();
+
+        // 1. Device A registers on TCP
+        let (mut tcp_a, task_a) =
+            spawn_tcp_peer_stream(Arc::clone(&signal), addr_a_tcp, shutdown.clone());
+        tcp_a
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                    id: ice_pid.to_owned(),
+                    uuid: Bytes::from_static(b"p1-ice-uuid-a"),
+                    pk: Bytes::copy_from_slice(&[0xE1u8; 32]),
+                    old_id: String::new(),
+                    no_register_device: false,
+                })),
+            })
+            .await
+            .unwrap();
+        let reg_a = recv_non_kx_msg(&mut tcp_a, Duration::from_secs(2))
+            .await
+            .expect("ICE Device A RegisterPkResponse");
+        assert!(matches!(
+            reg_a.union,
+            Some(rendezvous_message::Union::RegisterPkResponse(r))
+                if r.result == register_pk_response::Result::Ok as i32
+        ));
+
+        // 2. Controller 1 starts WebRTC negotiation with Device A over :21116 TCP
+        let (mut tcp_ctl_1, task_ctl_1) =
+            spawn_tcp_peer_stream(Arc::clone(&signal), addr_ctl_1, shutdown.clone());
+        tcp_ctl_1
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: ice_pid.to_owned(),
+                        licence_key: pub_key.clone(),
+                        webrtc_sdp_offer: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n".to_owned(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let ph_a = recv_non_kx_msg(&mut tcp_a, Duration::from_secs(1))
+            .await
+            .expect("Device A receives PunchHole with SDP offer");
+        assert!(matches!(
+            ph_a.union,
+            Some(rendezvous_message::Union::PunchHole(_))
+        ));
+
+        // Control: trickled IceCandidate before peer_id reuse reaches Device A
+        tcp_ctl_1
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::IceCandidate(IceCandidate {
+                    id: ice_pid.to_owned(),
+                    socket_addr: Bytes::new(),
+                    candidate: "candidate:1-for-device-a".to_owned(),
+                    session_key: "sess-a".to_owned(),
+                })),
+            })
+            .await
+            .unwrap();
+        let ice_a = recv_non_kx_msg(&mut tcp_a, Duration::from_secs(1))
+            .await
+            .expect("control: Device A receives trickled IceCandidate before reuse");
+        assert!(matches!(
+            ice_a.union,
+            Some(rendezvous_message::Union::IceCandidate(ref c))
+                if c.candidate == "candidate:1-for-device-a"
+        ));
+
+        // 3. Mid-negotiation: rename Device A away via import-hbbs; Device B takes over `ice_pid`
+        let hbbs_ice_rename = NamedTempFile::new().unwrap();
+        let p2 = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(hbbs_ice_rename.path())
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE peer (guid BLOB PRIMARY KEY, id TEXT, uuid BLOB, pk BLOB, status INTEGER, note TEXT, info TEXT)")
+            .execute(&p2)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO peer (guid, id, uuid, pk, status, note, info) VALUES (?, ?, ?, ?, 1, NULL, NULL)")
+            .bind(b"p1-ice-guid-a".as_slice())
+            .bind("610000098")
+            .bind(b"p1-ice-uuid-a".as_slice())
+            .bind([0xE1u8; 32].as_slice())
+            .execute(&p2)
+            .await
+            .unwrap();
+        p2.close().await;
+        store
+            .import_hbbs_sqlite(hbbs_ice_rename.path(), false)
+            .await
+            .unwrap();
+
+        let (mut tcp_b, task_b) =
+            spawn_tcp_peer_stream(Arc::clone(&signal), addr_b_tcp, shutdown.clone());
+        tcp_b
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                    id: ice_pid.to_owned(),
+                    uuid: Bytes::from_static(b"p1-ice-uuid-b"),
+                    pk: Bytes::copy_from_slice(&[0xF2u8; 32]),
+                    old_id: String::new(),
+                    no_register_device: false,
+                })),
+            })
+            .await
+            .unwrap();
+        let reg_b = recv_non_kx_msg(&mut tcp_b, Duration::from_secs(2))
+            .await
+            .expect("ICE Device B RegisterPkResponse");
+        assert!(matches!(
+            reg_b.union,
+            Some(rendezvous_message::Union::RegisterPkResponse(r))
+                if r.result == register_pk_response::Result::Ok as i32
+        ));
+
+        // 4. Controller 1 sends another trickled IceCandidate for its old negotiation with A:
+        //    MUST BE DROPPED — Device B must receive NOTHING and its TCP route must remain intact!
+        tcp_ctl_1
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::IceCandidate(IceCandidate {
+                    id: ice_pid.to_owned(),
+                    socket_addr: Bytes::new(),
+                    candidate: "candidate:2-stale-leaked-for-a".to_owned(),
+                    session_key: "sess-a".to_owned(),
+                })),
+            })
+            .await
+            .unwrap();
+        let leaked_to_b = recv_non_kx_msg(&mut tcp_b, Duration::from_millis(180)).await;
+        assert!(
+            leaked_to_b.is_none(),
+            "#1-A: mid-negotiation IceCandidate from A's controller MUST NOT leak to newly bound Device B: {leaked_to_b:?}"
+        );
+
+        // 5. Control: a NEW negotiation from Controller 2 targeting Device B delivers both
+        //    PunchHole and IceCandidate cleanly to Device B (proving B's TCP route wasn't evicted).
+        let (mut tcp_ctl_2, task_ctl_2) =
+            spawn_tcp_peer_stream(Arc::clone(&signal), addr_ctl_2, shutdown.clone());
+        tcp_ctl_2
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: ice_pid.to_owned(),
+                        licence_key: pub_key.clone(),
+                        webrtc_sdp_offer: "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n".to_owned(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let ph_b = recv_non_kx_msg(&mut tcp_b, Duration::from_secs(1))
+            .await
+            .expect("control: Device B receives fresh PunchHole from Controller 2");
+        assert!(matches!(
+            ph_b.union,
+            Some(rendezvous_message::Union::PunchHole(_))
+        ));
+
+        tcp_ctl_2
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::IceCandidate(IceCandidate {
+                    id: ice_pid.to_owned(),
+                    socket_addr: Bytes::new(),
+                    candidate: "candidate:3-fresh-for-b".to_owned(),
+                    session_key: "sess-b".to_owned(),
+                })),
+            })
+            .await
+            .unwrap();
+        let ice_b = recv_non_kx_msg(&mut tcp_b, Duration::from_secs(1))
+            .await
+            .expect("control: Device B receives fresh IceCandidate from Controller 2");
+        assert!(matches!(
+            ice_b.union,
+            Some(rendezvous_message::Union::IceCandidate(ref c))
+                if c.candidate == "candidate:3-fresh-for-b"
+        ));
+
+        drop((tcp_a, tcp_b, tcp_ctl_1, tcp_ctl_2));
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_a).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_1).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_2).await;
+    }
+
     shutdown.cancel();
+}
+
+/// #1-B (P2): Verifies (a) a delayed same-device TCP heartbeat racing with a same-device UDP
+/// `RegisterPk` switch cannot overwrite the newer UDP endpoint, and (b) a transient DB read
+/// error in `send_to_peer` / `refresh_tcp_peer_heartbeat` never evicts a healthy TCP route.
+#[tokio::test]
+async fn same_device_tcp_heartbeat_race_and_transient_db_error_preserve_routes() {
+    struct ControlledPeerStore {
+        peers: RwLock<HashMap<String, PeerRecord>>,
+        pause_get: AtomicBool,
+        fail_get: AtomicBool,
+        entered_pause: Notify,
+        release_pause: Notify,
+    }
+
+    impl PeerStore for ControlledPeerStore {
+        async fn get_peer(&self, peer_id: &str) -> Result<Option<PeerRecord>, CoreError> {
+            if self.pause_get.swap(false, Ordering::SeqCst) {
+                self.entered_pause.notify_one();
+                self.release_pause.notified().await;
+            }
+            if self.fail_get.load(Ordering::SeqCst) {
+                return Err(CoreError::Store("simulated transient DB error".to_owned()));
+            }
+            Ok(self.peers.read().unwrap().get(peer_id).cloned())
+        }
+
+        async fn upsert_peer(&self, record: PeerRecord) -> Result<(), CoreError> {
+            self.peers
+                .write()
+                .unwrap()
+                .insert(record.peer_id.clone(), record);
+            Ok(())
+        }
+
+        async fn register_peer_pk(
+            &self,
+            record: PeerRecord,
+        ) -> Result<RegisterPkOutcome, CoreError> {
+            self.peers
+                .write()
+                .unwrap()
+                .insert(record.peer_id.clone(), record);
+            Ok(RegisterPkOutcome::Ok)
+        }
+
+        async fn register_peer_pk_with_binding(
+            &self,
+            mut record: PeerRecord,
+        ) -> Result<(RegisterPkOutcome, Option<PeerBinding>), CoreError> {
+            let binding = PeerBinding {
+                device_id: format!("dev-{}", record.peer_id),
+                binding_version: 1,
+            };
+            record.binding = Some(binding.clone());
+            self.peers
+                .write()
+                .unwrap()
+                .insert(record.peer_id.clone(), record);
+            Ok((RegisterPkOutcome::Ok, Some(binding)))
+        }
+    }
+
+    let store = Arc::new(ControlledPeerStore {
+        peers: RwLock::new(HashMap::new()),
+        pause_get: AtomicBool::new(false),
+        fail_get: AtomicBool::new(false),
+        entered_pause: Notify::new(),
+        release_pause: Notify::new(),
+    });
+    let keys = ServerKeys::generate();
+    let pub_key = keys.public_key_base64().to_owned();
+    let hub = Arc::new(RuntimeHub::new());
+    let (signal, mut udp_rx) = SignalState::new(
+        SignalConfig::default(),
+        keys,
+        Arc::clone(&hub),
+        Arc::clone(&store),
+        Arc::new(AllowAllHook),
+    );
+    let signal = Arc::new(signal);
+    let shutdown = CancellationToken::new();
+
+    // Case 1: Same-device TCP heartbeat pauses in `get_peer` while same device switches to UDP.
+    let pid_race = "630000001";
+    let addr_tcp = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 81), 45001));
+    let addr_udp = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 81), 45002));
+    let addr_ctl = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 81), 55001));
+
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let mut tcp_x = FramedStream::new(client_io, 1024 * 1024);
+    let sig_bg = Arc::clone(&signal);
+    let sd_bg = shutdown.clone();
+    let task_x = tokio::spawn(async move {
+        let _ = handle_tcp_signal_stream(sig_bg, server_io, addr_tcp, sd_bg).await;
+    });
+
+    tcp_x
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: pid_race.to_owned(),
+                uuid: Bytes::from_static(b"race-uuid-1"),
+                pk: Bytes::copy_from_slice(&[0x33u8; 32]),
+                old_id: String::new(),
+                no_register_device: false,
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut tcp_x, Duration::from_secs(2))
+        .await
+        .expect("TCP register ok");
+
+    // Arm pause on next `get_peer` and send a REAL wire TCP heartbeat that stalls inside DB read
+    store.pause_get.store(true, Ordering::SeqCst);
+    tcp_x.send_heartbeat().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), store.entered_pause.notified())
+        .await
+        .expect("wire TCP heartbeat entered paused get_peer");
+
+    // Same device switches to UDP while TCP heartbeat is still awaiting DB
+    let (udp_reg_resp, _) = signal
+        .handle_register_pk(
+            RegisterPk {
+                id: pid_race.to_owned(),
+                uuid: Bytes::from_static(b"race-uuid-1"),
+                pk: Bytes::copy_from_slice(&[0x33u8; 32]),
+                old_id: String::new(),
+                no_register_device: false,
+            },
+            addr_udp,
+            false,
+        )
+        .await;
+    assert_eq!(udp_reg_resp.result, register_pk_response::Result::Ok as i32);
+
+    // Release the delayed TCP heartbeat -> old TCP task exits cleanly & MUST NOT overwrite UDP!
+    store.release_pause.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), task_x)
+        .await
+        .expect("#1-B: superseded TCP stream must exit cleanly after delayed heartbeat completes")
+        .unwrap();
+    let imm = signal
+        .handle_punch_hole_request(
+            PunchHoleRequest {
+                id: pid_race.to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            },
+            addr_ctl,
+            false,
+        )
+        .await;
+    assert!(imm.is_none());
+    let (_, udp_dest) = tokio::time::timeout(Duration::from_secs(1), udp_rx.recv())
+        .await
+        .expect("#1-B: PunchHole must still route to newer UDP endpoint")
+        .unwrap();
+    assert_eq!(udp_dest, addr_udp);
+    drop(tcp_x);
+
+    // Case 2: Transient DB read error in `send_to_peer` & wire TCP heartbeat
+    // MUST NOT evict a healthy TCP peer route.
+    let pid_err = "630000002";
+    let addr_y = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 82), 45003));
+    let (client_y, server_y) = tokio::io::duplex(16 * 1024);
+    let mut tcp_y = FramedStream::new(client_y, 1024 * 1024);
+    let sig_y = Arc::clone(&signal);
+    let sd_y = shutdown.clone();
+    let task_y = tokio::spawn(async move {
+        let _ = handle_tcp_signal_stream(sig_y, server_y, addr_y, sd_y).await;
+    });
+    tcp_y
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: pid_err.to_owned(),
+                uuid: Bytes::from_static(b"err-uuid-2"),
+                pk: Bytes::copy_from_slice(&[0x44u8; 32]),
+                old_id: String::new(),
+                no_register_device: false,
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut tcp_y, Duration::from_secs(2))
+        .await
+        .expect("TCP Y register ok");
+
+    // Inject transient DB read failure and send a wire heartbeat + send_to_peer
+    store.fail_get.store(true, Ordering::SeqCst);
+    tcp_y.send_heartbeat().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !task_y.is_finished(),
+        "#1-B: transient DB read error during wire TCP heartbeat must keep healthy TCP channel alive"
+    );
+    let sent_during_err = signal
+        .send_to_peer(pid_err, RendezvousMessage { union: None })
+        .await;
+    assert!(
+        !sent_during_err,
+        "#1-B: send_to_peer must fail closed during transient DB error"
+    );
+
+    // DB recovers -> original healthy TCP channel MUST still be present and receive signaling!
+    store.fail_get.store(false, Ordering::SeqCst);
+    let imm_y = signal
+        .handle_punch_hole_request(
+            PunchHoleRequest {
+                id: pid_err.to_owned(),
+                licence_key: pub_key,
+                ..Default::default()
+            },
+            addr_ctl,
+            false,
+        )
+        .await;
+    assert!(imm_y.is_none());
+    let got_y = recv_non_kx_msg(&mut tcp_y, Duration::from_secs(1))
+        .await
+        .expect("#1-B: healthy TCP channel must still deliver PunchHole after transient DB error");
+    assert!(matches!(
+        got_y.union,
+        Some(rendezvous_message::Union::PunchHole(_))
+    ));
+
+    shutdown.cancel();
+    drop(tcp_y);
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_y).await;
 }
 
 #[tokio::test]
@@ -484,8 +949,15 @@ async fn sqlite_signal_binding_identity_e2e() {
 
 #[tokio::test]
 async fn postgres_signal_binding_identity_e2e() {
-    let Ok(base_pg_url) = std::env::var("TEST_POSTGRES_URL") else {
-        eprintln!("skipping postgres_signal_binding_identity_e2e: TEST_POSTGRES_URL not set");
+    let Ok(base_pg_url) = std::env::var("CINDER_TEST_POSTGRES_URL") else {
+        if std::env::var("CI").is_ok() {
+            panic!(
+                "CI-1: CI requires CINDER_TEST_POSTGRES_URL so postgres_signal_binding_identity_e2e never silently skips"
+            );
+        }
+        eprintln!(
+            "skipping postgres_signal_binding_identity_e2e: CINDER_TEST_POSTGRES_URL not set"
+        );
         return;
     };
     let test_schema = format!("cinder_sig_{}", Uuid::now_v7().simple());
@@ -507,6 +979,7 @@ async fn postgres_signal_binding_identity_e2e() {
     store.migrate().await.expect("migrate PG schema");
 
     run_signal_binding_identity_suite(&store).await;
+    eprintln!("[PG16 SIGNAL BINDING SUITE] PASS on isolated schema {test_schema}");
 
     store.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(

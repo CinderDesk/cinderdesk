@@ -233,7 +233,7 @@ where
             Ok(false)
         }
         Some(rendezvous_message::Union::IceCandidate(ice)) => {
-            state.handle_ice_candidate(ice).await;
+            state.handle_ice_candidate(ice, norm_addr).await;
             // Keep candidate-carrying TCP connections open so one lazily-opened
             // connection serves the entire WebRTC trickle (matching 1.5.0 mediator).
             Ok(true)

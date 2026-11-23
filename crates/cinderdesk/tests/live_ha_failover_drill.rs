@@ -75,13 +75,13 @@ async fn send_framed_relay_msg(stream: TcpStream, msg: &RendezvousMessage) -> Tc
     framed.into_raw_parts().0
 }
 
-async fn udp_register_pk(
+async fn udp_register_pk_on(
+    sock: &UdpSocket,
     target: SocketAddr,
     peer_id: &str,
     hw_uuid: &[u8],
     pk: &[u8],
 ) -> Result<RendezvousMessage, std::io::Error> {
-    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let msg = RendezvousMessage {
         union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
             id: peer_id.to_owned(),
@@ -99,11 +99,11 @@ async fn udp_register_pk(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-async fn udp_register_peer(
+async fn udp_register_peer_on(
+    sock: &UdpSocket,
     target: SocketAddr,
     peer_id: &str,
 ) -> Result<RendezvousMessage, std::io::Error> {
-    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let msg = RendezvousMessage {
         union: Some(rendezvous_message::Union::RegisterPeer(RegisterPeer {
             id: peer_id.to_owned(),
@@ -119,9 +119,22 @@ async fn udp_register_peer(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+async fn udp_register_peer(
+    target: SocketAddr,
+    peer_id: &str,
+) -> Result<RendezvousMessage, std::io::Error> {
+    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    udp_register_peer_on(&sock, target, peer_id).await
+}
+
 #[tokio::test]
 async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
     let Ok(base_pg_url) = std::env::var("CINDER_TEST_POSTGRES_URL") else {
+        if std::env::var("CI").is_ok() {
+            panic!(
+                "CI requires CINDER_TEST_POSTGRES_URL so HA failover drill never silently skips"
+            );
+        }
         eprintln!("skipping live 5s HA failover drill (set CINDER_TEST_POSTGRES_URL to enable)");
         return;
     };
@@ -240,14 +253,31 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
     let sig_a_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sig_a);
     let rel_a_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rel_a);
 
-    // 1. Real client registers on Node A
-    let reply_a = udp_register_pk(sig_a_addr, "600111222", b"hw-ha-01", &[0x5A; 32])
-        .await
-        .expect("Node A admits client");
+    // 1. Real client registers on Node A using a persistent UDP socket (matches confirmed endpoint #3)
+    let node_a_client_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let reply_a = udp_register_pk_on(
+        &node_a_client_sock,
+        sig_a_addr,
+        "600111222",
+        b"hw-ha-01",
+        &[0x5A; 32],
+    )
+    .await
+    .expect("Node A admits client");
     assert!(matches!(
         reply_a.union,
-        Some(rendezvous_message::Union::RegisterPkResponse(_))
+        Some(rendezvous_message::Union::RegisterPkResponse(r)) if r.result == 0
     ));
+    let pre_t0_keepalive = udp_register_peer_on(&node_a_client_sock, sig_a_addr, "600111222")
+        .await
+        .expect("Node A admits pre-T0 RegisterPeer on confirmed socket");
+    assert!(
+        matches!(
+            pre_t0_keepalive.union,
+            Some(rendezvous_message::Union::RegisterPeerResponse(r)) if !r.request_pk
+        ),
+        "pre-T0 keepalive on confirmed socket must succeed without request_pk"
+    );
 
     // 2. Establish a REAL live bidirectional TCP relay stream through Node A
     let relay_uuid = Uuid::now_v7().to_string();
@@ -306,24 +336,27 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
         last_forward
     });
 
-    // Continuously probe Node A's UDP signaling admission & record LAST successful admission
+    // Continuously probe Node A's UDP signaling admission on the confirmed socket & record
+    // exact Option<Instant> of LAST successful admission (plus total sample count).
     let admit_probe_task = tokio::spawn(async move {
-        let mut last_admit = t_origin;
+        let mut last_admit: Option<Instant> = None;
+        let mut admit_samples: u32 = 0;
         loop {
-            match udp_register_peer(sig_a_addr, "600111222").await {
+            match udp_register_peer_on(&node_a_client_sock, sig_a_addr, "600111222").await {
                 Ok(rep)
                     if matches!(
                         rep.union,
                         Some(rendezvous_message::Union::RegisterPeerResponse(r)) if !r.request_pk
                     ) =>
                 {
-                    last_admit = Instant::now();
+                    admit_samples += 1;
+                    last_admit = Some(Instant::now());
                 }
                 _ => break,
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        last_admit
+        (last_admit, admit_samples)
     });
 
     // --- T0: Simulate abrupt PG lock-connection drop via pg_terminate_backend ---
@@ -513,8 +546,16 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
     let _ = monitor_a.await;
 
     let t_last_relay_a = relay_probe_task.await.unwrap();
-    let t_last_admit_a = admit_probe_task.await.unwrap();
+    let (maybe_last_admit_a, admit_samples) = admit_probe_task.await.unwrap();
     let t_first_admit_b = standby_task.await.unwrap();
+
+    let t_last_admit_a = maybe_last_admit_a.expect(
+        "HA drill admit_probe_task must observe at least one real RegisterPeer admission on Node A",
+    );
+    assert!(
+        admit_samples >= 2 && t_last_admit_a > t0,
+        "HA drill must observe ongoing post-T0 Node A signaling admissions before fail-closed (samples={admit_samples})"
+    );
 
     // Verify Node A no longer admits signaling after fail-closed exit
     assert!(
@@ -530,9 +571,10 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
     let business_overlap = last_node_a_activity.saturating_duration_since(t_first_admit_b);
 
     eprintln!(
-        "[HA 5s DRILL TIMELINE] T0=0ms | NodeB_first_admit={:?} | NodeA_last_admit={:?} | NodeA_last_relay_forward={:?} | NodeA_fail_closed={:?} | overlap={:?}",
+        "[HA 5s DRILL TIMELINE] T0=0ms | NodeB_first_admit={:?} | NodeA_last_admit={:?} (samples={}) | NodeA_last_relay_forward={:?} | NodeA_fail_closed={:?} | overlap={:?}",
         first_admit_b_after_t0,
         last_admit_after_t0,
+        admit_samples,
         last_relay_after_t0,
         cancel_elapsed,
         business_overlap

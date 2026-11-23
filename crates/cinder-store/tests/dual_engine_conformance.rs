@@ -51,6 +51,23 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         precise_ts.timestamp_millis()
     );
 
+    // 1b. S3: One-time bootstrap admin on fresh empty DB
+    let bootstrap_s3 = store
+        .ensure_bootstrap_admin("boot_s3_admin", "BootstrapPass!123")
+        .await
+        .unwrap()
+        .expect("S3: first bootstrap on empty DB must create admin");
+    assert_eq!(bootstrap_s3.role, "admin");
+    assert!(bootstrap_s3.is_active);
+    assert!(
+        store
+            .ensure_bootstrap_admin("boot_s3_admin", "DifferentPass!456")
+            .await
+            .unwrap()
+            .is_none(),
+        "S3: second bootstrap call must be a no-op"
+    );
+
     // 2. Unicode + ASCII case-folding normalized uniqueness (`Admin` vs `admin`, `Älice` vs `älice`)
     let admin = store
         .create_user(CreateUserInput {
@@ -63,6 +80,58 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         })
         .await
         .unwrap();
+
+    // S3: Rotate password, disable, then delete bootstrap admin (now that `admin` is also active);
+    // restarting with bootstrap env vars MUST NOT overwrite, re-enable, or recreate it!
+    let rotated_hash = hash_password("RotatedPass!789").unwrap();
+    let disabled_boot = store
+        .update_user_admin(
+            &bootstrap_s3.id,
+            UpdateUserAdminInput {
+                is_active: Some(false),
+                password_hash: Some(rotated_hash),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!disabled_boot.is_active);
+    assert!(
+        store
+            .ensure_bootstrap_admin("boot_s3_admin", "BootstrapPass!123")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !store
+            .get_user_by_id(&bootstrap_s3.id)
+            .await
+            .unwrap()
+            .expect("bootstrap user still present")
+            .is_active
+    );
+    let deleted_boot_id = store
+        .delete_user_admin(&bootstrap_s3.id, Some(&admin.id), None)
+        .await
+        .unwrap();
+    assert_eq!(deleted_boot_id, bootstrap_s3.id);
+    assert!(
+        store
+            .ensure_bootstrap_admin("boot_s3_admin", "BootstrapPass!123")
+            .await
+            .unwrap()
+            .is_none(),
+        "S3: deleted bootstrap admin must never be recreated on restart"
+    );
+    assert!(
+        store
+            .get_user_by_username("boot_s3_admin")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let dup_ascii = store
         .create_user(CreateUserInput {
@@ -1433,69 +1502,30 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         assert!(deleted_b);
     }
 
-    // --- S3: One-time bootstrap admin marker prevents recreation after delete/disable/rotation ---
+    // --- S3-B: Upgraded pre-marker DB with existing user(s) & deleted bootstrap admin ---
+    // Simulate a pre-S3 database where `auth.bootstrap_admin_completed` was never written and the
+    // original bootstrap admin was already deleted while other users exist: bootstrap MUST write
+    // the marker and return Ok(None) without resurrecting the deleted bootstrap account.
     {
-        let created = store
-            .ensure_bootstrap_admin("boot_s3_admin", "BootstrapPass!123")
-            .await
-            .unwrap()
-            .expect("first bootstrap must create admin");
-        assert_eq!(created.role, "admin");
-        assert!(created.is_active);
-
-        // Second call on same DB is a no-op
-        assert!(
-            store
-                .ensure_bootstrap_admin("boot_s3_admin", "DifferentPass!456")
+        if let Some(sq) = store.as_sqlite() {
+            sqlx::query("DELETE FROM system_settings WHERE key = 'auth.bootstrap_admin_completed'")
+                .execute(sq.write_pool())
                 .await
-                .unwrap()
-                .is_none()
-        );
-
-        // Rotate password & disable, verify restart bootstrap does not overwrite or re-enable
-        let rotated_hash = hash_password("RotatedPass!789").unwrap();
-        let updated = store
-            .update_user_admin(
-                &created.id,
-                UpdateUserAdminInput {
-                    is_active: Some(false),
-                    password_hash: Some(rotated_hash),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(!updated.is_active);
-        assert!(
-            store
-                .ensure_bootstrap_admin("boot_s3_admin", "BootstrapPass!123")
+                .unwrap();
+        } else if let Some(pg) = store.as_postgres() {
+            sqlx::query("DELETE FROM system_settings WHERE key = 'auth.bootstrap_admin_completed'")
+                .execute(pg.pool())
                 .await
-                .unwrap()
-                .is_none()
-        );
-        let reloaded = store
-            .get_user_by_id(&created.id)
-            .await
-            .unwrap()
-            .expect("bootstrap user still present");
-        assert!(!reloaded.is_active);
+                .unwrap();
+        }
 
-        // Delete bootstrap admin (another active admin already exists from earlier conformance steps)
-        let deleted_id = store
-            .delete_user_admin(&created.id, Some(&admin.id), None)
-            .await
-            .unwrap();
-        assert_eq!(deleted_id, created.id);
-
-        // Restarting with CINDER_BOOTSTRAP_ADMIN_* still configured MUST NOT recreate the deleted account
         assert!(
             store
                 .ensure_bootstrap_admin("boot_s3_admin", "BootstrapPass!123")
                 .await
                 .unwrap()
                 .is_none(),
-            "S3: deleted bootstrap admin must never be recreated on restart"
+            "S3-B: upgraded DB with existing users must never recreate a previously deleted bootstrap admin"
         );
         assert!(
             store
@@ -1503,6 +1533,28 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 .await
                 .unwrap()
                 .is_none()
+        );
+        // Verify the marker was persisted back to system_settings
+        let marker_count: i64 = if let Some(sq) = store.as_sqlite() {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM system_settings WHERE key = 'auth.bootstrap_admin_completed'",
+            )
+            .fetch_one(sq.write_pool())
+            .await
+            .unwrap()
+        } else if let Some(pg) = store.as_postgres() {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM system_settings WHERE key = 'auth.bootstrap_admin_completed'",
+            )
+            .fetch_one(pg.pool())
+            .await
+            .unwrap()
+        } else {
+            0
+        };
+        assert_eq!(
+            marker_count, 1,
+            "S3-B: ensure_bootstrap_admin must backfill auth.bootstrap_admin_completed on upgraded DB"
         );
     }
 
@@ -1564,6 +1616,80 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
     );
 }
 
+async fn verify_concurrent_bootstrap_admin_race(store: &Store) {
+    // S3: Racing `ensure_bootstrap_admin` with a concurrent `create_user` on the same username
+    // must NEVER fail with a PostgreSQL aborted-transaction error (`25P02`), must leave strictly
+    // 1 user row, and must persist `auth.bootstrap_admin_completed`.
+    let pwd_hash = hash_password("ConcurrentPass!123").unwrap();
+    for round in 0..6u32 {
+        if let Some(sq) = store.as_sqlite() {
+            sqlx::query("DELETE FROM users")
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM system_settings WHERE key = 'auth.bootstrap_admin_completed'")
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+        } else if let Some(pg) = store.as_postgres() {
+            sqlx::query("DELETE FROM users")
+                .execute(pg.pool())
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM system_settings WHERE key = 'auth.bootstrap_admin_completed'")
+                .execute(pg.pool())
+                .await
+                .unwrap();
+        }
+
+        let s_boot = store.clone();
+        let s_cli = store.clone();
+        let hash_cli = pwd_hash.clone();
+        let (boot_res, cli_res) = tokio::join!(
+            s_boot.ensure_bootstrap_admin("race_boot_admin", "BootstrapPass!123"),
+            s_cli.create_user(CreateUserInput {
+                username: "race_boot_admin".to_owned(),
+                email: None,
+                display_name: Some(format!("CLI Race {round}")),
+                password_hash: Some(hash_cli),
+                role: "admin".to_owned(),
+                note: None,
+            })
+        );
+
+        let boot_created = boot_res
+            .unwrap_or_else(|e| panic!("S3 round {round}: ensure_bootstrap_admin must not error on concurrent create_user: {e}"));
+        match cli_res {
+            Ok(_) => {}
+            Err(StoreError::Conflict(_)) => {
+                assert!(
+                    boot_created.is_some(),
+                    "S3 round {round}: if CLI create_user hit Conflict, bootstrap must have created the user"
+                );
+            }
+            Err(other) => panic!("S3 round {round}: unexpected create_user error: {other}"),
+        }
+
+        assert!(
+            store
+                .get_user_by_username("race_boot_admin")
+                .await
+                .unwrap()
+                .is_some(),
+            "S3 round {round}: race_boot_admin must exist after concurrent bootstrap"
+        );
+        // Subsequent call must be a clean no-op
+        assert!(
+            store
+                .ensure_bootstrap_admin("race_boot_admin", "BootstrapPass!123")
+                .await
+                .unwrap()
+                .is_none(),
+            "S3 round {round}: marker must be persisted even after concurrent conflict"
+        );
+    }
+}
+
 #[tokio::test]
 async fn sqlite_dual_engine_conformance() {
     let file = NamedTempFile::new().unwrap();
@@ -1573,6 +1699,15 @@ async fn sqlite_dual_engine_conformance() {
         .unwrap();
     run_dual_engine_conformance(&store, &master_key).await;
     store.close().await;
+
+    let race_file = NamedTempFile::new().unwrap();
+    let race_store =
+        Store::connect_sqlite_file(race_file.path(), master_key.db_envelope().unwrap())
+            .await
+            .unwrap();
+    race_store.migrate().await.unwrap();
+    verify_concurrent_bootstrap_admin_race(&race_store).await;
+    race_store.close().await;
 }
 
 /// F02: Official `SqliteStore::migrate()` seamlessly covers ALL three real starting states
@@ -1879,6 +2014,11 @@ async fn assert_pg_current_schema(store: &Store, expected_schema: &str) {
 #[tokio::test]
 async fn postgres_dual_engine_conformance_and_failover_drill() {
     let Ok(base_pg_url) = std::env::var("CINDER_TEST_POSTGRES_URL") else {
+        if std::env::var("CI").is_ok() {
+            panic!(
+                "CI requires CINDER_TEST_POSTGRES_URL so PostgreSQL conformance never silently skips"
+            );
+        }
         eprintln!("skipping postgres conformance (set CINDER_TEST_POSTGRES_URL to enable)");
         return;
     };
@@ -1903,6 +2043,29 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
     assert_pg_current_schema(&store, &test_schema).await;
 
     run_dual_engine_conformance(&store, &master_key).await;
+
+    // --- S3: Concurrent ensure_bootstrap_admin vs create_user on PostgreSQL 16 ---
+    {
+        let s3_schema = format!("cinder_s3_{}", Uuid::now_v7().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {s3_schema}")))
+            .execute(admin_pg.pool())
+            .await
+            .unwrap();
+        let s3_url = with_pg_search_path(&base_pg_url, &s3_schema);
+        let s3_store = Store::connect_postgres(&s3_url, master_key.db_envelope().unwrap())
+            .await
+            .unwrap();
+        assert_pg_current_schema(&s3_store, &s3_schema).await;
+        s3_store.migrate().await.unwrap();
+        verify_concurrent_bootstrap_admin_race(&s3_store).await;
+        s3_store.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {s3_schema} CASCADE"
+        )))
+        .execute(admin_pg.pool())
+        .await
+        .unwrap();
+    }
 
     // --- N01: Empty-schema concurrent mismatched-key canary init + NULL canary rejection ---
     {
