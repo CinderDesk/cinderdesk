@@ -152,29 +152,38 @@ function VirtualizedFleetList({
     overscan: 10,
   });
 
+  const virtualizerRef = useRef(virtualizer);
+  virtualizerRef.current = virtualizer;
+  const devicesLengthRef = useRef(devices.length);
+  devicesLengthRef.current = devices.length;
+
   // Restore saved scroll offset when returning from Device Detail (M2-06).
   useEffect(() => {
     if (restoredScrollRef.current) return;
     if (devices.length === 0) return;
     restoredScrollRef.current = true;
     if (initialScrollTop > 0) {
-      virtualizer.scrollToOffset(initialScrollTop);
+      virtualizerRef.current.scrollToOffset(initialScrollTop);
     }
-  }, [devices.length, initialScrollTop, virtualizer]);
+  }, [devices.length, initialScrollTop]);
 
   // Wait until virtual row is scrolled into DOM before focusing (M2-06).
+  // Key strictly on primitive (peerId, index) rather than `devices.length` or `virtualizer`
+  // so 75 evt/s live SSE updates never cancel the pending focus rAF before it fires.
+  const pendingPeerId = pendingFocusTarget?.peerId ?? null;
+  const pendingIndex = pendingFocusTarget?.index ?? -1;
   useEffect(() => {
-    if (!pendingFocusTarget) return;
-    const { peerId, index } = pendingFocusTarget;
-    if (index >= 0 && index < devices.length) {
-      virtualizer.scrollToIndex(index, { align: "auto" });
+    if (!pendingPeerId) return;
+    if (pendingIndex >= 0 && pendingIndex < devicesLengthRef.current) {
+      virtualizerRef.current.scrollToIndex(pendingIndex, { align: "auto" });
     }
     let cancelled = false;
     let attempts = 0;
+    let rafId: number | null = null;
     const tryFocus = () => {
       if (cancelled) return;
       const el = parentRef.current?.querySelector<HTMLButtonElement>(
-        `button[data-peer-id="${CSS.escape(peerId)}"]`,
+        `button[data-peer-id="${CSS.escape(pendingPeerId)}"]`,
       );
       if (el) {
         el.focus();
@@ -182,25 +191,21 @@ function VirtualizedFleetList({
         return;
       }
       attempts += 1;
-      if (attempts < 4) {
-        window.requestAnimationFrame(tryFocus);
+      if (attempts < 6) {
+        rafId = window.requestAnimationFrame(tryFocus);
       } else {
         onClearPendingFocus();
         onFallbackFocus();
       }
     };
-    const rafId = window.requestAnimationFrame(tryFocus);
+    tryFocus();
     return () => {
       cancelled = true;
-      window.cancelAnimationFrame(rafId);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
     };
-  }, [
-    pendingFocusTarget,
-    devices.length,
-    virtualizer,
-    onClearPendingFocus,
-    onFallbackFocus,
-  ]);
+  }, [pendingPeerId, pendingIndex, onClearPendingFocus, onFallbackFocus]);
 
   return (
     <div
@@ -582,11 +587,7 @@ export function FleetView({
           <VirtualizedFleetList
             devices={filteredDevices}
             focusedPeerId={focusedPeerId}
-            pendingFocusTarget={
-              focusResolution?.kind === "fallback"
-                ? { peerId: focusResolution.peerId, index: focusResolution.index }
-                : pendingFocusTarget
-            }
+            pendingFocusTarget={pendingFocusTarget}
             onClearPendingFocus={clearPendingFocus}
             onFallbackFocus={fallbackFocusToSearch}
             initialScrollTop={scrollTop}
