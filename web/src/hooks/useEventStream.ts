@@ -94,6 +94,7 @@ export function useEventStream(): void {
     const hydrateSnapshot = async (
       expectedConnEpoch: number,
       allowReset: boolean,
+      followupDepth = 0,
     ) => {
       if (disposed || expectedConnEpoch !== connEpoch) return;
       const mySyncEpoch = ++syncEpoch;
@@ -114,7 +115,7 @@ export function useEventStream(): void {
         }
         // Flush any rAF-queued SSE presence deltas into the store buffer before replaying.
         presenceQueue.flush();
-        usePresenceStore
+        const needsFollowup = usePresenceStore
           .getState()
           .hydrateSnapshotAndReplay(
             snap.boot_id,
@@ -122,6 +123,13 @@ export function useEventStream(): void {
             snap.items,
             allowReset,
           );
+        if (needsFollowup) {
+          if (followupDepth < 3) {
+            void hydrateSnapshot(expectedConnEpoch, false, followupDepth + 1);
+          } else {
+            scheduleReconnect(expectedConnEpoch);
+          }
+        }
       } catch {
         if (
           disposed ||

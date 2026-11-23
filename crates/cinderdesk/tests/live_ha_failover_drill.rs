@@ -17,7 +17,8 @@
 
 use cinder_core::{AllowAllHook, MasterKey, RelayConfig, RuntimeHub, ServerKeys, SignalConfig};
 use cinder_proto::pb::{
-    PunchHoleSent, RegisterPeer, RegisterPk, RendezvousMessage, RequestRelay, rendezvous_message,
+    PunchHoleRequest, PunchHoleSent, RegisterPeer, RegisterPk, RendezvousMessage, RequestRelay,
+    rendezvous_message,
 };
 use cinder_proto::{AddrMangle, FramedStream, verify_id_pk};
 use cinder_relay::RelayServer;
@@ -385,6 +386,7 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
         // Load Standby Node B's Ed25519 identity from the shared disk directory (no memory clone)
         let (keys_b, _) =
             ServerKeys::load_readonly(&shared_dir_path_b).expect("standby loads shared id_ed25519");
+        let shared_keys_b_pub = keys_b.public_key_base64().to_owned();
         let store_b = Store::connect_postgres(&pg_url_b, shared_mk_b)
             .await
             .unwrap();
@@ -484,9 +486,30 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
         ));
 
         // Cryptographically verify Standby Node B's live wire-signed PunchHoleResponse using the
-        // client's pre-failover pinned Ed25519 verifying key!
+        // client's pre-failover pinned Ed25519 verifying key (with real PunchHoleRequest -> PunchHoleSent flow)!
         let ctrl_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let ctrl_addr = ctrl_sock.local_addr().unwrap();
+        let phr = RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: "600111222".to_owned(),
+                    licence_key: shared_keys_b_pub,
+                    ..Default::default()
+                },
+            )),
+        };
+        ctrl_sock
+            .send_to(&phr.encode_to_vec(), sig_b_addr)
+            .await
+            .unwrap();
+        // Wait for Node B to forward FetchLocalAddr/PunchHole to the registered host socket
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            returning_sock.recv_from(&mut rp_buf),
+        )
+        .await
+        .expect("returning host receives punch request from Standby Node B")
+        .unwrap();
         let host_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let phs = RendezvousMessage {
             union: Some(rendezvous_message::Union::PunchHoleSent(PunchHoleSent {

@@ -23,8 +23,12 @@ impl<P: PeerStore, A: AdmissionHook> Drop for TcpSessionCleanup<P, A> {
     fn drop(&mut self) {
         self.state.unregister_tcp_session(self.norm_addr, &self.tx);
         if let Some(peer_id) = &self.registered_peer_id {
-            self.state
-                .unregister_tcp_peer(peer_id, self.registered_binding.as_ref(), &self.tx);
+            self.state.unregister_tcp_peer(
+                peer_id,
+                self.registered_binding.as_ref(),
+                &self.tx,
+                self.norm_addr,
+            );
         }
     }
 }
@@ -253,6 +257,7 @@ where
                         prev_peer_id,
                         cleanup.registered_binding.as_ref(),
                         &cleanup.tx,
+                        norm_addr,
                     );
                 }
                 state.register_tcp_peer(peer_id.clone(), binding.clone(), cleanup.tx.clone());

@@ -644,7 +644,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     None => {
                         info!(
                             username = user,
-                            "bootstrap admin account already exists; skipping"
+                            "bootstrap admin skipped (database already has users or initial bootstrap already completed)"
                         );
                     }
                 }

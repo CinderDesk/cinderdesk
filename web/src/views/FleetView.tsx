@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -122,6 +129,7 @@ function FleetRow({
 function VirtualizedFleetList({
   devices,
   focusedPeerId,
+  lastFocusedIndex,
   pendingFocusTarget,
   onClearPendingFocus,
   onFallbackFocus,
@@ -132,6 +140,7 @@ function VirtualizedFleetList({
 }: {
   devices: AdminDevice[];
   focusedPeerId: string | null;
+  lastFocusedIndex: number;
   pendingFocusTarget: { peerId: string; index: number } | null;
   onClearPendingFocus: () => void;
   onFallbackFocus: () => void;
@@ -144,6 +153,10 @@ function VirtualizedFleetList({
 
   const parentRef = useRef<HTMLDivElement>(null);
   const restoredScrollRef = useRef(false);
+  // Tracks whether keyboard focus currently belongs to this virtualized list so that
+  // if live SSE updates shift & unmount the focused row, focus transfers to an adjacent
+  // visible row (never BODY), while intentional external Tab/clicks are never overridden.
+  const listHasFocusRef = useRef(false);
 
   const virtualizer = useVirtualizer({
     count: devices.length,
@@ -156,6 +169,21 @@ function VirtualizedFleetList({
   virtualizerRef.current = virtualizer;
   const devicesLengthRef = useRef(devices.length);
   devicesLengthRef.current = devices.length;
+
+  useEffect(() => {
+    const onPointerDown = (ev: PointerEvent) => {
+      if (
+        ev.target instanceof Node &&
+        !parentRef.current?.contains(ev.target)
+      ) {
+        listHasFocusRef.current = false;
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, []);
 
   // Restore saved scroll offset when returning from Device Detail (M2-06).
   useEffect(() => {
@@ -186,6 +214,7 @@ function VirtualizedFleetList({
         `button[data-peer-id="${CSS.escape(pendingPeerId)}"]`,
       );
       if (el) {
+        listHasFocusRef.current = true;
         el.focus();
         onClearPendingFocus();
         return;
@@ -194,6 +223,7 @@ function VirtualizedFleetList({
       if (attempts < 6) {
         rafId = window.requestAnimationFrame(tryFocus);
       } else {
+        listHasFocusRef.current = false;
         onClearPendingFocus();
         onFallbackFocus();
       }
@@ -207,10 +237,83 @@ function VirtualizedFleetList({
     };
   }, [pendingPeerId, pendingIndex, onClearPendingFocus, onFallbackFocus]);
 
+  const virtualItems = virtualizer.getVirtualItems();
+
+  // Preserve keyboard focus inside the virtualized list when live SSE inserts/reorders
+  // unmount the currently focused row from the DOM (preventing focus from dropping to BODY).
+  useLayoutEffect(() => {
+    if (!listHasFocusRef.current) return;
+    const container = parentRef.current;
+    if (!container) return;
+    const active = document.activeElement;
+    if (active && active !== document.body) {
+      if (!container.contains(active)) {
+        listHasFocusRef.current = false;
+      }
+      return;
+    }
+
+    if (focusedPeerId) {
+      const sameEl = container.querySelector<HTMLButtonElement>(
+        `button[data-peer-id="${CSS.escape(focusedPeerId)}"]`,
+      );
+      if (sameEl) {
+        sameEl.focus({ preventScroll: true });
+        return;
+      }
+    }
+
+    // Pick the rendered visible row closest to `lastFocusedIndex`.
+    let bestRow: { peerId: string; index: number; dist: number } | null = null;
+    const targetIdx = Math.max(0, lastFocusedIndex);
+    for (const vRow of virtualItems) {
+      const dev = devices[vRow.index];
+      if (!dev) continue;
+      const dist = Math.abs(vRow.index - targetIdx);
+      if (!bestRow || dist < bestRow.dist) {
+        bestRow = { peerId: dev.peer_id, index: vRow.index, dist };
+      }
+    }
+
+    if (bestRow) {
+      const el = container.querySelector<HTMLButtonElement>(
+        `button[data-peer-id="${CSS.escape(bestRow.peerId)}"]`,
+      );
+      if (el) {
+        el.focus({ preventScroll: true });
+        if (bestRow.peerId !== focusedPeerId) {
+          onFocusPeer(bestRow.peerId, bestRow.index);
+        }
+        return;
+      }
+    }
+
+    listHasFocusRef.current = false;
+    onFallbackFocus();
+  }, [
+    devices,
+    virtualItems,
+    focusedPeerId,
+    lastFocusedIndex,
+    onFocusPeer,
+    onFallbackFocus,
+  ]);
+
   return (
     <div
       ref={parentRef}
       onScroll={(e) => onScrollTopChange(e.currentTarget.scrollTop)}
+      onFocusCapture={() => {
+        listHasFocusRef.current = true;
+      }}
+      onBlurCapture={(e) => {
+        if (
+          e.relatedTarget instanceof Node &&
+          !parentRef.current?.contains(e.relatedTarget)
+        ) {
+          listHasFocusRef.current = false;
+        }
+      }}
       className="h-[calc(100vh-20rem)] min-h-72 overflow-y-auto"
       role="region"
       aria-label="Fleet device list"
@@ -222,7 +325,7 @@ function VirtualizedFleetList({
           position: "relative",
         }}
       >
-        {virtualizer.getVirtualItems().map((vRow) => {
+        {virtualItems.map((vRow) => {
           const device = devices[vRow.index];
           if (!device) return null;
           return (
@@ -298,12 +401,14 @@ export function FleetView({
         current: page,
         pageSize: FLEET_PAGE_SIZE,
       }),
+    staleTime: 15_000,
     refetchInterval: 30_000,
   });
 
   const overviewQuery = useQuery({
     queryKey: ["overview", userId],
     queryFn: () => adminApi.overview(),
+    staleTime: 15_000,
     refetchInterval: 30_000,
   });
 
@@ -587,6 +692,7 @@ export function FleetView({
           <VirtualizedFleetList
             devices={filteredDevices}
             focusedPeerId={focusedPeerId}
+            lastFocusedIndex={lastFocusedIndex}
             pendingFocusTarget={pendingFocusTarget}
             onClearPendingFocus={clearPendingFocus}
             onFallbackFocus={fallbackFocusToSearch}

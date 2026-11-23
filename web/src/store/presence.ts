@@ -19,6 +19,8 @@ export interface BufferedPresenceEvent {
   observed_at: string;
 }
 
+export const MAX_SYNC_BUFFER_EVENTS = 2000;
+
 interface PresenceStoreState {
   bootId: string | null;
   byPeerId: Record<string, PeerLiveRecord>;
@@ -26,18 +28,53 @@ interface PresenceStoreState {
   freshness: StreamFreshness;
   buffering: boolean;
   buffer: BufferedPresenceEvent[];
+  bufferOverflowed: boolean;
   onlineCount: number;
   beginSync: () => void;
   setDisconnected: () => void;
   pushEvent: (evt: BufferedPresenceEvent) => void;
   pushEventsBatch: (evts: BufferedPresenceEvent[]) => void;
+  /** Returns `true` when the sync buffer overflowed during a slow snapshot and a follow-up resync is required. */
   hydrateSnapshotAndReplay: (
     bootId: string,
     snapshotSeq: number,
     items: PresenceSnapshotItem[],
     allowReset?: boolean,
-  ) => void;
+  ) => boolean;
   reset: () => void;
+}
+
+/**
+ * WEB-1: Coalesce buffered sync deltas by `peer_id` (retaining highest `seq`) and enforce a
+ * strict upper bound so a stalled foreground snapshot can never grow memory unboundedly.
+ */
+function appendBoundedSyncBuffer(
+  prevBuffer: BufferedPresenceEvent[],
+  prevOverflowed: boolean,
+  incoming: BufferedPresenceEvent[],
+  maxEntries = MAX_SYNC_BUFFER_EVENTS,
+): { buffer: BufferedPresenceEvent[]; bufferOverflowed: boolean } {
+  if (prevOverflowed) {
+    return { buffer: prevBuffer, bufferOverflowed: true };
+  }
+  const byPeer = new Map<string, BufferedPresenceEvent>();
+  for (const evt of prevBuffer) {
+    const cur = byPeer.get(evt.peer_id);
+    if (!cur || evt.seq >= cur.seq) {
+      byPeer.set(evt.peer_id, evt);
+    }
+  }
+  for (const evt of incoming) {
+    const cur = byPeer.get(evt.peer_id);
+    if (!cur || evt.seq >= cur.seq) {
+      byPeer.set(evt.peer_id, evt);
+      if (byPeer.size > maxEntries) {
+        return { buffer: [], bufferOverflowed: true };
+      }
+    }
+  }
+  const compacted = Array.from(byPeer.values()).sort((a, b) => a.seq - b.seq);
+  return { buffer: compacted, bufferOverflowed: false };
 }
 
 function applyOne(
@@ -68,6 +105,7 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
   freshness: "disconnected",
   buffering: false,
   buffer: [],
+  bufferOverflowed: false,
   onlineCount: 0,
 
   beginSync: () =>
@@ -75,6 +113,7 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
       freshness: "syncing",
       buffering: true,
       buffer: [],
+      bufferOverflowed: false,
     }),
 
   setDisconnected: () =>
@@ -82,12 +121,13 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
       freshness: "disconnected",
       buffering: false,
       buffer: [],
+      bufferOverflowed: false,
     }),
 
   pushEvent: (evt) =>
     set((s) => {
       if (s.buffering) {
-        return { buffer: [...s.buffer, evt] };
+        return appendBoundedSyncBuffer(s.buffer, s.bufferOverflowed, [evt]);
       }
       if (evt.seq <= s.lastSeq) {
         return s;
@@ -114,7 +154,7 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
     set((s) => {
       if (evts.length === 0) return s;
       if (s.buffering) {
-        return { buffer: [...s.buffer, ...evts] };
+        return appendBoundedSyncBuffer(s.buffer, s.bufferOverflowed, evts);
       }
       let nextSeq = s.lastSeq;
       let delta = 0;
@@ -141,9 +181,35 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
       };
     }),
 
-  hydrateSnapshotAndReplay: (bootId, snapshotSeq, items, allowReset = false) =>
+  hydrateSnapshotAndReplay: (bootId, snapshotSeq, items, allowReset = false) => {
+    let needsFollowup = false;
     set((s) => {
       const sameBoot = s.bootId !== null && s.bootId === bootId;
+      if (s.bufferOverflowed) {
+        // WEB-1: Deltas were dropped while a slow snapshot was in flight; apply the snapshot
+        // for immediate visibility, stay in syncing mode, and signal a follow-up resync.
+        needsFollowup = true;
+        const nextMap: Record<string, PeerLiveRecord> = {};
+        for (const item of items) {
+          nextMap[item.peer_id] = {
+            peer_id: item.peer_id,
+            online: item.online,
+            last_ip: item.last_ip,
+            observed_at: item.last_seen_utc,
+          };
+        }
+        return {
+          bootId,
+          byPeerId: nextMap,
+          lastSeq: snapshotSeq,
+          onlineCount: countOnline(nextMap),
+          freshness: "syncing",
+          buffering: true,
+          buffer: [],
+          bufferOverflowed: false,
+        };
+      }
+
       // M2-05: Within the same server boot, NEVER roll back newer applied events
       // with a late snapshot carrying an older sequence number.
       if (sameBoot && !allowReset && snapshotSeq < s.lastSeq) {
@@ -162,6 +228,7 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
           freshness: "live",
           buffering: false,
           buffer: [],
+          bufferOverflowed: false,
         };
       }
 
@@ -189,8 +256,11 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
         freshness: "live",
         buffering: false,
         buffer: [],
+        bufferOverflowed: false,
       };
-    }),
+    });
+    return needsFollowup;
+  },
 
   reset: () =>
     set({
@@ -200,6 +270,7 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
       freshness: "disconnected",
       buffering: false,
       buffer: [],
+      bufferOverflowed: false,
       onlineCount: 0,
     }),
 }));

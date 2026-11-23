@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, startTransition, useCallback, useEffect, useState } from "react";
 import { Layout } from "./components/Layout";
 import { useEventStream } from "./hooks/useEventStream";
 import { refreshSession } from "./lib/api";
@@ -27,7 +27,9 @@ export function App() {
     if (window.location.pathname !== nextPath) {
       window.history.pushState(null, "", nextPath);
     }
-    setPath(nextPath);
+    startTransition(() => {
+      setPath(nextPath);
+    });
   }, []);
 
   useEffect(() => {

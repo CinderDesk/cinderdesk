@@ -17,7 +17,7 @@ async function createBundledHarness() {
   const entryFile = join(dir, "entry.ts");
   writeFileSync(
     entryFile,
-    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/presenceQueue.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
+    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/presenceQueue.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/store/presence.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
   );
   await build({
     root: WEB_ROOT,
@@ -787,4 +787,92 @@ test("WEB-1: hidden-tab SSE presence queue stays strictly bounded and triggers o
   }
   assert.equal(resyncCount, 2, "WEB-1: visible burst exceeding maxPending triggers immediate resync");
   assert.equal(queue.pendingCount(), 8, "WEB-1: post-overflow deltas remain bounded for snapshot replay");
+});
+
+test("WEB-1 P2: foreground slow-snapshot sync buffer stays strictly bounded and converges cleanly via follow-up resync", async (t) => {
+  const harness = await createBundledHarness();
+  t.after(() => rmSync(harness.dir, { recursive: true, force: true }));
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=web1-slow-snapshot-buffer`);
+  const store = mod.usePresenceStore;
+  const limit = mod.MAX_SYNC_BUFFER_EVENTS;
+
+  store.getState().beginSync();
+
+  // Case 1: Repeated flapping of 50 peers (5,000 events) coalesces by peer_id to <= 50 entries!
+  let seq = 1;
+  for (let round = 0; round < 100; round++) {
+    const batch = [];
+    for (let p = 1; p <= 50; p++) {
+      batch.push({
+        seq: seq++,
+        type: round % 2 === 0 ? "peer.online" : "peer.offline",
+        peer_id: `flap-${p}`,
+        last_ip: "127.0.0.1",
+        observed_at: "2026-11-23T00:00:00Z",
+      });
+    }
+    store.getState().pushEventsBatch(batch);
+  }
+  assert.equal(store.getState().bufferOverflowed, false);
+  assert.ok(
+    store.getState().buffer.length <= 50,
+    `WEB-1 P2: coalesced buffer must stay <= 50 for 50 flapping peers, got ${store.getState().buffer.length}`,
+  );
+
+  // Case 2: Slow snapshot stalls while > MAX_SYNC_BUFFER_EVENTS distinct peers arrive ->
+  // buffer stays strictly bounded (drops to 0 on overflow) and triggers follow-up resync!
+  let peakBufferLen = store.getState().buffer.length;
+  for (let i = 1; i <= limit + 500; i += 25) {
+    const batch = [];
+    for (let j = i; j < i + 25 && j <= limit + 500; j++) {
+      batch.push({
+        seq: seq++,
+        type: "peer.online",
+        peer_id: `burst-${j}`,
+        last_ip: "127.0.0.1",
+        observed_at: "2026-11-23T00:00:01Z",
+      });
+    }
+    store.getState().pushEventsBatch(batch);
+    peakBufferLen = Math.max(peakBufferLen, store.getState().buffer.length);
+  }
+  assert.ok(
+    peakBufferLen <= limit,
+    `WEB-1 P2: foreground sync buffer peak must never exceed ${limit} (observed ${peakBufferLen})`,
+  );
+  assert.equal(store.getState().bufferOverflowed, true);
+  assert.equal(store.getState().buffer.length, 0);
+
+  // Slow snapshot #1 resolves -> returns needsFollowup = true and stays in syncing mode!
+  const needsFollowup1 = store.getState().hydrateSnapshotAndReplay("boot-1", 100, [
+    { peer_id: "p-a", last_ip: "127.0.0.1", online: true, last_seen_utc: "2026-11-23T00:00:00Z" },
+  ]);
+  assert.equal(needsFollowup1, true, "WEB-1 P2: overflowed slow snapshot must request follow-up resync");
+  assert.equal(store.getState().freshness, "syncing");
+  assert.equal(store.getState().buffering, true);
+
+  // Follow-up snapshot #2 arrives with final authoritative state + 1 post-snapshot delta -> exact match!
+  store.getState().pushEventsBatch([
+    {
+      seq: 5002,
+      type: "peer.online",
+      peer_id: "p-c",
+      last_ip: "127.0.0.1",
+      observed_at: "2026-11-23T00:00:03Z",
+    },
+  ]);
+  const needsFollowup2 = store.getState().hydrateSnapshotAndReplay("boot-1", 5001, [
+    { peer_id: "p-a", last_ip: "127.0.0.1", online: false, last_seen_utc: "2026-11-23T00:00:02Z" },
+    { peer_id: "p-b", last_ip: "127.0.0.1", online: true, last_seen_utc: "2026-11-23T00:00:02Z" },
+  ]);
+  assert.equal(needsFollowup2, false);
+  assert.equal(store.getState().freshness, "live");
+  assert.equal(store.getState().lastSeq, 5002);
+  const onlineIds = Object.values(store.getState().byPeerId)
+    .filter((r) => r.online)
+    .map((r) => r.peer_id)
+    .sort();
+  assert.deepEqual(onlineIds, ["p-b", "p-c"]);
+  assert.equal(store.getState().onlineCount, 2);
 });

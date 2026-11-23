@@ -17,10 +17,10 @@ services:
       CINDER_API_PORT: 21114
       # Comma-separated exact IP addresses (not CIDRs) of trusted TLS reverse proxies.
       CINDER_TRUSTED_PROXIES: ${CINDER_TRUSTED_PROXIES:-127.0.0.1}
-      # One-time initial admin bootstrap (disabled by default so no known-password account is created).
-      # Once initialized, `system_settings['auth.bootstrap_admin_completed']` is persisted so deleting,
-      # disabling, or rotating this admin will never recreate or reset it on subsequent restarts.
-      # Provide strong credentials in .env on first launch, or run:
+      # One-time initial admin bootstrap (only runs when the `users` table is empty; disabled by default).
+      # Once initialized (or on any database that already has users), `system_settings['auth.bootstrap_admin_completed']`
+      # is persisted so deleting, disabling, or rotating an admin never recreates or resets accounts on restart.
+      # Provide strong credentials in .env on first launch against an empty DB, or create admins manually:
       #   docker compose run --rm cinderdesk user create --username admin --password <strong-pw> --role admin
       CINDER_BOOTSTRAP_ADMIN_USER: ${CINDER_BOOTSTRAP_ADMIN_USER:-}
       CINDER_BOOTSTRAP_ADMIN_PASSWORD: ${CINDER_BOOTSTRAP_ADMIN_PASSWORD:-}

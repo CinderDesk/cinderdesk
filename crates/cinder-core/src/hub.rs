@@ -144,6 +144,14 @@ pub struct PendingConnectionIntent {
     pub source_peer_id: Option<String>,
     pub target_peer_id: String,
     pub target_binding: Option<PeerBinding>,
+    /// Host Ed25519/Curve25519 public key locked when this negotiation started (#1-A).
+    pub target_pk: Vec<u8>,
+    /// Original non-empty WebRTC SDP offer (when present) to distinguish automatic retries
+    /// of the same negotiation from an explicit new negotiation on a reused socket (#1-A).
+    pub webrtc_sdp_offer: Option<String>,
+    /// Set once a mid-negotiation peer_id binding change is detected so subsequent retries
+    /// on the same controller socket remain blocked instead of rebinding to the new device (#1-A).
+    pub terminated: bool,
     pub created_at: Instant,
     pub expires_at: Instant,
 }
@@ -415,25 +423,29 @@ impl RuntimeHub {
     }
 
     pub fn mark_peer_offline(&self, peer_id: &str) -> u64 {
-        self.mark_peer_offline_bound(peer_id, None, false)
+        self.mark_peer_offline_bound(peer_id, None, false, None)
     }
 
     /// Marks `peer_id` offline only if its current in-memory presence still belongs to
-    /// `expected_binding` (when supplied) and, if `require_via_tcp` is set, is currently
-    /// tracked as TCP-connected. Prevents a superseded TCP session from marking a newer
-    /// UDP or reassigned device binding offline (#1).
+    /// `expected_binding` (when supplied), matches `expected_socket_addr` (when supplied),
+    /// and, if `require_via_tcp` is set, is currently tracked as TCP-connected. Prevents a
+    /// superseded or overlapping TCP session from marking a newer TCP/UDP connection or
+    /// reassigned device binding offline (#1, #1-B).
     pub fn mark_peer_offline_bound(
         &self,
         peer_id: &str,
         expected_binding: Option<&PeerBinding>,
         require_via_tcp: bool,
+        expected_socket_addr: Option<SocketAddr>,
     ) -> u64 {
+        let norm_expected_addr = expected_socket_addr.map(normalize_socket_addr);
         let now_utc = Utc::now();
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.peers.get_mut(peer_id)
             && entry.online
             && (!require_via_tcp || entry.via_tcp)
             && (expected_binding.is_none() || entry.binding.as_ref() == expected_binding)
+            && norm_expected_addr.is_none_or(|addr| entry.socket_addr == addr)
         {
             entry.online = false;
             let binding = entry.binding.clone();

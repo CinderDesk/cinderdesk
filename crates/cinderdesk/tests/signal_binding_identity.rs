@@ -9,11 +9,11 @@ use cinder_core::{
     AllowAllHook, CoreError, MasterKey, PeerBinding, PeerRecord, PeerStore, RegisterPkOutcome,
     RuntimeHub, ServerKeys, SignalConfig,
 };
-use cinder_proto::FramedStream;
 use cinder_proto::pb::{
-    IceCandidate, PunchHoleRequest, RegisterPeer, RegisterPk, RendezvousMessage,
-    register_pk_response, rendezvous_message,
+    IceCandidate, LocalAddr, PunchHoleRequest, PunchHoleSent, RegisterPeer, RegisterPk,
+    RendezvousMessage, punch_hole_response, register_pk_response, rendezvous_message,
 };
+use cinder_proto::{AddrMangle, FramedStream, verify_id_pk};
 use cinder_signal::{SignalState, build_online_bitmap_verified, handle_tcp_signal_stream};
 use cinder_store::Store;
 use prost::Message as _;
@@ -70,6 +70,7 @@ async fn recv_non_kx_msg(
 
 async fn run_signal_binding_identity_suite(store: &Store) {
     let keys = ServerKeys::generate();
+    let server_vk = keys.verifying_key();
     let pub_key = keys.public_key_base64().to_owned();
     let hub = Arc::new(RuntimeHub::new());
     let cfg = SignalConfig {
@@ -536,6 +537,7 @@ async fn run_signal_binding_identity_suite(store: &Store) {
         ));
 
         // 2. Controller 1 starts WebRTC negotiation with Device A over :21116 TCP
+        let offer_a = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n".to_owned();
         let (mut tcp_ctl_1, task_ctl_1) =
             spawn_tcp_peer_stream(Arc::clone(&signal), addr_ctl_1, shutdown.clone());
         tcp_ctl_1
@@ -544,7 +546,7 @@ async fn run_signal_binding_identity_suite(store: &Store) {
                     PunchHoleRequest {
                         id: ice_pid.to_owned(),
                         licence_key: pub_key.clone(),
-                        webrtc_sdp_offer: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n".to_owned(),
+                        webrtc_sdp_offer: offer_a.clone(),
                         ..Default::default()
                     },
                 )),
@@ -558,6 +560,53 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             ph_a.union,
             Some(rendezvous_message::Union::PunchHole(_))
         ));
+
+        // Control (outcome #3): Legitimate retry of the SAME offer on the SAME controller TCP
+        // connection while Device A still owns `ice_pid` MUST succeed and reach Device A!
+        tcp_ctl_1
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: ice_pid.to_owned(),
+                        licence_key: pub_key.clone(),
+                        webrtc_sdp_offer: offer_a.clone(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let ph_a_retry = recv_non_kx_msg(&mut tcp_a, Duration::from_secs(1))
+            .await
+            .expect("control: Device A receives legitimate same-negotiation retry");
+        assert!(matches!(
+            ph_a_retry.union,
+            Some(rendezvous_message::Union::PunchHole(_))
+        ));
+
+        // Control: Device A's PunchHoleSent while binding is intact yields signed pk_A
+        signal
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(addr_ctl_1)),
+                    id: ice_pid.to_owned(),
+                    relay_server: String::new(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                addr_a_tcp,
+                false,
+            )
+            .await;
+        let phr_a = recv_non_kx_msg(&mut tcp_ctl_1, Duration::from_secs(1))
+            .await
+            .expect("control: Controller 1 receives signed PunchHoleResponse for Device A");
+        let pk_bytes_a = match phr_a.union {
+            Some(rendezvous_message::Union::PunchHoleResponse(r)) => r.pk,
+            other => panic!("expected PunchHoleResponse for A, got {other:?}"),
+        };
+        let verified_a = verify_id_pk(&pk_bytes_a, &server_vk).expect("valid A signature");
+        assert_eq!(verified_a.pk.as_ref(), &[0xE1u8; 32]);
 
         // Control: trickled IceCandidate before peer_id reuse reaches Device A
         tcp_ctl_1
@@ -632,8 +681,83 @@ async fn run_signal_binding_identity_suite(store: &Store) {
                 if r.result == register_pk_response::Result::Ok as i32
         ));
 
-        // 4. Controller 1 sends another trickled IceCandidate for its old negotiation with A:
-        //    MUST BE DROPPED — Device B must receive NOTHING and its TCP route must remain intact!
+        // 4a (outcome #2): Stale reverse replies from Device A (PunchHoleSent, LocalAddr, reverse
+        // IceCandidate) after peer_id moved to B MUST BE DROPPED (never pair A's addr with B's pk)!
+        signal
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(addr_ctl_1)),
+                    id: ice_pid.to_owned(),
+                    relay_server: String::new(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                addr_a_tcp,
+                false,
+            )
+            .await;
+        signal
+            .handle_local_addr(
+                LocalAddr {
+                    socket_addr: Bytes::from(AddrMangle::encode(addr_ctl_1)),
+                    local_addr: Bytes::from(AddrMangle::encode(addr_a_tcp)),
+                    id: ice_pid.to_owned(),
+                    relay_server: String::new(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await;
+        signal
+            .handle_ice_candidate(
+                IceCandidate {
+                    id: String::new(),
+                    socket_addr: Bytes::from(AddrMangle::encode(addr_ctl_1)),
+                    candidate: "candidate:stale-reverse-from-a".to_owned(),
+                    session_key: "sess-a".to_owned(),
+                },
+                addr_a_tcp,
+            )
+            .await;
+        let stale_reverse = recv_non_kx_msg(&mut tcp_ctl_1, Duration::from_millis(160)).await;
+        assert!(
+            stale_reverse.is_none(),
+            "#1-A: late reverse replies from Device A must never be signed with B's pk or forwarded: {stale_reverse:?}"
+        );
+
+        // 4b (outcome #1): Controller 1 automatically retries the SAME offer (attempts #2 and #3,
+        // matching RustDesk 1.5.0 client.rs:906-953) AND sends another trickled IceCandidate:
+        // EVERY retry must terminate with Offline and Device B must receive NOTHING!
+        for retry_attempt in 2..=3 {
+            tcp_ctl_1
+                .send_message(&RendezvousMessage {
+                    union: Some(rendezvous_message::Union::PunchHoleRequest(
+                        PunchHoleRequest {
+                            id: ice_pid.to_owned(),
+                            licence_key: pub_key.clone(),
+                            webrtc_sdp_offer: offer_a.clone(),
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .await
+                .unwrap();
+            let retry_resp = recv_non_kx_msg(&mut tcp_ctl_1, Duration::from_secs(1))
+                .await
+                .unwrap_or_else(|| {
+                    panic!("#1-A: retry attempt #{retry_attempt} must receive Offline failure")
+                });
+            assert!(
+                matches!(
+                    retry_resp.union,
+                    Some(rendezvous_message::Union::PunchHoleResponse(ref r))
+                        if r.failure == punch_hole_response::Failure::Offline as i32
+                ),
+                "#1-A: retry attempt #{retry_attempt} must fail closed as Offline, got {retry_resp:?}"
+            );
+        }
+
         tcp_ctl_1
             .send_message(&RendezvousMessage {
                 union: Some(rendezvous_message::Union::IceCandidate(IceCandidate {
@@ -648,11 +772,12 @@ async fn run_signal_binding_identity_suite(store: &Store) {
         let leaked_to_b = recv_non_kx_msg(&mut tcp_b, Duration::from_millis(180)).await;
         assert!(
             leaked_to_b.is_none(),
-            "#1-A: mid-negotiation IceCandidate from A's controller MUST NOT leak to newly bound Device B: {leaked_to_b:?}"
+            "#1-A: retried offer or IceCandidate from A's controller MUST NOT reach newly bound Device B: {leaked_to_b:?}"
         );
 
-        // 5. Control: a NEW negotiation from Controller 2 targeting Device B delivers both
-        //    PunchHole and IceCandidate cleanly to Device B (proving B's TCP route wasn't evicted).
+        // 5 (outcome #4): Explicit NEW negotiations reach newly bound Device B cleanly:
+        // (a) Fresh controller socket (Controller 2) targeting Device B delivers PunchHole,
+        //     IceCandidate, and signed PunchHoleResponse carrying B's pk!
         let (mut tcp_ctl_2, task_ctl_2) =
             spawn_tcp_peer_stream(Arc::clone(&signal), addr_ctl_2, shutdown.clone());
         tcp_ctl_2
@@ -694,6 +819,52 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             ice_b.union,
             Some(rendezvous_message::Union::IceCandidate(ref c))
                 if c.candidate == "candidate:3-fresh-for-b"
+        ));
+
+        signal
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(addr_ctl_2)),
+                    id: ice_pid.to_owned(),
+                    relay_server: String::new(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                addr_b_tcp,
+                false,
+            )
+            .await;
+        let phr_b = recv_non_kx_msg(&mut tcp_ctl_2, Duration::from_secs(1))
+            .await
+            .expect("control: Controller 2 receives signed PunchHoleResponse for Device B");
+        let pk_bytes_b = match phr_b.union {
+            Some(rendezvous_message::Union::PunchHoleResponse(r)) => r.pk,
+            other => panic!("expected PunchHoleResponse for B, got {other:?}"),
+        };
+        let verified_b = verify_id_pk(&pk_bytes_b, &server_vk).expect("valid B signature");
+        assert_eq!(verified_b.pk.as_ref(), &[0xF2u8; 32]);
+
+        // (b) Even on Controller 1's reused socket, an explicit NEW distinct SDP offer starts
+        //     a fresh negotiation bound to Device B and delivers cleanly!
+        tcp_ctl_1
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: ice_pid.to_owned(),
+                        licence_key: pub_key.clone(),
+                        webrtc_sdp_offer: "v=0\r\no=- 99 2 IN IP4 127.0.0.1\r\n".to_owned(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let ph_b_explicit = recv_non_kx_msg(&mut tcp_b, Duration::from_secs(1))
+            .await
+            .expect("control: explicit new SDP offer reaches newly bound Device B");
+        assert!(matches!(
+            ph_b_explicit.union,
+            Some(rendezvous_message::Union::PunchHole(_))
         ));
 
         drop((tcp_a, tcp_b, tcp_ctl_1, tcp_ctl_2));
@@ -914,7 +1085,7 @@ async fn same_device_tcp_heartbeat_race_and_transient_db_error_preserve_routes()
         .handle_punch_hole_request(
             PunchHoleRequest {
                 id: pid_err.to_owned(),
-                licence_key: pub_key,
+                licence_key: pub_key.clone(),
                 ..Default::default()
             },
             addr_ctl,
@@ -929,6 +1100,131 @@ async fn same_device_tcp_heartbeat_race_and_transient_db_error_preserve_routes()
         got_y.union,
         Some(rendezvous_message::Union::PunchHole(_))
     ));
+
+    // Case 3 (#1-B P2): Same-device overlapping TCP reconnect disconnect window.
+    // Old TCP conn 1 closes AFTER new TCP conn 2 updated Hub presence to `addr_z2` but BEFORE
+    // conn 2 replaced `tcp_peers`: conn 1's cleanup MUST NOT mark conn 2 offline!
+    let pid_overlap = "630000003";
+    let addr_z1 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 83), 45011));
+    let addr_z2 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 83), 45012));
+    let (client_z1, server_z1) = tokio::io::duplex(16 * 1024);
+    let mut tcp_z1 = FramedStream::new(client_z1, 1024 * 1024);
+    let sig_z1 = Arc::clone(&signal);
+    let sd_z1 = shutdown.clone();
+    let task_z1 = tokio::spawn(async move {
+        let _ = handle_tcp_signal_stream(sig_z1, server_z1, addr_z1, sd_z1).await;
+    });
+    tcp_z1
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: pid_overlap.to_owned(),
+                uuid: Bytes::from_static(b"overlap-uuid-3"),
+                pk: Bytes::copy_from_slice(&[0x55u8; 32]),
+                old_id: String::new(),
+                no_register_device: false,
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut tcp_z1, Duration::from_secs(2))
+        .await
+        .expect("TCP Z1 register ok");
+
+    // Step A: Simulate conn 2 updating Hub presence to `addr_z2` BEFORE installing `tx2` in `tcp_peers`
+    let (reg_z2_early, _) = signal
+        .handle_register_pk(
+            RegisterPk {
+                id: pid_overlap.to_owned(),
+                uuid: Bytes::from_static(b"overlap-uuid-3"),
+                pk: Bytes::copy_from_slice(&[0x55u8; 32]),
+                old_id: String::new(),
+                no_register_device: false,
+            },
+            addr_z2,
+            true,
+        )
+        .await;
+    assert_eq!(reg_z2_early.result, register_pk_response::Result::Ok as i32);
+
+    // Step B: Old conn 1 disconnects right in that interleaving window (removes tx1 & runs cleanup)
+    drop(tcp_z1);
+    tokio::time::timeout(Duration::from_secs(2), task_z1)
+        .await
+        .expect("old TCP Z1 exits cleanly")
+        .unwrap();
+
+    // Conn 2's presence MUST remain online at `addr_z2`!
+    assert!(
+        signal.is_peer_online_verified(pid_overlap).await,
+        "#1-B: overlapping old TCP disconnect must not mark newer TCP connection offline"
+    );
+    assert_eq!(
+        hub.get_peer_presence(pid_overlap)
+            .expect("presence present")
+            .socket_addr,
+        addr_z2
+    );
+
+    // Step C: Complete live conn 2 TCP stream -> heartbeat stays open, receives PunchHole, and
+    // genuine disconnect of conn 2 transitions the peer to offline.
+    let (client_z2, server_z2) = tokio::io::duplex(16 * 1024);
+    let mut tcp_z2 = FramedStream::new(client_z2, 1024 * 1024);
+    let sig_z2 = Arc::clone(&signal);
+    let sd_z2 = shutdown.clone();
+    let task_z2 = tokio::spawn(async move {
+        let _ = handle_tcp_signal_stream(sig_z2, server_z2, addr_z2, sd_z2).await;
+    });
+    tcp_z2
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: pid_overlap.to_owned(),
+                uuid: Bytes::from_static(b"overlap-uuid-3"),
+                pk: Bytes::copy_from_slice(&[0x55u8; 32]),
+                old_id: String::new(),
+                no_register_device: false,
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut tcp_z2, Duration::from_secs(2))
+        .await
+        .expect("TCP Z2 register ok");
+    tcp_z2.send_heartbeat().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !task_z2.is_finished(),
+        "#1-B: new TCP Z2 must remain open on subsequent heartbeats"
+    );
+    let imm_z2 = signal
+        .handle_punch_hole_request(
+            PunchHoleRequest {
+                id: pid_overlap.to_owned(),
+                licence_key: pub_key,
+                ..Default::default()
+            },
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 83), 55003)),
+            false,
+        )
+        .await;
+    assert!(imm_z2.is_none());
+    let got_z2 = recv_non_kx_msg(&mut tcp_z2, Duration::from_secs(1))
+        .await
+        .expect("#1-B: new TCP Z2 receives PunchHole cleanly");
+    assert!(matches!(
+        got_z2.union,
+        Some(rendezvous_message::Union::PunchHole(_))
+    ));
+
+    // Genuine disconnect of active conn 2 MUST mark the peer offline!
+    drop(tcp_z2);
+    tokio::time::timeout(Duration::from_secs(2), task_z2)
+        .await
+        .expect("active TCP Z2 exits cleanly")
+        .unwrap();
+    assert!(
+        !signal.is_peer_online_verified(pid_overlap).await,
+        "#1-B: genuine disconnect of active TCP Z2 must transition peer to offline"
+    );
 
     shutdown.cancel();
     drop(tcp_y);
