@@ -876,3 +876,80 @@ test("WEB-1 P2: foreground slow-snapshot sync buffer stays strictly bounded and 
   assert.deepEqual(onlineIds, ["p-b", "p-c"]);
   assert.equal(store.getState().onlineCount, 2);
 });
+
+test("WEB-1 P3: slow-snapshot coalesced buffer preserves newest post-snapshot last_ip across IP-less offline events without overwriting newer snapshot IPs", async (t) => {
+  const harness = await createBundledHarness();
+  t.after(() => rmSync(harness.dir, { recursive: true, force: true }));
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=web1-p3-last-ip`);
+  const store = mod.usePresenceStore;
+
+  // Case 1 (exact parity with live sequential apply):
+  // Snapshot seq=10 (offline, 192.0.2.1), buffered seq=11 (online, 192.0.2.2),
+  // buffered seq=12 (offline, last_ip omitted) -> MUST retain 192.0.2.2!
+  store.getState().reset();
+  store.getState().beginSync();
+  store.getState().pushEventsBatch([
+    {
+      seq: 11,
+      type: "peer.online",
+      peer_id: "peer-ip-1",
+      last_ip: "192.0.2.2",
+      observed_at: "2026-11-23T00:00:11Z",
+    },
+    {
+      seq: 12,
+      type: "peer.offline",
+      peer_id: "peer-ip-1",
+      observed_at: "2026-11-23T00:00:12Z",
+    },
+  ]);
+  const followup1 = store.getState().hydrateSnapshotAndReplay("boot-ip", 10, [
+    {
+      peer_id: "peer-ip-1",
+      last_ip: "192.0.2.1",
+      online: false,
+      last_seen_utc: "2026-11-23T00:00:10Z",
+    },
+  ]);
+  assert.equal(followup1, false);
+  const rec1 = store.getState().byPeerId["peer-ip-1"];
+  assert.equal(rec1.online, false);
+  assert.equal(rec1.last_ip, "192.0.2.2", "WEB-1 P3: must preserve post-snapshot online IP across IP-less offline");
+  assert.equal(store.getState().lastSeq, 12);
+  assert.equal(store.getState().onlineCount, 0);
+
+  // Case 2 (older pre-snapshot IP guard):
+  // Buffered seq=9 (online, stale IP 192.0.2.99) + buffered seq=12 (offline, no IP),
+  // Snapshot seq=10 already has newer IP 192.0.2.10 -> MUST NOT overwrite 192.0.2.10 with seq=9 IP!
+  store.getState().reset();
+  store.getState().beginSync();
+  store.getState().pushEventsBatch([
+    {
+      seq: 9,
+      type: "peer.online",
+      peer_id: "peer-ip-2",
+      last_ip: "192.0.2.99",
+      observed_at: "2026-11-23T00:00:09Z",
+    },
+    {
+      seq: 12,
+      type: "peer.offline",
+      peer_id: "peer-ip-2",
+      observed_at: "2026-11-23T00:00:12Z",
+    },
+  ]);
+  const followup2 = store.getState().hydrateSnapshotAndReplay("boot-ip", 10, [
+    {
+      peer_id: "peer-ip-2",
+      last_ip: "192.0.2.10",
+      online: true,
+      last_seen_utc: "2026-11-23T00:00:10Z",
+    },
+  ]);
+  assert.equal(followup2, false);
+  const rec2 = store.getState().byPeerId["peer-ip-2"];
+  assert.equal(rec2.online, false);
+  assert.equal(rec2.last_ip, "192.0.2.10", "WEB-1 P3: pre-snapshot IP (seq=9) must not overwrite newer snapshot IP (seq=10)");
+  assert.equal(store.getState().lastSeq, 12);
+});

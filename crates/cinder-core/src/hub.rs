@@ -146,11 +146,9 @@ pub struct PendingConnectionIntent {
     pub target_binding: Option<PeerBinding>,
     /// Host Ed25519/Curve25519 public key locked when this negotiation started (#1-A).
     pub target_pk: Vec<u8>,
-    /// Original non-empty WebRTC SDP offer (when present) to distinguish automatic retries
-    /// of the same negotiation from an explicit new negotiation on a reused socket (#1-A).
-    pub webrtc_sdp_offer: Option<String>,
-    /// Set once a mid-negotiation peer_id binding change is detected so subsequent retries
-    /// on the same controller socket remain blocked instead of rebinding to the new device (#1-A).
+    /// Set once a mid-negotiation peer_id binding or public-key change is detected so
+    /// subsequent requests on the same controller socket remain blocked instead of rebinding
+    /// to a different device or key (#1-A).
     pub terminated: bool,
     pub created_at: Instant,
     pub expires_at: Instant,

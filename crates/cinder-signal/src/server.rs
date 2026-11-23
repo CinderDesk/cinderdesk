@@ -246,18 +246,20 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
     }
 
     pub async fn send_to_peer(&self, peer_id: &str, msg: RendezvousMessage) -> bool {
-        self.send_to_peer_bound(peer_id, None, msg).await
+        self.send_to_peer_bound(peer_id, None, None, msg).await
     }
 
     /// Routes an outbound signaling frame to `peer_id`, enforcing:
-    /// - `#1-A`: When `required_binding` is supplied (from an in-flight negotiation intent),
-    ///   refuses delivery if the authoritative DB row has moved to a different binding.
+    /// - `#1-A`: When `required_binding` and/or `required_pk` are supplied (from an in-flight
+    ///   negotiation intent), refuses delivery if the authoritative DB row moved to a different
+    ///   binding or rotated to a different public key.
     /// - `#1-B`: Distinguishes confirmed `Ok(None)` (evicts stale TCP route) from transient
     ///   storage read errors `Err(_)` (fails closed for this frame without evicting healthy TCP).
     pub async fn send_to_peer_bound(
         &self,
         peer_id: &str,
         required_binding: Option<&PeerBinding>,
+        required_pk: Option<&[u8]>,
         msg: RendezvousMessage,
     ) -> bool {
         let db_record = match self.peer_store.get_peer(peer_id).await {
@@ -275,6 +277,12 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             && req_b != db_b
         {
             debug!(%peer_id, "dropping signaling frame: peer_id binding changed since negotiation began");
+            return false;
+        }
+        if let Some(req_pk) = required_pk
+            && db_record.pk.as_slice() != req_pk
+        {
+            debug!(%peer_id, "dropping signaling frame: peer_id public key changed since negotiation began");
             return false;
         }
         let expected_binding = db_record.binding.as_ref().or(required_binding);
@@ -603,73 +611,55 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         }
 
         let now = Instant::now();
-        let incoming_offer =
-            (!ph.webrtc_sdp_offer.is_empty()).then_some(ph.webrtc_sdp_offer.as_str());
-        let locked_binding = if let Some(mut existing) =
+        let (locked_binding, locked_pk) = if let Some(mut existing) =
             self.hub.match_intent(norm_caller, Some(&ph.id))
         {
-            let is_explicit_new_offer =
-                incoming_offer.is_some() && existing.webrtc_sdp_offer.as_deref() != incoming_offer;
-            if !is_explicit_new_offer {
-                // #1-A: Automatic retry of the same negotiation on the same controller socket
-                // MUST NEVER rebind to a newly assigned device after `peer_id` reuse.
-                let binding_changed = existing.terminated
-                    || (existing.target_binding.is_some()
-                        && peer_record.binding != existing.target_binding)
-                    || peer_record.pk != existing.target_pk;
-                if binding_changed {
-                    existing.terminated = true;
-                    existing.expires_at = now + self.config.intent_ttl;
-                    self.hub.register_intent(existing);
-                    warn!(
-                        %norm_caller,
-                        target_peer_id = %ph.id,
-                        "terminating retried PunchHoleRequest: target peer binding changed mid-negotiation"
-                    );
-                    return Some(RendezvousMessage {
-                        union: Some(rendezvous_message::Union::PunchHoleResponse(
-                            PunchHoleResponse {
-                                failure: punch_hole_response::Failure::Offline as i32,
-                                ..Default::default()
-                            },
-                        )),
-                    });
-                }
+            // #1-A: Once a controller socket binds an intent for `ph.id`, it MUST NEVER
+            // rebind to a different device identity or rotated public key on the same socket
+            // (even with a new SDP offer); a fresh controller connection is required so old
+            // candidates/replies can never interleave with the new device.
+            let identity_changed = existing.terminated
+                || (existing.target_binding.is_some()
+                    && peer_record.binding != existing.target_binding)
+                || peer_record.pk != existing.target_pk;
+            if identity_changed {
+                existing.terminated = true;
                 existing.expires_at = now + self.config.intent_ttl;
-                let kept_binding = existing.target_binding.clone();
                 self.hub.register_intent(existing);
-                kept_binding
-            } else {
-                let fresh_binding = peer_record.binding.clone();
-                self.hub.register_intent(PendingConnectionIntent {
-                    attempt_id,
-                    controller_addr: norm_caller,
-                    source_peer_id: caller.verified_peer_id().map(ToOwned::to_owned),
-                    target_peer_id: ph.id.clone(),
-                    target_binding: fresh_binding.clone(),
-                    target_pk: peer_record.pk.clone(),
-                    webrtc_sdp_offer: incoming_offer.map(ToOwned::to_owned),
-                    terminated: false,
-                    created_at: now,
-                    expires_at: now + self.config.intent_ttl,
+                warn!(
+                    %norm_caller,
+                    target_peer_id = %ph.id,
+                    "terminating PunchHoleRequest on reused socket: target peer binding or public key changed"
+                );
+                return Some(RendezvousMessage {
+                    union: Some(rendezvous_message::Union::PunchHoleResponse(
+                        PunchHoleResponse {
+                            failure: punch_hole_response::Failure::Offline as i32,
+                            ..Default::default()
+                        },
+                    )),
                 });
-                fresh_binding
             }
+            existing.expires_at = now + self.config.intent_ttl;
+            let kept_binding = existing.target_binding.clone();
+            let kept_pk = existing.target_pk.clone();
+            self.hub.register_intent(existing);
+            (kept_binding, kept_pk)
         } else {
             let fresh_binding = peer_record.binding.clone();
+            let fresh_pk = peer_record.pk.clone();
             self.hub.register_intent(PendingConnectionIntent {
                 attempt_id,
                 controller_addr: norm_caller,
                 source_peer_id: caller.verified_peer_id().map(ToOwned::to_owned),
                 target_peer_id: ph.id.clone(),
                 target_binding: fresh_binding.clone(),
-                target_pk: peer_record.pk.clone(),
-                webrtc_sdp_offer: incoming_offer.map(ToOwned::to_owned),
+                target_pk: fresh_pk.clone(),
                 terminated: false,
                 created_at: now,
                 expires_at: now + self.config.intent_ttl,
             });
-            fresh_binding
+            (fresh_binding, fresh_pk)
         };
 
         let relay_server = self.pick_relay_server();
@@ -732,7 +722,12 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         };
 
         if !self
-            .send_to_peer_bound(&ph.id, locked_binding.as_ref(), msg_to_peer)
+            .send_to_peer_bound(
+                &ph.id,
+                locked_binding.as_ref(),
+                Some(locked_pk.as_slice()),
+                msg_to_peer,
+            )
             .await
         {
             return Some(RendezvousMessage {
@@ -818,7 +813,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         }
 
         let now = Instant::now();
-        let locked_binding =
+        let (locked_binding, locked_pk) =
             if let Some(mut existing) = self.hub.match_intent(norm_caller, Some(&rf.id)) {
                 let binding_changed = existing.terminated
                     || (existing.target_binding.is_some()
@@ -842,24 +837,25 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 }
                 existing.expires_at = now + self.config.intent_ttl;
                 let kept_binding = existing.target_binding.clone();
+                let kept_pk = existing.target_pk.clone();
                 self.hub.register_intent(existing);
-                kept_binding
+                (kept_binding, kept_pk)
             } else {
                 let fresh_binding = peer_record.binding.clone();
+                let fresh_pk = peer_record.pk.clone();
                 let intent = PendingConnectionIntent {
                     attempt_id,
                     controller_addr: norm_caller,
                     source_peer_id: caller.verified_peer_id().map(ToOwned::to_owned),
                     target_peer_id: rf.id.clone(),
                     target_binding: fresh_binding.clone(),
-                    target_pk: peer_record.pk.clone(),
-                    webrtc_sdp_offer: None,
+                    target_pk: fresh_pk.clone(),
                     terminated: false,
                     created_at: now,
                     expires_at: now + self.config.intent_ttl,
                 };
                 self.hub.register_intent(intent);
-                fresh_binding
+                (fresh_binding, fresh_pk)
             };
 
         // Path 1 (Controller-initiated relay): mint RelayTicket immediately before forwarding.
@@ -914,7 +910,12 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         };
 
         if !self
-            .send_to_peer_bound(&target_id, locked_binding.as_ref(), msg_to_peer)
+            .send_to_peer_bound(
+                &target_id,
+                locked_binding.as_ref(),
+                Some(locked_pk.as_slice()),
+                msg_to_peer,
+            )
             .await
         {
             return Some(RendezvousMessage {
@@ -1097,7 +1098,12 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 union: Some(rendezvous_message::Union::IceCandidate(ice)),
             };
             let _ = self
-                .send_to_peer_bound(&target_id, intent.target_binding.as_ref(), msg)
+                .send_to_peer_bound(
+                    &target_id,
+                    intent.target_binding.as_ref(),
+                    Some(intent.target_pk.as_slice()),
+                    msg,
+                )
                 .await;
         } else if !ice.socket_addr.is_empty() {
             // Host -> Controller (#1-A): Require active non-terminated intent whose DB binding

@@ -21,13 +21,19 @@ export interface BufferedPresenceEvent {
 
 export const MAX_SYNC_BUFFER_EVENTS = 2000;
 
+export interface CoalescedSyncEntry {
+  latest: BufferedPresenceEvent;
+  lastIp?: string;
+  lastIpSeq: number;
+}
+
 interface PresenceStoreState {
   bootId: string | null;
   byPeerId: Record<string, PeerLiveRecord>;
   lastSeq: number;
   freshness: StreamFreshness;
   buffering: boolean;
-  buffer: BufferedPresenceEvent[];
+  buffer: CoalescedSyncEntry[];
   bufferOverflowed: boolean;
   onlineCount: number;
   beginSync: () => void;
@@ -45,48 +51,66 @@ interface PresenceStoreState {
 }
 
 /**
- * WEB-1: Coalesce buffered sync deltas by `peer_id` (retaining highest `seq`) and enforce a
- * strict upper bound so a stalled foreground snapshot can never grow memory unboundedly.
+ * WEB-1: Coalesce buffered sync deltas by `peer_id` (retaining highest `seq` AND the latest
+ * explicitly provided `last_ip` with its `lastIpSeq` so an IP-less `peer.offline` never drops
+ * a newer `peer.online` IP) and enforce a strict upper bound so a stalled foreground snapshot
+ * can never grow memory unboundedly.
  */
 function appendBoundedSyncBuffer(
-  prevBuffer: BufferedPresenceEvent[],
+  prevBuffer: CoalescedSyncEntry[],
   prevOverflowed: boolean,
   incoming: BufferedPresenceEvent[],
   maxEntries = MAX_SYNC_BUFFER_EVENTS,
-): { buffer: BufferedPresenceEvent[]; bufferOverflowed: boolean } {
+): { buffer: CoalescedSyncEntry[]; bufferOverflowed: boolean } {
   if (prevOverflowed) {
     return { buffer: prevBuffer, bufferOverflowed: true };
   }
-  const byPeer = new Map<string, BufferedPresenceEvent>();
-  for (const evt of prevBuffer) {
-    const cur = byPeer.get(evt.peer_id);
-    if (!cur || evt.seq >= cur.seq) {
-      byPeer.set(evt.peer_id, evt);
-    }
+  const byPeer = new Map<string, CoalescedSyncEntry>();
+  for (const entry of prevBuffer) {
+    byPeer.set(entry.latest.peer_id, entry);
   }
   for (const evt of incoming) {
     const cur = byPeer.get(evt.peer_id);
-    if (!cur || evt.seq >= cur.seq) {
-      byPeer.set(evt.peer_id, evt);
-      if (byPeer.size > maxEntries) {
+    if (!cur) {
+      if (byPeer.size >= maxEntries) {
         return { buffer: [], bufferOverflowed: true };
       }
+      byPeer.set(evt.peer_id, {
+        latest: evt,
+        lastIp: evt.last_ip,
+        lastIpSeq: evt.last_ip !== undefined ? evt.seq : 0,
+      });
+      continue;
     }
+    const latest = evt.seq >= cur.latest.seq ? evt : cur.latest;
+    const takeNewIp = evt.last_ip !== undefined && evt.seq >= cur.lastIpSeq;
+    byPeer.set(evt.peer_id, {
+      latest,
+      lastIp: takeNewIp ? evt.last_ip : cur.lastIp,
+      lastIpSeq: takeNewIp ? evt.seq : cur.lastIpSeq,
+    });
   }
-  const compacted = Array.from(byPeer.values()).sort((a, b) => a.seq - b.seq);
+  const compacted = Array.from(byPeer.values()).sort(
+    (a, b) => a.latest.seq - b.latest.seq,
+  );
   return { buffer: compacted, bufferOverflowed: false };
 }
 
-function applyOne(
+function applyCoalesced(
   map: Record<string, PeerLiveRecord>,
-  evt: BufferedPresenceEvent,
+  entry: CoalescedSyncEntry,
+  watermark: number,
 ): void {
-  const prev = map[evt.peer_id];
-  map[evt.peer_id] = {
-    peer_id: evt.peer_id,
-    online: evt.type === "peer.online",
-    last_ip: evt.last_ip ?? prev?.last_ip,
-    observed_at: evt.observed_at,
+  const prev = map[entry.latest.peer_id];
+  const resolvedIp =
+    entry.lastIp !== undefined && entry.lastIpSeq > watermark
+      ? entry.lastIp
+      : prev?.last_ip;
+  map[entry.latest.peer_id] = {
+    peer_id: entry.latest.peer_id,
+    online: entry.latest.type === "peer.online",
+    last_ip: resolvedIp,
+    observed_at: entry.latest.observed_at,
   };
 }
 
@@ -214,11 +238,12 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
       // with a late snapshot carrying an older sequence number.
       if (sameBoot && !allowReset && snapshotSeq < s.lastSeq) {
         const nextMap = { ...s.byPeerId };
-        let seq = s.lastSeq;
-        for (const evt of s.buffer) {
-          if (evt.seq > seq) {
-            applyOne(nextMap, evt);
-            seq = evt.seq;
+        const watermark = s.lastSeq;
+        let seq = watermark;
+        for (const entry of s.buffer) {
+          if (entry.latest.seq > watermark) {
+            applyCoalesced(nextMap, entry, watermark);
+            if (entry.latest.seq > seq) seq = entry.latest.seq;
           }
         }
         return {
@@ -242,10 +267,10 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
         };
       }
       let seq = snapshotSeq;
-      for (const evt of s.buffer) {
-        if (evt.seq > snapshotSeq) {
-          applyOne(nextMap, evt);
-          if (evt.seq > seq) seq = evt.seq;
+      for (const entry of s.buffer) {
+        if (entry.latest.seq > snapshotSeq) {
+          applyCoalesced(nextMap, entry, snapshotSeq);
+          if (entry.latest.seq > seq) seq = entry.latest.seq;
         }
       }
       return {

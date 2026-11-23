@@ -1,4 +1,5 @@
 import {
+  type RefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -127,6 +128,7 @@ function FleetRow({
  * Also handles deterministic scroll restoration and virtualized DOM focus recovery (M2-06).
  */
 function VirtualizedFleetList({
+  containerRef,
   devices,
   focusedPeerId,
   lastFocusedIndex,
@@ -138,6 +140,7 @@ function VirtualizedFleetList({
   onSelect,
   onFocusPeer,
 }: {
+  containerRef: RefObject<HTMLDivElement | null>;
   devices: AdminDevice[];
   focusedPeerId: string | null;
   lastFocusedIndex: number;
@@ -151,7 +154,7 @@ function VirtualizedFleetList({
 }) {
   "use no memo";
 
-  const parentRef = useRef<HTMLDivElement>(null);
+  const parentRef = containerRef;
   const restoredScrollRef = useRef(false);
   // Tracks whether keyboard focus currently belongs to this virtualized list so that
   // if live SSE updates shift & unmount the focused row, focus transfers to an adjacent
@@ -183,7 +186,7 @@ function VirtualizedFleetList({
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true);
     };
-  }, []);
+  }, [parentRef]);
 
   // Restore saved scroll offset when returning from Device Detail (M2-06).
   useEffect(() => {
@@ -235,7 +238,7 @@ function VirtualizedFleetList({
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [pendingPeerId, pendingIndex, onClearPendingFocus, onFallbackFocus]);
+  }, [parentRef, pendingPeerId, pendingIndex, onClearPendingFocus, onFallbackFocus]);
 
   const virtualItems = virtualizer.getVirtualItems();
 
@@ -291,6 +294,7 @@ function VirtualizedFleetList({
     listHasFocusRef.current = false;
     onFallbackFocus();
   }, [
+    parentRef,
     devices,
     virtualItems,
     focusedPeerId,
@@ -378,6 +382,7 @@ export function FleetView({
   const setFocusedPeer = useFleetUiStore((s) => s.setFocusedPeer);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const listContainerRef = useRef<HTMLDivElement>(null);
   const mountedReturnCheckedRef = useRef(false);
   const [pendingFocusTarget, setPendingFocusTarget] = useState<{
     peerId: string;
@@ -468,11 +473,21 @@ export function FleetView({
 
   useEffect(() => {
     if (!focusResolution) return;
+    const isInitialReturn = !mountedReturnCheckedRef.current;
+    const active = document.activeElement;
+    // Never steal DOM focus away from search input, filter buttons, or any control outside
+    // the virtualized list when user typing/filtering excludes the remembered peer row.
+    const listOwnsFocus =
+      !active ||
+      active === document.body ||
+      Boolean(listContainerRef.current?.contains(active));
+    const canMoveDomFocus = isInitialReturn || listOwnsFocus;
+
     if (focusResolution.kind === "present") {
       if (focusResolution.index !== lastFocusedIndex) {
         setFocusedPeer(focusResolution.peerId, focusResolution.index);
       }
-      if (!mountedReturnCheckedRef.current) {
+      if (isInitialReturn) {
         mountedReturnCheckedRef.current = true;
         setPendingFocusTarget({
           peerId: focusResolution.peerId,
@@ -483,15 +498,19 @@ export function FleetView({
     }
     mountedReturnCheckedRef.current = true;
     if (focusResolution.kind === "fallback") {
-      setPendingFocusTarget({
-        peerId: focusResolution.peerId,
-        index: focusResolution.index,
-      });
       setFocusedPeer(focusResolution.peerId, focusResolution.index);
+      if (canMoveDomFocus) {
+        setPendingFocusTarget({
+          peerId: focusResolution.peerId,
+          index: focusResolution.index,
+        });
+      }
     } else {
       setPendingFocusTarget(null);
       setFocusedPeer(null, -1);
-      searchInputRef.current?.focus();
+      if (canMoveDomFocus) {
+        searchInputRef.current?.focus();
+      }
     }
   }, [focusResolution, lastFocusedIndex, setFocusedPeer]);
 
@@ -690,6 +709,7 @@ export function FleetView({
           </div>
         ) : (
           <VirtualizedFleetList
+            containerRef={listContainerRef}
             devices={filteredDevices}
             focusedPeerId={focusedPeerId}
             lastFocusedIndex={lastFocusedIndex}

@@ -844,8 +844,8 @@ async fn run_signal_binding_identity_suite(store: &Store) {
         let verified_b = verify_id_pk(&pk_bytes_b, &server_vk).expect("valid B signature");
         assert_eq!(verified_b.pk.as_ref(), &[0xF2u8; 32]);
 
-        // (b) Even on Controller 1's reused socket, an explicit NEW distinct SDP offer starts
-        //     a fresh negotiation bound to Device B and delivers cleanly!
+        // (b) Controller 1's reused socket MUST NOT rebind to Device B even with a different SDP
+        //     offer (prevents mixing old/new negotiation ICE & late replies on one socket).
         tcp_ctl_1
             .send_message(&RendezvousMessage {
                 union: Some(rendezvous_message::Union::PunchHoleRequest(
@@ -859,19 +859,137 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             })
             .await
             .unwrap();
-        let ph_b_explicit = recv_non_kx_msg(&mut tcp_b, Duration::from_secs(1))
+        let reused_resp = recv_non_kx_msg(&mut tcp_ctl_1, Duration::from_secs(1))
             .await
-            .expect("control: explicit new SDP offer reaches newly bound Device B");
+            .expect("#1-A: reused socket after identity change must receive Offline");
         assert!(matches!(
-            ph_b_explicit.union,
-            Some(rendezvous_message::Union::PunchHole(_))
+            reused_resp.union,
+            Some(rendezvous_message::Union::PunchHoleResponse(ref r))
+                if r.failure == punch_hole_response::Failure::Offline as i32
+        ));
+        let leaked_reused_to_b = recv_non_kx_msg(&mut tcp_b, Duration::from_millis(150)).await;
+        assert!(
+            leaked_reused_to_b.is_none(),
+            "#1-A: reused socket with new offer must never reach newly bound Device B"
+        );
+
+        // (c) Same-device key rotation at same IP (binding_version preserved, pk changes):
+        //     In-flight negotiation on Controller 2 stops in BOTH forward (ICE) and reverse
+        //     (PunchHoleSent) directions, while a fresh Controller 3 succeeds with the new pk!
+        let new_pk_b = [0xF9u8; 32];
+        tcp_b
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                    id: ice_pid.to_owned(),
+                    uuid: Bytes::from_static(b"p1-ice-uuid-b"),
+                    pk: Bytes::copy_from_slice(&new_pk_b),
+                    old_id: String::new(),
+                    no_register_device: false,
+                })),
+            })
+            .await
+            .unwrap();
+        let reg_b_rot = recv_non_kx_msg(&mut tcp_b, Duration::from_secs(2))
+            .await
+            .expect("Device B key rotation RegisterPkResponse");
+        assert!(matches!(
+            reg_b_rot.union,
+            Some(rendezvous_message::Union::RegisterPkResponse(r))
+                if r.result == register_pk_response::Result::Ok as i32
         ));
 
-        drop((tcp_a, tcp_b, tcp_ctl_1, tcp_ctl_2));
+        // Forward ICE on Controller 2's pre-rotation intent MUST be dropped
+        tcp_ctl_2
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::IceCandidate(IceCandidate {
+                    id: ice_pid.to_owned(),
+                    socket_addr: Bytes::new(),
+                    candidate: "candidate:stale-pre-rotation".to_owned(),
+                    session_key: "sess-b".to_owned(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(
+            recv_non_kx_msg(&mut tcp_b, Duration::from_millis(150))
+                .await
+                .is_none(),
+            "#1-A: forward ICE on pre-rotation intent must be dropped after key rotation"
+        );
+        // Reverse PunchHoleSent on Controller 2's pre-rotation intent MUST be dropped
+        signal
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(addr_ctl_2)),
+                    id: ice_pid.to_owned(),
+                    relay_server: String::new(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                addr_b_tcp,
+                false,
+            )
+            .await;
+        assert!(
+            recv_non_kx_msg(&mut tcp_ctl_2, Duration::from_millis(150))
+                .await
+                .is_none(),
+            "#1-A: reverse reply on pre-rotation intent must be dropped after key rotation"
+        );
+
+        // Fresh Controller 3 negotiates cleanly with Device B's rotated public key!
+        let addr_ctl_3 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 63), 54003));
+        let (mut tcp_ctl_3, task_ctl_3) =
+            spawn_tcp_peer_stream(Arc::clone(&signal), addr_ctl_3, shutdown.clone());
+        tcp_ctl_3
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: ice_pid.to_owned(),
+                        licence_key: pub_key.clone(),
+                        webrtc_sdp_offer: "v=0\r\no=- 3 2 IN IP4 127.0.0.1\r\n".to_owned(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_non_kx_msg(&mut tcp_b, Duration::from_secs(1))
+                .await
+                .expect("fresh Controller 3 reaches Device B after key rotation")
+                .union,
+            Some(rendezvous_message::Union::PunchHole(_))
+        ));
+        signal
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(addr_ctl_3)),
+                    id: ice_pid.to_owned(),
+                    relay_server: String::new(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                addr_b_tcp,
+                false,
+            )
+            .await;
+        let phr_b_rot = recv_non_kx_msg(&mut tcp_ctl_3, Duration::from_secs(1))
+            .await
+            .expect("Controller 3 receives signed PunchHoleResponse with rotated pk");
+        let pk_bytes_rot = match phr_b_rot.union {
+            Some(rendezvous_message::Union::PunchHoleResponse(r)) => r.pk,
+            other => panic!("expected PunchHoleResponse for rotated B, got {other:?}"),
+        };
+        let verified_rot = verify_id_pk(&pk_bytes_rot, &server_vk).expect("valid rotated B sig");
+        assert_eq!(verified_rot.pk.as_ref(), &new_pk_b);
+
+        drop((tcp_a, tcp_b, tcp_ctl_1, tcp_ctl_2, tcp_ctl_3));
         let _ = tokio::time::timeout(Duration::from_secs(2), task_a).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_1).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_2).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_3).await;
     }
 
     shutdown.cancel();
