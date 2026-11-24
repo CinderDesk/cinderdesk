@@ -65,8 +65,15 @@ jobs:
         with:
           name: web-dist
           path: web/dist
-      - name: Install protoc and PostgreSQL client tools
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler postgresql-client
+      - name: Install protoc and PostgreSQL 16 client tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+          for tool in pg_dump pg_restore psql; do
+            printf '#!/bin/sh\nexec docker run --rm --network host -u "%s:%s" -v /tmp:/tmp postgres:16-alpine %s "$@"\n' "$(id -u)" "$(id -g)" "$tool" | sudo tee "/usr/local/bin/$tool" >/dev/null
+            sudo chmod +x "/usr/local/bin/$tool"
+          done
+          pg_dump --version
+          pg_restore --version
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

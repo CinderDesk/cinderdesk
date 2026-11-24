@@ -3,9 +3,9 @@
 //! Verifies end-to-end backup and clean-node restore of the same batch of database + keys:
 //! 1. Independent backup artifact:
 //!    - SQLite: hot `VACUUM INTO` snapshot file + `id_ed25519` + `master.key`.
-//!    - PostgreSQL 16: standalone `pg_dump --format=plain --no-owner --no-privileges` `.sql` file
-//!      + `id_ed25519` + `master.key`, followed by `DROP DATABASE` on the source database BEFORE
-//!        restoring into a brand-new blank database via `psql -v ON_ERROR_STOP=1 -f <backup.sql>`.
+//!    - PostgreSQL 16: standalone `pg_dump --format=custom --no-owner --no-privileges` `.dump` file
+//!      + `id_ed25519` + `master.key` (matching `README.md`), followed by `DROP DATABASE` on the
+//!        source database BEFORE restoring into a brand-new blank database via `pg_restore`.
 //! 2. Restored node presents the exact pre-backup Ed25519 public key (`id_ed25519`).
 //! 3. Existing clients retain cryptographic trust (`verify_id_pk` against pre-backup verifying key).
 //! 4. Stored `master.key` canary verifies cleanly (`CanaryCheckStatus::Verified`) and opening the
@@ -501,17 +501,17 @@ async fn postgres_isolated_clean_node_backup_and_restore_drill() {
     );
     src_store.close().await;
 
-    // 1. Export standalone backup artifact using real `pg_dump` (matching README runbook)
-    let dump_path = backup_dir.path().join("cinderdesk_pg16_backup.sql");
+    // 1. Export standalone backup artifact using real `pg_dump --format=custom` (matching README runbook)
+    let dump_path = backup_dir.path().join("cinderdesk_pg16.dump");
     let dump_out = Command::new("pg_dump")
-        .arg("--format=plain")
+        .arg("--format=custom")
         .arg("--no-owner")
         .arg("--no-privileges")
         .arg("--file")
         .arg(&dump_path)
         .arg(&src_url)
         .output()
-        .expect("execute pg_dump (install postgresql-client)");
+        .expect("execute pg_dump (install matching PostgreSQL 16 client)");
     assert!(
         dump_out.status.success(),
         "pg_dump failed (status={}): stdout={} stderr={}",
@@ -520,18 +520,38 @@ async fn postgres_isolated_clean_node_backup_and_restore_drill() {
         String::from_utf8_lossy(&dump_out.stderr),
     );
 
-    let dump_sql = std::fs::read_to_string(&dump_path).expect("read pg_dump artifact");
+    // Inspect custom dump catalog & decoded SQL stream to verify schema/migrations and zero plaintext secret
+    let list_out = Command::new("pg_restore")
+        .arg("--list")
+        .arg(&dump_path)
+        .output()
+        .expect("execute pg_restore --list");
     assert!(
-        dump_sql.contains("_sqlx_migrations"),
-        "pg_dump artifact must include _sqlx_migrations history"
+        list_out.status.success(),
+        "pg_restore --list failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let toc = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        toc.contains("_sqlx_migrations"),
+        "pg_dump archive must include _sqlx_migrations history"
     );
     assert!(
-        dump_sql.contains("address_book_rules") && dump_sql.contains("address_book_tags"),
-        "pg_dump artifact must include ACLs and tags schema/data"
+        toc.contains("address_book_rules") && toc.contains("address_book_tags"),
+        "pg_dump archive must include ACLs and tags schema/data"
     );
+    let sql_preview = Command::new("pg_restore")
+        .arg("--no-owner")
+        .arg("--no-privileges")
+        .arg("--file=-")
+        .arg(&dump_path)
+        .output()
+        .expect("decode pg_dump archive to SQL for plaintext check");
+    assert!(sql_preview.status.success());
+    let decoded_sql = String::from_utf8_lossy(&sql_preview.stdout);
     assert!(
-        !dump_sql.contains(HISTORICAL_SECRET_PLAINTEXT),
-        "pg_dump artifact must NEVER contain plaintext historical password"
+        !decoded_sql.contains(HISTORICAL_SECRET_PLAINTEXT),
+        "pg_dump archive must NEVER contain plaintext historical password"
     );
 
     for fname in ["id_ed25519", "id_ed25519.pub", "master.key"] {
@@ -548,23 +568,24 @@ async fn postgres_isolated_clean_node_backup_and_restore_drill() {
     .await
     .expect("drop source PG database before restore");
 
-    // 3. Create brand-new BLANK target database and restore solely via `psql` + backed-up keys
+    // 3. Create brand-new BLANK target database and restore solely via `pg_restore` + backed-up keys
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {dst_db}")))
         .execute(&admin_pool)
         .await
         .expect("create blank target PG database");
 
-    let restore_out = Command::new("psql")
-        .arg("--set")
-        .arg("ON_ERROR_STOP=1")
-        .arg("--file")
-        .arg(&dump_path)
+    let restore_out = Command::new("pg_restore")
+        .arg("--no-owner")
+        .arg("--no-privileges")
+        .arg("--exit-on-error")
+        .arg("--dbname")
         .arg(&dst_url)
+        .arg(&dump_path)
         .output()
-        .expect("execute psql (install postgresql-client)");
+        .expect("execute pg_restore (install matching PostgreSQL 16 client)");
     assert!(
         restore_out.status.success(),
-        "psql restore failed (status={}): stdout={} stderr={}",
+        "pg_restore failed (status={}): stdout={} stderr={}",
         restore_out.status,
         String::from_utf8_lossy(&restore_out.stdout),
         String::from_utf8_lossy(&restore_out.stderr),
@@ -581,7 +602,7 @@ async fn postgres_isolated_clean_node_backup_and_restore_drill() {
         &src_keys,
         &fixture,
         "postgres",
-        "pg_dump+drop_src_db+psql_blank_db",
+        "pg_dump_custom+drop_src_db+pg_restore_blank_db",
     )
     .await;
 
