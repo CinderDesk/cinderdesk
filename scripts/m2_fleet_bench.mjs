@@ -400,8 +400,22 @@ function runSelfTest() {
     rmSync(sandboxRoot, { recursive: true, force: true });
   }
 
+  // Syntax-check the injected browser observer script so template-literal escaping bugs fail in CI
+  const selfSource = readFileSync(__filename, "utf8");
+  const scriptMatch = selfSource.match(/const OBSERVER_SCRIPT = `\n<script>([\s\S]*?)<\/script>\n`;/);
+  if (!scriptMatch) {
+    console.error("[self-test] FAIL: could not locate OBSERVER_SCRIPT block");
+    process.exit(1);
+  }
+  try {
+    new Function(scriptMatch[1]);
+  } catch (err) {
+    console.error("[self-test] FAIL: OBSERVER_SCRIPT has invalid JavaScript syntax:", err);
+    process.exit(1);
+  }
+
   console.log(
-    "[self-test] PASS: strict Online->Device A gates, 50-100 segmented rate gates, and non-destructive data/env isolation verified.",
+    "[self-test] PASS: strict Online->Device A gates, 50-100 segmented rate gates, observer syntax, and non-destructive data/env isolation verified.",
   );
   process.exit(0);
 }
@@ -646,6 +660,7 @@ for (let i = 1; i <= 5000; i += 1) {
   const pk = Buffer.alloc(32, (i % 250) + 1);
   const [plat, osName, cpu, mem] = platforms[i % platforms.length];
   const alias = i === 1 ? "Device-A-FocusTarget" : i === 2 ? "Device-B-ResyncNew" : `Fleet-Node-${i}`;
+  const seenMs = i === 1 ? nowMs + 10_000 : nowMs - 5000 - i;
   insertStmt.run(
     devId,
     peerId,
@@ -660,9 +675,9 @@ for (let i = 1; i <= 5000; i += 1) {
     mem,
     "1.5.3",
     "127.0.0.1",
-    nowMs - 5000,
+    seenMs,
     nowMs - 60000,
-    nowMs - 5000,
+    seenMs,
   );
 }
 db.exec("COMMIT");
@@ -750,8 +765,6 @@ async function connectDeviceATcp() {
     sock.on("error", rejectConn);
   });
 }
-await connectDeviceATcp();
-
 function heartbeatBaselinePeers() {
   for (let i = 3; i <= 27; i += 1) {
     sendUdpHeartbeatForIndex(i);
@@ -759,8 +772,10 @@ function heartbeatBaselinePeers() {
 }
 heartbeatBaselinePeers();
 const baselineKeepaliveTimer = setInterval(heartbeatBaselinePeers, 25_000);
-await new Promise((r) => setTimeout(r, 300));
-console.log("[bench] Device A (900000001 TCP) + 25 baseline peers online; Device B offline");
+await new Promise((r) => setTimeout(r, 200));
+await connectDeviceATcp();
+await new Promise((r) => setTimeout(r, 200));
+console.log("[bench] Device A (900000001 TCP, top row) + 25 baseline peers online; Device B offline");
 
 // Sustained UDP load generator: spans the ENTIRE journey from Start until Report stop!
 let loadTimer = null;
@@ -1028,6 +1043,12 @@ const OBSERVER_SCRIPT = `
         }
       } else if (obs.idleFrameDeltas.length < 180) {
         obs.idleFrameDeltas.push(dt);
+        if (obs.idleFrameDeltas.length === 180) {
+          const st = document.getElementById("cinder-bench-status");
+          if (st && st.textContent === "BENCH_READY") {
+            st.textContent = "IDLE_READY";
+          }
+        }
       }
     }
     requestAnimationFrame(tick);
@@ -1119,7 +1140,7 @@ const OBSERVER_SCRIPT = `
       obs.lastObservedFleetFilter = currentFilter;
     }
     obs.filterBeforeDetail = currentFilter || obs.lastObservedFleetFilter;
-    const m = window.location.pathname.match(/\/devices\/([^/]+)/);
+    const m = window.location.pathname.match(new RegExp("/devices/([^/]+)"));
     obs.detailPeerIdVisited = m ? m[1] : null;
     obs.filterImmediatelyAfterReturn = null;
     obs.focusAfterReturn = null;
@@ -1305,7 +1326,7 @@ const OBSERVER_SCRIPT = `
   setInterval(() => {
     const activeFilter = detectActiveConnectivityFilter();
     const hasFilter = activeFilter !== null;
-    const detailMatch = window.location.pathname.match(/\/devices\/([^/]+)/);
+    const detailMatch = window.location.pathname.match(new RegExp("/devices/([^/]+)"));
     const isDetail = !hasFilter && Boolean(detailMatch);
     if (hasFilter && !sawDetailAfterDisconnect) {
       obs.lastObservedFleetFilter = activeFilter;
