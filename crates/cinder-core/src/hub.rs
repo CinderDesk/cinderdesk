@@ -137,8 +137,13 @@ pub struct SequencedEvent {
     pub event: RuntimeEvent,
 }
 
+const MAX_INTENT_CORRELATION_ITEMS: usize = 32;
+
 #[derive(Debug, Clone)]
 pub struct PendingConnectionIntent {
+    /// Monotonic hub-assigned intent generation (`>= 1`) used for atomic CAS updates,
+    /// expiry removal, pre-ticket/pre-delivery validation, and handover isolation.
+    pub intent_gen: u64,
     pub attempt_id: AttemptId,
     pub controller_addr: SocketAddr,
     /// Monotonic server-assigned TCP connection instance ID (`Some(id)` for TCP signaling
@@ -156,6 +161,149 @@ pub struct PendingConnectionIntent {
     pub terminated: bool,
     pub created_at: Instant,
     pub expires_at: Instant,
+    /// Whether this intent has forwarded at least one `PunchHole` / `FetchLocalAddr`.
+    pub ever_sent_punch_hole: bool,
+    /// Number of currently unanswered outbound `PunchHole` / `FetchLocalAddr` requests.
+    pub outstanding_punch_replies: u32,
+    /// Number of currently unanswered outbound `RequestRelay` requests.
+    pub outstanding_relay_replies: u32,
+    /// Controller-initiated `RequestRelay.uuid` values bound to this intent.
+    pub relay_uuids: Vec<String>,
+    /// Controller-initiated `IceCandidate.session_key` values bound to this intent.
+    pub ice_session_keys: Vec<String>,
+    /// Whether this intent initiated a WebRTC SDP offer.
+    pub has_webrtc_offer: bool,
+}
+
+/// Classification of a reverse host -> controller signaling frame for protocol-level
+/// disambiguation and same-address handover quarantine checks.
+#[derive(Debug, Clone, Copy)]
+pub enum ReverseReplyKind<'a> {
+    PunchHoleOrLocalAddr,
+    RelayResponse { uuid: &'a str },
+    IceCandidate { session_key: &'a str },
+}
+
+/// Atomic outcome of validating a reverse reply against the current intent & handover quarantine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReverseReplyAction {
+    Accept,
+    DropInvalid,
+    DropQuarantined,
+    DropProtocolMismatch,
+}
+
+/// Request parameters for atomically creating or refreshing a controller negotiation intent.
+#[derive(Debug, Clone)]
+pub struct IntentUpsertRequest {
+    pub attempt_id: AttemptId,
+    pub controller_addr: SocketAddr,
+    pub controller_conn_id: Option<u64>,
+    pub source_peer_id: Option<String>,
+    pub target_peer_id: String,
+    pub target_binding: Option<PeerBinding>,
+    pub target_pk: Vec<u8>,
+    pub now: Instant,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct HandoverQuarantine {
+    expires_at: Instant,
+    stale_punch_replies: u32,
+    stale_relay_replies: u32,
+    superseded_relay_uuids: Vec<String>,
+    superseded_ice_session_keys: Vec<String>,
+    superseded_had_webrtc: bool,
+}
+
+impl HandoverQuarantine {
+    fn is_empty(&self) -> bool {
+        self.stale_punch_replies == 0
+            && self.stale_relay_replies == 0
+            && self.superseded_relay_uuids.is_empty()
+            && self.superseded_ice_session_keys.is_empty()
+            && !self.superseded_had_webrtc
+    }
+
+    fn merge_from_intent(&mut self, intent: &PendingConnectionIntent) {
+        if intent.expires_at > self.expires_at {
+            self.expires_at = intent.expires_at;
+        }
+        self.stale_punch_replies = self
+            .stale_punch_replies
+            .saturating_add(intent.outstanding_punch_replies);
+        self.stale_relay_replies = self
+            .stale_relay_replies
+            .saturating_add(intent.outstanding_relay_replies);
+        for uuid in &intent.relay_uuids {
+            if !self.superseded_relay_uuids.contains(uuid)
+                && self.superseded_relay_uuids.len() < MAX_INTENT_CORRELATION_ITEMS
+            {
+                self.superseded_relay_uuids.push(uuid.clone());
+            }
+        }
+        for key in &intent.ice_session_keys {
+            if !self.superseded_ice_session_keys.contains(key)
+                && self.superseded_ice_session_keys.len() < MAX_INTENT_CORRELATION_ITEMS
+            {
+                self.superseded_ice_session_keys.push(key.clone());
+            }
+        }
+        if intent.has_webrtc_offer || !intent.ice_session_keys.is_empty() {
+            self.superseded_had_webrtc = true;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ControllerAddrState {
+    active_tcp_conn_id: Option<u64>,
+    high_water_tcp_conn_id: u64,
+    intent: Option<PendingConnectionIntent>,
+    quarantines: HashMap<String, HandoverQuarantine>,
+}
+
+impl ControllerAddrState {
+    fn prune_expired(&mut self, now: Instant) {
+        if let Some(intent) = &self.intent
+            && intent.expires_at <= now
+        {
+            self.intent = None;
+        }
+        self.quarantines
+            .retain(|_, q| q.expires_at > now && !q.is_empty());
+    }
+
+    fn quarantine_intent(&mut self, intent: &PendingConnectionIntent, now: Instant) {
+        if intent.expires_at <= now {
+            return;
+        }
+        if intent.outstanding_punch_replies == 0
+            && intent.outstanding_relay_replies == 0
+            && intent.relay_uuids.is_empty()
+            && intent.ice_session_keys.is_empty()
+            && !intent.has_webrtc_offer
+        {
+            return;
+        }
+        let entry = self
+            .quarantines
+            .entry(intent.target_peer_id.clone())
+            .or_insert_with(|| HandoverQuarantine {
+                expires_at: intent.expires_at,
+                stale_punch_replies: 0,
+                stale_relay_replies: 0,
+                superseded_relay_uuids: Vec::new(),
+                superseded_ice_session_keys: Vec::new(),
+                superseded_had_webrtc: false,
+            });
+        entry.merge_from_intent(intent);
+    }
+
+    fn is_reclaimable(&self) -> bool {
+        self.active_tcp_conn_id.is_none() && self.intent.is_none() && self.quarantines.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -221,7 +369,8 @@ pub struct RuntimeHub {
     state: RwLock<LinearizedState>,
     events_tx: broadcast::Sender<SequencedEvent>,
     authz_tx: broadcast::Sender<AuthzEvent>,
-    pending_intents: DashMap<SocketAddr, PendingConnectionIntent>,
+    next_intent_gen: AtomicU64,
+    controller_states: DashMap<SocketAddr, ControllerAddrState>,
     relay_tickets: DashMap<String, RelayTicketEntry>,
     ticket_waiters: DashMap<String, Arc<Notify>>,
     active_sessions: DashMap<SessionId, ActiveSession>,
@@ -236,7 +385,7 @@ impl std::fmt::Debug for RuntimeHub {
             .field("boot_id", &self.boot_id)
             .field("active_sessions", &self.active_sessions.len())
             .field("relay_tickets", &self.relay_tickets.len())
-            .field("pending_intents", &self.pending_intents.len())
+            .field("controller_states", &self.controller_states.len())
             .finish()
     }
 }
@@ -257,7 +406,8 @@ impl RuntimeHub {
             state: RwLock::new(LinearizedState::default()),
             events_tx,
             authz_tx,
-            pending_intents: DashMap::new(),
+            next_intent_gen: AtomicU64::new(1),
+            controller_states: DashMap::new(),
             relay_tickets: DashMap::new(),
             ticket_waiters: DashMap::new(),
             active_sessions: DashMap::new(),
@@ -552,50 +702,232 @@ impl RuntimeHub {
         }
     }
 
-    pub fn register_intent(&self, mut intent: PendingConnectionIntent) {
-        intent.controller_addr = normalize_socket_addr(intent.controller_addr);
-        self.pending_intents.insert(intent.controller_addr, intent);
+    /// Atomically installs `conn_id` as the active TCP owner for `controller_addr` (monotonic CAS)
+    /// and transfers any unexpired unanswered negotiation state from a superseded connection into
+    /// the per-target handover quarantine before clearing the stale intent.
+    pub fn on_tcp_session_registered(&self, controller_addr: SocketAddr, conn_id: u64) -> bool {
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let mut entry = self.controller_states.entry(key).or_default();
+        entry.prune_expired(now);
+        if conn_id <= entry.high_water_tcp_conn_id {
+            return false;
+        }
+        entry.high_water_tcp_conn_id = conn_id;
+        entry.active_tcp_conn_id = Some(conn_id);
+        if entry
+            .intent
+            .as_ref()
+            .is_some_and(|i| i.controller_conn_id.is_some_and(|old| old < conn_id))
+            && let Some(old_intent) = entry.intent.take()
+        {
+            entry.quarantine_intent(&old_intent, now);
+        }
+        true
     }
 
+    /// Atomically releases `conn_id` ownership and removes its intent ONLY IF `conn_id` is still
+    /// the owner. Unanswered outbound state on an unexpired exiting intent is quarantined so an
+    /// immediate port reuse on the same `SocketAddr` cannot inherit stale replies.
+    pub fn on_tcp_session_unregistered(&self, controller_addr: SocketAddr, conn_id: u64) -> bool {
+        use dashmap::mapref::entry::Entry;
+
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+            return false;
+        };
+        let state = occ.get_mut();
+        state.prune_expired(now);
+        if state.active_tcp_conn_id == Some(conn_id) {
+            state.active_tcp_conn_id = None;
+        }
+        let mut removed_intent = false;
+        if state
+            .intent
+            .as_ref()
+            .is_some_and(|i| i.controller_conn_id == Some(conn_id))
+            && let Some(old_intent) = state.intent.take()
+        {
+            state.quarantine_intent(&old_intent, now);
+            removed_intent = true;
+        }
+        if state.is_reclaimable() {
+            occ.remove();
+        }
+        removed_intent
+    }
+
+    /// Atomically creates or refreshes a `PendingConnectionIntent` under the single per-address
+    /// ownership lock.
+    ///
+    /// - For TCP (`controller_conn_id = Some(cid)`), refuses to write or refresh if `cid` is no
+    ///   longer the active TCP owner of `controller_addr` (e.g. superseded during an async DB read).
+    /// - For UDP (`controller_conn_id = None`), never overwrites an active unexpired TCP intent.
+    /// - Enforces identity pinning: if an active intent for the same owner disagrees on target,
+    ///   binding, or public key, marks it terminated in-place and returns `None`.
+    pub fn upsert_intent_checked(
+        &self,
+        mut req: IntentUpsertRequest,
+    ) -> Option<PendingConnectionIntent> {
+        req.controller_addr = normalize_socket_addr(req.controller_addr);
+        let key = req.controller_addr;
+        let mut entry = self.controller_states.entry(key).or_default();
+        entry.prune_expired(req.now);
+
+        if let Some(conn_id) = req.controller_conn_id {
+            if entry.active_tcp_conn_id != Some(conn_id) {
+                return None;
+            }
+            if let Some(existing) = entry.intent.as_mut()
+                && existing.controller_conn_id == Some(conn_id)
+            {
+                let violation = existing.terminated
+                    || existing.target_peer_id != req.target_peer_id
+                    || (existing.target_binding.is_some()
+                        && req.target_binding != existing.target_binding)
+                    || existing.target_pk != req.target_pk;
+                if violation {
+                    existing.terminated = true;
+                    existing.expires_at = req.expires_at;
+                    return None;
+                }
+                existing.expires_at = req.expires_at;
+                return Some(existing.clone());
+            }
+            let intent_gen = self.next_intent_gen.fetch_add(1, Ordering::Relaxed);
+            let fresh = PendingConnectionIntent {
+                intent_gen,
+                attempt_id: req.attempt_id,
+                controller_addr: key,
+                controller_conn_id: Some(conn_id),
+                source_peer_id: req.source_peer_id,
+                target_peer_id: req.target_peer_id,
+                target_binding: req.target_binding,
+                target_pk: req.target_pk,
+                terminated: false,
+                created_at: req.now,
+                expires_at: req.expires_at,
+                ever_sent_punch_hole: false,
+                outstanding_punch_replies: 0,
+                outstanding_relay_replies: 0,
+                relay_uuids: Vec::new(),
+                ice_session_keys: Vec::new(),
+                has_webrtc_offer: false,
+            };
+            entry.intent = Some(fresh.clone());
+            return Some(fresh);
+        }
+
+        // Stateless UDP path
+        if let Some(existing) = entry.intent.as_mut() {
+            if existing.controller_conn_id.is_some() {
+                return None;
+            }
+            if existing.target_peer_id == req.target_peer_id {
+                let violation = existing.terminated
+                    || (existing.target_binding.is_some()
+                        && req.target_binding != existing.target_binding)
+                    || existing.target_pk != req.target_pk;
+                if violation {
+                    existing.terminated = true;
+                    existing.expires_at = req.expires_at;
+                    return None;
+                }
+                existing.expires_at = req.expires_at;
+                return Some(existing.clone());
+            }
+        }
+        if let Some(old_udp) = entry.intent.take() {
+            entry.quarantine_intent(&old_udp, req.now);
+        }
+        let intent_gen = self.next_intent_gen.fetch_add(1, Ordering::Relaxed);
+        let fresh = PendingConnectionIntent {
+            intent_gen,
+            attempt_id: req.attempt_id,
+            controller_addr: key,
+            controller_conn_id: None,
+            source_peer_id: req.source_peer_id,
+            target_peer_id: req.target_peer_id,
+            target_binding: req.target_binding,
+            target_pk: req.target_pk,
+            terminated: false,
+            created_at: req.now,
+            expires_at: req.expires_at,
+            ever_sent_punch_hole: false,
+            outstanding_punch_replies: 0,
+            outstanding_relay_replies: 0,
+            relay_uuids: Vec::new(),
+            ice_session_keys: Vec::new(),
+            has_webrtc_offer: false,
+        };
+        entry.intent = Some(fresh.clone());
+        Some(fresh)
+    }
+
+    /// Atomically looks up an unexpired intent for `controller_addr` (optionally filtered by
+    /// `expected_target`). Expired entries are pruned strictly inside the per-address entry lock
+    /// so expiry cleanup can never delete a concurrently installed newer intent.
     #[must_use]
     pub fn match_intent(
         &self,
         controller_addr: SocketAddr,
         expected_target: Option<&str>,
     ) -> Option<PendingConnectionIntent> {
+        use dashmap::mapref::entry::Entry;
+
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let found = self.pending_intents.get(&key).map(|e| e.value().clone())?;
-        if found.expires_at <= now {
-            self.pending_intents.remove(&key);
+        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
             return None;
+        };
+        let state = occ.get_mut();
+        state.prune_expired(now);
+        let found = state.intent.as_ref().and_then(|intent| {
+            if let Some(target) = expected_target
+                && !target.is_empty()
+                && intent.target_peer_id != target
+            {
+                return None;
+            }
+            Some(intent.clone())
+        });
+        if state.is_reclaimable() {
+            occ.remove();
         }
-        if let Some(target) = expected_target
-            && !target.is_empty()
-            && found.target_peer_id != target
+        found
+    }
+
+    /// Checks atomically whether `(expected_conn_id, expected_gen)` is still the active,
+    /// non-terminated, unexpired intent on `controller_addr` (and for TCP intents, that
+    /// `expected_conn_id` is still the active TCP owner).
+    #[must_use]
+    pub fn is_intent_current(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+    ) -> bool {
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let Some(state) = self.controller_states.get(&key) else {
+            return false;
+        };
+        if let Some(cid) = expected_conn_id
+            && state.active_tcp_conn_id != Some(cid)
         {
-            return None;
+            return false;
         }
-        Some(found)
-    }
-
-    pub fn remove_intent(&self, controller_addr: SocketAddr) {
-        let key = normalize_socket_addr(controller_addr);
-        self.pending_intents.remove(&key);
-    }
-
-    /// Removes the pending intent for `controller_addr` ONLY IF it belongs to `conn_id`.
-    /// Prevents a superseded TCP connection exiting during handover from deleting a newly
-    /// installed TCP connection's negotiation intent on the same `SocketAddr`.
-    pub fn remove_intent_if_conn(&self, controller_addr: SocketAddr, conn_id: u64) -> bool {
-        let key = normalize_socket_addr(controller_addr);
-        self.pending_intents
-            .remove_if(&key, |_, intent| intent.controller_conn_id == Some(conn_id))
-            .is_some()
+        state.intent.as_ref().is_some_and(|i| {
+            !i.terminated
+                && i.expires_at > now
+                && i.intent_gen == expected_gen
+                && i.controller_conn_id == expected_conn_id
+        })
     }
 
     /// Marks the pending intent for `controller_addr` as terminated ONLY IF it belongs to
-    /// `expected_conn_id`, preventing a stale connection from poisoning a newer connection's intent.
+    /// `expected_conn_id` (and for TCP, only if `expected_conn_id` is still the active owner).
     pub fn terminate_intent_if_conn(
         &self,
         controller_addr: SocketAddr,
@@ -603,12 +935,379 @@ impl RuntimeHub {
         new_expires_at: Instant,
     ) {
         let key = normalize_socket_addr(controller_addr);
-        if let Some(mut entry) = self.pending_intents.get_mut(&key)
-            && entry.controller_conn_id == expected_conn_id
-        {
-            entry.terminated = true;
-            entry.expires_at = new_expires_at;
+        if let Some(mut state) = self.controller_states.get_mut(&key) {
+            if let Some(cid) = expected_conn_id
+                && state.active_tcp_conn_id != Some(cid)
+            {
+                return;
+            }
+            if let Some(intent) = state.intent.as_mut()
+                && intent.controller_conn_id == expected_conn_id
+            {
+                intent.terminated = true;
+                intent.expires_at = new_expires_at;
+            }
         }
+    }
+
+    /// Records an outbound `PunchHole` / `FetchLocalAddr` on `(expected_conn_id, expected_gen)`.
+    /// Returns `false` if the intent was terminated, expired, or superseded.
+    pub fn record_outbound_punch_hole(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        has_webrtc_offer: bool,
+    ) -> bool {
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let Some(mut state) = self.controller_states.get_mut(&key) else {
+            return false;
+        };
+        if let Some(cid) = expected_conn_id
+            && state.active_tcp_conn_id != Some(cid)
+        {
+            return false;
+        }
+        let Some(intent) = state.intent.as_mut() else {
+            return false;
+        };
+        if intent.terminated
+            || intent.expires_at <= now
+            || intent.intent_gen != expected_gen
+            || intent.controller_conn_id != expected_conn_id
+        {
+            return false;
+        }
+        intent.ever_sent_punch_hole = true;
+        intent.outstanding_punch_replies = intent.outstanding_punch_replies.saturating_add(1);
+        if has_webrtc_offer {
+            intent.has_webrtc_offer = true;
+        }
+        true
+    }
+
+    pub fn rollback_outbound_punch_hole(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+    ) {
+        let key = normalize_socket_addr(controller_addr);
+        if let Some(mut state) = self.controller_states.get_mut(&key)
+            && let Some(intent) = state.intent.as_mut()
+            && intent.intent_gen == expected_gen
+            && intent.controller_conn_id == expected_conn_id
+        {
+            intent.outstanding_punch_replies = intent.outstanding_punch_replies.saturating_sub(1);
+        }
+    }
+
+    /// Records an outbound controller-initiated `RequestRelay` on `(expected_conn_id, expected_gen)`.
+    /// Returns `false` if the intent was terminated, expired, or superseded.
+    pub fn record_outbound_relay_request(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        relay_uuid: &str,
+    ) -> bool {
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let Some(mut state) = self.controller_states.get_mut(&key) else {
+            return false;
+        };
+        if let Some(cid) = expected_conn_id
+            && state.active_tcp_conn_id != Some(cid)
+        {
+            return false;
+        }
+        let Some(intent) = state.intent.as_mut() else {
+            return false;
+        };
+        if intent.terminated
+            || intent.expires_at <= now
+            || intent.intent_gen != expected_gen
+            || intent.controller_conn_id != expected_conn_id
+        {
+            return false;
+        }
+        intent.outstanding_relay_replies = intent.outstanding_relay_replies.saturating_add(1);
+        if !relay_uuid.is_empty()
+            && !intent.relay_uuids.iter().any(|u| u == relay_uuid)
+            && intent.relay_uuids.len() < MAX_INTENT_CORRELATION_ITEMS
+        {
+            intent.relay_uuids.push(relay_uuid.to_owned());
+        }
+        true
+    }
+
+    pub fn rollback_outbound_relay_request(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+    ) {
+        let key = normalize_socket_addr(controller_addr);
+        if let Some(mut state) = self.controller_states.get_mut(&key)
+            && let Some(intent) = state.intent.as_mut()
+            && intent.intent_gen == expected_gen
+            && intent.controller_conn_id == expected_conn_id
+        {
+            intent.outstanding_relay_replies = intent.outstanding_relay_replies.saturating_sub(1);
+        }
+    }
+
+    /// Records a controller -> host `IceCandidate.session_key` on `(expected_conn_id, expected_gen)`.
+    pub fn record_outbound_ice_session_key(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        session_key: &str,
+    ) -> bool {
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let Some(mut state) = self.controller_states.get_mut(&key) else {
+            return false;
+        };
+        if let Some(cid) = expected_conn_id
+            && state.active_tcp_conn_id != Some(cid)
+        {
+            return false;
+        }
+        let Some(intent) = state.intent.as_mut() else {
+            return false;
+        };
+        if intent.terminated
+            || intent.expires_at <= now
+            || intent.intent_gen != expected_gen
+            || intent.controller_conn_id != expected_conn_id
+        {
+            return false;
+        }
+        if !session_key.is_empty()
+            && !intent.ice_session_keys.iter().any(|k| k == session_key)
+            && intent.ice_session_keys.len() < MAX_INTENT_CORRELATION_ITEMS
+        {
+            intent.ice_session_keys.push(session_key.to_owned());
+        }
+        true
+    }
+
+    /// Atomically verifies that `(expected_conn_id, expected_gen)` is still the active intent,
+    /// checks protocol correlation and same-address handover quarantine, and updates counters.
+    pub fn accept_or_quarantine_reverse_reply(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        reply_kind: ReverseReplyKind<'_>,
+    ) -> ReverseReplyAction {
+        use dashmap::mapref::entry::Entry;
+
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+            return ReverseReplyAction::DropInvalid;
+        };
+        let state = occ.get_mut();
+        state.prune_expired(now);
+
+        if let Some(cid) = expected_conn_id
+            && state.active_tcp_conn_id != Some(cid)
+        {
+            if state.is_reclaimable() {
+                occ.remove();
+            }
+            return ReverseReplyAction::DropInvalid;
+        }
+
+        let target_peer_id = match state.intent.as_ref() {
+            Some(i)
+                if !i.terminated
+                    && i.expires_at > now
+                    && i.intent_gen == expected_gen
+                    && i.controller_conn_id == expected_conn_id =>
+            {
+                i.target_peer_id.clone()
+            }
+            _ => {
+                if state.is_reclaimable() {
+                    occ.remove();
+                }
+                return ReverseReplyAction::DropInvalid;
+            }
+        };
+
+        let action = match reply_kind {
+            ReverseReplyKind::PunchHoleOrLocalAddr => {
+                if let Some(q) = state.quarantines.get_mut(&target_peer_id)
+                    && q.stale_punch_replies > 0
+                {
+                    q.stale_punch_replies -= 1;
+                    ReverseReplyAction::DropQuarantined
+                } else if let Some(intent) = state.intent.as_mut() {
+                    if !intent.ever_sent_punch_hole && intent.outstanding_relay_replies > 0 {
+                        ReverseReplyAction::DropProtocolMismatch
+                    } else {
+                        intent.outstanding_punch_replies =
+                            intent.outstanding_punch_replies.saturating_sub(1);
+                        ReverseReplyAction::Accept
+                    }
+                } else {
+                    ReverseReplyAction::DropInvalid
+                }
+            }
+            ReverseReplyKind::RelayResponse { uuid } => {
+                if !uuid.is_empty() {
+                    let is_superseded_uuid = state
+                        .quarantines
+                        .values()
+                        .any(|q| q.superseded_relay_uuids.iter().any(|u| u == uuid));
+                    if is_superseded_uuid {
+                        ReverseReplyAction::DropQuarantined
+                    } else if let Some(intent) = state.intent.as_mut()
+                        && intent.relay_uuids.iter().any(|u| u == uuid)
+                    {
+                        intent.outstanding_relay_replies =
+                            intent.outstanding_relay_replies.saturating_sub(1);
+                        ReverseReplyAction::Accept
+                    } else if let Some(q) = state.quarantines.get_mut(&target_peer_id)
+                        && q.stale_punch_replies > 0
+                    {
+                        // Path 2 host-initiated relay fallback answering a superseded PunchHole
+                        q.stale_punch_replies -= 1;
+                        ReverseReplyAction::DropQuarantined
+                    } else if let Some(intent) = state.intent.as_mut() {
+                        intent.outstanding_punch_replies =
+                            intent.outstanding_punch_replies.saturating_sub(1);
+                        ReverseReplyAction::Accept
+                    } else {
+                        ReverseReplyAction::DropInvalid
+                    }
+                } else {
+                    // Empty UUID RelayResponse is only valid for Path 1 (controller-initiated RequestRelay).
+                    let has_ctrl_relay = state
+                        .intent
+                        .as_ref()
+                        .is_some_and(|i| !i.relay_uuids.is_empty());
+                    if !has_ctrl_relay {
+                        ReverseReplyAction::DropProtocolMismatch
+                    } else if let Some(q) = state.quarantines.get_mut(&target_peer_id)
+                        && q.stale_relay_replies > 0
+                    {
+                        q.stale_relay_replies -= 1;
+                        ReverseReplyAction::DropQuarantined
+                    } else if let Some(intent) = state.intent.as_mut() {
+                        intent.outstanding_relay_replies =
+                            intent.outstanding_relay_replies.saturating_sub(1);
+                        ReverseReplyAction::Accept
+                    } else {
+                        ReverseReplyAction::DropInvalid
+                    }
+                }
+            }
+            ReverseReplyKind::IceCandidate { session_key } => {
+                let is_superseded_key = !session_key.is_empty()
+                    && state.quarantines.values().any(|q| {
+                        q.superseded_ice_session_keys
+                            .iter()
+                            .any(|k| k == session_key)
+                    });
+                let any_superseded_webrtc =
+                    state.quarantines.values().any(|q| q.superseded_had_webrtc);
+                if is_superseded_key {
+                    ReverseReplyAction::DropQuarantined
+                } else if let Some(intent) = state.intent.as_ref() {
+                    if !intent.ice_session_keys.is_empty()
+                        && !intent.ice_session_keys.iter().any(|k| k == session_key)
+                    {
+                        ReverseReplyAction::DropProtocolMismatch
+                    } else if intent.ice_session_keys.is_empty()
+                        && !intent.has_webrtc_offer
+                        && any_superseded_webrtc
+                    {
+                        ReverseReplyAction::DropQuarantined
+                    } else {
+                        ReverseReplyAction::Accept
+                    }
+                } else {
+                    ReverseReplyAction::DropInvalid
+                }
+            }
+        };
+
+        state.prune_expired(now);
+        if state.is_reclaimable() {
+            occ.remove();
+        }
+        action
+    }
+
+    /// Consumes one stale quarantine slot when a late reply arrives while NO matching active
+    /// intent exists (e.g. old reply arrives right after handover before the new TCP connection
+    /// starts its own negotiation), so a subsequent fresh round is not over-quarantined.
+    pub fn consume_unmatched_quarantine(
+        &self,
+        controller_addr: SocketAddr,
+        host_id: Option<&str>,
+        reply_kind: ReverseReplyKind<'_>,
+    ) {
+        use dashmap::mapref::entry::Entry;
+
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+            return;
+        };
+        let state = occ.get_mut();
+        state.prune_expired(now);
+        if let Some(target) = host_id
+            && !target.is_empty()
+            && let Some(q) = state.quarantines.get_mut(target)
+        {
+            match reply_kind {
+                ReverseReplyKind::PunchHoleOrLocalAddr => {
+                    q.stale_punch_replies = q.stale_punch_replies.saturating_sub(1);
+                }
+                ReverseReplyKind::RelayResponse { uuid } => {
+                    if uuid.is_empty() {
+                        q.stale_relay_replies = q.stale_relay_replies.saturating_sub(1);
+                    } else if !q.superseded_relay_uuids.iter().any(|u| u == uuid) {
+                        q.stale_punch_replies = q.stale_punch_replies.saturating_sub(1);
+                    }
+                }
+                ReverseReplyKind::IceCandidate { .. } => {}
+            }
+        }
+        state.prune_expired(now);
+        if state.is_reclaimable() {
+            occ.remove();
+        }
+    }
+
+    /// Revokes a newly minted relay ticket if it belongs to `attempt_id` and has not yet been
+    /// claimed by either leg (used to avoid orphan tickets if outbound delivery fails).
+    pub fn revoke_relay_ticket_if_unclaimed(
+        &self,
+        relay_uuid: &str,
+        attempt_id: AttemptId,
+    ) -> bool {
+        self.relay_tickets
+            .remove_if(relay_uuid, |_, entry| {
+                entry.ticket.attempt_id == attempt_id && entry.claimed_legs == 0
+            })
+            .is_some()
+    }
+
+    /// Returns `true` iff an unexpired relay ticket currently exists for `relay_uuid`.
+    #[must_use]
+    pub fn has_active_relay_ticket(&self, relay_uuid: &str) -> bool {
+        let now = Instant::now();
+        self.relay_tickets
+            .get(relay_uuid)
+            .is_some_and(|e| e.ticket.expires_at > now)
     }
 
     /// Mints a relay ticket for `ticket.relay_uuid`.
@@ -753,7 +1452,10 @@ impl RuntimeHub {
 
     pub fn prune_expired(&self) {
         let now = Instant::now();
-        self.pending_intents.retain(|_, v| v.expires_at > now);
+        self.controller_states.retain(|_, state| {
+            state.prune_expired(now);
+            !state.is_reclaimable()
+        });
         self.relay_tickets.retain(|_, v| v.ticket.expires_at > now);
     }
 

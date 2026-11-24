@@ -27,9 +27,41 @@ export interface CoalescedSyncEntry {
   lastIpSeq: number;
 }
 
+export interface PresenceCommitDelta {
+  seq: number;
+  peer_id: string;
+  online: boolean;
+}
+
+export interface PresenceCommitTelemetry {
+  kind: "sync" | "disconnected" | "event" | "batch" | "snapshot" | "reset";
+  bootId: string | null;
+  lastSeq: number;
+  freshness: StreamFreshness;
+  onlineCount: number;
+  committedAtPerf: number;
+  deltas?: PresenceCommitDelta[];
+  onlinePeerIds?: string[];
+  readCurrentOnlinePeerIds: () => string[];
+}
+
+type PresenceTelemetrySink = (commit: PresenceCommitTelemetry) => void;
+
+const presenceTelemetrySink: PresenceTelemetrySink | null = (() => {
+  if (typeof window === "undefined") return null;
+  const candidate = (
+    window as unknown as { __CINDER_PRESENCE_SINK__?: unknown }
+  ).__CINDER_PRESENCE_SINK__;
+  return typeof candidate === "function"
+    ? (candidate as PresenceTelemetrySink)
+    : null;
+})();
+
 interface PresenceStoreState {
   bootId: string | null;
   byPeerId: Record<string, PeerLiveRecord>;
+  /** Monotonic revision incremented whenever `byPeerId` entries mutate in O(batch). */
+  revision: number;
   lastSeq: number;
   freshness: StreamFreshness;
   buffering: boolean;
@@ -122,9 +154,43 @@ function countOnline(map: Record<string, PeerLiveRecord>): number {
   return n;
 }
 
-export const usePresenceStore = create<PresenceStoreState>((set) => ({
+function collectOnlineIds(map: Record<string, PeerLiveRecord>): string[] {
+  const ids: string[] = [];
+  for (const key in map) {
+    if (map[key]?.online) ids.push(key);
+  }
+  return ids;
+}
+
+function notifyTelemetry(
+  kind: PresenceCommitTelemetry["kind"],
+  state: PresenceStoreState,
+  extra?: { deltas?: PresenceCommitDelta[]; onlinePeerIds?: string[] },
+): void {
+  if (!presenceTelemetrySink) return;
+  try {
+    presenceTelemetrySink({
+      kind,
+      bootId: state.bootId,
+      lastSeq: state.lastSeq,
+      freshness: state.freshness,
+      onlineCount: state.onlineCount,
+      committedAtPerf:
+        typeof performance !== "undefined" ? performance.now() : Date.now(),
+      deltas: extra?.deltas,
+      onlinePeerIds: extra?.onlinePeerIds,
+      readCurrentOnlinePeerIds: () =>
+        collectOnlineIds(usePresenceStore.getState().byPeerId),
+    });
+  } catch {
+    // Telemetry sink errors must never affect application state.
+  }
+}
+
+export const usePresenceStore = create<PresenceStoreState>((set, get) => ({
   bootId: null,
   byPeerId: {},
+  revision: 0,
   lastSeq: 0,
   freshness: "disconnected",
   buffering: false,
@@ -132,23 +198,28 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
   bufferOverflowed: false,
   onlineCount: 0,
 
-  beginSync: () =>
+  beginSync: () => {
     set({
       freshness: "syncing",
       buffering: true,
       buffer: [],
       bufferOverflowed: false,
-    }),
+    });
+    notifyTelemetry("sync", get());
+  },
 
-  setDisconnected: () =>
+  setDisconnected: () => {
     set({
       freshness: "disconnected",
       buffering: false,
       buffer: [],
       bufferOverflowed: false,
-    }),
+    });
+    notifyTelemetry("disconnected", get());
+  },
 
-  pushEvent: (evt) =>
+  pushEvent: (evt) => {
+    let appliedDelta: PresenceCommitDelta | null = null;
     set((s) => {
       if (s.buffering) {
         return appendBoundedSyncBuffer(s.buffer, s.bufferOverflowed, [evt]);
@@ -159,22 +230,29 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
       const prev = s.byPeerId[evt.peer_id];
       const nextOnline = evt.type === "peer.online";
       const delta = (nextOnline ? 1 : 0) - (prev?.online ? 1 : 0);
+      // Update single key in O(1) without shallow-copying thousands of entries on 60Hz ticks.
+      // Per-row selectors `(s) => s.byPeerId[peerId]` receive a fresh record object reference,
+      // while filter views track `revision`.
+      s.byPeerId[evt.peer_id] = {
+        peer_id: evt.peer_id,
+        online: nextOnline,
+        last_ip: evt.last_ip ?? prev?.last_ip,
+        observed_at: evt.observed_at,
+      };
+      appliedDelta = { seq: evt.seq, peer_id: evt.peer_id, online: nextOnline };
       return {
+        revision: s.revision + 1,
         lastSeq: evt.seq,
         onlineCount: Math.max(0, s.onlineCount + delta),
-        byPeerId: {
-          ...s.byPeerId,
-          [evt.peer_id]: {
-            peer_id: evt.peer_id,
-            online: nextOnline,
-            last_ip: evt.last_ip ?? prev?.last_ip,
-            observed_at: evt.observed_at,
-          },
-        },
       };
-    }),
+    });
+    if (appliedDelta) {
+      notifyTelemetry("event", get(), { deltas: [appliedDelta] });
+    }
+  },
 
-  pushEventsBatch: (evts) =>
+  pushEventsBatch: (evts) => {
+    const appliedDeltas: PresenceCommitDelta[] = [];
     set((s) => {
       if (evts.length === 0) return s;
       if (s.buffering) {
@@ -182,28 +260,39 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
       }
       let nextSeq = s.lastSeq;
       let delta = 0;
-      let nextMap: Record<string, PeerLiveRecord> | null = null;
+      let mutated = false;
       for (const evt of evts) {
         if (evt.seq <= nextSeq) continue;
-        if (!nextMap) nextMap = { ...s.byPeerId };
-        const prev = nextMap[evt.peer_id];
+        mutated = true;
+        const prev = s.byPeerId[evt.peer_id];
         const nextOnline = evt.type === "peer.online";
         delta += (nextOnline ? 1 : 0) - (prev?.online ? 1 : 0);
-        nextMap[evt.peer_id] = {
+        s.byPeerId[evt.peer_id] = {
           peer_id: evt.peer_id,
           online: nextOnline,
           last_ip: evt.last_ip ?? prev?.last_ip,
           observed_at: evt.observed_at,
         };
+        if (presenceTelemetrySink) {
+          appliedDeltas.push({
+            seq: evt.seq,
+            peer_id: evt.peer_id,
+            online: nextOnline,
+          });
+        }
         nextSeq = evt.seq;
       }
-      if (!nextMap) return s;
+      if (!mutated) return s;
       return {
+        revision: s.revision + 1,
         lastSeq: nextSeq,
         onlineCount: Math.max(0, s.onlineCount + delta),
-        byPeerId: nextMap,
       };
-    }),
+    });
+    if (appliedDeltas.length > 0) {
+      notifyTelemetry("batch", get(), { deltas: appliedDeltas });
+    }
+  },
 
   hydrateSnapshotAndReplay: (bootId, snapshotSeq, items, allowReset = false) => {
     let needsFollowup = false;
@@ -225,6 +314,7 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
         return {
           bootId,
           byPeerId: nextMap,
+          revision: s.revision + 1,
           lastSeq: snapshotSeq,
           onlineCount: countOnline(nextMap),
           freshness: "syncing",
@@ -248,6 +338,7 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
         }
         return {
           byPeerId: nextMap,
+          revision: s.revision + 1,
           lastSeq: seq,
           onlineCount: countOnline(nextMap),
           freshness: "live",
@@ -276,6 +367,7 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
       return {
         bootId,
         byPeerId: nextMap,
+        revision: s.revision + 1,
         lastSeq: seq,
         onlineCount: countOnline(nextMap),
         freshness: "live",
@@ -284,20 +376,29 @@ export const usePresenceStore = create<PresenceStoreState>((set) => ({
         bufferOverflowed: false,
       };
     });
+    const committed = get();
+    notifyTelemetry("snapshot", committed, {
+      onlinePeerIds: presenceTelemetrySink
+        ? collectOnlineIds(committed.byPeerId)
+        : undefined,
+    });
     return needsFollowup;
   },
 
-  reset: () =>
-    set({
+  reset: () => {
+    set((s) => ({
       bootId: null,
       byPeerId: {},
+      revision: s.revision + 1,
       lastSeq: 0,
       freshness: "disconnected",
       buffering: false,
       buffer: [],
       bufferOverflowed: false,
       onlineCount: 0,
-    }),
+    }));
+    notifyTelemetry("reset", get(), { onlinePeerIds: [] });
+  },
 }));
 
 export function resolveConnectivity(

@@ -4,9 +4,9 @@ import { useEventStream } from "./hooks/useEventStream";
 import { refreshSession } from "./lib/api";
 import { useAuthStore } from "./store/auth";
 import { FleetView } from "./views/FleetView";
+import DeviceDetailView from "./views/DeviceDetailView";
 import { LoginView } from "./views/LoginView";
 
-const DeviceDetailView = lazy(() => import("./views/DeviceDetailView"));
 const AddressBookView = lazy(() => import("./views/AddressBookView"));
 const UsersView = lazy(() => import("./views/UsersView"));
 const SetupGuideView = lazy(() => import("./views/SetupGuideView"));

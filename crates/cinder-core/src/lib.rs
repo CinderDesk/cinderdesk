@@ -13,9 +13,9 @@ pub use auth::{AdminAction, Authorizer, DefaultAuthorizer, Principal, Role};
 pub use config::{ApiConfig, AppConfig, MetricsConfig, RelayConfig, ServerSetupInfo, SignalConfig};
 pub use error::CoreError;
 pub use hub::{
-    ActiveSession, AuthzEvent, CompletedSession, DirtyPresence, PeerBinding, PeerPresence,
-    PendingConnectionIntent, PresenceSnapshot, RelayTicket, RuntimeEvent, RuntimeHub,
-    SequencedEvent, SessionGuard,
+    ActiveSession, AuthzEvent, CompletedSession, DirtyPresence, IntentUpsertRequest, PeerBinding,
+    PeerPresence, PendingConnectionIntent, PresenceSnapshot, RelayTicket, ReverseReplyAction,
+    ReverseReplyKind, RuntimeEvent, RuntimeHub, SequencedEvent, SessionGuard,
 };
 pub use ids::{AttemptId, DeviceId, SessionId, UserId};
 pub use keys::{PublicKeyFileStatus, ServerKeys};

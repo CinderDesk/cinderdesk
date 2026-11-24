@@ -4,13 +4,16 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::warn;
 
-/// Maximum elapsed time between a leader completing an in-flight DB read and a woken waiter
-/// consuming that result. Normal Tokio wakeup is sub-millisecond; if a waiter was starved by
-/// scheduling beyond this bound, it re-queries the DB fresh rather than trusting an aged wake.
+/// Maximum elapsed time between a leader publishing a completed in-flight DB read
+/// (`SlotState::Ready(_, published_at)`) and a woken waiter consuming that result.
+/// Normal Tokio wakeup is sub-millisecond; if a waiter is starved past this bound
+/// (measured from result publication, not query start), it discards the wake and
+/// executes a fresh DB query.
 const MAX_WAIT_WAKE_LAG: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
@@ -85,14 +88,21 @@ pub struct SseCoalesceError;
 /// Strict **in-flight-only** singleflight coalescer for identical per-event (`seq`) database
 /// verification queries across concurrent admin SSE subscribers.
 ///
-/// Security & memory invariants:
-/// - **Zero post-completion caching**: every completed slot is removed from the map before
-///   notifying in-flight waiters. A subscriber arriving after an out-of-process device rename
-///   commits always performs a fresh DB read, even for an older event `seq`.
-/// - **Bounded memory**: each map holds only currently active in-flight queries (at most one slot
-///   per concurrently executing DB lookup).
-/// - **Strict fail-closed**: DB errors propagate to in-flight waiters and are never retained;
-///   leader cancellation wakes waiters to retry transparently.
+/// Exact freshness, security & memory contract:
+/// - **Zero post-completion reuse**: every completed slot is detached from the map BEFORE
+///   publishing `Ready` to in-flight waiters. Any new caller arriving after a query finishes
+///   always starts a fresh DB read, even for an older event `seq`.
+/// - **In-flight sharing boundary**: callers arriving while a leader's lookup for the same key is
+///   still `Pending` attach to that active slot and share its result. If an out-of-process write
+///   commits after the leader already began reading, those already-joined waiters may share the
+///   leader's read until a fresh read runs (per-subscriber RBAC/binding filtering still applies
+///   independently to every stream).
+/// - **Publication-anchored wake-lag guard**: `MAX_WAIT_WAKE_LAG` (50 ms) is measured from the
+///   instant the leader publishes `Ready`. A waiter scheduled more than 50 ms after publication
+///   discards the result and re-queries the DB fresh.
+/// - **Bounded memory & fail-closed**: each map holds only currently active in-flight queries;
+///   DB errors propagate fail-closed to in-flight waiters and are never retained; leader
+///   cancellation wakes waiters to elect a fresh leader transparently.
 #[derive(Default)]
 pub struct SseEventCoalescer {
     identity_versions: DashMap<u64, Arc<SingleflightSlot<i64>>>,
@@ -242,15 +252,18 @@ impl SseEventCoalescer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
     use tokio::sync::Notify;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn singleflight_coalesces_inflight_never_caches_post_completion_and_recovers_on_cancel() {
         let map: Arc<DashMap<u64, Arc<SingleflightSlot<u64>>>> = Arc::new(DashMap::new());
         let calls = Arc::new(AtomicUsize::new(0));
 
-        // 1. Concurrent in-flight callers on the same key share ONE DB fetch.
+        // 1. Concurrent in-flight callers on the same key share ONE DB fetch (deterministic sync-point).
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let mut handles = Vec::new();
@@ -289,8 +302,10 @@ mod tests {
                 .await
             }));
         }
-        // Let the 4 followers attach to the in-flight slot before releasing leader
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Deterministically wait until all 4 followers have attached to the Pending slot.
+        while map.get(&1).is_none_or(|s| s.tx.receiver_count() < 4) {
+            tokio::task::yield_now().await;
+        }
         release.notify_waiters();
         for h in handles {
             assert_eq!(h.await.unwrap(), Ok(42));
@@ -305,7 +320,7 @@ mod tests {
             "completed slot must be detached immediately (0 retained entries)"
         );
 
-        // 2. Subsequent caller AFTER completion MUST execute a fresh DB read (0ms post-completion cache!)
+        // 2. Subsequent caller AFTER completion MUST execute a fresh DB read (0ms post-completion cache).
         let v_after = SseEventCoalescer::coalesce(&map, 1, || {
             let c = Arc::clone(&calls);
             async move {
@@ -323,7 +338,7 @@ mod tests {
         );
         assert!(map.is_empty());
 
-        // 3. Leader cancelled mid-flight -> waiting subscriber transparently takes over & succeeds
+        // 3. Leader cancelled mid-flight -> attached waiter transparently takes over & succeeds.
         let started2 = Arc::new(Notify::new());
         let block2 = Arc::new(Notify::new());
         let map_l = Arc::clone(&map);
@@ -347,25 +362,127 @@ mod tests {
         let waiter = tokio::spawn(async move {
             SseEventCoalescer::coalesce(&map_w, 2, || async { Ok(200) }).await
         });
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        while map.get(&2).is_none_or(|s| s.tx.receiver_count() < 1) {
+            tokio::task::yield_now().await;
+        }
         leader.abort();
         let _ = leader.await;
 
-        let waiter_res = tokio::time::timeout(Duration::from_secs(2), waiter)
-            .await
-            .expect("waiter must not hang when leader cancels")
-            .unwrap()
-            .unwrap();
+        let waiter_res = waiter.await.unwrap().unwrap();
         assert_eq!(waiter_res, 200);
         assert!(map.is_empty());
 
-        // 4. DB failure fails closed AND is never cached for subsequent retries
+        // 4. DB failure fails closed AND is never cached for subsequent retries.
         let fail_res =
             SseEventCoalescer::coalesce(&map, 3, || async { Err(SseCoalesceError) }).await;
         assert!(fail_res.is_err());
         assert!(map.is_empty());
         let retry_res = SseEventCoalescer::coalesce(&map, 3, || async { Ok(303) }).await;
         assert_eq!(retry_res, Ok(303));
+        assert!(map.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_lag_guard_accepts_within_50ms_and_rereads_past_50ms_from_publication() {
+        let map: Arc<DashMap<u64, Arc<SingleflightSlot<u64>>>> = Arc::new(DashMap::new());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Case A: Waiter consumes leader's Ready result 55ms AFTER publication (> MAX_WAIT_WAKE_LAG)
+        // -> MUST discard leader's 111 and run a fresh DB read returning 222.
+        let started_a = Arc::new(Notify::new());
+        let release_a = Arc::new(Notify::new());
+        let map_la = Arc::clone(&map);
+        let s_a = Arc::clone(&started_a);
+        let r_a = Arc::clone(&release_a);
+        let leader_a = tokio::spawn(async move {
+            SseEventCoalescer::coalesce(&map_la, 10, || {
+                let s = Arc::clone(&s_a);
+                let r = Arc::clone(&r_a);
+                async move {
+                    s.notify_one();
+                    r.notified().await;
+                    Ok(111)
+                }
+            })
+            .await
+        });
+        started_a.notified().await;
+
+        let waiter_calls_a = Arc::new(AtomicUsize::new(0));
+        let wc_a = Arc::clone(&waiter_calls_a);
+        let mut waiter_a = pin!(SseEventCoalescer::coalesce(&map, 10, || {
+            let wc = Arc::clone(&wc_a);
+            async move {
+                wc.fetch_add(1, Ordering::SeqCst);
+                Ok(222)
+            }
+        }));
+        assert!(matches!(waiter_a.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(map.get(&10).unwrap().tx.receiver_count(), 1);
+
+        // Release leader and complete publication; slot detaches immediately.
+        release_a.notify_one();
+        assert_eq!(leader_a.await.unwrap(), Ok(111));
+        assert!(map.is_empty());
+
+        // Advance virtual clock 55ms AFTER publication before waking waiter_a.
+        tokio::time::advance(Duration::from_millis(55)).await;
+        assert_eq!(waiter_a.await, Ok(222));
+        assert_eq!(
+            waiter_calls_a.load(Ordering::SeqCst),
+            1,
+            "waiter stalled >50ms after publication must discard aged wake and re-query fresh"
+        );
+        assert!(map.is_empty());
+
+        // Case B: Waiter consumes leader's Ready result 40ms AFTER publication (<= MAX_WAIT_WAKE_LAG)
+        // even if the leader query itself took 100ms (proving timer starts at publication, not start).
+        let started_b = Arc::new(Notify::new());
+        let release_b = Arc::new(Notify::new());
+        let map_lb = Arc::clone(&map);
+        let s_b = Arc::clone(&started_b);
+        let r_b = Arc::clone(&release_b);
+        let leader_b = tokio::spawn(async move {
+            SseEventCoalescer::coalesce(&map_lb, 11, || {
+                let s = Arc::clone(&s_b);
+                let r = Arc::clone(&r_b);
+                async move {
+                    s.notify_one();
+                    r.notified().await;
+                    Ok(333)
+                }
+            })
+            .await
+        });
+        started_b.notified().await;
+
+        let waiter_calls_b = Arc::new(AtomicUsize::new(0));
+        let wc_b = Arc::clone(&waiter_calls_b);
+        let mut waiter_b = pin!(SseEventCoalescer::coalesce(&map, 11, || {
+            let wc = Arc::clone(&wc_b);
+            async move {
+                wc.fetch_add(1, Ordering::SeqCst);
+                Ok(444)
+            }
+        }));
+        assert!(matches!(waiter_b.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(map.get(&11).unwrap().tx.receiver_count(), 1);
+
+        // Simulate slow 100ms in-flight query BEFORE publication.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        release_b.notify_one();
+        assert_eq!(leader_b.await.unwrap(), Ok(333));
+        assert!(map.is_empty());
+
+        // Advance 40ms AFTER publication (within 50ms publication-anchored window).
+        tokio::time::advance(Duration::from_millis(40)).await;
+        assert_eq!(waiter_b.await, Ok(333));
+        assert_eq!(
+            waiter_calls_b.load(Ordering::SeqCst),
+            0,
+            "waiter within 50ms of publication must accept leader result without extra DB query"
+        );
         assert!(map.is_empty());
     }
 }

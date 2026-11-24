@@ -471,23 +471,31 @@ export function FleetView({
     };
   }, []);
 
-  const byPeerId = usePresenceStore((s) =>
-    onlineFilter === "all" ? null : s.byPeerId,
+  const presenceRevision = usePresenceStore((s) =>
+    onlineFilter === "all" ? 0 : s.revision,
   );
   const freshness = usePresenceStore((s) =>
     onlineFilter === "all" ? "live" : s.freshness,
   );
   const onlineCount = usePresenceStore((s) => s.onlineCount);
 
+  const [debouncedSearch, setDebouncedSearch] = useState(() => search.trim());
+  useEffect(() => {
+    const trimmed = search.trim();
+    const timer = window.setTimeout(() => setDebouncedSearch(trimmed), 180);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
   const devicesQuery = useQuery({
-    queryKey: ["devices", userId, statusFilter, page, search.trim()],
+    queryKey: ["devices", userId, statusFilter, page, debouncedSearch],
     queryFn: () =>
       adminApi.listDevices({
-        search: search.trim() || undefined,
+        search: debouncedSearch || undefined,
         status: statusFilter || undefined,
         current: page,
         pageSize: FLEET_PAGE_SIZE,
       }),
+    placeholderData: (prev) => prev,
     staleTime: 15_000,
     refetchInterval: 30_000,
   });
@@ -499,33 +507,56 @@ export function FleetView({
     refetchInterval: 30_000,
   });
 
-  const filteredDevices = useMemo(() => {
+  // Pre-build lowercase search haystacks once per fetched page without temporary array
+  // allocations so live connectivity filtering under 60Hz SSE updates stays sub-millisecond.
+  const indexedDevices = useMemo(() => {
     const all = devicesQuery.data?.data ?? [];
+    const indexed = new Array<{ device: AdminDevice; haystack: string }>(
+      all.length,
+    );
+    for (let i = 0; i < all.length; i += 1) {
+      const d = all[i]!;
+      indexed[i] = {
+        device: d,
+        haystack: `${d.peer_id} ${d.alias ?? ""} ${d.hostname ?? ""} ${d.os_username ?? ""} ${d.last_ip ?? ""} ${d.http_last_ip ?? ""} ${d.os ?? ""}`.toLowerCase(),
+      };
+    }
+    return indexed;
+  }, [devicesQuery.data]);
+
+  const filteredDevices = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return all.filter((d) => {
-      if (q) {
-        const hay = [
-          d.peer_id,
-          d.alias,
-          d.hostname,
-          d.os_username,
-          d.last_ip,
-          d.http_last_ip,
-          d.os,
-        ]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
+    if (!q && onlineFilter === "all") {
+      return devicesQuery.data?.data ?? [];
+    }
+    // Reference presenceRevision so online/offline filter reacts to O(batch) presence updates.
+    const byPeerId =
+      onlineFilter === "all" || presenceRevision < 0
+        ? null
+        : usePresenceStore.getState().byPeerId;
+    const out: AdminDevice[] = [];
+    for (let i = 0; i < indexedDevices.length; i += 1) {
+      const entry = indexedDevices[i]!;
+      if (q && !entry.haystack.includes(q)) continue;
       if (onlineFilter !== "all") {
-        const conn = resolveConnectivity(byPeerId?.[d.peer_id], freshness);
-        if (onlineFilter === "online" && conn !== "online") return false;
-        if (onlineFilter === "offline" && conn !== "offline") return false;
+        const conn = resolveConnectivity(
+          byPeerId?.[entry.device.peer_id],
+          freshness,
+        );
+        if (onlineFilter === "online" && conn !== "online") continue;
+        if (onlineFilter === "offline" && conn !== "offline") continue;
       }
-      return true;
-    });
-  }, [devicesQuery.data, search, onlineFilter, byPeerId, freshness]);
+      out.push(entry.device);
+    }
+    return out;
+  }, [
+    devicesQuery.data,
+    indexedDevices,
+    search,
+    onlineFilter,
+    presenceRevision,
+    freshness,
+  ]);
 
   // Deterministic keyboard focus fallback across both live filtering AND route return (M2-06):
   // If focusedPeerId is present in filteredDevices on return, restore DOM focus to it;

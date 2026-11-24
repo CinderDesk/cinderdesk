@@ -11,10 +11,13 @@ use cinder_core::{
 };
 use cinder_proto::pb::{
     IceCandidate, LocalAddr, PunchHoleRequest, PunchHoleSent, RegisterPeer, RegisterPk,
-    RendezvousMessage, RequestRelay, punch_hole_response, register_pk_response, rendezvous_message,
+    RelayResponse, RendezvousMessage, RequestRelay, punch_hole_response, register_pk_response,
+    relay_response, rendezvous_message,
 };
 use cinder_proto::{AddrMangle, FramedStream, verify_id_pk};
-use cinder_signal::{SignalState, build_online_bitmap_verified, handle_tcp_signal_stream};
+use cinder_signal::{
+    SignalError, SignalState, build_online_bitmap_verified, handle_tcp_signal_stream,
+};
 use cinder_store::Store;
 use prost::Message as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -28,17 +31,17 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-fn spawn_tcp_peer_stream(
-    state: Arc<SignalState<Store, AllowAllHook>>,
+fn spawn_tcp_peer_stream<P: PeerStore + 'static>(
+    state: Arc<SignalState<P, AllowAllHook>>,
     remote_addr: SocketAddr,
     shutdown: CancellationToken,
 ) -> (
     FramedStream<tokio::io::DuplexStream>,
-    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<Result<(), SignalError>>,
 ) {
     let (client_io, server_io) = tokio::io::duplex(16 * 1024);
     let task = tokio::spawn(async move {
-        let _ = handle_tcp_signal_stream(state, server_io, remote_addr, shutdown).await;
+        handle_tcp_signal_stream(state, server_io, remote_addr, shutdown).await
     });
     (FramedStream::new(client_io, 1024 * 1024), task)
 }
@@ -237,7 +240,8 @@ async fn run_signal_binding_identity_suite(store: &Store) {
         tokio::time::timeout(Duration::from_secs(2), task_a)
             .await
             .expect("stale TCP task A exits cleanly")
-            .unwrap();
+            .unwrap()
+            .expect("stale TCP task A returns Ok(())");
 
         assert!(
             signal.is_peer_online_verified(shared_pid).await,
@@ -1486,12 +1490,13 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             .expect("new TCP intent must be registered");
         assert_ne!(new_intent.controller_conn_id, Some(old_conn_id));
 
-        // Drop old TCP and assert old handler exits cleanly without removing new session/intent!
+        // Drop old TCP and assert old handler exits cleanly (`Ok(Ok(()))`) without removing new session/intent!
         drop(tcp_old);
         tokio::time::timeout(Duration::from_secs(2), task_old)
             .await
             .expect("old TCP task must exit promptly")
-            .expect("old TCP task must not panic");
+            .expect("old TCP task must not panic")
+            .expect("old TCP handler must return Ok(())");
         assert_eq!(
             long_hub
                 .match_intent(shared_ctl_addr, Some(p1_id))
@@ -1526,13 +1531,425 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             "fresh TCP connection after rotation must receive signature with rotated PK"
         );
 
-        drop((l_tcp_p1, l_tcp_p2, tcp_ctl_a2a, tcp_ctl_a2, tcp_new));
+        // Case A3-reverse (same-address, SAME-TARGET active new intent, SQLite + PG16):
+        //   1) Old TCP initiates WebRTC PunchHole + ICE("sess-old-p1") to P1 (unanswered).
+        //   2) New TCP takes over exact same `SocketAddr` BEFORE old TCP exits and initiates
+        //      WebRTC PunchHole + ICE("sess-new-p1") to the SAME target P1.
+        //   3) Late PunchHoleSent & late IceCandidate("sess-old-p1") arrive AFTER new_intent is
+        //      active -> BOTH MUST be quarantined/dropped (never delivered to new TCP).
+        //   4) Legitimate IceCandidate("sess-new-p1") & legitimate PunchHoleSent arrive ->
+        //      BOTH MUST be delivered to new TCP!
+        let same_target_addr =
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 85), 55005));
+        let (mut tcp_st_old, task_st_old) = spawn_tcp_peer_stream(
+            Arc::clone(&long_sig),
+            same_target_addr,
+            long_shutdown.clone(),
+        );
+        tcp_st_old
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: p1_id.to_owned(),
+                        licence_key: pub_key.clone(),
+                        webrtc_sdp_offer: "v=0-offer-old".to_owned(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
+                .await
+                .expect("P1 receives PunchHole from tcp_st_old")
+                .union,
+            Some(rendezvous_message::Union::PunchHole(_))
+        ));
+        tcp_st_old
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::IceCandidate(IceCandidate {
+                    id: p1_id.to_owned(),
+                    socket_addr: Bytes::new(),
+                    session_key: "sess-old-p1".to_owned(),
+                    candidate: "candidate:ctrl-old".to_owned(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
+                .await
+                .expect("P1 receives ICE from tcp_st_old")
+                .union,
+            Some(rendezvous_message::Union::IceCandidate(_))
+        ));
+        let st_old_intent = long_hub
+            .match_intent(same_target_addr, Some(p1_id))
+            .expect("st_old intent registered");
+
+        // New TCP takes over exact same address and negotiates the SAME target P1 BEFORE old exits
+        let (mut tcp_st_new, task_st_new) = spawn_tcp_peer_stream(
+            Arc::clone(&long_sig),
+            same_target_addr,
+            long_shutdown.clone(),
+        );
+        let _ = tcp_st_new.recv_frame_timeout(Duration::from_secs(1)).await;
+        tcp_st_new
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: p1_id.to_owned(),
+                        licence_key: pub_key.clone(),
+                        webrtc_sdp_offer: "v=0-offer-new".to_owned(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
+                .await
+                .expect("P1 receives PunchHole from tcp_st_new")
+                .union,
+            Some(rendezvous_message::Union::PunchHole(_))
+        ));
+        tcp_st_new
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::IceCandidate(IceCandidate {
+                    id: p1_id.to_owned(),
+                    socket_addr: Bytes::new(),
+                    session_key: "sess-new-p1".to_owned(),
+                    candidate: "candidate:ctrl-new".to_owned(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
+                .await
+                .expect("P1 receives ICE from tcp_st_new")
+                .union,
+            Some(rendezvous_message::Union::IceCandidate(_))
+        ));
+        let st_new_intent = long_hub
+            .match_intent(same_target_addr, Some(p1_id))
+            .expect("st_new intent active");
+        assert_ne!(
+            st_new_intent.controller_conn_id,
+            st_old_intent.controller_conn_id
+        );
+        assert!(st_new_intent.intent_gen > st_old_intent.intent_gen);
+
+        // Late old-round PunchHoleSent arrives AFTER new_intent is active -> MUST be quarantined/dropped!
+        long_sig
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(same_target_addr)),
+                    id: p1_id.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    webrtc_sdp_answer: "v=0-answer-stale-old".to_owned(),
+                    ..Default::default()
+                },
+                addr_p1,
+                false,
+            )
+            .await;
+        assert!(
+            recv_non_kx_msg(&mut tcp_st_new, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "stale PunchHoleSent for old round MUST NOT be delivered to same-target new_intent"
+        );
+        // Late old-round reverse ICE ("sess-old-p1") -> MUST be dropped!
+        long_sig
+            .handle_ice_candidate(
+                IceCandidate {
+                    id: String::new(),
+                    socket_addr: Bytes::from(AddrMangle::encode(same_target_addr)),
+                    session_key: "sess-old-p1".to_owned(),
+                    candidate: "candidate:host-stale-old".to_owned(),
+                },
+                addr_p1,
+            )
+            .await;
+        assert!(
+            recv_non_kx_msg(&mut tcp_st_new, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "stale reverse ICE for superseded session_key MUST NOT cross into new round"
+        );
+
+        // Legitimate new-round reverse ICE ("sess-new-p1") -> MUST arrive on tcp_st_new!
+        long_sig
+            .handle_ice_candidate(
+                IceCandidate {
+                    id: String::new(),
+                    socket_addr: Bytes::from(AddrMangle::encode(same_target_addr)),
+                    session_key: "sess-new-p1".to_owned(),
+                    candidate: "candidate:host-fresh-new".to_owned(),
+                },
+                addr_p1,
+            )
+            .await;
+        let fresh_ice = recv_non_kx_msg(&mut tcp_st_new, Duration::from_secs(1))
+            .await
+            .expect("legitimate new-round reverse ICE must reach tcp_st_new");
+        assert!(matches!(
+            fresh_ice.union,
+            Some(rendezvous_message::Union::IceCandidate(c))
+                if c.session_key == "sess-new-p1" && c.candidate == "candidate:host-fresh-new"
+        ));
+
+        // Legitimate new-round PunchHoleSent -> MUST arrive on tcp_st_new with rotated PK!
+        long_sig
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(same_target_addr)),
+                    id: p1_id.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    webrtc_sdp_answer: "v=0-answer-fresh-new".to_owned(),
+                    ..Default::default()
+                },
+                addr_p1,
+                false,
+            )
+            .await;
+        let fresh_phs = recv_non_kx_msg(&mut tcp_st_new, Duration::from_secs(1))
+            .await
+            .expect("legitimate new-round PunchHoleSent must reach tcp_st_new");
+        assert!(matches!(
+            fresh_phs.union,
+            Some(rendezvous_message::Union::PunchHoleResponse(r))
+                if r.webrtc_sdp_answer == "v=0-answer-fresh-new"
+                    && verify_id_pk(&r.pk, &server_vk).unwrap().pk.as_ref() == p1_pk_rot
+        ));
+
+        drop(tcp_st_old);
+        tokio::time::timeout(Duration::from_secs(2), task_st_old)
+            .await
+            .expect("tcp_st_old must exit promptly")
+            .expect("tcp_st_old must not panic")
+            .expect("tcp_st_old handler must return Ok(())");
+
+        // Case A3-relay-ticket-handover (Path 2 host-initiated & Path 1 empty-UUID same-target handover):
+        // Subcase 1 (Path 2): old PunchHole -> handover -> new PunchHole -> late RelayResponse(stale_uuid)
+        // MUST be dropped WITHOUT minting any relay ticket; genuine RelayResponse(fresh_uuid) MUST mint & deliver!
+        let relay_p2_addr =
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 86), 55006));
+        let (mut tcp_r2_old, task_r2_old) =
+            spawn_tcp_peer_stream(Arc::clone(&long_sig), relay_p2_addr, long_shutdown.clone());
+        tcp_r2_old
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: p1_id.to_owned(),
+                        licence_key: pub_key.clone(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let _ = recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
+            .await
+            .expect("P1 receives PunchHole from tcp_r2_old");
+
+        let (mut tcp_r2_new, task_r2_new) =
+            spawn_tcp_peer_stream(Arc::clone(&long_sig), relay_p2_addr, long_shutdown.clone());
+        let _ = tcp_r2_new.recv_frame_timeout(Duration::from_secs(1)).await;
+        tcp_r2_new
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: p1_id.to_owned(),
+                        licence_key: pub_key.clone(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let _ = recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
+            .await
+            .expect("P1 receives PunchHole from tcp_r2_new");
+
+        let stale_p2_uuid = "a3-stale-host-fallback-uuid";
+        long_sig
+            .handle_relay_response(
+                RelayResponse {
+                    socket_addr: Bytes::from(AddrMangle::encode(relay_p2_addr)),
+                    uuid: stale_p2_uuid.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    union: Some(relay_response::Union::Id(p1_id.to_owned())),
+                    ..Default::default()
+                },
+                addr_p1,
+            )
+            .await;
+        assert!(
+            recv_non_kx_msg(&mut tcp_r2_new, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "stale Path-2 RelayResponse MUST NOT cross into new round"
+        );
+        assert!(
+            !long_hub.has_active_relay_ticket(stale_p2_uuid),
+            "stale quarantined Path-2 RelayResponse MUST NOT mint a relay ticket"
+        );
+
+        let fresh_p2_uuid = "a3-fresh-host-fallback-uuid";
+        long_sig
+            .handle_relay_response(
+                RelayResponse {
+                    socket_addr: Bytes::from(AddrMangle::encode(relay_p2_addr)),
+                    uuid: fresh_p2_uuid.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    union: Some(relay_response::Union::Id(p1_id.to_owned())),
+                    ..Default::default()
+                },
+                addr_p1,
+            )
+            .await;
+        let fresh_rr2 = recv_non_kx_msg(&mut tcp_r2_new, Duration::from_secs(1))
+            .await
+            .expect("legitimate Path-2 RelayResponse must reach tcp_r2_new");
+        assert!(matches!(
+            fresh_rr2.union,
+            Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid == fresh_p2_uuid
+        ));
+        assert!(
+            long_hub.has_active_relay_ticket(fresh_p2_uuid),
+            "legitimate Path-2 RelayResponse must mint active relay ticket"
+        );
+
+        // Subcase 2 (Path 1): old RequestRelay(old_uuid) -> handover -> new RequestRelay(new_uuid)
+        // -> late empty-UUID and old-UUID RelayResponses dropped; genuine empty-UUID delivered!
+        let relay_p1_addr =
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 87), 55007));
+        let (mut tcp_r1_old, task_r1_old) =
+            spawn_tcp_peer_stream(Arc::clone(&long_sig), relay_p1_addr, long_shutdown.clone());
+        tcp_r1_old
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                    id: p1_id.to_owned(),
+                    uuid: "a3-old-ctrl-relay-uuid".to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let _ = recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
+            .await
+            .expect("P1 receives RequestRelay from tcp_r1_old");
+
+        let (mut tcp_r1_new, task_r1_new) =
+            spawn_tcp_peer_stream(Arc::clone(&long_sig), relay_p1_addr, long_shutdown.clone());
+        let _ = tcp_r1_new.recv_frame_timeout(Duration::from_secs(1)).await;
+        tcp_r1_new
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                    id: p1_id.to_owned(),
+                    uuid: "a3-new-ctrl-relay-uuid".to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let _ = recv_non_kx_msg(&mut l_tcp_p1, Duration::from_secs(1))
+            .await
+            .expect("P1 receives RequestRelay from tcp_r1_new");
+
+        // Late old-UUID RelayResponse -> dropped!
+        long_sig
+            .handle_relay_response(
+                RelayResponse {
+                    socket_addr: Bytes::from(AddrMangle::encode(relay_p1_addr)),
+                    uuid: "a3-old-ctrl-relay-uuid".to_owned(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                addr_p1,
+            )
+            .await;
+        assert!(
+            recv_non_kx_msg(&mut tcp_r1_new, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "late old-UUID RelayResponse must be dropped"
+        );
+        // Late empty-UUID RelayResponse from old round -> quarantined/dropped!
+        long_sig
+            .handle_relay_response(
+                RelayResponse {
+                    socket_addr: Bytes::from(AddrMangle::encode(relay_p1_addr)),
+                    uuid: String::new(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                addr_p1,
+            )
+            .await;
+        assert!(
+            recv_non_kx_msg(&mut tcp_r1_new, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "stale empty-UUID RelayResponse from old round must be dropped"
+        );
+        // Genuine empty-UUID RelayResponse for new round -> delivered!
+        long_sig
+            .handle_relay_response(
+                RelayResponse {
+                    socket_addr: Bytes::from(AddrMangle::encode(relay_p1_addr)),
+                    uuid: String::new(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                addr_p1,
+            )
+            .await;
+        let fresh_rr1 = recv_non_kx_msg(&mut tcp_r1_new, Duration::from_secs(1))
+            .await
+            .expect("legitimate empty-UUID RelayResponse must reach tcp_r1_new");
+        assert!(matches!(
+            fresh_rr1.union,
+            Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid.is_empty()
+        ));
+
+        drop((
+            l_tcp_p1,
+            l_tcp_p2,
+            tcp_ctl_a2a,
+            tcp_ctl_a2,
+            tcp_new,
+            tcp_st_new,
+            tcp_r2_old,
+            tcp_r2_new,
+            tcp_r1_old,
+            tcp_r1_new,
+        ));
         long_shutdown.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(2), l_task_p1).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), l_task_p2).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_a2a).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), task_ctl_a2).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), task_new).await;
+        for task in [
+            l_task_p1,
+            l_task_p2,
+            task_ctl_a2a,
+            task_ctl_a2,
+            task_new,
+            task_st_new,
+            task_r2_old,
+            task_r2_new,
+            task_r1_old,
+            task_r1_new,
+        ] {
+            let res = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("TCP handler task must exit on shutdown")
+                .expect("TCP handler task must not panic");
+            assert!(res.is_ok(), "TCP handler must exit cleanly: {res:?}");
+        }
     }
 
     shutdown.cancel();
@@ -1946,4 +2363,448 @@ async fn postgres_signal_binding_identity_e2e() {
     .await
     .expect("drop isolated signal schema");
     admin_store.close().await;
+}
+
+/// Deterministic sync-point concurrency test verifying all CAS invariants under TCP handover:
+/// 1) Superseded old TCP task paused inside `get_peer()` cannot overwrite new TCP's intent on resume.
+/// 2) `handle_relay_response` paused inside `get_peer()` while the intent is terminated drops the
+///    reply AND mints NO relay ticket.
+/// 3) `prune_expired()` and `match_intent()` after an older intent's TTL cannot delete a newly
+///    installed intent's owner or generation, and the new connection still completes negotiation.
+#[tokio::test]
+async fn signaling_handover_cas_overwrite_expiry_and_mid_lookup_termination() {
+    struct SyncPeerStore {
+        peers: RwLock<HashMap<String, PeerRecord>>,
+        pause_next_get: AtomicBool,
+        entered_pause: Notify,
+        release_pause: Notify,
+    }
+
+    impl PeerStore for SyncPeerStore {
+        async fn get_peer(&self, peer_id: &str) -> Result<Option<PeerRecord>, CoreError> {
+            if self.pause_next_get.swap(false, Ordering::SeqCst) {
+                self.entered_pause.notify_one();
+                self.release_pause.notified().await;
+            }
+            Ok(self.peers.read().unwrap().get(peer_id).cloned())
+        }
+
+        async fn upsert_peer(&self, record: PeerRecord) -> Result<(), CoreError> {
+            self.peers
+                .write()
+                .unwrap()
+                .insert(record.peer_id.clone(), record);
+            Ok(())
+        }
+
+        async fn register_peer_pk(
+            &self,
+            record: PeerRecord,
+        ) -> Result<RegisterPkOutcome, CoreError> {
+            self.peers
+                .write()
+                .unwrap()
+                .insert(record.peer_id.clone(), record);
+            Ok(RegisterPkOutcome::Ok)
+        }
+
+        async fn register_peer_pk_with_binding(
+            &self,
+            mut record: PeerRecord,
+        ) -> Result<(RegisterPkOutcome, Option<PeerBinding>), CoreError> {
+            let binding = PeerBinding {
+                device_id: format!("dev-{}", record.peer_id),
+                binding_version: 1,
+            };
+            record.binding = Some(binding.clone());
+            self.peers
+                .write()
+                .unwrap()
+                .insert(record.peer_id.clone(), record);
+            Ok((RegisterPkOutcome::Ok, Some(binding)))
+        }
+    }
+
+    let p1_id = "680000001";
+    let p2_id = "680000002";
+    let p1_pk = [0x91u8; 32];
+    let p2_pk = [0x92u8; 32];
+    let addr_p1 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 91), 49101));
+    let addr_p2 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 92), 49102));
+
+    let store = Arc::new(SyncPeerStore {
+        peers: RwLock::new(HashMap::new()),
+        pause_next_get: AtomicBool::new(false),
+        entered_pause: Notify::new(),
+        release_pause: Notify::new(),
+    });
+    let keys = ServerKeys::generate();
+    let server_vk = keys.verifying_key();
+    let pub_key = keys.public_key_base64().to_owned();
+    let hub = Arc::new(RuntimeHub::new());
+    let cfg = SignalConfig {
+        presence_ttl: Duration::from_secs(30),
+        intent_ttl: Duration::from_secs(5),
+        tcp_idle_timeout: Duration::from_secs(10),
+        ..SignalConfig::default()
+    };
+    let (signal, _udp_rx) = SignalState::new(
+        cfg,
+        keys,
+        Arc::clone(&hub),
+        Arc::clone(&store),
+        Arc::new(AllowAllHook),
+    );
+    let signal = Arc::new(signal);
+    let shutdown = CancellationToken::new();
+
+    let (mut host_p1, task_p1) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), addr_p1, shutdown.clone());
+    let (mut host_p2, task_p2) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), addr_p2, shutdown.clone());
+    for (s, pid, hw, pk) in [
+        (&mut host_p1, p1_id, b"hw-cas-p1".as_slice(), p1_pk),
+        (&mut host_p2, p2_id, b"hw-cas-p2".as_slice(), p2_pk),
+    ] {
+        s.send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: pid.to_owned(),
+                uuid: Bytes::copy_from_slice(hw),
+                pk: Bytes::copy_from_slice(&pk),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let reg = recv_non_kx_msg(s, Duration::from_secs(1))
+            .await
+            .expect("host RegisterPkResponse");
+        assert!(matches!(
+            reg.union,
+            Some(rendezvous_message::Union::RegisterPkResponse(r))
+                if r.result == register_pk_response::Result::Ok as i32
+        ));
+    }
+
+    // --- Sync-Point 1: Superseded old TCP paused in get_peer() cannot overwrite new TCP's intent ---
+    let addr_sp1 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 91), 56001));
+    let (mut tcp_old, task_old) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), addr_sp1, shutdown.clone());
+    let _ = tcp_old.recv_frame_timeout(Duration::from_secs(1)).await;
+
+    // Arm pause for old TCP's `get_peer(p1_id)` inside `handle_punch_hole_request_inner`
+    store.pause_next_get.store(true, Ordering::SeqCst);
+    tcp_old
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: p1_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), store.entered_pause.notified())
+        .await
+        .expect("old TCP must pause inside get_peer()");
+
+    // While old TCP is paused, new TCP takes over exact same `addr_sp1` and establishes intent to P2
+    let (mut tcp_new, task_new) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), addr_sp1, shutdown.clone());
+    let _ = tcp_new.recv_frame_timeout(Duration::from_secs(1)).await;
+    tcp_new
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: p2_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_p2, Duration::from_secs(1))
+        .await
+        .expect("P2 receives PunchHole from new TCP");
+    let new_intent_before = hub
+        .match_intent(addr_sp1, Some(p2_id))
+        .expect("new TCP intent to P2 must be installed");
+
+    // Release old TCP -> it MUST fail closed with Offline AND leave new TCP's intent untouched!
+    store.release_pause.notify_one();
+    let old_resp = recv_non_kx_msg(&mut tcp_old, Duration::from_secs(1))
+        .await
+        .expect("superseded old TCP must receive Offline response");
+    assert!(matches!(
+        old_resp.union,
+        Some(rendezvous_message::Union::PunchHoleResponse(r))
+            if r.failure == punch_hole_response::Failure::Offline as i32
+    ));
+    assert!(
+        recv_non_kx_msg(&mut host_p1, Duration::from_millis(120))
+            .await
+            .is_none(),
+        "superseded old TCP must NOT forward PunchHole to P1 after takeover"
+    );
+    let new_intent_after = hub
+        .match_intent(addr_sp1, Some(p2_id))
+        .expect("new TCP intent to P2 must survive old TCP completion");
+    assert_eq!(
+        new_intent_after.controller_conn_id,
+        new_intent_before.controller_conn_id
+    );
+    assert_eq!(new_intent_after.intent_gen, new_intent_before.intent_gen);
+
+    // Confirm new TCP completes its negotiation with P2 cleanly
+    signal
+        .handle_punch_hole_sent(
+            PunchHoleSent {
+                socket_addr: Bytes::from(AddrMangle::encode(addr_sp1)),
+                id: p2_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                ..Default::default()
+            },
+            addr_p2,
+            false,
+        )
+        .await;
+    let new_p2_reply = recv_non_kx_msg(&mut tcp_new, Duration::from_secs(1))
+        .await
+        .expect("new TCP must still receive P2 PunchHoleResponse");
+    assert!(matches!(
+        new_p2_reply.union,
+        Some(rendezvous_message::Union::PunchHoleResponse(r))
+            if verify_id_pk(&r.pk, &server_vk).unwrap().pk.as_ref() == p2_pk
+    ));
+
+    // --- Sync-Point 2: Intent terminated WHILE handle_relay_response is paused in get_peer() ---
+    let addr_sp2 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 92), 56002));
+    let (mut tcp_sp2, task_sp2) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), addr_sp2, shutdown.clone());
+    let _ = tcp_sp2.recv_frame_timeout(Duration::from_secs(1)).await;
+    tcp_sp2
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: p1_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_p1, Duration::from_secs(1))
+        .await
+        .expect("P1 receives PunchHole from tcp_sp2");
+
+    // Pause `handle_relay_response` inside `verify_reverse_intent -> get_peer(p1_id)`
+    let mid_lookup_uuid = "sp2-terminated-mid-lookup-uuid";
+    store.pause_next_get.store(true, Ordering::SeqCst);
+    let sig_rr = Arc::clone(&signal);
+    let rr_task = tokio::spawn(async move {
+        sig_rr
+            .handle_relay_response(
+                RelayResponse {
+                    socket_addr: Bytes::from(AddrMangle::encode(addr_sp2)),
+                    uuid: mid_lookup_uuid.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    union: Some(relay_response::Union::Id(p1_id.to_owned())),
+                    ..Default::default()
+                },
+                addr_p1,
+            )
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), store.entered_pause.notified())
+        .await
+        .expect("handle_relay_response must pause inside get_peer()");
+
+    // While `handle_relay_response` is paused, controller switches target to P2 -> terminates intent!
+    tcp_sp2
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: p2_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let switch_offline = recv_non_kx_msg(&mut tcp_sp2, Duration::from_secs(1))
+        .await
+        .expect("target switch must return Offline immediately");
+    assert!(matches!(
+        switch_offline.union,
+        Some(rendezvous_message::Union::PunchHoleResponse(r))
+            if r.failure == punch_hole_response::Failure::Offline as i32
+    ));
+    assert!(
+        hub.match_intent(addr_sp2, Some(p1_id))
+            .is_some_and(|i| i.terminated),
+        "intent must be terminated before resuming handle_relay_response"
+    );
+
+    // Resume `handle_relay_response`: MUST drop reply AND MUST NOT mint any relay ticket!
+    store.release_pause.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), rr_task)
+        .await
+        .expect("rr_task must finish")
+        .expect("rr_task must not panic");
+    assert!(
+        !hub.has_active_relay_ticket(mid_lookup_uuid),
+        "RelayResponse whose intent was terminated during DB lookup MUST NOT mint a relay ticket"
+    );
+    assert!(
+        recv_non_kx_msg(&mut tcp_sp2, Duration::from_millis(120))
+            .await
+            .is_none(),
+        "RelayResponse whose intent was terminated during DB lookup MUST NOT be delivered"
+    );
+
+    // --- Sync-Point 3: Short-TTL expiry sweep after handover preserves fresh intent ---
+    let short_hub = Arc::new(RuntimeHub::new());
+    let short_cfg = SignalConfig {
+        presence_ttl: Duration::from_secs(30),
+        intent_ttl: Duration::from_millis(80),
+        tcp_idle_timeout: Duration::from_secs(10),
+        ..SignalConfig::default()
+    };
+    let (short_sig, _short_udp_rx) = SignalState::new(
+        short_cfg,
+        signal.keys().clone(),
+        Arc::clone(&short_hub),
+        Arc::clone(&store),
+        Arc::new(AllowAllHook),
+    );
+    let short_sig = Arc::new(short_sig);
+    let short_shutdown = CancellationToken::new();
+    let (mut sp3_host_p1, sp3_task_p1) =
+        spawn_tcp_peer_stream(Arc::clone(&short_sig), addr_p1, short_shutdown.clone());
+    sp3_host_p1
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: p1_id.to_owned(),
+                uuid: Bytes::from_static(b"hw-cas-p1"),
+                pk: Bytes::copy_from_slice(&p1_pk),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut sp3_host_p1, Duration::from_secs(1))
+        .await
+        .expect("sp3 host RegisterPkResponse");
+
+    let addr_sp3 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 93), 56003));
+    let (mut sp3_old, sp3_task_old) =
+        spawn_tcp_peer_stream(Arc::clone(&short_sig), addr_sp3, short_shutdown.clone());
+    let _ = sp3_old.recv_frame_timeout(Duration::from_secs(1)).await;
+    sp3_old
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: p1_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut sp3_host_p1, Duration::from_secs(1))
+        .await
+        .expect("sp3 P1 receives old PunchHole");
+
+    // Wait 55ms, then install new TCP & fresh intent (expires at ~135ms), then wait 35ms (old
+    // intent's 80ms deadline has elapsed while new intent still has ~45ms left) and run prune_expired!
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    let (mut sp3_new, sp3_task_new) =
+        spawn_tcp_peer_stream(Arc::clone(&short_sig), addr_sp3, short_shutdown.clone());
+    let _ = sp3_new.recv_frame_timeout(Duration::from_secs(1)).await;
+    sp3_new
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: p1_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut sp3_host_p1, Duration::from_secs(1))
+        .await
+        .expect("sp3 P1 receives new PunchHole");
+    let sp3_new_intent = short_hub
+        .match_intent(addr_sp3, Some(p1_id))
+        .expect("sp3 new intent active");
+
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    short_hub.prune_expired();
+    let sp3_after_prune = short_hub
+        .match_intent(addr_sp3, Some(p1_id))
+        .expect("prune_expired at old deadline must preserve fresh intent");
+    assert_eq!(
+        sp3_after_prune.controller_conn_id,
+        sp3_new_intent.controller_conn_id
+    );
+    assert_eq!(sp3_after_prune.intent_gen, sp3_new_intent.intent_gen);
+
+    // Old quarantine expired (>80ms), so new TCP receives its legitimate host reply immediately!
+    short_sig
+        .handle_punch_hole_sent(
+            PunchHoleSent {
+                socket_addr: Bytes::from(AddrMangle::encode(addr_sp3)),
+                id: p1_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                ..Default::default()
+            },
+            addr_p1,
+            false,
+        )
+        .await;
+    let sp3_reply = recv_non_kx_msg(&mut sp3_new, Duration::from_secs(1))
+        .await
+        .expect("sp3 new TCP must receive PunchHoleResponse after old TTL expiry");
+    assert!(matches!(
+        sp3_reply.union,
+        Some(rendezvous_message::Union::PunchHoleResponse(r))
+            if verify_id_pk(&r.pk, &server_vk).unwrap().pk.as_ref() == p1_pk
+    ));
+
+    drop((
+        host_p1,
+        host_p2,
+        tcp_old,
+        tcp_new,
+        tcp_sp2,
+        sp3_host_p1,
+        sp3_old,
+        sp3_new,
+    ));
+    shutdown.cancel();
+    short_shutdown.cancel();
+    for task in [
+        task_p1,
+        task_p2,
+        task_old,
+        task_new,
+        task_sp2,
+        sp3_task_p1,
+        sp3_task_old,
+        sp3_task_new,
+    ] {
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("task must exit promptly")
+            .expect("task must not panic");
+        assert!(res.is_ok(), "TCP handler must return Ok(()): {res:?}");
+    }
 }
