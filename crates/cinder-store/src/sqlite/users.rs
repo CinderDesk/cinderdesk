@@ -2,7 +2,9 @@ use crate::error::StoreError;
 use crate::models::{
     AuthenticatedClient, CreateTokenInput, CreateUserInput, Page, SecurityAuditInput, User,
 };
-use crate::sqlite::{SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms};
+use crate::sqlite::{
+    SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms, try_ms_to_dt, try_opt_ms_to_dt,
+};
 use cinder_core::{hash_password, normalize_identifier, validate_username};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{FromRow, Row};
@@ -45,9 +47,11 @@ impl<'r> FromRow<'r, SqliteRow> for UserRow {
     }
 }
 
-impl From<UserRow> for User {
-    fn from(r: UserRow) -> Self {
-        Self {
+impl TryFrom<UserRow> for User {
+    type Error = StoreError;
+
+    fn try_from(r: UserRow) -> Result<Self, StoreError> {
+        Ok(Self {
             id: r.id,
             username: r.username,
             email: r.email,
@@ -58,10 +62,10 @@ impl From<UserRow> for User {
             totp_enabled: r.totp_enabled != 0,
             token_version: r.token_version,
             note: r.note,
-            last_login_at: r.last_login_at.map(ms_to_dt),
-            created_at: ms_to_dt(r.created_at),
-            updated_at: ms_to_dt(r.updated_at),
-        }
+            last_login_at: try_opt_ms_to_dt(r.last_login_at, "users.last_login_at")?,
+            created_at: try_ms_to_dt(r.created_at, "users.created_at")?,
+            updated_at: try_ms_to_dt(r.updated_at, "users.updated_at")?,
+        })
     }
 }
 
@@ -184,7 +188,7 @@ impl SqliteStore {
         .await?;
 
         tx.commit().await?;
-        Ok(row.into())
+        row.try_into()
     }
 
     pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError> {
@@ -197,7 +201,7 @@ impl SqliteStore {
         .bind(&norm)
         .fetch_optional(&self.read_pool)
         .await?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     pub async fn get_user_by_id(&self, user_id: &str) -> Result<Option<User>, StoreError> {
@@ -209,7 +213,7 @@ impl SqliteStore {
         .bind(user_id)
         .fetch_optional(&self.read_pool)
         .await?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     pub async fn update_user_last_login(&self, user_id: &str) -> Result<(), StoreError> {
@@ -345,7 +349,7 @@ impl SqliteStore {
         .await?;
 
         tx.commit().await?;
-        Ok(Some(created.into()))
+        Ok(Some(created.try_into()?))
     }
 
     pub async fn list_accessible_users(
@@ -380,7 +384,10 @@ impl SqliteStore {
             .await?;
             Ok(Page {
                 total: total.max(0) as u64,
-                data: rows.into_iter().map(Into::into).collect(),
+                data: rows
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<Vec<_>, _>>()?,
             })
         } else {
             let data = if pagination.page == 1 {
@@ -489,9 +496,9 @@ impl SqliteStore {
                 totp_enabled: r.totp_enabled != 0,
                 token_version: r.token_version,
                 note: r.note,
-                last_login_at: r.last_login_at.map(ms_to_dt),
-                created_at: ms_to_dt(r.created_at),
-                updated_at: ms_to_dt(r.updated_at),
+                last_login_at: try_opt_ms_to_dt(r.last_login_at, "users.last_login_at")?,
+                created_at: try_ms_to_dt(r.created_at, "users.created_at")?,
+                updated_at: try_ms_to_dt(r.updated_at, "users.updated_at")?,
             },
         }))
     }

@@ -142,7 +142,29 @@ pub struct SequencedEvent {
     pub event: RuntimeEvent,
 }
 
-const MAX_INTENT_CORRELATION_ITEMS: usize = 32;
+pub const MAX_INTENT_CORRELATION_ITEMS: usize = 32;
+const MAX_QUARANTINE_CORRELATION_ITEMS: usize = MAX_INTENT_CORRELATION_ITEMS * 4;
+
+/// Transactional delta token returned by [`RuntimeHub::record_outbound_punch_hole`] so failed
+/// local enqueueing rolls back strictly this attempt's increment and flags without disturbing
+/// earlier successful sends on the same intent (S2).
+#[derive(Debug, Clone, Copy)]
+pub struct OutboundPunchToken {
+    pub has_webrtc_offer: bool,
+}
+
+/// Transactional delta token returned by [`RuntimeHub::record_outbound_relay_request`] so failed
+/// local enqueueing removes strictly a newly inserted `relay_uuid` and counter increment (S2).
+#[derive(Debug, Clone)]
+pub struct OutboundRelayToken {
+    pub inserted_uuid: Option<String>,
+}
+
+/// Transactional delta token returned by [`RuntimeHub::record_outbound_ice_session_key`].
+#[derive(Debug, Clone)]
+pub struct OutboundIceToken {
+    pub inserted_session_key: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct PendingConnectionIntent {
@@ -166,26 +188,35 @@ pub struct PendingConnectionIntent {
     pub terminated: bool,
     pub created_at: Instant,
     pub expires_at: Instant,
-    /// Whether this intent has forwarded at least one `PunchHole` / `FetchLocalAddr`.
+    /// Whether this intent has successfully forwarded at least one `PunchHole` / `FetchLocalAddr`.
     pub ever_sent_punch_hole: bool,
+    /// Total accepted outbound `PunchHole` / `FetchLocalAddr` sends (separate from unanswered count
+    /// so duplicate late replies after an earlier pre-handover answer still build an ambiguity window).
+    pub sent_punch_count: u32,
     /// Number of currently unanswered outbound `PunchHole` / `FetchLocalAddr` requests.
     pub outstanding_punch_replies: u32,
+    /// Whether this intent has successfully forwarded at least one `RequestRelay`.
+    pub ever_sent_relay_request: bool,
+    /// Total accepted outbound `RequestRelay` sends.
+    pub sent_relay_count: u32,
     /// Number of currently unanswered outbound `RequestRelay` requests.
     pub outstanding_relay_replies: u32,
     /// Controller-initiated `RequestRelay.uuid` values bound to this intent.
     pub relay_uuids: Vec<String>,
     /// Controller-initiated `IceCandidate.session_key` values bound to this intent.
     pub ice_session_keys: Vec<String>,
-    /// Whether this intent initiated a WebRTC SDP offer.
+    /// Whether this intent has forwarded at least one WebRTC SDP offer.
     pub has_webrtc_offer: bool,
+    /// Total accepted outbound WebRTC SDP offers on this intent (enables exact S2 rollback).
+    pub webrtc_offer_count: u32,
 }
 
 /// Classification of a reverse host -> controller signaling frame for protocol-level
 /// disambiguation and same-address handover quarantine checks.
 #[derive(Debug, Clone, Copy)]
 pub enum ReverseReplyKind<'a> {
-    PunchHoleOrLocalAddr,
-    RelayResponse { uuid: &'a str },
+    PunchHoleOrLocalAddr { has_host_id: bool },
+    RelayResponse { uuid: &'a str, has_host_id: bool },
     IceCandidate { session_key: &'a str },
 }
 
@@ -251,13 +282,20 @@ impl HandoverQuarantine {
         if intent.expires_at > self.expires_at {
             self.expires_at = intent.expires_at;
         }
-        if intent.outstanding_punch_replies > 0 {
+        // S1: Build ambiguity window whenever the superseded intent EVER forwarded an
+        // unidentifiable PunchHole/FetchLocalAddr or RequestRelay — even if its first reply
+        // already arrived before handover and reduced `outstanding_*` to 0 — so late duplicate
+        // replies cannot enter a new negotiation sharing `controller_addr`.
+        if intent.ever_sent_punch_hole || intent.outstanding_punch_replies > 0 {
             self.ambiguous_punch_until = Some(
                 self.ambiguous_punch_until
                     .map_or(intent.expires_at, |cur| cur.max(intent.expires_at)),
             );
         }
-        if intent.outstanding_relay_replies > 0 {
+        if intent.ever_sent_relay_request
+            || intent.outstanding_relay_replies > 0
+            || !intent.relay_uuids.is_empty()
+        {
             self.ambiguous_empty_relay_until = Some(
                 self.ambiguous_empty_relay_until
                     .map_or(intent.expires_at, |cur| cur.max(intent.expires_at)),
@@ -265,14 +303,14 @@ impl HandoverQuarantine {
         }
         for uuid in &intent.relay_uuids {
             if !self.superseded_relay_uuids.contains(uuid)
-                && self.superseded_relay_uuids.len() < MAX_INTENT_CORRELATION_ITEMS
+                && self.superseded_relay_uuids.len() < MAX_QUARANTINE_CORRELATION_ITEMS
             {
                 self.superseded_relay_uuids.push(uuid.clone());
             }
         }
         for key in &intent.ice_session_keys {
             if !self.superseded_ice_session_keys.contains(key)
-                && self.superseded_ice_session_keys.len() < MAX_INTENT_CORRELATION_ITEMS
+                && self.superseded_ice_session_keys.len() < MAX_QUARANTINE_CORRELATION_ITEMS
             {
                 self.superseded_ice_session_keys.push(key.clone());
             }
@@ -308,7 +346,9 @@ impl ControllerAddrState {
         if intent.expires_at <= now {
             return;
         }
-        if intent.outstanding_punch_replies == 0
+        if !intent.ever_sent_punch_hole
+            && !intent.ever_sent_relay_request
+            && intent.outstanding_punch_replies == 0
             && intent.outstanding_relay_replies == 0
             && intent.relay_uuids.is_empty()
             && intent.ice_session_keys.is_empty()
@@ -847,11 +887,15 @@ impl RuntimeHub {
                 created_at: req.now,
                 expires_at: req.expires_at,
                 ever_sent_punch_hole: false,
+                sent_punch_count: 0,
                 outstanding_punch_replies: 0,
+                ever_sent_relay_request: false,
+                sent_relay_count: 0,
                 outstanding_relay_replies: 0,
                 relay_uuids: Vec::new(),
                 ice_session_keys: Vec::new(),
                 has_webrtc_offer: false,
+                webrtc_offer_count: 0,
             };
             entry.intent = Some(fresh.clone());
             return Some(fresh);
@@ -893,11 +937,15 @@ impl RuntimeHub {
             created_at: req.now,
             expires_at: req.expires_at,
             ever_sent_punch_hole: false,
+            sent_punch_count: 0,
             outstanding_punch_replies: 0,
+            ever_sent_relay_request: false,
+            sent_relay_count: 0,
             outstanding_relay_replies: 0,
             relay_uuids: Vec::new(),
             ice_session_keys: Vec::new(),
             has_webrtc_offer: false,
+            webrtc_offer_count: 0,
         };
         entry.intent = Some(fresh.clone());
         Some(fresh)
@@ -989,40 +1037,39 @@ impl RuntimeHub {
     }
 
     /// Records an outbound `PunchHole` / `FetchLocalAddr` on `(expected_conn_id, expected_gen)`.
-    /// Returns `false` if the intent was terminated, expired, or superseded.
+    /// Returns a transactional [`OutboundPunchToken`] on success, or `None` if the intent was
+    /// terminated, expired, or superseded.
     pub fn record_outbound_punch_hole(
         &self,
         controller_addr: SocketAddr,
         expected_conn_id: Option<u64>,
         expected_gen: u64,
         has_webrtc_offer: bool,
-    ) -> bool {
+    ) -> Option<OutboundPunchToken> {
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let Some(mut state) = self.controller_states.get_mut(&key) else {
-            return false;
-        };
+        let mut state = self.controller_states.get_mut(&key)?;
         if let Some(cid) = expected_conn_id
             && state.active_tcp_conn_id != Some(cid)
         {
-            return false;
+            return None;
         }
-        let Some(intent) = state.intent.as_mut() else {
-            return false;
-        };
+        let intent = state.intent.as_mut()?;
         if intent.terminated
             || intent.expires_at <= now
             || intent.intent_gen != expected_gen
             || intent.controller_conn_id != expected_conn_id
         {
-            return false;
+            return None;
         }
+        intent.sent_punch_count = intent.sent_punch_count.saturating_add(1);
         intent.ever_sent_punch_hole = true;
         intent.outstanding_punch_replies = intent.outstanding_punch_replies.saturating_add(1);
         if has_webrtc_offer {
+            intent.webrtc_offer_count = intent.webrtc_offer_count.saturating_add(1);
             intent.has_webrtc_offer = true;
         }
-        true
+        Some(OutboundPunchToken { has_webrtc_offer })
     }
 
     pub fn rollback_outbound_punch_hole(
@@ -1030,6 +1077,7 @@ impl RuntimeHub {
         controller_addr: SocketAddr,
         expected_conn_id: Option<u64>,
         expected_gen: u64,
+        token: OutboundPunchToken,
     ) {
         let key = normalize_socket_addr(controller_addr);
         if let Some(mut state) = self.controller_states.get_mut(&key)
@@ -1037,47 +1085,56 @@ impl RuntimeHub {
             && intent.intent_gen == expected_gen
             && intent.controller_conn_id == expected_conn_id
         {
+            intent.sent_punch_count = intent.sent_punch_count.saturating_sub(1);
+            intent.ever_sent_punch_hole = intent.sent_punch_count > 0;
             intent.outstanding_punch_replies = intent.outstanding_punch_replies.saturating_sub(1);
+            if token.has_webrtc_offer {
+                intent.webrtc_offer_count = intent.webrtc_offer_count.saturating_sub(1);
+                intent.has_webrtc_offer = intent.webrtc_offer_count > 0;
+            }
         }
     }
 
     /// Records an outbound controller-initiated `RequestRelay` on `(expected_conn_id, expected_gen)`.
-    /// Returns `false` if the intent was terminated, expired, or superseded.
+    /// Returns a transactional [`OutboundRelayToken`] on success, or `None` if the intent was
+    /// terminated, expired, superseded, OR if the correlation table reached
+    /// [`MAX_INTENT_CORRELATION_ITEMS`] (S2: fail closed BEFORE minting a ticket or forwarding).
     pub fn record_outbound_relay_request(
         &self,
         controller_addr: SocketAddr,
         expected_conn_id: Option<u64>,
         expected_gen: u64,
         relay_uuid: &str,
-    ) -> bool {
+    ) -> Option<OutboundRelayToken> {
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let Some(mut state) = self.controller_states.get_mut(&key) else {
-            return false;
-        };
+        let mut state = self.controller_states.get_mut(&key)?;
         if let Some(cid) = expected_conn_id
             && state.active_tcp_conn_id != Some(cid)
         {
-            return false;
+            return None;
         }
-        let Some(intent) = state.intent.as_mut() else {
-            return false;
-        };
+        let intent = state.intent.as_mut()?;
         if intent.terminated
             || intent.expires_at <= now
             || intent.intent_gen != expected_gen
             || intent.controller_conn_id != expected_conn_id
         {
-            return false;
+            return None;
         }
+        let mut inserted_uuid = None;
+        if !relay_uuid.is_empty() && !intent.relay_uuids.iter().any(|u| u == relay_uuid) {
+            if intent.relay_uuids.len() >= MAX_INTENT_CORRELATION_ITEMS {
+                return None;
+            }
+            let owned = relay_uuid.to_owned();
+            intent.relay_uuids.push(owned.clone());
+            inserted_uuid = Some(owned);
+        }
+        intent.sent_relay_count = intent.sent_relay_count.saturating_add(1);
+        intent.ever_sent_relay_request = true;
         intent.outstanding_relay_replies = intent.outstanding_relay_replies.saturating_add(1);
-        if !relay_uuid.is_empty()
-            && !intent.relay_uuids.iter().any(|u| u == relay_uuid)
-            && intent.relay_uuids.len() < MAX_INTENT_CORRELATION_ITEMS
-        {
-            intent.relay_uuids.push(relay_uuid.to_owned());
-        }
-        true
+        Some(OutboundRelayToken { inserted_uuid })
     }
 
     pub fn rollback_outbound_relay_request(
@@ -1085,6 +1142,7 @@ impl RuntimeHub {
         controller_addr: SocketAddr,
         expected_conn_id: Option<u64>,
         expected_gen: u64,
+        token: OutboundRelayToken,
     ) {
         let key = normalize_socket_addr(controller_addr);
         if let Some(mut state) = self.controller_states.get_mut(&key)
@@ -1092,45 +1150,73 @@ impl RuntimeHub {
             && intent.intent_gen == expected_gen
             && intent.controller_conn_id == expected_conn_id
         {
+            intent.sent_relay_count = intent.sent_relay_count.saturating_sub(1);
+            intent.ever_sent_relay_request = intent.sent_relay_count > 0;
             intent.outstanding_relay_replies = intent.outstanding_relay_replies.saturating_sub(1);
+            if let Some(uuid) = token.inserted_uuid
+                && let Some(pos) = intent.relay_uuids.iter().position(|u| u == &uuid)
+            {
+                intent.relay_uuids.remove(pos);
+            }
         }
     }
 
     /// Records a controller -> host `IceCandidate.session_key` on `(expected_conn_id, expected_gen)`.
+    /// Returns `None` if the intent is inactive or `ice_session_keys` reached capacity (S2).
     pub fn record_outbound_ice_session_key(
         &self,
         controller_addr: SocketAddr,
         expected_conn_id: Option<u64>,
         expected_gen: u64,
         session_key: &str,
-    ) -> bool {
+    ) -> Option<OutboundIceToken> {
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let Some(mut state) = self.controller_states.get_mut(&key) else {
-            return false;
-        };
+        let mut state = self.controller_states.get_mut(&key)?;
         if let Some(cid) = expected_conn_id
             && state.active_tcp_conn_id != Some(cid)
         {
-            return false;
+            return None;
         }
-        let Some(intent) = state.intent.as_mut() else {
-            return false;
-        };
+        let intent = state.intent.as_mut()?;
         if intent.terminated
             || intent.expires_at <= now
             || intent.intent_gen != expected_gen
             || intent.controller_conn_id != expected_conn_id
         {
-            return false;
+            return None;
         }
-        if !session_key.is_empty()
-            && !intent.ice_session_keys.iter().any(|k| k == session_key)
-            && intent.ice_session_keys.len() < MAX_INTENT_CORRELATION_ITEMS
+        let mut inserted_session_key = None;
+        if !session_key.is_empty() && !intent.ice_session_keys.iter().any(|k| k == session_key) {
+            if intent.ice_session_keys.len() >= MAX_INTENT_CORRELATION_ITEMS {
+                return None;
+            }
+            let owned = session_key.to_owned();
+            intent.ice_session_keys.push(owned.clone());
+            inserted_session_key = Some(owned);
+        }
+        Some(OutboundIceToken {
+            inserted_session_key,
+        })
+    }
+
+    pub fn rollback_outbound_ice_session_key(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        token: OutboundIceToken,
+    ) {
+        let key = normalize_socket_addr(controller_addr);
+        if let Some(mut state) = self.controller_states.get_mut(&key)
+            && let Some(intent) = state.intent.as_mut()
+            && intent.intent_gen == expected_gen
+            && intent.controller_conn_id == expected_conn_id
+            && let Some(k) = token.inserted_session_key
+            && let Some(pos) = intent.ice_session_keys.iter().position(|item| item == &k)
         {
-            intent.ice_session_keys.push(session_key.to_owned());
+            intent.ice_session_keys.remove(pos);
         }
-        true
     }
 
     /// Atomically verifies that `(expected_conn_id, expected_gen)` is still the active intent,
@@ -1178,18 +1264,45 @@ impl RuntimeHub {
             }
         };
 
-        let action = match reply_kind {
-            ReverseReplyKind::PunchHoleOrLocalAddr => {
-                if state
+        let is_punch_ambiguous = |has_host_id: bool| -> bool {
+            if has_host_id {
+                state
                     .quarantines
                     .get(&target_peer_id)
                     .is_some_and(|q| q.ambiguous_punch_until.is_some_and(|t| t > now))
-                {
+            } else {
+                // S1: Without `host_id`, any active punch ambiguity window on `controller_addr`
+                // makes attribution ambiguous across targets as well as across rounds.
+                state
+                    .quarantines
+                    .values()
+                    .any(|q| q.ambiguous_punch_until.is_some_and(|t| t > now))
+            }
+        };
+        let is_empty_relay_ambiguous = |has_host_id: bool| -> bool {
+            if has_host_id {
+                state
+                    .quarantines
+                    .get(&target_peer_id)
+                    .is_some_and(|q| q.ambiguous_empty_relay_until.is_some_and(|t| t > now))
+            } else {
+                // S1: Empty-UUID `RelayResponse` without `host_id` cannot identify which target
+                // host replied; quarantine address-wide until all superseded relay windows expire.
+                state
+                    .quarantines
+                    .values()
+                    .any(|q| q.ambiguous_empty_relay_until.is_some_and(|t| t > now))
+            }
+        };
+
+        let action = match reply_kind {
+            ReverseReplyKind::PunchHoleOrLocalAddr { has_host_id } => {
+                if is_punch_ambiguous(has_host_id) {
                     // Conservatively drop ALL unidentifiable PunchHoleSent/LocalAddr frames while
-                    // an unanswered superseded punch window is still open (never guess arrival order).
+                    // a superseded punch window is still open (never guess arrival order).
                     ReverseReplyAction::DropQuarantined
                 } else if let Some(intent) = state.intent.as_mut() {
-                    if !intent.ever_sent_punch_hole && intent.outstanding_relay_replies > 0 {
+                    if !intent.ever_sent_punch_hole && intent.ever_sent_relay_request {
                         ReverseReplyAction::DropProtocolMismatch
                     } else {
                         intent.outstanding_punch_replies =
@@ -1200,7 +1313,7 @@ impl RuntimeHub {
                     ReverseReplyAction::DropInvalid
                 }
             }
-            ReverseReplyKind::RelayResponse { uuid } => {
+            ReverseReplyKind::RelayResponse { uuid, has_host_id } => {
                 if !uuid.is_empty() {
                     let is_superseded_uuid = state
                         .quarantines
@@ -1216,16 +1329,12 @@ impl RuntimeHub {
                         intent.outstanding_relay_replies =
                             intent.outstanding_relay_replies.saturating_sub(1);
                         ReverseReplyAction::Accept
-                    } else if state
-                        .quarantines
-                        .get(&target_peer_id)
-                        .is_some_and(|q| q.ambiguous_punch_until.is_some_and(|t| t > now))
-                    {
+                    } else if is_punch_ambiguous(has_host_id) {
                         // Path 2 host-initiated fresh-UUID relay fallback cannot be distinguished
                         // from a superseded PunchHole during the ambiguity window; never mint a ticket.
                         ReverseReplyAction::DropQuarantined
                     } else if let Some(intent) = state.intent.as_mut() {
-                        if !intent.ever_sent_punch_hole && intent.outstanding_relay_replies > 0 {
+                        if !intent.ever_sent_punch_hole && intent.ever_sent_relay_request {
                             ReverseReplyAction::DropProtocolMismatch
                         } else {
                             intent.outstanding_punch_replies =
@@ -1243,11 +1352,7 @@ impl RuntimeHub {
                         .is_some_and(|i| !i.relay_uuids.is_empty());
                     if !has_ctrl_relay {
                         ReverseReplyAction::DropProtocolMismatch
-                    } else if state
-                        .quarantines
-                        .get(&target_peer_id)
-                        .is_some_and(|q| q.ambiguous_empty_relay_until.is_some_and(|t| t > now))
-                    {
+                    } else if is_empty_relay_ambiguous(has_host_id) {
                         // Conservatively drop ALL unidentifiable empty-UUID RelayResponses until
                         // the superseded RequestRelay ambiguity window expires.
                         ReverseReplyAction::DropQuarantined
@@ -1269,10 +1374,8 @@ impl RuntimeHub {
                     });
                 let any_superseded_webrtc =
                     state.quarantines.values().any(|q| q.superseded_had_webrtc);
-                let punch_ambiguous = state
-                    .quarantines
-                    .get(&target_peer_id)
-                    .is_some_and(|q| q.ambiguous_punch_until.is_some_and(|t| t > now));
+                // Reverse IceCandidate omits `host_id`, so empty session_key is checked address-wide.
+                let addr_punch_ambiguous = is_punch_ambiguous(false);
                 if is_superseded_key {
                     ReverseReplyAction::DropQuarantined
                 } else if let Some(intent) = state.intent.as_ref() {
@@ -1283,7 +1386,7 @@ impl RuntimeHub {
                     } else if (intent.ice_session_keys.is_empty()
                         && !intent.has_webrtc_offer
                         && any_superseded_webrtc)
-                        || (session_key.is_empty() && punch_ambiguous)
+                        || (session_key.is_empty() && addr_punch_ambiguous)
                     {
                         ReverseReplyAction::DropQuarantined
                     } else {

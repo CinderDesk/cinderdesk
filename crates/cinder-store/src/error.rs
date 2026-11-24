@@ -26,6 +26,9 @@ pub enum StoreError {
     #[error("crypto error: {0}")]
     Crypto(String),
 
+    #[error("corrupt stored data: {0}")]
+    CorruptData(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

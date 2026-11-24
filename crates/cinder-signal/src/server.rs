@@ -73,6 +73,7 @@ pub struct SignalState<P: PeerStore, A: AdmissionHook> {
     admission: Arc<A>,
     udp_tx: mpsc::Sender<(RendezvousMessage, SocketAddr)>,
     tcp_sessions: DashMap<SocketAddr, TcpSessionEntry>,
+    tcp_channel_capacity: usize,
     next_tcp_conn_id: AtomicU64,
     tcp_peers: DashMap<String, TcpPeerEntry>,
     relay_rotation: AtomicUsize,
@@ -107,6 +108,27 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         admission: Arc<A>,
         udp_outbound_capacity: usize,
     ) -> (Self, mpsc::Receiver<(RendezvousMessage, SocketAddr)>) {
+        Self::new_with_capacities(
+            config,
+            keys,
+            hub,
+            peer_store,
+            admission,
+            udp_outbound_capacity,
+            CHANNEL_CAPACITY,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_capacities(
+        config: SignalConfig,
+        keys: ServerKeys,
+        hub: Arc<RuntimeHub>,
+        peer_store: Arc<P>,
+        admission: Arc<A>,
+        udp_outbound_capacity: usize,
+        tcp_channel_capacity: usize,
+    ) -> (Self, mpsc::Receiver<(RendezvousMessage, SocketAddr)>) {
         let (udp_tx, udp_rx) = mpsc::channel(udp_outbound_capacity.max(1));
         let state = Self {
             config,
@@ -116,6 +138,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             admission,
             udp_tx,
             tcp_sessions: DashMap::new(),
+            tcp_channel_capacity: tcp_channel_capacity.max(1),
             next_tcp_conn_id: AtomicU64::new(1),
             tcp_peers: DashMap::new(),
             relay_rotation: AtomicUsize::new(0),
@@ -168,7 +191,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
 
         let norm = try_into_v4(remote_addr);
         let conn_id = self.next_tcp_conn_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::channel(self.tcp_channel_capacity);
         match self.tcp_sessions.entry(norm) {
             Entry::Occupied(mut occ) => {
                 if conn_id > occ.get().conn_id {
@@ -1013,12 +1036,12 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             }
         };
 
-        if !self.hub.record_outbound_punch_hole(
+        let Some(punch_token) = self.hub.record_outbound_punch_hole(
             norm_caller,
             active_intent.controller_conn_id,
             active_intent.intent_gen,
             has_webrtc_offer,
-        ) {
+        ) else {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::PunchHoleResponse(
                     PunchHoleResponse {
@@ -1027,7 +1050,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     },
                 )),
             });
-        }
+        };
 
         if !self
             .send_to_peer_bound(
@@ -1042,6 +1065,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 norm_caller,
                 active_intent.controller_conn_id,
                 active_intent.intent_gen,
+                punch_token,
             );
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::PunchHoleResponse(
@@ -1192,19 +1216,20 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         let locked_pk = active_intent.target_pk;
 
         // Verify ownership & record relay correlation BEFORE minting any relay ticket.
-        if !self.hub.record_outbound_relay_request(
+        // S2: Also fails closed if correlation capacity (`MAX_INTENT_CORRELATION_ITEMS`) is exhausted.
+        let Some(relay_token) = self.hub.record_outbound_relay_request(
             norm_caller,
             active_intent.controller_conn_id,
             active_intent.intent_gen,
             &rf.uuid,
-        ) {
+        ) else {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
                     refuse_reason: "Remote desktop is offline".to_owned(),
                     ..Default::default()
                 })),
             });
-        }
+        };
 
         // Path 1 (Controller-initiated relay): mint RelayTicket immediately before forwarding.
         // Reject duplicate active relay_uuid reuse from distinct attempts (F10).
@@ -1221,6 +1246,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 norm_caller,
                 active_intent.controller_conn_id,
                 active_intent.intent_gen,
+                relay_token,
             );
             warn!(
                 attempt_id = %attempt_id,
@@ -1276,6 +1302,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 norm_caller,
                 active_intent.controller_conn_id,
                 active_intent.intent_gen,
+                relay_token,
             );
             let _ = self
                 .hub
@@ -1308,7 +1335,10 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             .verify_reverse_intent(
                 controller_addr,
                 host_id.as_deref(),
-                ReverseReplyKind::RelayResponse { uuid: &rr.uuid },
+                ReverseReplyKind::RelayResponse {
+                    uuid: &rr.uuid,
+                    has_host_id: host_id.is_some(),
+                },
             )
             .await
         else {
@@ -1382,7 +1412,9 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             .verify_reverse_intent(
                 controller_addr,
                 host_id,
-                ReverseReplyKind::PunchHoleOrLocalAddr,
+                ReverseReplyKind::PunchHoleOrLocalAddr {
+                    has_host_id: host_id.is_some(),
+                },
             )
             .await
         else {
@@ -1424,7 +1456,9 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             .verify_reverse_intent(
                 controller_addr,
                 host_id,
-                ReverseReplyKind::PunchHoleOrLocalAddr,
+                ReverseReplyKind::PunchHoleOrLocalAddr {
+                    has_host_id: host_id.is_some(),
+                },
             )
             .await
         else {
@@ -1534,20 +1568,20 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 );
                 return;
             }
-            if !self.hub.record_outbound_ice_session_key(
+            let Some(ice_token) = self.hub.record_outbound_ice_session_key(
                 norm_sender,
                 intent.controller_conn_id,
                 intent.intent_gen,
                 &ice.session_key,
-            ) {
+            ) else {
                 debug!(
                     %norm_sender,
                     target_peer_id = %target_id,
                     session_key = %ice.session_key,
-                    "dropping IceCandidate controller -> host: intent superseded or terminated"
+                    "dropping IceCandidate controller -> host: intent superseded, terminated, or correlation capacity reached"
                 );
                 return;
-            }
+            };
             debug!(
                 target_peer_id = %target_id,
                 session_key = %ice.session_key,
@@ -1556,14 +1590,22 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             let msg = RendezvousMessage {
                 union: Some(rendezvous_message::Union::IceCandidate(ice)),
             };
-            let _ = self
+            if !self
                 .send_to_peer_bound(
                     &target_id,
                     intent.target_binding.as_ref(),
                     Some(intent.target_pk.as_slice()),
                     msg,
                 )
-                .await;
+                .await
+            {
+                self.hub.rollback_outbound_ice_session_key(
+                    norm_sender,
+                    intent.controller_conn_id,
+                    intent.intent_gen,
+                    ice_token,
+                );
+            }
         } else if !ice.socket_addr.is_empty() {
             // Host -> Controller (#1-A): Require active non-terminated intent whose DB binding
             // & public key still match negotiation start, passes ICE session_key handover

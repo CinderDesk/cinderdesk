@@ -478,6 +478,43 @@ mod tests {
         assert!(device_some.last_seen_at.is_none());
         assert_eq!(device_some.http_last_seen_at, Some(device_some.created_at));
 
+        // Complementary combination: last_seen_at = Some(ts) while http_last_seen_at = explicit null
+        let device_alt: Device = serde_json::from_value(json!({
+            "id": "d2",
+            "legacy_guid": null,
+            "peer_id": "900000002",
+            "peer_id_binding_version": 1,
+            "hw_uuid": null,
+            "pk": null,
+            "owner_user_id": null,
+            "owner_username": null,
+            "device_group_id": null,
+            "device_group_name": null,
+            "alias": null,
+            "hostname": null,
+            "os_username": null,
+            "platform": null,
+            "os": null,
+            "cpu": null,
+            "memory": null,
+            "client_version": null,
+            "last_ip": null,
+            "http_last_ip": null,
+            "mac_address": null,
+            "info_json": null,
+            "status": "approved",
+            "note": null,
+            "last_seen_at": ts,
+            "http_last_seen_at": null,
+            "created_at": ts,
+            "updated_at": ts
+        }))
+        .expect(
+            "Device should deserialize when last_seen_at is RFC 3339 and http_last_seen_at is null",
+        );
+        assert_eq!(device_alt.last_seen_at, Some(device_alt.created_at));
+        assert!(device_alt.http_last_seen_at.is_none());
+
         // ConnectionAuditRecord.closed_at: omitted, explicit null, and valid RFC 3339
         let audit_omitted: ConnectionAuditRecord = serde_json::from_value(json!({
             "id": "a1",

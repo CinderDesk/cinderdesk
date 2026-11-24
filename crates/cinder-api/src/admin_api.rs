@@ -181,9 +181,27 @@ struct AdminUserDto {
     created_at: String,
 }
 
-impl From<&User> for AdminUserDto {
-    fn from(u: &User) -> Self {
-        Self {
+fn format_db_timestamp_field(dt: OffsetDateTime, field: &str) -> Result<String, ApiError> {
+    cinder_core::try_format_rfc3339(dt).map_err(|err| {
+        warn!(%field, error = %err, "database timestamp cannot be formatted as RFC 3339");
+        ApiError::Internal(format!(
+            "database timestamp in '{field}' cannot be formatted as RFC 3339"
+        ))
+    })
+}
+
+fn format_opt_db_timestamp_field(
+    dt: Option<OffsetDateTime>,
+    field: &str,
+) -> Result<Option<String>, ApiError> {
+    dt.map(|v| format_db_timestamp_field(v, field)).transpose()
+}
+
+impl TryFrom<&User> for AdminUserDto {
+    type Error = ApiError;
+
+    fn try_from(u: &User) -> Result<Self, ApiError> {
+        Ok(Self {
             id: u.id.clone(),
             username: u.username.clone(),
             display_name: u.display_name.clone(),
@@ -192,9 +210,9 @@ impl From<&User> for AdminUserDto {
             is_active: u.is_active,
             totp_enabled: u.totp_enabled,
             note: u.note.clone(),
-            last_login_at: u.last_login_at.map(cinder_core::format_rfc3339),
-            created_at: cinder_core::format_rfc3339(u.created_at),
-        }
+            last_login_at: format_opt_db_timestamp_field(u.last_login_at, "users.last_login_at")?,
+            created_at: format_db_timestamp_field(u.created_at, "users.created_at")?,
+        })
     }
 }
 
@@ -225,9 +243,11 @@ struct AdminDeviceDto {
     updated_at: String,
 }
 
-impl From<Device> for AdminDeviceDto {
-    fn from(d: Device) -> Self {
-        Self {
+impl TryFrom<Device> for AdminDeviceDto {
+    type Error = ApiError;
+
+    fn try_from(d: Device) -> Result<Self, ApiError> {
+        Ok(Self {
             id: d.id,
             peer_id: d.peer_id,
             binding_version: d.peer_id_binding_version,
@@ -247,11 +267,14 @@ impl From<Device> for AdminDeviceDto {
             device_group_id: d.device_group_id,
             device_group_name: d.device_group_name,
             note: d.note,
-            last_seen_at: d.last_seen_at.map(cinder_core::format_rfc3339),
-            http_last_seen_at: d.http_last_seen_at.map(cinder_core::format_rfc3339),
-            created_at: cinder_core::format_rfc3339(d.created_at),
-            updated_at: cinder_core::format_rfc3339(d.updated_at),
-        }
+            last_seen_at: format_opt_db_timestamp_field(d.last_seen_at, "devices.last_seen_at")?,
+            http_last_seen_at: format_opt_db_timestamp_field(
+                d.http_last_seen_at,
+                "devices.http_last_seen_at",
+            )?,
+            created_at: format_db_timestamp_field(d.created_at, "devices.created_at")?,
+            updated_at: format_db_timestamp_field(d.updated_at, "devices.updated_at")?,
+        })
     }
 }
 
@@ -577,7 +600,7 @@ async fn auth_login(
     let payload = AdminLoginResponse::Authenticated {
         access_token,
         expires_in: ADMIN_JWT_TTL_SECS,
-        user: Box::new(AdminUserDto::from(&user)),
+        user: Box::new(AdminUserDto::try_from(&user)?),
     };
 
     let mut resp = (StatusCode::OK, Json(payload)).into_response();
@@ -628,7 +651,7 @@ async fn auth_refresh(
     let payload = AdminLoginResponse::Authenticated {
         access_token,
         expires_in: ADMIN_JWT_TTL_SECS,
-        user: Box::new(AdminUserDto::from(&user)),
+        user: Box::new(AdminUserDto::try_from(&user)?),
     };
 
     let mut resp = (StatusCode::OK, Json(payload)).into_response();
@@ -661,8 +684,8 @@ async fn auth_logout(
     Ok(resp)
 }
 
-async fn auth_me(auth: AdminAuth) -> Json<AdminUserDto> {
-    Json(AdminUserDto::from(&auth.user))
+async fn auth_me(auth: AdminAuth) -> Result<Json<AdminUserDto>, ApiError> {
+    Ok(Json(AdminUserDto::try_from(&auth.user)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,7 +1444,11 @@ async fn list_devices(
             query.page_size,
         )
         .await?;
-    let items: Vec<AdminDeviceDto> = page.data.into_iter().map(AdminDeviceDto::from).collect();
+    let items: Vec<AdminDeviceDto> = page
+        .data
+        .into_iter()
+        .map(AdminDeviceDto::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!({
         "total": page.total,
         "data": items,
@@ -1446,7 +1473,7 @@ async fn get_device(
             "cannot inspect another user's device".to_owned(),
         ));
     }
-    Ok(Json(AdminDeviceDto::from(dev)))
+    Ok(Json(AdminDeviceDto::try_from(dev)?))
 }
 
 async fn update_device(
@@ -1490,7 +1517,7 @@ async fn update_device(
             next_owner_user_id: updated.owner_user_id.clone(),
         });
     }
-    Ok(Json(AdminDeviceDto::from(updated)))
+    Ok(Json(AdminDeviceDto::try_from(updated)?))
 }
 
 async fn delete_device(
@@ -1549,7 +1576,11 @@ async fn list_users(
         .store
         .list_users_admin(query.search.as_deref(), query.current, query.page_size)
         .await?;
-    let data: Vec<AdminUserDto> = page.data.iter().map(AdminUserDto::from).collect();
+    let data: Vec<AdminUserDto> = page
+        .data
+        .iter()
+        .map(AdminUserDto::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!({
         "total": page.total,
         "data": data,
@@ -1600,7 +1631,7 @@ async fn create_user(
         )
         .await?;
 
-    Ok((StatusCode::CREATED, Json(AdminUserDto::from(&created))))
+    Ok((StatusCode::CREATED, Json(AdminUserDto::try_from(&created)?)))
 }
 
 async fn update_user(
@@ -1660,7 +1691,7 @@ async fn update_user(
         role: updated.role.clone(),
     });
 
-    Ok(Json(AdminUserDto::from(&updated)))
+    Ok(Json(AdminUserDto::try_from(&updated)?))
 }
 
 async fn delete_user(
@@ -1878,7 +1909,16 @@ async fn list_conn_audits(
         .store
         .list_conn_audits(query.peer_id.as_deref(), query.limit)
         .await?;
-    Ok(Json(json!({ "total": rows.len(), "data": rows })))
+    // D1: Serialize fallibly so unformattable historical timestamps (e.g. negative-year PG BC
+    // rows) return a diagnostic 500 error instead of panicking/aborting inside `serde_json::json!`.
+    let total = rows.len();
+    let data = serde_json::to_value(&rows).map_err(|err| {
+        warn!(error = %err, "failed to serialize connection audit rows");
+        ApiError::Internal(
+            "connection audit row contains an unformattable RFC 3339 timestamp".to_owned(),
+        )
+    })?;
+    Ok(Json(json!({ "total": total, "data": data })))
 }
 
 async fn list_security_audits(
@@ -1891,7 +1931,14 @@ async fn list_security_audits(
         .store
         .list_security_audits(query.event_type.as_deref(), query.limit)
         .await?;
-    Ok(Json(json!({ "total": rows.len(), "data": rows })))
+    let total = rows.len();
+    let data = serde_json::to_value(&rows).map_err(|err| {
+        warn!(error = %err, "failed to serialize security audit rows");
+        ApiError::Internal(
+            "security audit row contains an unformattable RFC 3339 timestamp".to_owned(),
+        )
+    })?;
+    Ok(Json(json!({ "total": total, "data": data })))
 }
 
 // ---------------------------------------------------------------------------

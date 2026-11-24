@@ -2,32 +2,44 @@ use crate::CoreError;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
-/// Explicitly supported UTC timestamp range: `-9999-01-01T00:00:00Z` through
-/// `9999-12-31T23:59:59.999999999Z` (RFC 3339 4-digit year range shared by
-/// `time::OffsetDateTime` and PostgreSQL `TIMESTAMPTZ`).
+/// Storage-representable UTC timestamp range (`time::OffsetDateTime` full 4-digit signed year
+/// range `-9999-01-01T00:00:00Z` through `9999-12-31T23:59:59.999999999Z`).
 pub const MIN_SUPPORTED_UNIX_MS: i64 = -377_705_116_800_000;
 pub const MAX_SUPPORTED_UNIX_MS: i64 = 253_402_300_799_999;
 
+/// RFC 3339 wire-outputtable UTC timestamp range (`0000-01-01T00:00:00Z` through
+/// `9999-12-31T23:59:59.999999999Z`). Negative years (e.g. historical BC dates representable
+/// in PostgreSQL `TIMESTAMPTZ` or `OffsetDateTime`) are explicitly rejected by RFC 3339 formatters.
+pub const MIN_RFC3339_UNIX_MS: i64 = -62_167_219_200_000;
+pub const MAX_RFC3339_UNIX_MS: i64 = MAX_SUPPORTED_UNIX_MS;
+
 /// Formats an [`OffsetDateTime`] as an RFC 3339 UTC timestamp string (e.g. `"2026-11-24T01:23:45.678Z"`),
-/// returning a diagnostic error if normalizing to UTC overflows the supported `-9999..=9999` year range.
+/// returning a diagnostic error if normalizing to UTC overflows or falls outside the RFC 3339
+/// non-negative 4-digit year range (`0000..=9999`).
 pub fn try_format_rfc3339(dt: OffsetDateTime) -> Result<String, CoreError> {
     let utc = dt.checked_to_offset(UtcOffset::UTC).ok_or_else(|| {
         CoreError::Validation(format!(
-            "timestamp {dt} overflows supported RFC 3339 UTC year range (-9999..=9999)"
+            "timestamp {dt} overflows supported UTC year range (-9999..=9999)"
         ))
     })?;
+    if !(0..=9999).contains(&utc.year()) {
+        return Err(CoreError::Validation(format!(
+            "timestamp year {} is outside RFC 3339 representable range (0000..=9999)",
+            utc.year()
+        )));
+    }
     utc.format(&Rfc3339)
         .map_err(|err| CoreError::Validation(format!("failed to format RFC 3339 timestamp: {err}")))
 }
 
-/// Formats an [`OffsetDateTime`] as an RFC 3339 UTC string for display/JSON DTOs.
-/// Falls back to formatting in the original offset if UTC normalization would overflow year 9999
-/// rather than silently substituting the Unix epoch (1970).
+/// Formats a server-generated [`OffsetDateTime`] (e.g. `OffsetDateTime::now_utc()`) as an RFC 3339
+/// UTC string. For database-loaded or untrusted historical timestamps, callers MUST use
+/// [`try_format_rfc3339`] so unformattable years fail explicitly instead of falling back.
 #[must_use]
 pub fn format_rfc3339(dt: OffsetDateTime) -> String {
     try_format_rfc3339(dt)
-        .or_else(|_| dt.format(&Rfc3339))
-        .unwrap_or_else(|_| dt.unix_timestamp().to_string())
+        .or_else(|_| OffsetDateTime::now_utc().format(&Rfc3339))
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
 /// Parses an RFC 3339 timestamp string into a UTC [`OffsetDateTime`] using checked offset
@@ -160,6 +172,26 @@ mod tests {
         assert_eq!(
             try_to_unix_timestamp_millis(max_dt).unwrap(),
             MAX_SUPPORTED_UNIX_MS
+        );
+
+        // Distinguish storage-representable negative years (-9999..=-1) vs RFC 3339 (0000..=9999)
+        let neg_year_dt = try_from_unix_timestamp_millis(MIN_RFC3339_UNIX_MS - 1).unwrap();
+        assert!(neg_year_dt.year() < 0);
+        let neg_err = try_format_rfc3339(neg_year_dt).unwrap_err();
+        assert!(
+            neg_err
+                .to_string()
+                .contains("outside RFC 3339 representable range")
+        );
+
+        let rfc_min_dt = try_from_unix_timestamp_millis(MIN_RFC3339_UNIX_MS).unwrap();
+        assert_eq!(
+            try_format_rfc3339(rfc_min_dt).unwrap(),
+            "0000-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            try_format_rfc3339(max_dt).unwrap(),
+            "9999-12-31T23:59:59.999Z"
         );
     }
 }

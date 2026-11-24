@@ -2,7 +2,9 @@ use crate::error::StoreError;
 use crate::models::{
     ConnAuditInput, ConnectionAuditRecord, FileAuditInput, FileAuditRecord, SecurityAuditInput,
 };
-use crate::sqlite::{SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms};
+use crate::sqlite::{
+    SqliteStore, dt_to_ms, is_unique_violation, now_ms, try_ms_to_dt, try_opt_ms_to_dt,
+};
 use cinder_core::CompletedSession;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{FromRow, Row};
@@ -57,9 +59,11 @@ impl<'r> FromRow<'r, SqliteRow> for ConnAuditRow {
     }
 }
 
-impl From<ConnAuditRow> for ConnectionAuditRecord {
-    fn from(r: ConnAuditRow) -> Self {
-        Self {
+impl TryFrom<ConnAuditRow> for ConnectionAuditRecord {
+    type Error = StoreError;
+
+    fn try_from(r: ConnAuditRow) -> Result<Self, StoreError> {
+        Ok(Self {
             id: r.id,
             conn_id: r.conn_id,
             session_id: r.session_id,
@@ -76,10 +80,10 @@ impl From<ConnAuditRow> for ConnectionAuditRecord {
             relay_mode: r.relay_mode,
             bytes_tx: r.bytes_tx,
             bytes_rx: r.bytes_rx,
-            opened_at: ms_to_dt(r.opened_at),
-            closed_at: r.closed_at.map(ms_to_dt),
+            opened_at: try_ms_to_dt(r.opened_at, "connection_audits.opened_at")?,
+            closed_at: try_opt_ms_to_dt(r.closed_at, "connection_audits.closed_at")?,
             duration_ms: r.duration_ms,
-        }
+        })
     }
 }
 
@@ -114,9 +118,11 @@ impl<'r> FromRow<'r, SqliteRow> for FileAuditRow {
     }
 }
 
-impl From<FileAuditRow> for FileAuditRecord {
-    fn from(r: FileAuditRow) -> Self {
-        Self {
+impl TryFrom<FileAuditRow> for FileAuditRecord {
+    type Error = StoreError;
+
+    fn try_from(r: FileAuditRow) -> Result<Self, StoreError> {
+        Ok(Self {
             id: r.id,
             conn_id: r.conn_id,
             client_nonce: r.client_nonce,
@@ -126,8 +132,8 @@ impl From<FileAuditRow> for FileAuditRecord {
             direction: r.direction as i32,
             is_file: r.is_file != 0,
             path: r.path,
-            created_at: ms_to_dt(r.created_at),
-        }
+            created_at: try_ms_to_dt(r.created_at, "file_audits.created_at")?,
+        })
     }
 }
 
@@ -491,7 +497,7 @@ impl SqliteStore {
                 .await?
             }
         };
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
     pub async fn list_file_audits(
@@ -528,6 +534,6 @@ impl SqliteStore {
                 .await?
             }
         };
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 }

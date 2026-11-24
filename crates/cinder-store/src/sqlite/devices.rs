@@ -1,6 +1,6 @@
 use crate::error::StoreError;
 use crate::models::{Device, DeviceGroupItem, ImportHbbsSummary, Page, SysinfoTelemetry, User};
-use crate::sqlite::{SqliteStore, dt_to_ms, ms_to_dt, now_ms};
+use crate::sqlite::{SqliteStore, dt_to_ms, now_ms, try_ms_to_dt, try_opt_ms_to_dt};
 use cinder_core::{DirtyPresence, PeerBinding, PeerRecord, RegisterPkOutcome};
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
@@ -102,9 +102,11 @@ impl<'r> FromRow<'r, SqliteRow> for DeviceJoinedRow {
     }
 }
 
-impl From<DeviceJoinedRow> for Device {
-    fn from(r: DeviceJoinedRow) -> Self {
-        Self {
+impl TryFrom<DeviceJoinedRow> for Device {
+    type Error = StoreError;
+
+    fn try_from(r: DeviceJoinedRow) -> Result<Self, StoreError> {
+        Ok(Self {
             id: r.id,
             legacy_guid: r.legacy_guid,
             peer_id: r.peer_id,
@@ -132,11 +134,11 @@ impl From<DeviceJoinedRow> for Device {
                 .and_then(|s| serde_json::from_str::<Value>(s).ok()),
             status: r.status,
             note: r.note,
-            last_seen_at: r.last_seen_at.map(ms_to_dt),
-            http_last_seen_at: r.http_last_seen_at.map(ms_to_dt),
-            created_at: ms_to_dt(r.created_at),
-            updated_at: ms_to_dt(r.updated_at),
-        }
+            last_seen_at: try_opt_ms_to_dt(r.last_seen_at, "devices.last_seen_at")?,
+            http_last_seen_at: try_opt_ms_to_dt(r.http_last_seen_at, "devices.http_last_seen_at")?,
+            created_at: try_ms_to_dt(r.created_at, "devices.created_at")?,
+            updated_at: try_ms_to_dt(r.updated_at, "devices.updated_at")?,
+        })
     }
 }
 
@@ -217,17 +219,20 @@ impl SqliteStore {
         .fetch_optional(&self.read_pool)
         .await?;
 
-        Ok(row.map(|r| PeerRecord {
-            peer_id: r.peer_id,
-            binding: Some(PeerBinding {
-                device_id: r.id,
-                binding_version: r.peer_id_binding_version,
-            }),
-            hw_uuid: r.hw_uuid.unwrap_or_default(),
-            pk: r.pk.unwrap_or_default(),
-            last_ip: r.last_ip.unwrap_or_default(),
-            updated_at: ms_to_dt(r.updated_at),
-        }))
+        row.map(|r| -> Result<PeerRecord, StoreError> {
+            Ok(PeerRecord {
+                peer_id: r.peer_id,
+                binding: Some(PeerBinding {
+                    device_id: r.id,
+                    binding_version: r.peer_id_binding_version,
+                }),
+                hw_uuid: r.hw_uuid.unwrap_or_default(),
+                pk: r.pk.unwrap_or_default(),
+                last_ip: r.last_ip.unwrap_or_default(),
+                updated_at: try_ms_to_dt(r.updated_at, "devices.updated_at")?,
+            })
+        })
+        .transpose()
     }
 
     pub async fn upsert_peer_record(&self, record: PeerRecord) -> Result<(), StoreError> {
@@ -389,7 +394,7 @@ impl SqliteStore {
         .bind(peer_id)
         .fetch_optional(&self.read_pool)
         .await?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     /// Updates hardware/OS telemetry from unauthenticated `/api/sysinfo`.
@@ -606,7 +611,10 @@ impl SqliteStore {
                 .await?;
             Ok(Page {
                 total: total.max(0) as u64,
-                data: rows.into_iter().map(Into::into).collect(),
+                data: rows
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<Vec<_>, _>>()?,
             })
         } else {
             let count_sql = format!(
@@ -671,7 +679,10 @@ impl SqliteStore {
 
             Ok(Page {
                 total: total.max(0) as u64,
-                data: rows.into_iter().map(Into::into).collect(),
+                data: rows
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<Vec<_>, _>>()?,
             })
         }
     }

@@ -3,7 +3,9 @@ use crate::models::{
     Device, DeviceSummaryCounts, ExpectedDeviceBinding, Page, SecurityAuditInput,
     SecurityAuditRecord, UpdateDeviceAdminInput, UpdateUserAdminInput, User,
 };
-use crate::sqlite::{SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms};
+use crate::sqlite::{
+    SqliteStore, dt_to_ms, is_unique_violation, now_ms, try_ms_to_dt, try_opt_ms_to_dt,
+};
 use cinder_core::{PeerBinding, Principal, normalize_identifier};
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
@@ -49,9 +51,11 @@ impl<'r> FromRow<'r, SqliteRow> for AdminUserRow {
     }
 }
 
-impl From<AdminUserRow> for User {
-    fn from(r: AdminUserRow) -> Self {
-        Self {
+impl TryFrom<AdminUserRow> for User {
+    type Error = StoreError;
+
+    fn try_from(r: AdminUserRow) -> Result<Self, StoreError> {
+        Ok(Self {
             id: r.id,
             username: r.username,
             email: r.email,
@@ -62,10 +66,10 @@ impl From<AdminUserRow> for User {
             totp_enabled: r.totp_enabled != 0,
             token_version: r.token_version,
             note: r.note,
-            last_login_at: r.last_login_at.map(ms_to_dt),
-            created_at: ms_to_dt(r.created_at),
-            updated_at: ms_to_dt(r.updated_at),
-        }
+            last_login_at: try_opt_ms_to_dt(r.last_login_at, "users.last_login_at")?,
+            created_at: try_ms_to_dt(r.created_at, "users.created_at")?,
+            updated_at: try_ms_to_dt(r.updated_at, "users.updated_at")?,
+        })
     }
 }
 
@@ -159,9 +163,11 @@ impl<'r> FromRow<'r, SqliteRow> for AdminDeviceRow {
     }
 }
 
-impl From<AdminDeviceRow> for Device {
-    fn from(r: AdminDeviceRow) -> Self {
-        Self {
+impl TryFrom<AdminDeviceRow> for Device {
+    type Error = StoreError;
+
+    fn try_from(r: AdminDeviceRow) -> Result<Self, StoreError> {
+        Ok(Self {
             id: r.id,
             legacy_guid: r.legacy_guid,
             peer_id: r.peer_id,
@@ -189,11 +195,11 @@ impl From<AdminDeviceRow> for Device {
                 .and_then(|s| serde_json::from_str::<Value>(s).ok()),
             status: r.status,
             note: r.note,
-            last_seen_at: r.last_seen_at.map(ms_to_dt),
-            http_last_seen_at: r.http_last_seen_at.map(ms_to_dt),
-            created_at: ms_to_dt(r.created_at),
-            updated_at: ms_to_dt(r.updated_at),
-        }
+            last_seen_at: try_opt_ms_to_dt(r.last_seen_at, "devices.last_seen_at")?,
+            http_last_seen_at: try_opt_ms_to_dt(r.http_last_seen_at, "devices.http_last_seen_at")?,
+            created_at: try_ms_to_dt(r.created_at, "devices.created_at")?,
+            updated_at: try_ms_to_dt(r.updated_at, "devices.updated_at")?,
+        })
     }
 }
 
@@ -226,9 +232,11 @@ impl<'r> FromRow<'r, SqliteRow> for SecurityAuditRow {
     }
 }
 
-impl From<SecurityAuditRow> for SecurityAuditRecord {
-    fn from(r: SecurityAuditRow) -> Self {
-        Self {
+impl TryFrom<SecurityAuditRow> for SecurityAuditRecord {
+    type Error = StoreError;
+
+    fn try_from(r: SecurityAuditRow) -> Result<Self, StoreError> {
+        Ok(Self {
             id: r.id,
             event_type: r.event_type,
             actor_user_id: r.actor_user_id,
@@ -240,8 +248,8 @@ impl From<SecurityAuditRow> for SecurityAuditRecord {
                 .metadata_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok()),
-            created_at: ms_to_dt(r.created_at),
-        }
+            created_at: try_ms_to_dt(r.created_at, "security_audit_logs.created_at")?,
+        })
     }
 }
 
@@ -531,7 +539,7 @@ impl SqliteStore {
         .await?;
 
         tx.commit().await?;
-        Ok(user_row.into())
+        user_row.try_into()
     }
 
     pub async fn revoke_admin_refresh_family_by_hash(
@@ -645,7 +653,10 @@ impl SqliteStore {
 
         Ok(Page {
             total: total.max(0) as u64,
-            data: rows.into_iter().map(Into::into).collect(),
+            data: rows
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<Vec<_>, _>>()?,
         })
     }
 
@@ -789,7 +800,7 @@ impl SqliteStore {
         .await?;
 
         tx.commit().await?;
-        Ok(updated.into())
+        updated.try_into()
     }
 
     pub async fn delete_user_admin(
@@ -1027,7 +1038,10 @@ impl SqliteStore {
 
         Ok(Page {
             total: total.max(0) as u64,
-            data: rows.into_iter().map(Into::into).collect(),
+            data: rows
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<Vec<_>, _>>()?,
         })
     }
 
@@ -1059,7 +1073,7 @@ impl SqliteStore {
             tx.rollback().await?;
             return Err(StoreError::NotFound(format!("device {peer_id}")));
         };
-        let cur: Device = cur_row.into();
+        let cur: Device = cur_row.try_into()?;
         if let Some(ref exp_id) = input.expected_device_id
             && &cur.id != exp_id
         {
@@ -1166,7 +1180,7 @@ impl SqliteStore {
         .await?;
 
         tx.commit().await?;
-        Ok((updated_row.into(), prev_owner))
+        Ok((updated_row.try_into()?, prev_owner))
     }
 
     pub async fn delete_device_admin(
@@ -1259,6 +1273,6 @@ impl SqliteStore {
                 .await?
             }
         };
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 }

@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::models::{CanaryCheckStatus, WalCheckpointReport};
 use cinder_core::{
     CoreError, CryptoEnvelope, PeerBinding, PeerRecord, PeerStore, RegisterPkOutcome,
-    from_unix_timestamp_millis, to_unix_timestamp_millis,
+    from_unix_timestamp_millis, to_unix_timestamp_millis, try_from_unix_timestamp_millis,
 };
 use sqlx::SqlitePool;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
@@ -104,6 +104,22 @@ pub fn dt_to_ms(dt: OffsetDateTime) -> i64 {
 #[must_use]
 pub fn ms_to_dt(ms: i64) -> OffsetDateTime {
     from_unix_timestamp_millis(ms)
+}
+
+/// Checked SQLite epoch-millisecond decoding that returns a field-scoped diagnostic
+/// [`StoreError::CorruptData`] instead of silently substituting 1970 on out-of-range rows (D1).
+pub fn try_ms_to_dt(ms: i64, field: &str) -> Result<OffsetDateTime, StoreError> {
+    try_from_unix_timestamp_millis(ms).map_err(|err| {
+        StoreError::CorruptData(format!("invalid SQLite timestamp in '{field}': {err}"))
+    })
+}
+
+/// Checked optional SQLite epoch-millisecond decoding (D1).
+pub fn try_opt_ms_to_dt(
+    ms: Option<i64>,
+    field: &str,
+) -> Result<Option<OffsetDateTime>, StoreError> {
+    ms.map(|v| try_ms_to_dt(v, field)).transpose()
 }
 
 #[must_use]

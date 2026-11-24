@@ -2595,3 +2595,344 @@ async fn sqlite_p1_delete_user_sse_revocation_and_s1_device_cas() {
     verify_p1_delete_user_sse_revocation_and_s1_device_cas(&store, &hub, &router, false).await;
     store.close().await;
 }
+
+/// D1 dual-engine (SQLite + PostgreSQL 16) verifier:
+/// - Out-of-storage-range epoch milliseconds (SQLite) return a diagnostic 500 instead of silently
+///   fabricating 1970-01-01.
+/// - Storage-representable negative-year historical rows (both SQLite negative ms and PG `BC`
+///   `TIMESTAMPTZ`) return a diagnostic 500 on device DTO, connection audit, and security audit
+///   endpoints without panicking/aborting inside `serde_json::json!` and without emitting bare
+///   Unix seconds.
+/// - Healthy endpoints continue serving `200 OK` immediately afterward.
+async fn verify_d1_anomalous_historical_timestamps(store: &Store, router: &axum::Router) {
+    // Log in as admin to obtain a real Bearer JWT
+    let (st, _, login_body) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("content-type", "application/json")],
+        json!({ "username": "admin", "password": "Pass!123456" }).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "admin login: {login_body}");
+    let jwt = serde_json::from_str::<Value>(&login_body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let good_pid = "890000001";
+    let neg_pid = "890000003";
+    let neg_sec_event = "d1_neg_year_event";
+
+    // Seed one healthy device + healthy conn audit + one device whose timestamp we will corrupt
+    for pid in [good_pid, neg_pid] {
+        let _ = store
+            .register_peer_pk_atomic(cinder_core::PeerRecord {
+                peer_id: pid.to_owned(),
+                binding: None,
+                hw_uuid: format!("hw-d1-{pid}").into_bytes(),
+                pk: vec![0x61; 32],
+                last_ip: "198.51.100.89".to_owned(),
+                updated_at: time::OffsetDateTime::now_utc(),
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .record_conn_audit(cinder_store::ConnAuditInput {
+            target_peer_id: good_pid.to_owned(),
+            target_hw_uuid: None,
+            conn_id: Some("d1-good-conn".to_owned()),
+            session_id: None,
+            client_nonce: Some("d1-good-nonce".to_owned()),
+            conn_type: Some(0),
+            action: Some("new".to_owned()),
+            source_peer_id: Some("890999001".to_owned()),
+            source_name: Some("good-ctl".to_owned()),
+            source_ip: Some("203.0.113.89".to_owned()),
+            info_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .record_conn_audit(cinder_store::ConnAuditInput {
+            target_peer_id: neg_pid.to_owned(),
+            target_hw_uuid: None,
+            conn_id: Some("d1-neg-conn".to_owned()),
+            session_id: None,
+            client_nonce: Some("d1-neg-nonce".to_owned()),
+            conn_type: Some(0),
+            action: Some("new".to_owned()),
+            source_peer_id: Some("890999003".to_owned()),
+            source_name: Some("neg-ctl".to_owned()),
+            source_ip: Some("203.0.113.89".to_owned()),
+            info_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .record_security_audit(cinder_store::SecurityAuditInput {
+            event_type: neg_sec_event,
+            actor_user_id: None,
+            actor_username: Some("admin"),
+            actor_ip: Some("203.0.113.89"),
+            target_type: Some("device"),
+            target_id: Some(neg_pid),
+            metadata_json: Some("{\"d1\":true}"),
+        })
+        .await
+        .unwrap();
+
+    match store {
+        Store::Sqlite(sq) => {
+            // 1. Out-of-storage-range epoch ms (`i64::MAX`) on a separate peer
+            let oob_pid = "890000002";
+            let _ = store
+                .register_peer_pk_atomic(cinder_core::PeerRecord {
+                    peer_id: oob_pid.to_owned(),
+                    binding: None,
+                    hw_uuid: b"hw-d1-oob".to_vec(),
+                    pk: vec![0x62; 32],
+                    last_ip: "198.51.100.89".to_owned(),
+                    updated_at: time::OffsetDateTime::now_utc(),
+                })
+                .await
+                .unwrap();
+            store
+                .record_conn_audit(cinder_store::ConnAuditInput {
+                    target_peer_id: oob_pid.to_owned(),
+                    target_hw_uuid: None,
+                    conn_id: Some("d1-oob-conn".to_owned()),
+                    session_id: None,
+                    client_nonce: Some("d1-oob-nonce".to_owned()),
+                    conn_type: Some(0),
+                    action: Some("new".to_owned()),
+                    source_peer_id: None,
+                    source_name: None,
+                    source_ip: None,
+                    info_json: None,
+                })
+                .await
+                .unwrap();
+            sqlx::query("UPDATE devices SET last_seen_at = ? WHERE peer_id = ?")
+                .bind(i64::MAX)
+                .bind(oob_pid)
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE connection_audits SET opened_at = ? WHERE target_peer_id = ?")
+                .bind(i64::MAX)
+                .bind(oob_pid)
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+
+            for uri in [
+                format!("/admin/api/devices/{oob_pid}"),
+                format!("/admin/api/audits/connections?peer_id={oob_pid}"),
+            ] {
+                let (st, _, body) =
+                    req_full(router, Method::GET, &uri, Some(&jwt), &[], String::new()).await;
+                assert_eq!(
+                    st,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "D1 SQLite out-of-range row on {uri} must return 500, got {st} {body}"
+                );
+                assert!(
+                    !body.contains("1970-01-01"),
+                    "must never fabricate 1970: {body}"
+                );
+            }
+
+            // 2. Storage-representable negative year (-0001) on `neg_pid` & `neg_sec_event`
+            let neg_ms = cinder_core::MIN_RFC3339_UNIX_MS - 86_400_000;
+            sqlx::query("UPDATE devices SET last_seen_at = ? WHERE peer_id = ?")
+                .bind(neg_ms)
+                .bind(neg_pid)
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE connection_audits SET opened_at = ? WHERE target_peer_id = ?")
+                .bind(neg_ms)
+                .bind(neg_pid)
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE security_audit_logs SET created_at = ? WHERE event_type = ?")
+                .bind(neg_ms)
+                .bind(neg_sec_event)
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+        }
+        Store::Postgres(pg) => {
+            // Storage-valid PG `TIMESTAMPTZ` BC date (negative ISO year -0001)
+            sqlx::query(
+                "UPDATE devices SET last_seen_at = '0002-01-01 00:00:00+00 BC'::timestamptz WHERE peer_id = $1",
+            )
+            .bind(neg_pid)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE connection_audits SET opened_at = '0002-01-01 00:00:00+00 BC'::timestamptz WHERE target_peer_id = $1",
+            )
+            .bind(neg_pid)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE security_audit_logs SET created_at = '0002-01-01 00:00:00+00 BC'::timestamptz WHERE event_type = $1",
+            )
+            .bind(neg_sec_event)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+        }
+    }
+
+    // All 3 Admin read endpoints MUST return diagnostic 500 without panicking/aborting,
+    // without fabricating 1970, and without emitting bare Unix seconds!
+    for uri in [
+        format!("/admin/api/devices/{neg_pid}"),
+        format!("/admin/api/audits/connections?peer_id={neg_pid}"),
+        format!("/admin/api/audits/security?event_type={neg_sec_event}"),
+    ] {
+        let (st, _, body) =
+            req_full(router, Method::GET, &uri, Some(&jwt), &[], String::new()).await;
+        assert_eq!(
+            st,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "D1 negative-year historical row on {uri} must return 500 without panic, got {st} {body}"
+        );
+        let err_json: Value = serde_json::from_str(&body).expect("500 response must be valid JSON");
+        assert!(err_json["error"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(!body.contains("1970-01-01"));
+    }
+
+    // Process remains healthy and continues serving valid devices & audits with RFC 3339 timestamps
+    let (st, _, good_dev_body) = req_full(
+        router,
+        Method::GET,
+        &format!("/admin/api/devices/{good_pid}"),
+        Some(&jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "healthy device after D1 500: {good_dev_body}"
+    );
+    let good_dev: Value = serde_json::from_str(&good_dev_body).unwrap();
+    assert!(
+        cinder_core::parse_rfc3339(good_dev["created_at"].as_str().unwrap()).is_ok(),
+        "healthy device created_at must be valid RFC 3339"
+    );
+
+    let (st, _, good_aud_body) = req_full(
+        router,
+        Method::GET,
+        &format!("/admin/api/audits/connections?peer_id={good_pid}"),
+        Some(&jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "healthy audit after D1 500: {good_aud_body}"
+    );
+    let good_aud: Value = serde_json::from_str(&good_aud_body).unwrap();
+    assert_eq!(good_aud["total"], 1);
+}
+
+#[tokio::test]
+async fn sqlite_d1_anomalous_historical_timestamps_fail_cleanly_without_panic_or_1970() {
+    let (_tmp, store, _hub, router) = setup_admin_env().await;
+    verify_d1_anomalous_historical_timestamps(&store, &router).await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn postgres_d1_anomalous_historical_timestamps_fail_cleanly_without_panic_or_1970() {
+    let Ok(base_pg_url) = std::env::var("CINDER_TEST_POSTGRES_URL") else {
+        if std::env::var("CI").is_ok() {
+            panic!(
+                "CI requires CINDER_TEST_POSTGRES_URL so postgres_d1_anomalous_historical_timestamps never skips"
+            );
+        }
+        eprintln!(
+            "skipping postgres_d1_anomalous_historical_timestamps: CINDER_TEST_POSTGRES_URL not set"
+        );
+        return;
+    };
+    let test_schema = format!("cinder_d1_{}", uuid::Uuid::now_v7().simple());
+    let key = MasterKey::generate();
+    let admin_store = Store::connect_postgres(&base_pg_url, key.db_envelope().unwrap())
+        .await
+        .expect("connect PG admin");
+    let admin_pg = admin_store.as_postgres().expect("pg");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {test_schema}")))
+        .execute(admin_pg.pool())
+        .await
+        .expect("create isolated D1 schema");
+
+    let sep = if base_pg_url.contains('?') { '&' } else { '?' };
+    let pg_url = format!("{base_pg_url}{sep}options=-csearch_path%3D{test_schema}");
+    let store = Store::connect_postgres(&pg_url, key.db_envelope().unwrap())
+        .await
+        .expect("connect PG D1 store");
+    store.migrate().await.expect("migrate PG D1 schema");
+    store
+        .verify_or_init_master_key_canary()
+        .await
+        .expect("init PG canary");
+    store
+        .create_user(CreateUserInput {
+            username: "admin".to_owned(),
+            email: Some("admin@example.com".to_owned()),
+            display_name: Some("ADMIN".to_owned()),
+            password_hash: Some(hash_password("Pass!123456").unwrap()),
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let hub = Arc::new(RuntimeHub::new());
+    let state = ApiState::new(
+        ApiConfig::default(),
+        store.clone(),
+        Arc::clone(&hub),
+        key.admin_jwt_signer().unwrap(),
+        Duration::from_secs(90),
+        ServerSetupInfo {
+            public_host: Some("rd.example.com".to_owned()),
+            public_key: "TEST_PUBLIC_KEY_BASE64".to_owned(),
+            nat_port: 21115,
+            rendezvous_port: 21116,
+            relay_port: 21117,
+            api_port: 21114,
+            relay_servers: vec!["rd.example.com:21117".to_owned()],
+            always_use_relay: false,
+        },
+        CancellationToken::new(),
+    );
+    let router = build_router(state);
+
+    verify_d1_anomalous_historical_timestamps(&store, &router).await;
+    eprintln!("[PG16 D1 ANOMALOUS TIMESTAMPS] PASS on isolated schema {test_schema}");
+
+    store.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {test_schema} CASCADE"
+    )))
+    .execute(admin_pg.pool())
+    .await
+    .expect("drop isolated D1 schema");
+    admin_store.close().await;
+}

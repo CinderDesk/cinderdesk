@@ -6,8 +6,8 @@
 
 use bytes::Bytes;
 use cinder_core::{
-    AllowAllHook, CoreError, MasterKey, PeerBinding, PeerRecord, PeerStore, RegisterPkOutcome,
-    RuntimeHub, ServerKeys, SignalConfig,
+    AllowAllHook, CoreError, MAX_INTENT_CORRELATION_ITEMS, MasterKey, PeerBinding, PeerRecord,
+    PeerStore, RegisterPkOutcome, RuntimeHub, ServerKeys, SignalConfig,
 };
 use cinder_proto::pb::{
     IceCandidate, LocalAddr, PunchHoleRequest, PunchHoleSent, RegisterPeer, RegisterPk,
@@ -3240,5 +3240,766 @@ async fn udp_outbound_queue_full_and_closed_rollbacks_and_revokes_tickets() {
         "Path-2 RelayResponse dropped by closed UDP queue MUST revoke its unclaimed relay ticket"
     );
 
+    store.close().await;
+}
+
+/// S1: Verifies both remaining handover attribution edge cases:
+/// 1) Pre-handover answered PunchHole (outstanding_punch_replies == 0) STILL builds a handover
+///    ambiguity window so a late duplicate reply from the old round cannot enter the new round.
+/// 2) Same-address TCP handover switching to a DIFFERENT target P2 blocks an unidentifiable
+///    empty-UUID, host-ID-omitted `RelayResponse` from old target P1 during the window, while
+///    allowing correlated `RelayResponse(uuid_p2)` immediately and post-window empty-UUID recovery.
+#[tokio::test]
+async fn s1_answered_pre_handover_duplicate_and_cross_target_unidentified_relay_isolation() {
+    let file = NamedTempFile::new().unwrap();
+    let store =
+        Store::connect_sqlite_file(file.path(), MasterKey::generate().db_envelope().unwrap())
+            .await
+            .unwrap();
+    store.migrate().await.unwrap();
+
+    let keys = ServerKeys::generate();
+    let server_vk = keys.verifying_key();
+    let pub_key = keys.public_key_base64().to_owned();
+    let hub = Arc::new(RuntimeHub::new());
+    let intent_ttl = Duration::from_millis(140);
+    let cfg = SignalConfig {
+        presence_ttl: Duration::from_secs(30),
+        intent_ttl,
+        tcp_idle_timeout: Duration::from_secs(10),
+        ..SignalConfig::default()
+    };
+    let (signal, _udp_rx) = SignalState::new(
+        cfg,
+        keys,
+        Arc::clone(&hub),
+        Arc::new(store.clone()),
+        Arc::new(AllowAllHook),
+    );
+    let signal = Arc::new(signal);
+    let shutdown = CancellationToken::new();
+
+    let p1_id = "691000001";
+    let p2_id = "691000002";
+    let p1_pk = [0xB1u8; 32];
+    let p2_pk = [0xB2u8; 32];
+    let addr_p1 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 131), 49301));
+    let addr_p2 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 132), 49302));
+    let (mut host_p1, task_p1) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), addr_p1, shutdown.clone());
+    let (mut host_p2, task_p2) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), addr_p2, shutdown.clone());
+    for (s, pid, hw, pk) in [
+        (&mut host_p1, p1_id, b"hw-s1-p1".as_slice(), p1_pk),
+        (&mut host_p2, p2_id, b"hw-s1-p2".as_slice(), p2_pk),
+    ] {
+        s.send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: pid.to_owned(),
+                uuid: Bytes::copy_from_slice(hw),
+                pk: Bytes::copy_from_slice(&pk),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let _ = recv_non_kx_msg(s, Duration::from_secs(1))
+            .await
+            .expect("host registered");
+    }
+
+    // --- Part 1: Pre-handover answered PunchHole -> late duplicate after handover is blocked ---
+    let dup_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 131), 57301));
+    let (mut tcp_old, task_old) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), dup_addr, shutdown.clone());
+    let _ = tcp_old.recv_frame_timeout(Duration::from_secs(1)).await;
+    tcp_old
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: p1_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_p1, Duration::from_secs(1))
+        .await
+        .expect("P1 receives old PunchHole");
+
+    // First PunchHoleSent arrives and is delivered BEFORE handover -> outstanding_punch_replies becomes 0!
+    signal
+        .handle_punch_hole_sent(
+            PunchHoleSent {
+                socket_addr: Bytes::from(AddrMangle::encode(dup_addr)),
+                id: p1_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                webrtc_sdp_answer: "old-first-answer".to_owned(),
+                ..Default::default()
+            },
+            addr_p1,
+            false,
+        )
+        .await;
+    let first_reply = recv_non_kx_msg(&mut tcp_old, Duration::from_secs(1))
+        .await
+        .expect("old TCP receives its first answer before handover");
+    assert!(matches!(
+        first_reply.union,
+        Some(rendezvous_message::Union::PunchHoleResponse(r)) if r.webrtc_sdp_answer == "old-first-answer"
+    ));
+    assert_eq!(
+        hub.match_intent(dup_addr, Some(p1_id))
+            .expect("old intent present")
+            .outstanding_punch_replies,
+        0,
+        "pre-handover answer must have decremented outstanding_punch_replies to 0"
+    );
+
+    // Handover to new TCP targeting same P1
+    let (mut tcp_new, task_new) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), dup_addr, shutdown.clone());
+    let _ = tcp_new.recv_frame_timeout(Duration::from_secs(1)).await;
+    tcp_new
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: p1_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_p1, Duration::from_secs(1))
+        .await
+        .expect("P1 receives new PunchHole");
+
+    // Late duplicate PunchHoleSent from old round MUST be blocked during ambiguity window!
+    signal
+        .handle_punch_hole_sent(
+            PunchHoleSent {
+                socket_addr: Bytes::from(AddrMangle::encode(dup_addr)),
+                id: p1_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                webrtc_sdp_answer: "old-duplicate-answer".to_owned(),
+                ..Default::default()
+            },
+            addr_p1,
+            false,
+        )
+        .await;
+    assert!(
+        recv_non_kx_msg(&mut tcp_new, Duration::from_millis(45))
+            .await
+            .is_none(),
+        "S1: late duplicate PunchHoleSent after pre-handover answer MUST be quarantined"
+    );
+
+    // After ambiguity window expires, retry on tcp_new succeeds cleanly
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    tcp_new
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: p1_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_p1, Duration::from_secs(1))
+        .await
+        .expect("P1 receives post-window retry");
+    signal
+        .handle_punch_hole_sent(
+            PunchHoleSent {
+                socket_addr: Bytes::from(AddrMangle::encode(dup_addr)),
+                id: p1_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                webrtc_sdp_answer: "fresh-post-window".to_owned(),
+                ..Default::default()
+            },
+            addr_p1,
+            false,
+        )
+        .await;
+    let recovered = recv_non_kx_msg(&mut tcp_new, Duration::from_secs(1))
+        .await
+        .expect("post-window PunchHoleSent must recover cleanly");
+    assert!(matches!(
+        recovered.union,
+        Some(rendezvous_message::Union::PunchHoleResponse(r))
+            if r.webrtc_sdp_answer == "fresh-post-window"
+                && verify_id_pk(&r.pk, &server_vk).unwrap().pk.as_ref() == p1_pk
+    ));
+
+    // --- Part 2: Cross-target same-address handover + host_id-omitted empty-UUID RelayResponse ---
+    let cross_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 132), 57302));
+    let (mut tcp_c1, task_c1) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), cross_addr, shutdown.clone());
+    let _ = tcp_c1.recv_frame_timeout(Duration::from_secs(1)).await;
+    tcp_c1
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                id: p1_id.to_owned(),
+                uuid: "s1-p1-relay-uuid".to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_p1, Duration::from_secs(1))
+        .await
+        .expect("P1 receives RequestRelay from tcp_c1");
+
+    // New TCP connection reuses `cross_addr` and negotiates with DIFFERENT target P2
+    let (mut tcp_c2, task_c2) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), cross_addr, shutdown.clone());
+    let _ = tcp_c2.recv_frame_timeout(Duration::from_secs(1)).await;
+    tcp_c2
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                id: p2_id.to_owned(),
+                uuid: "s1-p2-relay-uuid".to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_p2, Duration::from_secs(1))
+        .await
+        .expect("P2 receives RequestRelay from tcp_c2");
+
+    // Late unidentifiable empty-UUID RelayResponse WITHOUT host_id (from old target P1) MUST be dropped!
+    signal
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(cross_addr)),
+                uuid: String::new(),
+                version: "1.5.0".to_owned(),
+                union: None,
+                ..Default::default()
+            },
+            addr_p1,
+        )
+        .await;
+    assert!(
+        recv_non_kx_msg(&mut tcp_c2, Duration::from_millis(45))
+            .await
+            .is_none(),
+        "S1: host_id-omitted empty-UUID RelayResponse from old target P1 MUST NOT cross to new target P2"
+    );
+
+    // Correlated RelayResponse(uuid = s1-p2-relay-uuid) from P2 succeeds IMMEDIATELY even inside window!
+    signal
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(cross_addr)),
+                uuid: "s1-p2-relay-uuid".to_owned(),
+                version: "1.5.0".to_owned(),
+                union: Some(relay_response::Union::Id(p2_id.to_owned())),
+                ..Default::default()
+            },
+            addr_p2,
+        )
+        .await;
+    let p2_corr = recv_non_kx_msg(&mut tcp_c2, Duration::from_secs(1))
+        .await
+        .expect("S1: correlated P2 RelayResponse must succeed immediately during P1 window");
+    assert!(matches!(
+        p2_corr.union,
+        Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid == "s1-p2-relay-uuid"
+    ));
+
+    // After P1's ambiguity window expires, an empty-UUID RelayResponse for P2 succeeds cleanly
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    tcp_c2
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                id: p2_id.to_owned(),
+                uuid: "s1-p2-relay-uuid-post".to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_p2, Duration::from_secs(1))
+        .await
+        .expect("P2 receives post-window RequestRelay");
+    signal
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(cross_addr)),
+                uuid: String::new(),
+                version: "1.5.0".to_owned(),
+                union: None,
+                ..Default::default()
+            },
+            addr_p2,
+        )
+        .await;
+    let p2_empty_post = recv_non_kx_msg(&mut tcp_c2, Duration::from_secs(1))
+        .await
+        .expect("S1: post-window empty-UUID RelayResponse for P2 must recover cleanly");
+    assert!(matches!(
+        p2_empty_post.union,
+        Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid.is_empty()
+    ));
+
+    drop((tcp_old, tcp_new, tcp_c1, tcp_c2, host_p1, host_p2));
+    shutdown.cancel();
+    for t in [task_old, task_new, task_c1, task_c2, task_p1, task_p2] {
+        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    }
+    store.close().await;
+}
+
+/// S2: Verifies transactional rollback cleanliness on failed local send (failed UUID/flags do not
+/// linger or poison a subsequent handover retry) AND strict correlation capacity enforcement at the
+/// `MAX_INTENT_CORRELATION_ITEMS` (32 vs 33) boundary before ticket minting or forwarding.
+#[tokio::test]
+async fn s2_failed_send_rollback_cleanliness_and_correlation_capacity_boundary() {
+    let file = NamedTempFile::new().unwrap();
+    let store =
+        Store::connect_sqlite_file(file.path(), MasterKey::generate().db_envelope().unwrap())
+            .await
+            .unwrap();
+    store.migrate().await.unwrap();
+
+    let keys = ServerKeys::generate();
+    let pub_key = keys.public_key_base64().to_owned();
+    let hub = Arc::new(RuntimeHub::new());
+    let (signal, mut udp_rx) = SignalState::new_with_udp_capacity(
+        SignalConfig::default(),
+        keys,
+        Arc::clone(&hub),
+        Arc::new(store.clone()),
+        Arc::new(AllowAllHook),
+        1,
+    );
+    let signal = Arc::new(signal);
+    let shutdown = CancellationToken::new();
+
+    // Part 1: Failed UDP send rolls back `ever_sent_punch_hole`, `has_webrtc_offer`, AND `relay_uuids`
+    let udp_host_id = "692000001";
+    let udp_host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 141), 49401));
+    let ctl_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 141), 57401));
+    let (reg, _) = signal
+        .handle_register_pk(
+            RegisterPk {
+                id: udp_host_id.to_owned(),
+                uuid: Bytes::from_static(b"hw-s2-udp-host"),
+                pk: Bytes::copy_from_slice(&[0xC1u8; 32]),
+                ..Default::default()
+            },
+            udp_host_addr,
+            false,
+        )
+        .await;
+    assert_eq!(reg.result, register_pk_response::Result::Ok as i32);
+
+    // Fill the capacity-1 UDP queue so sends fail
+    assert!(
+        signal
+            .send_udp(RendezvousMessage { union: None }, udp_host_addr)
+            .await
+    );
+
+    let (mut tcp_fail, task_fail) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), ctl_addr, shutdown.clone());
+    let _ = tcp_fail.recv_frame_timeout(Duration::from_secs(1)).await;
+
+    // Failed WebRTC PunchHoleRequest
+    tcp_fail
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: udp_host_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    webrtc_sdp_offer: "v=0-failed-offer".to_owned(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let ph_fail = recv_non_kx_msg(&mut tcp_fail, Duration::from_secs(1))
+        .await
+        .expect("failed PunchHole returns Offline");
+    assert!(matches!(
+        ph_fail.union,
+        Some(rendezvous_message::Union::PunchHoleResponse(r))
+            if r.failure == punch_hole_response::Failure::Offline as i32
+    ));
+
+    // Failed RequestRelay(retryable_uuid)
+    let retryable_uuid = "s2-retryable-after-failed-send-uuid";
+    tcp_fail
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                id: udp_host_id.to_owned(),
+                uuid: retryable_uuid.to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let rr_fail = recv_non_kx_msg(&mut tcp_fail, Duration::from_secs(1))
+        .await
+        .expect("failed RequestRelay returns refuse_reason");
+    assert!(matches!(
+        rr_fail.union,
+        Some(rendezvous_message::Union::RelayResponse(r)) if !r.refuse_reason.is_empty()
+    ));
+    assert!(!hub.has_active_relay_ticket(retryable_uuid));
+
+    let intent_after_fail = hub
+        .match_intent(ctl_addr, Some(udp_host_id))
+        .expect("intent exists");
+    assert!(!intent_after_fail.ever_sent_punch_hole);
+    assert!(!intent_after_fail.has_webrtc_offer);
+    assert!(!intent_after_fail.ever_sent_relay_request);
+    assert!(
+        intent_after_fail.relay_uuids.is_empty(),
+        "S2: failed RequestRelay MUST remove its UUID from intent.relay_uuids"
+    );
+
+    // Drain UDP queue and hand over to a fresh TCP session on same `ctl_addr` retrying the SAME UUID!
+    let _ = udp_rx.recv().await;
+    let (mut tcp_retry, task_retry) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), ctl_addr, shutdown.clone());
+    let _ = tcp_retry.recv_frame_timeout(Duration::from_secs(1)).await;
+    tcp_retry
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                id: udp_host_id.to_owned(),
+                uuid: retryable_uuid.to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let (forwarded_msg, dest) = tokio::time::timeout(Duration::from_secs(1), udp_rx.recv())
+        .await
+        .expect("S2: retry after queue drain forwards RequestRelay to host")
+        .unwrap();
+    assert_eq!(dest, udp_host_addr);
+    assert!(matches!(
+        forwarded_msg.union,
+        Some(rendezvous_message::Union::RequestRelay(r)) if r.uuid == retryable_uuid
+    ));
+    assert!(hub.has_active_relay_ticket(retryable_uuid));
+
+    // Host echoes `retryable_uuid` -> MUST succeed (not poisoned as superseded by the failed send!)
+    signal
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(ctl_addr)),
+                uuid: retryable_uuid.to_owned(),
+                version: "1.5.0".to_owned(),
+                union: Some(relay_response::Union::Id(udp_host_id.to_owned())),
+                ..Default::default()
+            },
+            udp_host_addr,
+        )
+        .await;
+    let retry_ok = recv_non_kx_msg(&mut tcp_retry, Duration::from_secs(1))
+        .await
+        .expect("S2: retry with previously failed-send UUID MUST NOT be poisoned by handover");
+    assert!(matches!(
+        retry_ok.union,
+        Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid == retryable_uuid
+    ));
+
+    // Part 2: Correlation capacity boundary (32 accepted vs 33rd rejected BEFORE ticket/forward)
+    let cap_host_id = "692000002";
+    let cap_host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 142), 49402));
+    let cap_ctl_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 142), 57402));
+    let (mut host_cap, task_host_cap) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), cap_host_addr, shutdown.clone());
+    host_cap
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: cap_host_id.to_owned(),
+                uuid: Bytes::from_static(b"hw-s2-cap-host"),
+                pk: Bytes::copy_from_slice(&[0xC2u8; 32]),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_cap, Duration::from_secs(1))
+        .await
+        .expect("cap host registered");
+
+    let (mut tcp_cap, task_tcp_cap) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), cap_ctl_addr, shutdown.clone());
+    let _ = tcp_cap.recv_frame_timeout(Duration::from_secs(1)).await;
+
+    for idx in 1..=MAX_INTENT_CORRELATION_ITEMS {
+        let uuid = format!("s2-cap-uuid-{idx:02}");
+        tcp_cap
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                    id: cap_host_id.to_owned(),
+                    uuid: uuid.clone(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let fwd = recv_non_kx_msg(&mut host_cap, Duration::from_secs(1))
+            .await
+            .unwrap_or_else(|| panic!("S2: request #{idx} within cap must forward"));
+        assert!(matches!(
+            fwd.union,
+            Some(rendezvous_message::Union::RequestRelay(r)) if r.uuid == uuid
+        ));
+        assert!(hub.has_active_relay_ticket(&uuid));
+
+        // Verify the 32nd accepted UUID echo is recognized and delivered cleanly!
+        if idx == MAX_INTENT_CORRELATION_ITEMS {
+            signal
+                .handle_relay_response(
+                    RelayResponse {
+                        socket_addr: Bytes::from(AddrMangle::encode(cap_ctl_addr)),
+                        uuid: uuid.clone(),
+                        version: "1.5.0".to_owned(),
+                        union: Some(relay_response::Union::Id(cap_host_id.to_owned())),
+                        ..Default::default()
+                    },
+                    cap_host_addr,
+                )
+                .await;
+            let echo_32 = recv_non_kx_msg(&mut tcp_cap, Duration::from_secs(1))
+                .await
+                .expect("S2: 32nd accepted UUID echo must be recognized and delivered");
+            assert!(matches!(
+                echo_32.union,
+                Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid == uuid
+            ));
+        }
+    }
+
+    // 33rd distinct UUID exceeds capacity -> MUST fail closed BEFORE minting ticket or forwarding!
+    let overflow_uuid = "s2-cap-uuid-33-overflow";
+    tcp_cap
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                id: cap_host_id.to_owned(),
+                uuid: overflow_uuid.to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let reject_33 = recv_non_kx_msg(&mut tcp_cap, Duration::from_secs(1))
+        .await
+        .expect("S2: 33rd distinct UUID must return immediate refusal");
+    assert!(matches!(
+        reject_33.union,
+        Some(rendezvous_message::Union::RelayResponse(r)) if !r.refuse_reason.is_empty()
+    ));
+    assert!(
+        !hub.has_active_relay_ticket(overflow_uuid),
+        "S2: rejected 33rd UUID MUST NOT mint a relay ticket"
+    );
+    assert!(
+        recv_non_kx_msg(&mut host_cap, Duration::from_millis(60))
+            .await
+            .is_none(),
+        "S2: rejected 33rd UUID MUST NOT be forwarded to host"
+    );
+
+    drop((tcp_fail, tcp_retry, host_cap, tcp_cap));
+    shutdown.cancel();
+    for t in [task_fail, task_retry, task_host_cap, task_tcp_cap] {
+        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    }
+    store.close().await;
+}
+
+/// Deterministic TCP backpressure test: blocks `deliver_to_controller_for_intent` inside
+/// `tx.reserve().await`, performs a same-address TCP handover while blocked, then restores
+/// writability and proves the stale frame is NEVER sent and its unclaimed relay ticket is revoked.
+#[tokio::test]
+async fn tcp_backpressure_reserve_await_handover_drops_stale_frame_and_revokes_ticket() {
+    let file = NamedTempFile::new().unwrap();
+    let store =
+        Store::connect_sqlite_file(file.path(), MasterKey::generate().db_envelope().unwrap())
+            .await
+            .unwrap();
+    store.migrate().await.unwrap();
+
+    let keys = ServerKeys::generate();
+    let pub_key = keys.public_key_base64().to_owned();
+    let hub = Arc::new(RuntimeHub::new());
+    // Capacity-1 TCP outbound mpsc so we can deterministically block inside `tx.reserve().await`
+    let (signal, _udp_rx) = SignalState::new_with_capacities(
+        SignalConfig::default(),
+        keys,
+        Arc::clone(&hub),
+        Arc::new(store.clone()),
+        Arc::new(AllowAllHook),
+        16,
+        1,
+    );
+    let signal = Arc::new(signal);
+    let shutdown = CancellationToken::new();
+
+    let host_id = "693000001";
+    let host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 151), 49501));
+    let ctl_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 151), 57501));
+    let (mut host_tcp, task_host) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), host_addr, shutdown.clone());
+    host_tcp
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: host_id.to_owned(),
+                uuid: Bytes::from_static(b"hw-bp-host"),
+                pk: Bytes::copy_from_slice(&[0xD1u8; 32]),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host registered");
+
+    // Create controller TCP with a tiny 16-byte duplex buffer so unconsumed writes stall promptly
+    let (client_io, server_io) = tokio::io::duplex(16);
+    let mut ctl_old = FramedStream::new(client_io, 1024 * 1024);
+    let sig_ctl = Arc::clone(&signal);
+    let sd_ctl = shutdown.clone();
+    let task_ctl_old = tokio::spawn(async move {
+        handle_tcp_signal_stream(sig_ctl, server_io, ctl_addr, sd_ctl).await
+    });
+
+    // Drain initial KeyExchange so the write loop is idle, then send PunchHoleRequest
+    let _ = ctl_old.recv_frame_timeout(Duration::from_secs(1)).await;
+    ctl_old
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: host_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host receives PunchHole");
+
+    // Do NOT read from `ctl_old` now!
+    // Frame 1: pops from mpsc(1) into the TCP writer and blocks writing into the 16-byte duplex buffer.
+    // Frame 2: fills the single mpsc(1) slot.
+    let filler_payload = "x".repeat(64);
+    for idx in 1..=2 {
+        signal
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(ctl_addr)),
+                    id: host_id.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    webrtc_sdp_answer: format!("filler-{idx}-{filler_payload}"),
+                    ..Default::default()
+                },
+                host_addr,
+                false,
+            )
+            .await;
+    }
+
+    // Frame 3 (Path-2 RelayResponse): MUST pass verify_reverse_intent, mint ticket, and BLOCK
+    // inside `tx.reserve().await` because the mpsc(1) channel is full!
+    let blocked_uuid = "bp-reserve-await-revoked-uuid";
+    let sig_blocked = Arc::clone(&signal);
+    let blocked_task = tokio::spawn(async move {
+        sig_blocked
+            .handle_relay_response(
+                RelayResponse {
+                    socket_addr: Bytes::from(AddrMangle::encode(ctl_addr)),
+                    uuid: blocked_uuid.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    union: Some(relay_response::Union::Id(host_id.to_owned())),
+                    ..Default::default()
+                },
+                host_addr,
+            )
+            .await;
+    });
+
+    // Give `blocked_task` time to enter `tx.reserve().await` and verify it is genuinely blocked
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !blocked_task.is_finished(),
+        "blocked_task MUST be suspended inside tx.reserve().await while TCP channel is full"
+    );
+    assert!(
+        hub.has_active_relay_ticket(blocked_uuid),
+        "ticket was minted right before entering tx.reserve().await"
+    );
+
+    // Perform same-address TCP handover WHILE `blocked_task` is waiting inside `tx.reserve().await`!
+    let (mut ctl_new, task_ctl_new) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), ctl_addr, shutdown.clone());
+    let _ = ctl_new.recv_frame_timeout(Duration::from_secs(1)).await;
+
+    // Now restore writability on `ctl_old` by draining the 2 pre-handover filler frames
+    let f1 = recv_non_kx_msg(&mut ctl_old, Duration::from_secs(1))
+        .await
+        .expect("filler 1 drained");
+    let f2 = recv_non_kx_msg(&mut ctl_old, Duration::from_secs(1))
+        .await
+        .expect("filler 2 drained");
+    assert!(matches!(
+        f1.union,
+        Some(rendezvous_message::Union::PunchHoleResponse(_))
+    ));
+    assert!(matches!(
+        f2.union,
+        Some(rendezvous_message::Union::PunchHoleResponse(_))
+    ));
+
+    // `blocked_task` wakes from `tx.reserve().await`, re-checks `is_intent_current`, drops the
+    // permit WITHOUT sending Frame 3, and revokes the unclaimed relay ticket!
+    tokio::time::timeout(Duration::from_secs(2), blocked_task)
+        .await
+        .expect("blocked_task finishes once channel frees")
+        .expect("blocked_task does not panic");
+
+    assert!(
+        recv_non_kx_msg(&mut ctl_old, Duration::from_millis(80))
+            .await
+            .is_none(),
+        "stale RelayResponse blocked in tx.reserve().await MUST NOT be written after handover"
+    );
+    assert!(
+        !hub.has_active_relay_ticket(blocked_uuid),
+        "stale RelayResponse dropped after tx.reserve().await MUST revoke its unclaimed relay ticket"
+    );
+
+    drop((ctl_old, ctl_new, host_tcp));
+    shutdown.cancel();
+    for t in [task_ctl_old, task_ctl_new, task_host] {
+        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    }
     store.close().await;
 }

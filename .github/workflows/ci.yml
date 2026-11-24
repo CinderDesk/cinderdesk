@@ -84,6 +84,10 @@ jobs:
         env:
           CINDER_TEST_POSTGRES_URL: postgres://cinderdesk:cinderdesk_ci_password@127.0.0.1:5432/cinderdesk_test
         run: cargo test --workspace -- --nocapture
+      - name: Verify benchmark CLI 3-subcommand isolation against external sentinel DB & non-empty dir
+        run: |
+          cargo build -p cinderdesk
+          node scripts/m2_fleet_bench.mjs --self-test --require-cli-isolation --bin target/debug/cinderdesk
 
   security-audit:
     name: Cargo Security Audit
