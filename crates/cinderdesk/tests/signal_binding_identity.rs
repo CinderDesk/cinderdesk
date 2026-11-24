@@ -335,7 +335,7 @@ async fn run_signal_binding_identity_suite(store: &Store) {
                 hw_uuid: b"p2-nat-uuid-b".to_vec(),
                 pk: vec![0xD4; 32],
                 last_ip: shared_nat_ip.to_string(),
-                updated_at: chrono::Utc::now(),
+                updated_at: time::OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();

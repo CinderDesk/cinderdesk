@@ -716,8 +716,8 @@ async fn f02_f12_f15_sysinfo_secret_scrub_peers_status_filter_and_file_audit_ip(
 }
 
 async fn verify_client_api_peers_acl_and_pagination(store: &Store, router: &axum::Router) {
-    use chrono::Utc;
     use cinder_core::{PeerRecord, RegisterPkOutcome};
+    use time::OffsetDateTime;
     use uuid::Uuid;
 
     let pwd = hash_password("ApiAclPass!123").unwrap();
@@ -778,7 +778,7 @@ async fn verify_client_api_peers_acl_and_pagination(store: &Store, router: &axum
                 hw_uuid: hw.to_vec(),
                 pk: vec![pk_b; 32],
                 last_ip: "198.51.100.94".to_owned(),
-                updated_at: Utc::now(),
+                updated_at: OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();
@@ -794,8 +794,8 @@ async fn verify_client_api_peers_acl_and_pagination(store: &Store, router: &axum
     let ug_id = Uuid::now_v7();
     let acl_direct_id = Uuid::now_v7();
     let acl_group_id = Uuid::now_v7();
-    let now_utc = Utc::now();
-    let now_ms = now_utc.timestamp_millis();
+    let now_utc = OffsetDateTime::now_utc();
+    let now_ms = cinder_core::to_unix_timestamp_millis(now_utc);
 
     if let Some(sq) = store.as_sqlite() {
         sqlx::query("INSERT INTO device_groups (id, name, name_norm, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")

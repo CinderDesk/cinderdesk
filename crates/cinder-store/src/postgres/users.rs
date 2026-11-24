@@ -3,11 +3,11 @@ use crate::models::{
     AuthenticatedClient, CreateTokenInput, CreateUserInput, Page, SecurityAuditInput, User,
 };
 use crate::postgres::{PgStore, is_pg_unique_violation, parse_uuid};
-use chrono::{DateTime, Utc};
 use cinder_core::{hash_password, normalize_identifier, validate_username};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -22,9 +22,9 @@ struct PgUserRow {
     totp_enabled: bool,
     token_version: i64,
     note: Option<String>,
-    last_login_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    last_login_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 impl<'r> FromRow<'r, PgRow> for PgUserRow {
@@ -81,9 +81,9 @@ struct PgAuthTokenJoinedRow {
     totp_enabled: bool,
     token_version: i64,
     note: Option<String>,
-    last_login_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    last_login_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 impl<'r> FromRow<'r, PgRow> for PgAuthTokenJoinedRow {
@@ -137,7 +137,7 @@ impl PgStore {
 
         let id = Uuid::now_v7();
         let id_str = id.to_string();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         let mut tx = self.pool.begin().await?;
         let res = sqlx::query(
@@ -220,7 +220,7 @@ impl PgStore {
 
     pub async fn update_user_last_login(&self, user_id: &str) -> Result<(), StoreError> {
         let uid = parse_uuid(user_id, "user_id")?;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         sqlx::query("UPDATE users SET last_login_at = $1, updated_at = GREATEST(updated_at, $2) WHERE id = $3")
             .bind(now)
             .bind(now)
@@ -266,10 +266,10 @@ impl PgStore {
             None
         };
 
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let marker_json = serde_json::json!({
             "username": trimmed,
-            "completed_at": now.to_rfc3339(),
+            "completed_at": cinder_core::format_rfc3339(now),
         });
 
         let mut tx = self.pool.begin().await?;
@@ -396,7 +396,7 @@ impl PgStore {
     pub async fn create_access_token(&self, input: CreateTokenInput) -> Result<String, StoreError> {
         let uid = parse_uuid(&input.user_id, "user_id")?;
         let id = Uuid::now_v7();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let device_info_val: Option<Value> = input
             .device_info_json
             .as_deref()
@@ -458,7 +458,7 @@ impl PgStore {
         &self,
         token_hash: &str,
     ) -> Result<Option<AuthenticatedClient>, StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let row: Option<PgAuthTokenJoinedRow> = sqlx::query_as(
             "SELECT t.id AS token_id, t.peer_id AS token_peer_id,
                     u.id, u.username, u.email, u.display_name, u.password_hash, u.role,
@@ -503,7 +503,7 @@ impl PgStore {
     }
 
     pub async fn revoke_token_by_hash(&self, token_hash: &str) -> Result<bool, StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let res = sqlx::query(
             "UPDATE access_tokens SET revoked_at = $1 WHERE token_hash = $2 AND revoked_at IS NULL",
         )

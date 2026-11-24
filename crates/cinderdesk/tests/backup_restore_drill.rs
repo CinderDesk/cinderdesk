@@ -45,7 +45,7 @@ async fn seed_pre_backup_state(store: &Store) -> String {
             hw_uuid: b"hw-dr-historical-777".to_vec(),
             pk: HISTORICAL_PK.to_vec(),
             last_ip: "198.51.100.77".to_owned(),
-            updated_at: chrono::Utc::now(),
+            updated_at: time::OffsetDateTime::now_utc(),
         })
         .await
         .expect("register historical device");

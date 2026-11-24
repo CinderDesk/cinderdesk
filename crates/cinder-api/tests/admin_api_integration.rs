@@ -880,9 +880,9 @@ async fn internal_metrics_endpoint_renders_prometheus_and_enforces_optional_bear
 /// the transferred device to intermediate owner B's live SSE stream.
 #[tokio::test]
 async fn sse_out_of_order_ownership_transfers_reload_authoritative_db_state() {
-    use chrono::Utc;
     use cinder_core::{AuthzEvent, PeerRecord};
     use futures_util::StreamExt;
+    use time::OffsetDateTime;
 
     let (_tmp, store, hub, router) = setup_admin_env().await;
 
@@ -927,7 +927,7 @@ async fn sse_out_of_order_ownership_transfers_reload_authoritative_db_state() {
             hw_uuid: b"hw-abc".to_vec(),
             pk: vec![0x31; 32],
             last_ip: "10.0.0.10".to_owned(),
-            updated_at: Utc::now(),
+            updated_at: OffsetDateTime::now_utc(),
         })
         .await
         .unwrap();
@@ -1187,7 +1187,7 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename() {
             device_id: b.device_id,
             binding_version: b.binding_version - 1,
         });
-    let stale_old_obs_time = chrono::Utc::now();
+    let stale_old_obs_time = time::OffsetDateTime::now_utc();
     store
         .upsert_peer(PeerRecord {
             peer_id: "700100001".to_owned(),
@@ -1195,7 +1195,7 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename() {
             hw_uuid: b"other-device".to_vec(),
             pk: vec![0x99; 32],
             last_ip: "203.0.113.99".to_owned(),
-            updated_at: chrono::Utc::now(),
+            updated_at: time::OffsetDateTime::now_utc(),
         })
         .await
         .unwrap();
@@ -1618,7 +1618,7 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename_postgres() {
             hw_uuid: b"pg-other-device".to_vec(),
             pk: vec![0x88; 32],
             last_ip: "203.0.113.88".to_owned(),
-            updated_at: chrono::Utc::now(),
+            updated_at: time::OffsetDateTime::now_utc(),
         })
         .await
         .unwrap();
@@ -2474,7 +2474,7 @@ async fn verify_p1_delete_user_sse_revocation_and_s1_device_cas(
             hw_uuid: b"s1-rest-hw-a".to_vec(),
             pk: vec![0x31; 32],
             last_ip: "198.51.100.31".to_owned(),
-            updated_at: chrono::Utc::now(),
+            updated_at: time::OffsetDateTime::now_utc(),
         })
         .await
         .unwrap();
@@ -2514,7 +2514,7 @@ async fn verify_p1_delete_user_sse_revocation_and_s1_device_cas(
             hw_uuid: b"s1-rest-hw-b".to_vec(),
             pk: vec![0x32; 32],
             last_ip: "198.51.100.32".to_owned(),
-            updated_at: chrono::Utc::now(),
+            updated_at: time::OffsetDateTime::now_utc(),
         })
         .await
         .unwrap();

@@ -1,6 +1,6 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page<T> {
@@ -20,9 +20,12 @@ pub struct User {
     pub totp_enabled: bool,
     pub token_version: i64,
     pub note: Option<String>,
-    pub last_login_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_login_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 impl User {
@@ -59,7 +62,7 @@ pub struct CreateTokenInput {
     pub device_uuid: Option<Vec<u8>>,
     pub device_info_json: Option<String>,
     pub created_ip: Option<String>,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,10 +91,14 @@ pub struct Device {
     pub info_json: Option<Value>,
     pub status: String,
     pub note: Option<String>,
-    pub last_seen_at: Option<DateTime<Utc>>,
-    pub http_last_seen_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_seen_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub http_last_seen_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone)]
@@ -251,8 +258,10 @@ pub struct ConnectionAuditRecord {
     pub relay_mode: Option<String>,
     pub bytes_tx: Option<i64>,
     pub bytes_rx: Option<i64>,
-    pub opened_at: DateTime<Utc>,
-    pub closed_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub opened_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub closed_at: Option<OffsetDateTime>,
     pub duration_ms: Option<i64>,
 }
 
@@ -267,7 +276,8 @@ pub struct FileAuditRecord {
     pub direction: i32,
     pub is_file: bool,
     pub path: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -334,5 +344,6 @@ pub struct SecurityAuditRecord {
     pub target_type: Option<String>,
     pub target_id: Option<String>,
     pub metadata_json: Option<Value>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }

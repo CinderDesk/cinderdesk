@@ -4,12 +4,12 @@ use crate::models::{
     SecurityAuditRecord, UpdateDeviceAdminInput, UpdateUserAdminInput, User,
 };
 use crate::sqlite::{SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms};
-use chrono::{DateTime, Utc};
 use cinder_core::{PeerBinding, Principal, normalize_identifier};
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{FromRow, Row};
 use std::collections::{HashMap, HashSet};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -256,7 +256,7 @@ impl SqliteStore {
         expected_token_version: i64,
         token_hash: &str,
         created_ip: Option<&str>,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(String, String), StoreError> {
         let id = Uuid::now_v7().to_string();
@@ -423,7 +423,7 @@ impl SqliteStore {
         old_token_hash: &str,
         new_token_hash: &str,
         created_ip: Option<&str>,
-        new_expires_at: DateTime<Utc>,
+        new_expires_at: OffsetDateTime,
     ) -> Result<User, StoreError> {
         let now = now_ms();
         let new_id = Uuid::now_v7().to_string();

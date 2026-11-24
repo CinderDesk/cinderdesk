@@ -1670,7 +1670,7 @@ mod tests {
                 hw_uuid: b"hw-9001".to_vec(),
                 pk: vec![0x42; 32],
                 last_ip: "127.0.0.1".to_owned(),
-                updated_at: chrono::Utc::now(),
+                updated_at: time::OffsetDateTime::now_utc(),
             },
         });
 

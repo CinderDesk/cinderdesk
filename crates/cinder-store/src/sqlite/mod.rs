@@ -6,9 +6,9 @@ pub mod users;
 
 use crate::error::StoreError;
 use crate::models::{CanaryCheckStatus, WalCheckpointReport};
-use chrono::{DateTime, Utc};
 use cinder_core::{
     CoreError, CryptoEnvelope, PeerBinding, PeerRecord, PeerStore, RegisterPkOutcome,
+    from_unix_timestamp_millis, to_unix_timestamp_millis,
 };
 use sqlx::SqlitePool;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use time::OffsetDateTime;
 use tracing::info;
 
 const MASTER_KEY_CANARY_KEY: &str = "security.master_key_canary";
@@ -95,19 +96,19 @@ fn sqlite_migrator() -> Migrator {
 
 /// Explicit epoch-millisecond conversion (SQLite `INTEGER` timestamp contract).
 #[must_use]
-pub fn dt_to_ms(dt: DateTime<Utc>) -> i64 {
-    dt.timestamp_millis()
+pub fn dt_to_ms(dt: OffsetDateTime) -> i64 {
+    to_unix_timestamp_millis(dt)
 }
 
 /// Explicit epoch-millisecond decoding preserving sub-second millisecond precision.
 #[must_use]
-pub fn ms_to_dt(ms: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(ms).unwrap_or(DateTime::UNIX_EPOCH)
+pub fn ms_to_dt(ms: i64) -> OffsetDateTime {
+    from_unix_timestamp_millis(ms)
 }
 
 #[must_use]
 pub fn now_ms() -> i64 {
-    dt_to_ms(Utc::now())
+    dt_to_ms(OffsetDateTime::now_utc())
 }
 
 /// Native SQLite storage engine with split read/write pools over WAL mode and

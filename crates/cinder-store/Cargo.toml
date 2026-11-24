@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-chrono.workspace = true
+time.workspace = true
 cinder-core.workspace = true
 metrics.workspace = true
 serde.workspace = true

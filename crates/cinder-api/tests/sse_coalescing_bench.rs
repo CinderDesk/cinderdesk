@@ -1,6 +1,5 @@
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use chrono::Utc;
 use cinder_api::{ApiState, build_router};
 use cinder_core::{
     ApiConfig, AuthzEvent, MasterKey, PeerRecord, RegisterPkOutcome, RuntimeHub, ServerSetupInfo,
@@ -15,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
@@ -217,7 +217,7 @@ async fn perf2_multi_subscriber_sse_1_5_10_benchmark_and_security() {
                 hw_uuid: format!("hw-sse-bench-{i:03}").into_bytes(),
                 pk: vec![(i as u8).wrapping_add(1); 32],
                 last_ip: "198.51.100.200".to_owned(),
-                updated_at: Utc::now(),
+                updated_at: OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();

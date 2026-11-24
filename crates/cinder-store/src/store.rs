@@ -9,7 +9,6 @@ use crate::models::{
 };
 use crate::postgres::{PgLeaderLock, PgStore};
 use crate::sqlite::SqliteStore;
-use chrono::{DateTime, Utc};
 use cinder_core::{
     CompletedSession, CoreError, CryptoEnvelope, DirtyPresence, PeerBinding, PeerRecord, PeerStore,
     Principal, RegisterPkOutcome,
@@ -17,6 +16,7 @@ use cinder_core::{
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
+use time::OffsetDateTime;
 
 /// Zero-overhead dual-engine storage dispatcher (`ARCHITECTURE.md` §5.1).
 /// No `sqlx::AnyPool`, no `#[async_trait]` heap boxing — static enum dispatch via `delegate_store!`.
@@ -486,7 +486,7 @@ impl Store {
         expected_token_version: i64,
         token_hash: &str,
         created_ip: Option<&str>,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(String, String), StoreError> {
         delegate_store!(
@@ -507,7 +507,7 @@ impl Store {
         old_token_hash: &str,
         new_token_hash: &str,
         created_ip: Option<&str>,
-        new_expires_at: DateTime<Utc>,
+        new_expires_at: OffsetDateTime,
     ) -> Result<User, StoreError> {
         delegate_store!(
             self,

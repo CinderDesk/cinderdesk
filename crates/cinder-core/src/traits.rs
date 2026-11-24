@@ -1,9 +1,9 @@
 use crate::{AttemptId, CoreError, PeerBinding, UserId};
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::net::SocketAddr;
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
@@ -13,7 +13,8 @@ pub struct PeerRecord {
     pub hw_uuid: Vec<u8>,
     pub pk: Vec<u8>,
     pub last_ip: String,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

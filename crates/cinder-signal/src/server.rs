@@ -3,7 +3,6 @@ use crate::nat_online::handle_nat_online_stream;
 use crate::tcp::handle_tcp_signal_stream;
 use crate::udp::run_udp_loop;
 use bytes::Bytes;
-use chrono::Utc;
 use cinder_core::{
     AdmissionDecision, AdmissionHook, AttemptId, CallerIdentity, ConnectionRequestContext,
     IntentUpsertRequest, PeerBinding, PeerRecord, PeerStore, PendingConnectionIntent, RelayTicket,
@@ -21,6 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
+use time::OffsetDateTime;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -595,7 +595,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             hw_uuid: rk.uuid.to_vec(),
             pk: rk.pk.to_vec(),
             last_ip: ip_str,
-            updated_at: Utc::now(),
+            updated_at: OffsetDateTime::now_utc(),
         };
         let binding = match self.peer_store.register_peer_pk_with_binding(record).await {
             Ok((cinder_core::RegisterPkOutcome::Ok, binding)) => binding,

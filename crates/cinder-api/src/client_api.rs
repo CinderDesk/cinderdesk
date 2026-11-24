@@ -8,7 +8,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
-use chrono::{Duration, Utc};
 use cinder_core::{generate_opaque_token, hash_token_sha256, verify_password};
 use cinder_store::{
     AddAbPeerInput, AddressBookPeer, AddressBookProfile, AddressBookTag, ConnAuditInput,
@@ -17,6 +16,7 @@ use cinder_store::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use time::{Duration, OffsetDateTime};
 use tracing::{debug, warn};
 
 const CLIENT_TOKEN_TTL_DAYS: i64 = 30;
@@ -466,7 +466,7 @@ async fn login(
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let device_uuid = decode_optional_uuid(req.uuid.as_deref());
     let device_info_json = req.device_info.as_ref().map(Value::to_string);
-    let expires_at = Utc::now() + Duration::days(CLIENT_TOKEN_TTL_DAYS);
+    let expires_at = OffsetDateTime::now_utc() + Duration::days(CLIENT_TOKEN_TTL_DAYS);
 
     match state
         .store

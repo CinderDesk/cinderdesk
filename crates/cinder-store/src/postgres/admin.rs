@@ -5,12 +5,12 @@ use crate::models::{
 };
 use crate::postgres::devices::PgDeviceJoinedRow;
 use crate::postgres::{PgStore, is_pg_unique_violation, parse_uuid};
-use chrono::{DateTime, Utc};
 use cinder_core::{PeerBinding, Principal, normalize_identifier};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -25,9 +25,9 @@ struct PgAdminUserRow {
     totp_enabled: bool,
     token_version: i64,
     note: Option<String>,
-    last_login_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    last_login_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 impl<'r> FromRow<'r, PgRow> for PgAdminUserRow {
@@ -76,8 +76,8 @@ struct PgRefreshTokenRow {
     user_id: Uuid,
     family_id: Option<String>,
     replaced_by_id: Option<String>,
-    expires_at: DateTime<Utc>,
-    revoked_at: Option<DateTime<Utc>>,
+    expires_at: OffsetDateTime,
+    revoked_at: Option<OffsetDateTime>,
 }
 
 impl<'r> FromRow<'r, PgRow> for PgRefreshTokenRow {
@@ -103,7 +103,7 @@ struct PgSecurityAuditRow {
     target_type: Option<String>,
     target_id: Option<String>,
     metadata_json: Option<Value>,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
 }
 
 impl<'r> FromRow<'r, PgRow> for PgSecurityAuditRow {
@@ -145,13 +145,13 @@ impl PgStore {
         expected_token_version: i64,
         token_hash: &str,
         created_ip: Option<&str>,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(String, String), StoreError> {
         let uid = parse_uuid(user_id, "user_id")?;
         let id = Uuid::now_v7();
         let family_id = Uuid::now_v7().to_string();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         let mut tx = self.pool.begin().await?;
         // N09: Acquire FOR NO KEY UPDATE upfront so concurrent logins for the same user
@@ -291,7 +291,7 @@ impl PgStore {
         user_id: Uuid,
         known_family_id: Option<&str>,
         already_locked_id: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<u64, StoreError> {
         let mut locked: HashSet<String> = HashSet::new();
         locked.insert(already_locked_id.to_owned());
@@ -362,9 +362,9 @@ impl PgStore {
         old_token_hash: &str,
         new_token_hash: &str,
         created_ip: Option<&str>,
-        new_expires_at: DateTime<Utc>,
+        new_expires_at: OffsetDateTime,
     ) -> Result<User, StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let new_id = Uuid::now_v7();
 
         let mut tx = self.pool.begin().await?;
@@ -505,7 +505,7 @@ impl PgStore {
         &self,
         token_hash: &str,
     ) -> Result<bool, StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut tx = self.pool.begin().await?;
         let hint: Option<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
             "SELECT id, user_id, family_id FROM access_tokens
@@ -648,7 +648,7 @@ impl PgStore {
         let Ok(uid) = Uuid::parse_str(user_id.trim()) else {
             return Err(StoreError::NotFound(format!("user {user_id}")));
         };
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut tx = self.pool.begin().await?;
 
         // Serialize admin-role / active-admin invariant checks across concurrent mutations.
@@ -1042,7 +1042,7 @@ impl PgStore {
         input: UpdateDeviceAdminInput,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(Device, Option<String>), StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut tx = self.pool.begin().await?;
 
         let existing: Option<PgDeviceJoinedRow> = sqlx::query_as(
@@ -1227,7 +1227,8 @@ impl PgStore {
         .execute(&mut *tx)
         .await?;
         if res.rows_affected() > 0 {
-            crate::postgres::bump_device_identity_version_tx(&mut tx, Utc::now()).await?;
+            crate::postgres::bump_device_identity_version_tx(&mut tx, OffsetDateTime::now_utc())
+                .await?;
             if let Some(audit_input) = audit {
                 Self::insert_security_audit_tx(&mut tx, audit_input).await?;
             }

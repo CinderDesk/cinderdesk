@@ -1,5 +1,4 @@
 use crate::ids::{AttemptId, SessionId};
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -7,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+use time::OffsetDateTime;
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -45,7 +45,7 @@ pub struct DirtyPresence {
     pub peer_id: String,
     pub binding: Option<PeerBinding>,
     pub last_ip: String,
-    pub last_seen_utc: DateTime<Utc>,
+    pub last_seen_utc: OffsetDateTime,
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +56,7 @@ pub struct PeerPresence {
     pub via_tcp: bool,
     pub online: bool,
     pub last_seen_mono: Instant,
-    pub last_seen_utc: DateTime<Utc>,
+    pub last_seen_utc: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,7 +66,8 @@ pub struct PeerPresenceView {
     pub binding: Option<PeerBinding>,
     pub last_ip: String,
     pub online: bool,
-    pub last_seen_utc: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_seen_utc: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,13 +100,15 @@ pub enum RuntimeEvent {
         #[serde(default)]
         binding: Option<PeerBinding>,
         last_ip: String,
-        observed_at: DateTime<Utc>,
+        #[serde(with = "time::serde::rfc3339")]
+        observed_at: OffsetDateTime,
     },
     PeerOffline {
         peer_id: String,
         #[serde(default)]
         binding: Option<PeerBinding>,
-        observed_at: DateTime<Utc>,
+        #[serde(with = "time::serde::rfc3339")]
+        observed_at: OffsetDateTime,
     },
     SessionOpened {
         session_id: SessionId,
@@ -115,7 +118,8 @@ pub enum RuntimeEvent {
         source_remote_addr: SocketAddr,
         target_peer_id: String,
         can_kick: bool,
-        started_at: DateTime<Utc>,
+        #[serde(with = "time::serde::rfc3339")]
+        started_at: OffsetDateTime,
     },
     SessionClosed {
         session_id: SessionId,
@@ -127,7 +131,8 @@ pub enum RuntimeEvent {
         bytes_tx: u64,
         bytes_rx: u64,
         kicked: bool,
-        closed_at: DateTime<Utc>,
+        #[serde(with = "time::serde::rfc3339")]
+        closed_at: OffsetDateTime,
     },
 }
 
@@ -331,7 +336,7 @@ pub struct ActiveSession {
     pub source_peer_id: Option<String>,
     pub source_remote_addr: SocketAddr,
     pub target_peer_id: String,
-    pub started_at: DateTime<Utc>,
+    pub started_at: OffsetDateTime,
     pub bytes_tx: Arc<AtomicU64>,
     pub bytes_rx: Arc<AtomicU64>,
     pub cancel: CancellationToken,
@@ -347,8 +352,10 @@ pub struct CompletedSession {
     pub source_peer_id: Option<String>,
     pub source_remote_addr: SocketAddr,
     pub target_peer_id: String,
-    pub started_at: DateTime<Utc>,
-    pub closed_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub closed_at: OffsetDateTime,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
     pub kicked: bool,
@@ -461,7 +468,7 @@ impl RuntimeHub {
         via_tcp: bool,
     ) -> Option<u64> {
         let now_mono = Instant::now();
-        let now_utc = Utc::now();
+        let now_utc = OffsetDateTime::now_utc();
         let norm_addr = normalize_socket_addr(socket_addr);
         let ip_str = norm_addr.ip().to_string();
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -526,7 +533,7 @@ impl RuntimeHub {
         socket_addr: SocketAddr,
     ) -> Option<u64> {
         let now_mono = Instant::now();
-        let now_utc = Utc::now();
+        let now_utc = OffsetDateTime::now_utc();
         let norm_addr = normalize_socket_addr(socket_addr);
         let ip_str = norm_addr.ip().to_string();
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -594,7 +601,7 @@ impl RuntimeHub {
         expected_socket_addr: Option<SocketAddr>,
     ) -> u64 {
         let norm_expected_addr = expected_socket_addr.map(normalize_socket_addr);
-        let now_utc = Utc::now();
+        let now_utc = OffsetDateTime::now_utc();
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.peers.get_mut(peer_id)
             && entry.online
@@ -646,7 +653,7 @@ impl RuntimeHub {
 
     fn expire_stale_peers_locked(&self, guard: &mut LinearizedState, ttl: Duration) -> usize {
         let now_mono = Instant::now();
-        let now_utc = Utc::now();
+        let now_utc = OffsetDateTime::now_utc();
         let mut expired: Vec<(String, Option<PeerBinding>)> = Vec::new();
         for (peer_id, entry) in &mut guard.peers {
             if entry.online && now_mono.saturating_duration_since(entry.last_seen_mono) >= ttl {
@@ -1468,7 +1475,7 @@ impl RuntimeHub {
         parent_cancel: &CancellationToken,
     ) -> SessionGuard {
         let session_id = SessionId::new();
-        let started_at = Utc::now();
+        let started_at = OffsetDateTime::now_utc();
         let bytes_tx = Arc::new(AtomicU64::new(0));
         let bytes_rx = Arc::new(AtomicU64::new(0));
         let cancel = parent_cancel.child_token();
@@ -1680,7 +1687,7 @@ pub struct SessionGuard {
     source_peer_id: Option<String>,
     source_remote_addr: SocketAddr,
     target_peer_id: String,
-    started_at: DateTime<Utc>,
+    started_at: OffsetDateTime,
     bytes_tx: Arc<AtomicU64>,
     bytes_rx: Arc<AtomicU64>,
     cancel: CancellationToken,
@@ -1732,7 +1739,7 @@ impl Drop for SessionGuard {
             source_remote_addr: self.source_remote_addr,
             target_peer_id: self.target_peer_id.clone(),
             started_at: self.started_at,
-            closed_at: Utc::now(),
+            closed_at: OffsetDateTime::now_utc(),
             bytes_tx: self.bytes_tx.load(Ordering::Acquire),
             bytes_rx: self.bytes_rx.load(Ordering::Acquire),
             kicked: self.kicked.load(Ordering::Acquire),

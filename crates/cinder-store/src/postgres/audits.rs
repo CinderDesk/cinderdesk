@@ -3,11 +3,11 @@ use crate::models::{
     ConnAuditInput, ConnectionAuditRecord, FileAuditInput, FileAuditRecord, SecurityAuditInput,
 };
 use crate::postgres::{PgStore, is_pg_unique_violation};
-use chrono::{DateTime, Utc};
 use cinder_core::CompletedSession;
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -28,8 +28,8 @@ struct PgConnAuditRow {
     relay_mode: Option<String>,
     bytes_tx: Option<i64>,
     bytes_rx: Option<i64>,
-    opened_at: DateTime<Utc>,
-    closed_at: Option<DateTime<Utc>>,
+    opened_at: OffsetDateTime,
+    closed_at: Option<OffsetDateTime>,
     duration_ms: Option<i64>,
 }
 
@@ -96,7 +96,7 @@ struct PgFileAuditRow {
     direction: i16,
     is_file: bool,
     path: String,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
 }
 
 impl<'r> FromRow<'r, PgRow> for PgFileAuditRow {
@@ -136,7 +136,7 @@ impl From<PgFileAuditRow> for FileAuditRecord {
 impl PgStore {
     pub async fn record_conn_audit(&self, input: ConnAuditInput) -> Result<bool, StoreError> {
         let id = Uuid::now_v7();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let is_close = input.action.as_deref() == Some("close");
         // N14: Enforce consistent i16 range validation across both SQLite and PostgreSQL.
         let conn_type_i16 = match input.conn_type {
@@ -179,7 +179,7 @@ impl PgStore {
         }
 
         if is_close && let Some(cid) = input.conn_id.as_deref() {
-            let prior: Option<(Uuid, DateTime<Utc>)> = if let Some(sid) = close_sid {
+            let prior: Option<(Uuid, OffsetDateTime)> = if let Some(sid) = close_sid {
                 sqlx::query_as(
                     "SELECT id, opened_at
                      FROM connection_audits
@@ -202,7 +202,7 @@ impl PgStore {
             } else {
                 // Single-snapshot `FOR UPDATE` fetch of the exact candidate set; count ambiguity
                 // and collect the exact IDs to seal from this single locked set (R07).
-                let candidates: Vec<(Uuid, Option<String>, DateTime<Utc>)> = sqlx::query_as(
+                let candidates: Vec<(Uuid, Option<String>, OffsetDateTime)> = sqlx::query_as(
                     "SELECT id, action, opened_at
                      FROM connection_audits
                      WHERE source = 'client_report'
@@ -243,7 +243,10 @@ impl PgStore {
             if let Some((orig_id, orig_opened_at)) = prior {
                 opened_at = orig_opened_at;
                 closed_at = Some(now);
-                duration_ms = Some((now - orig_opened_at).num_milliseconds().max(0));
+                duration_ms = Some(
+                    i64::try_from((now - orig_opened_at).whole_milliseconds().max(0))
+                        .unwrap_or(i64::MAX),
+                );
                 correlated_open_id = Some(orig_id);
             }
         }
@@ -340,9 +343,12 @@ impl PgStore {
         session: &CompletedSession,
     ) -> Result<(), StoreError> {
         let id = Uuid::now_v7();
-        let duration_ms = (session.closed_at - session.started_at)
-            .num_milliseconds()
-            .max(0);
+        let duration_ms = i64::try_from(
+            (session.closed_at - session.started_at)
+                .whole_milliseconds()
+                .max(0),
+        )
+        .unwrap_or(i64::MAX);
         let source_ip = session.source_remote_addr.ip().to_string();
 
         let res = sqlx::query(
@@ -375,7 +381,7 @@ impl PgStore {
 
     pub async fn record_file_audit(&self, input: FileAuditInput) -> Result<bool, StoreError> {
         let id = Uuid::now_v7();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let direction: i16 = if input.direction == 1 { 1 } else { 0 };
         let files_val: Option<Value> = input
             .files_json
@@ -416,7 +422,7 @@ impl PgStore {
         input: SecurityAuditInput<'_>,
     ) -> Result<(), StoreError> {
         let id = Uuid::now_v7();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let meta_val: Option<Value> = input
             .metadata_json
             .and_then(|s| serde_json::from_str(s).ok());

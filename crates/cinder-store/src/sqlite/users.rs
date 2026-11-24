@@ -262,7 +262,7 @@ impl SqliteStore {
         let now = now_ms();
         let marker_json = serde_json::json!({
             "username": trimmed,
-            "completed_at": ms_to_dt(now).to_rfc3339(),
+            "completed_at": cinder_core::format_rfc3339(ms_to_dt(now)),
         })
         .to_string();
 

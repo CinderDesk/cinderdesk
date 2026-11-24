@@ -1,8 +1,8 @@
-use chrono::{DateTime, Duration, Utc};
 use cinder_core::{
     AttemptId, CompletedSession, DirtyPresence, MasterKey, PeerRecord, Principal,
     RegisterPkOutcome, Role, SessionId, hash_password,
 };
+use cinder_core::{parse_rfc3339, to_unix_timestamp_millis};
 use cinder_store::{
     AddAbPeerInput, ConnAuditInput, CreateTokenInput, CreateUserInput, ExpectedDeviceBinding,
     PgLeaderLock, PgLockMonitorOutcome, SecurityAuditInput, Store, StoreError, SysinfoTelemetry,
@@ -11,6 +11,7 @@ use cinder_store::{
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use tempfile::NamedTempFile;
+use time::{Duration, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -27,9 +28,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
     store.health_check().await.expect("health check");
 
     // 1. Sub-second timestamp roundtrip precision
-    let precise_ts = DateTime::parse_from_rfc3339("2026-11-21T08:15:30.789Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let precise_ts = parse_rfc3339("2026-11-21T08:15:30.789Z").unwrap();
     let p1 = PeerRecord {
         peer_id: "500000001".to_owned(),
         binding: None,
@@ -47,8 +46,8 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         .unwrap()
         .unwrap();
     assert_eq!(
-        dev1.last_seen_at.unwrap().timestamp_millis(),
-        precise_ts.timestamp_millis()
+        to_unix_timestamp_millis(dev1.last_seen_at.unwrap()),
+        to_unix_timestamp_millis(precise_ts)
     );
 
     // 1b. S3: One-time bootstrap admin on fresh empty DB
@@ -203,7 +202,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
             hw_uuid: b"hw-alpha".to_vec(),
             pk: vec![0xAA; 32],
             last_ip: "198.51.100.21".to_owned(),
-            updated_at: Utc::now(),
+            updated_at: OffsetDateTime::now_utc(),
         }),
         s2.register_peer_pk_atomic(PeerRecord {
             peer_id: "500000002".to_owned(),
@@ -211,7 +210,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
             hw_uuid: b"hw-beta".to_vec(),
             pk: vec![0xBB; 32],
             last_ip: "198.51.100.22".to_owned(),
-            updated_at: Utc::now(),
+            updated_at: OffsetDateTime::now_utc(),
         })
     );
     let o1 = r1.unwrap();
@@ -298,7 +297,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
             peer_id: "500000001".to_owned(),
             binding: stale_binding,
             last_ip: "10.0.0.9".to_owned(),
-            last_seen_utc: Utc::now() + Duration::seconds(60),
+            last_seen_utc: OffsetDateTime::now_utc() + Duration::seconds(60),
         }])
         .await
         .unwrap();
@@ -393,10 +392,10 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
     // 7. DB constraints: duplicate `everyone` rule & cross-AB tagging MUST be rejected on BOTH engines
     let shared_ab_id = Uuid::now_v7();
     let other_ab_id = Uuid::now_v7();
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     match store {
         Store::Sqlite(sq) => {
-            let now_ms = now.timestamp_millis();
+            let now_ms = to_unix_timestamp_millis(now);
             for ab in [shared_ab_id, other_ab_id] {
                 sqlx::query("INSERT INTO address_books (id, kind, name, created_at, updated_at) VALUES (?, 'shared', 'Shared', ?, ?)")
                     .bind(ab.to_string()).bind(now_ms).bind(now_ms)
@@ -489,8 +488,8 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         source_peer_id: None,
         source_remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 4444)),
         target_peer_id: "500000001".to_owned(),
-        started_at: Utc::now() - Duration::seconds(5),
-        closed_at: Utc::now(),
+        started_at: OffsetDateTime::now_utc() - Duration::seconds(5),
+        closed_at: OffsetDateTime::now_utc(),
         bytes_tx: 4096,
         bytes_rx: 8192,
         kicked: false,
@@ -540,7 +539,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
             alice.token_version,
             "rt-hash-1",
             Some("127.0.0.1"),
-            Utc::now() + Duration::days(7),
+            OffsetDateTime::now_utc() + Duration::days(7),
             None,
         )
         .await
@@ -550,7 +549,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
             "rt-hash-1",
             "rt-hash-2",
             Some("127.0.0.1"),
-            Utc::now() + Duration::days(7),
+            OffsetDateTime::now_utc() + Duration::days(7),
         )
         .await
         .unwrap();
@@ -562,7 +561,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 "rt-hash-1",
                 "rt-hash-3",
                 None,
-                Utc::now() + Duration::days(7)
+                OffsetDateTime::now_utc() + Duration::days(7)
             )
             .await
             .unwrap_err(),
@@ -574,7 +573,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 "rt-hash-2",
                 "rt-hash-4",
                 None,
-                Utc::now() + Duration::days(7)
+                OffsetDateTime::now_utc() + Duration::days(7)
             )
             .await
             .unwrap_err(),
@@ -606,7 +605,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 device_uuid: None,
                 device_info_json: None,
                 created_ip: None,
-                expires_at: Utc::now() + Duration::days(1),
+                expires_at: OffsetDateTime::now_utc() + Duration::days(1),
             })
             .await
             .unwrap_err(),
@@ -1019,7 +1018,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 admin_fresh.token_version,
                 "r06-normal-tok",
                 Some("127.0.0.1"),
-                Utc::now() + Duration::days(7),
+                OffsetDateTime::now_utc() + Duration::days(7),
                 None,
             )
             .await
@@ -1030,7 +1029,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 alice_fresh.token_version,
                 "r06-alice-tok",
                 Some("127.0.0.1"),
-                Utc::now() + Duration::days(7),
+                OffsetDateTime::now_utc() + Duration::days(7),
                 None,
             )
             .await
@@ -1040,8 +1039,8 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         // Case A: Legacy NULL-family root rotated first time -> family_id MUST equal root.id
         // so generation 1, generation 2+, and concurrent revocations use the exact same lock key!
         let null_root_id = Uuid::now_v7();
-        let exp_dt = Utc::now() + Duration::days(7);
-        let now_dt = Utc::now();
+        let exp_dt = OffsetDateTime::now_utc() + Duration::days(7);
+        let now_dt = OffsetDateTime::now_utc();
         match store {
             Store::Sqlite(sq) => {
                 sqlx::query(
@@ -1052,8 +1051,8 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 .bind(null_root_id.to_string())
                 .bind(&admin.id)
                 .bind("r06-null-root-1")
-                .bind(exp_dt.timestamp_millis())
-                .bind(now_dt.timestamp_millis())
+                .bind(to_unix_timestamp_millis(exp_dt))
+                .bind(to_unix_timestamp_millis(now_dt))
                 .execute(sq.write_pool())
                 .await
                 .unwrap();
@@ -1152,9 +1151,9 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 .bind(hist_root.to_string())
                 .bind(&admin.id)
                 .bind(hist_child.to_string())
-                .bind(now_dt.timestamp_millis())
-                .bind(exp_dt.timestamp_millis())
-                .bind(now_dt.timestamp_millis())
+                .bind(to_unix_timestamp_millis(now_dt))
+                .bind(to_unix_timestamp_millis(exp_dt))
+                .bind(to_unix_timestamp_millis(now_dt))
                 .execute(sq.write_pool())
                 .await
                 .unwrap();
@@ -1167,9 +1166,9 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 .bind(&admin.id)
                 .bind(&hist_child_fam)
                 .bind(hist_leaf.to_string())
-                .bind(now_dt.timestamp_millis())
-                .bind(exp_dt.timestamp_millis())
-                .bind(now_dt.timestamp_millis())
+                .bind(to_unix_timestamp_millis(now_dt))
+                .bind(to_unix_timestamp_millis(exp_dt))
+                .bind(to_unix_timestamp_millis(now_dt))
                 .execute(sq.write_pool())
                 .await
                 .unwrap();
@@ -1181,8 +1180,8 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 .bind(hist_leaf.to_string())
                 .bind(&admin.id)
                 .bind(&hist_child_fam)
-                .bind(exp_dt.timestamp_millis())
-                .bind(now_dt.timestamp_millis())
+                .bind(to_unix_timestamp_millis(exp_dt))
+                .bind(to_unix_timestamp_millis(now_dt))
                 .execute(sq.write_pool())
                 .await
                 .unwrap();
@@ -1399,7 +1398,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 hw_uuid: b"s1-hw-device-a".to_vec(),
                 pk: vec![0x11; 32],
                 last_ip: "198.51.100.11".to_owned(),
-                updated_at: Utc::now(),
+                updated_at: OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();
@@ -1428,7 +1427,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 hw_uuid: b"s1-hw-device-b".to_vec(),
                 pk: vec![0x22; 32],
                 last_ip: "198.51.100.22".to_owned(),
-                updated_at: Utc::now(),
+                updated_at: OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();
@@ -1560,7 +1559,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
 
     // --- #10: Relay audit duration_ms clamps backward wall-clock jumps to 0 on both engines ---
     {
-        let t_base = Utc::now();
+        let t_base = OffsetDateTime::now_utc();
         for (label, delta_ms, expected_dur) in [
             ("forward", 2500i64, 2500i64),
             ("equal", 0i64, 0i64),
@@ -1596,12 +1595,12 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                 "#10: relay audit duration mismatch for {label}"
             );
             assert_eq!(
-                rows[0].opened_at.timestamp_millis(),
-                started_at.timestamp_millis()
+                to_unix_timestamp_millis(rows[0].opened_at),
+                to_unix_timestamp_millis(started_at)
             );
             assert_eq!(
-                rows[0].closed_at.unwrap().timestamp_millis(),
-                closed_at.timestamp_millis()
+                to_unix_timestamp_millis(rows[0].closed_at.unwrap()),
+                to_unix_timestamp_millis(closed_at)
             );
         }
     }
@@ -1674,7 +1673,7 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                     hw_uuid: hw.to_vec(),
                     pk: vec![pk_byte; 32],
                     last_ip: "198.51.100.81".to_owned(),
-                    updated_at: Utc::now(),
+                    updated_at: OffsetDateTime::now_utc(),
                 })
                 .await
                 .unwrap();
@@ -1709,8 +1708,8 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         let ug_ops_id = Uuid::now_v7();
         let acl_direct_id = Uuid::now_v7();
         let acl_group_id = Uuid::now_v7();
-        let now_utc = Utc::now();
-        let now_ms = now_utc.timestamp_millis();
+        let now_utc = OffsetDateTime::now_utc();
+        let now_ms = to_unix_timestamp_millis(now_utc);
 
         if let Some(sq) = store.as_sqlite() {
             sqlx::query(
@@ -2492,7 +2491,7 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
         };
         legacy_m2_migrator.run(&raw_pool).await.unwrap();
         // Seed representative rows with MAC addresses inside info_json to verify backfill on upgrade
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = to_unix_timestamp_millis(OffsetDateTime::now_utc());
         sqlx::query(
             "INSERT INTO devices (id, peer_id, mac_address, info_json, created_at, updated_at)
              VALUES (?, '888000111', NULL, '{\"cpu\":\"Intel\",\"mac\":\"11:22:33:44:55:66\"}', ?, ?)",
@@ -2551,7 +2550,7 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
                 hw_uuid: b"keep-me".to_vec(),
                 pk: vec![0x77; 32],
                 last_ip: "198.51.100.88".to_owned(),
-                updated_at: Utc::now(),
+                updated_at: OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();
@@ -2773,14 +2772,19 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
                     n02_user.token_version,
                     &t1,
                     None,
-                    Utc::now() + Duration::days(7),
+                    OffsetDateTime::now_utc() + Duration::days(7),
                     None,
                 )
                 .await
                 .unwrap();
             // Advance T1 -> T2
             store
-                .rotate_admin_refresh_token(&t1, &t2, None, Utc::now() + Duration::days(7))
+                .rotate_admin_refresh_token(
+                    &t1,
+                    &t2,
+                    None,
+                    OffsetDateTime::now_utc() + Duration::days(7),
+                )
                 .await
                 .unwrap();
 
@@ -2796,13 +2800,13 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
                         &t2_c,
                         &t3_c,
                         None,
-                        Utc::now() + Duration::days(7)
+                        OffsetDateTime::now_utc() + Duration::days(7)
                     ),
                     s2.rotate_admin_refresh_token(
                         &t1_c,
                         "n02-replay-out",
                         None,
-                        Utc::now() + Duration::days(7)
+                        OffsetDateTime::now_utc() + Duration::days(7)
                     ),
                 );
                 assert!(matches!(b, Err(StoreError::Forbidden(_))));
@@ -2813,7 +2817,7 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
                         &t2_c,
                         &t3_c,
                         None,
-                        Utc::now() + Duration::days(7)
+                        OffsetDateTime::now_utc() + Duration::days(7)
                     ),
                     s2.revoke_admin_refresh_family_by_hash(&t1_c),
                 );
@@ -2824,7 +2828,12 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
             // Regardless of which transaction committed first, once both finish, T3 MUST NOT be usable!
             if rot_res {
                 let after = store
-                    .rotate_admin_refresh_token(&t3, &t4, None, Utc::now() + Duration::days(7))
+                    .rotate_admin_refresh_token(
+                        &t3,
+                        &t4,
+                        None,
+                        OffsetDateTime::now_utc() + Duration::days(7),
+                    )
                     .await;
                 assert!(
                     matches!(after, Err(StoreError::Forbidden(_))),
@@ -2891,7 +2900,7 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
                 hw_uuid: sig_hw.clone(),
                 pk: sig_pk.clone(),
                 last_ip: "198.51.100.77".to_owned(),
-                updated_at: Utc::now(),
+                updated_at: OffsetDateTime::now_utc(),
             };
 
             let (imp_res, reg_res) = tokio::join!(
@@ -2950,7 +2959,7 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
                     tv,
                     &format!("n09-admin-{i}"),
                     None,
-                    Utc::now() + Duration::days(1),
+                    OffsetDateTime::now_utc() + Duration::days(1),
                     None,
                 )
                 .await
@@ -2968,7 +2977,7 @@ async fn postgres_dual_engine_conformance_and_failover_drill() {
                     device_uuid: None,
                     device_info_json: None,
                     created_ip: None,
-                    expires_at: Utc::now() + Duration::days(1),
+                    expires_at: OffsetDateTime::now_utc() + Duration::days(1),
                 })
                 .await
                 .map(|_| ())

@@ -1,11 +1,12 @@
-use chrono::{DateTime, Utc};
 use cinder_core::{MasterKey, hash_password};
+use cinder_core::{from_unix_timestamp_millis, to_unix_timestamp_millis};
 use cinder_store::sqlite::{dt_to_ms, ms_to_dt};
 use cinder_store::{
     ConnAuditInput, CreateUserInput, FileAuditInput, SqliteStore, SysinfoTelemetry,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tempfile::NamedTempFile;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 async fn temp_store() -> (NamedTempFile, SqliteStore) {
@@ -22,7 +23,7 @@ async fn temp_store() -> (NamedTempFile, SqliteStore) {
 async fn subsecond_epoch_ms_timestamps_roundtrip_precisely() {
     let (_file, store) = temp_store().await;
     let exact_ms: i64 = 1_732_089_600_123;
-    let dt = DateTime::from_timestamp_millis(exact_ms).unwrap();
+    let dt = from_unix_timestamp_millis(exact_ms);
     assert_eq!(dt_to_ms(dt), exact_ms);
     assert_eq!(ms_to_dt(exact_ms), dt);
 
@@ -41,8 +42,8 @@ async fn subsecond_epoch_ms_timestamps_roundtrip_precisely() {
     .unwrap();
 
     let fetched = store.get_user_by_id(&uid).await.unwrap().unwrap();
-    assert_eq!(fetched.created_at.timestamp_millis(), exact_ms);
-    assert_eq!(fetched.created_at.timestamp_subsec_millis(), 123);
+    assert_eq!(to_unix_timestamp_millis(fetched.created_at), exact_ms);
+    assert_eq!(fetched.created_at.millisecond(), 123);
 }
 
 #[tokio::test]
@@ -124,7 +125,7 @@ async fn normalized_case_folding_rejects_ascii_and_unicode_duplicates() {
 #[tokio::test]
 async fn sqlite_constraints_reject_duplicate_everyone_rule_and_cross_ab_tagging() {
     let (_file, store) = temp_store().await;
-    let now = dt_to_ms(Utc::now());
+    let now = dt_to_ms(OffsetDateTime::now_utc());
     let ab1 = Uuid::now_v7().to_string();
     let ab2 = Uuid::now_v7().to_string();
 
@@ -223,7 +224,7 @@ async fn unattended_sysinfo_never_overwrites_admin_ownership_or_status() {
         .unwrap();
 
     let group_id = Uuid::now_v7().to_string();
-    let now = dt_to_ms(Utc::now());
+    let now = dt_to_ms(OffsetDateTime::now_utc());
     sqlx::query(
         "INSERT INTO device_groups (id, name, name_norm, created_at, updated_at)
          VALUES (?, 'Engineering', 'engineering', ?, ?)",
@@ -275,7 +276,7 @@ async fn unattended_sysinfo_never_overwrites_admin_ownership_or_status() {
             hw_uuid: b"hw-1".to_vec(),
             pk: pk.clone(),
             last_ip: "203.0.113.50".to_owned(),
-            updated_at: Utc::now(),
+            updated_at: OffsetDateTime::now_utc(),
         })
         .await
         .unwrap();
@@ -576,8 +577,8 @@ async fn f05_server_relay_audit_is_idempotent_by_session_id() {
         source_peer_id: Some("111000111".to_owned()),
         source_remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 50000)),
         target_peer_id: "222000222".to_owned(),
-        started_at: Utc::now() - chrono::Duration::seconds(10),
-        closed_at: Utc::now(),
+        started_at: OffsetDateTime::now_utc() - time::Duration::seconds(10),
+        closed_at: OffsetDateTime::now_utc(),
         bytes_tx: 1024,
         bytes_rx: 512,
         kicked: false,
@@ -605,8 +606,8 @@ async fn f05_server_relay_audit_is_idempotent_by_session_id() {
         source_peer_id: None,
         source_remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 2), 50001)),
         target_peer_id: "222000222".to_owned(),
-        started_at: Utc::now() - chrono::Duration::seconds(5),
-        closed_at: Utc::now(),
+        started_at: OffsetDateTime::now_utc() - time::Duration::seconds(5),
+        closed_at: OffsetDateTime::now_utc(),
         bytes_tx: 4096,
         bytes_rx: 2048,
         kicked: false,
@@ -824,7 +825,7 @@ async fn f07_import_hbbs_supports_guid_peer_rename_and_isolates_identity_conflic
 
     // Create device 700000004 in target with distinct guid G4, then point G2 at 700000004 in source
     let g4 = vec![0xA4u8; 16];
-    let now_i64 = dt_to_ms(Utc::now());
+    let now_i64 = dt_to_ms(OffsetDateTime::now_utc());
     sqlx::query("INSERT INTO devices (id, legacy_guid, peer_id, created_at, updated_at) VALUES (?, ?, '700000004', ?, ?)")
         .bind(Uuid::now_v7().to_string()).bind(&g4).bind(now_i64).bind(now_i64)
         .execute(store.write_pool()).await.unwrap();
@@ -895,7 +896,7 @@ async fn f09_concurrent_first_register_pk_allows_at_most_one_binding() {
         hw_uuid: b"hw-alpha".to_vec(),
         pk: vec![0xAA; 32],
         last_ip: "198.51.100.1".to_owned(),
-        updated_at: Utc::now(),
+        updated_at: OffsetDateTime::now_utc(),
     };
     let r2 = PeerRecord {
         peer_id: "800000001".to_owned(),
@@ -903,7 +904,7 @@ async fn f09_concurrent_first_register_pk_allows_at_most_one_binding() {
         hw_uuid: b"hw-beta".to_vec(),
         pk: vec![0xBB; 32],
         last_ip: "198.51.100.2".to_owned(),
-        updated_at: Utc::now(),
+        updated_at: OffsetDateTime::now_utc(),
     };
 
     let (res1, res2) = tokio::join!(
@@ -935,8 +936,8 @@ async fn f11_stale_presence_batch_never_regresses_timestamps_or_ip() {
     use cinder_core::{DirtyPresence, PeerRecord};
 
     let (_file, store) = temp_store().await;
-    let t_new = Utc::now();
-    let t_old = t_new - chrono::Duration::seconds(30);
+    let t_new = OffsetDateTime::now_utc();
+    let t_old = t_new - time::Duration::seconds(30);
 
     let (_, binding) = store
         .register_peer_pk_atomic_bound(PeerRecord {
@@ -1086,7 +1087,7 @@ async fn f13_f14_and_shared_ab_precedence_user_over_group_over_everyone() {
     assert_eq!(page.data[0].tags, vec!["ops".to_owned()]);
 
     // Shared AB authorization precedence: User (1=RO) overrides UserGroup (2=RW) and Everyone (2=RW)
-    let now_ms_val = dt_to_ms(Utc::now());
+    let now_ms_val = dt_to_ms(OffsetDateTime::now_utc());
     let shared_ab = Uuid::now_v7().to_string();
     let ug_id = Uuid::now_v7().to_string();
     sqlx::query("INSERT INTO user_groups (id, name, name_norm, created_at, updated_at) VALUES (?, 'Ops', 'ops', ?, ?)")
@@ -1179,7 +1180,7 @@ async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
     };
     m1_migrator.run(&raw_pool).await.unwrap();
 
-    let now = dt_to_ms(Utc::now());
+    let now = dt_to_ms(OffsetDateTime::now_utc());
     // Row A: Legacy HTTP-only row with leaked password in info_json + spoofed hw_uuid (pk IS NULL)
     sqlx::query(
         "INSERT INTO devices (id, peer_id, hw_uuid, pk, info_json, created_at, updated_at)
@@ -1237,7 +1238,7 @@ async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
             hw_uuid: b"real-device-uuid".to_vec(),
             pk: vec![0x11u8; 32],
             last_ip: "198.51.100.1".to_owned(),
-            updated_at: Utc::now(),
+            updated_at: OffsetDateTime::now_utc(),
         })
         .await
         .unwrap();
@@ -1258,7 +1259,7 @@ async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
             hw_uuid: b"attacker-uuid".to_vec(),
             pk: vec![0x22u8; 32],
             last_ip: "198.51.100.2".to_owned(),
-            updated_at: Utc::now(),
+            updated_at: OffsetDateTime::now_utc(),
         })
         .await
         .unwrap();
@@ -1415,7 +1416,7 @@ async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
             old_tv,
             "hash-stale-refresh",
             None,
-            Utc::now() + chrono::Duration::days(1),
+            OffsetDateTime::now_utc() + time::Duration::days(1),
             None,
         )
         .await
@@ -1432,7 +1433,7 @@ async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
             device_uuid: None,
             device_info_json: None,
             created_ip: None,
-            expires_at: Utc::now() + chrono::Duration::days(1),
+            expires_at: OffsetDateTime::now_utc() + time::Duration::days(1),
         })
         .await
         .unwrap_err();

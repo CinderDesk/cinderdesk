@@ -6,7 +6,6 @@ pub mod users;
 
 use crate::error::StoreError;
 use crate::models::CanaryCheckStatus;
-use chrono::Utc;
 use cinder_core::{
     CoreError, CryptoEnvelope, PeerBinding, PeerRecord, PeerStore, RegisterPkOutcome,
 };
@@ -18,6 +17,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -46,7 +46,7 @@ pub enum PgLockMonitorOutcome {
 
 pub(crate) async fn bump_device_identity_version_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    now: chrono::DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<(), StoreError> {
     sqlx::query(
         "INSERT INTO system_settings (key, value_json, updated_at)
@@ -533,7 +533,7 @@ impl PgStore {
             MASTER_KEY_CANARY_PLAINTEXT,
         )?;
         let canary_json = serde_json::json!({ "v": 1, "ct": canary_enc });
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let inserted = sqlx::query(
             "INSERT INTO system_settings (key, value_json, updated_at)
              VALUES ($1, $2, $3)

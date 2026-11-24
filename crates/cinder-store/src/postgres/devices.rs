@@ -1,13 +1,13 @@
 use crate::error::StoreError;
 use crate::models::{Device, DeviceGroupItem, ImportHbbsSummary, Page, SysinfoTelemetry, User};
 use crate::postgres::{PgStore, is_pg_unique_violation, parse_uuid};
-use chrono::{DateTime, Utc};
 use cinder_core::{DirtyPresence, PeerBinding, PeerRecord, RegisterPkOutcome};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{FromRow, Row};
 use std::path::Path;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Shared PostgreSQL advisory-lock key namespace for all mutations touching a device identity
@@ -35,7 +35,7 @@ struct PgPeerCoreRow {
     hw_uuid: Option<Vec<u8>>,
     pk: Option<Vec<u8>>,
     last_ip: Option<String>,
-    updated_at: DateTime<Utc>,
+    updated_at: OffsetDateTime,
 }
 
 impl<'r> FromRow<'r, PgRow> for PgPeerCoreRow {
@@ -79,10 +79,10 @@ pub(crate) struct PgDeviceJoinedRow {
     info_json: Option<Value>,
     status: String,
     note: Option<String>,
-    last_seen_at: Option<DateTime<Utc>>,
-    http_last_seen_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    last_seen_at: Option<OffsetDateTime>,
+    http_last_seen_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 impl<'r> FromRow<'r, PgRow> for PgDeviceJoinedRow {
@@ -395,7 +395,7 @@ impl PgStore {
     }
 
     pub async fn update_sysinfo_telemetry(&self, t: SysinfoTelemetry) -> Result<(), StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let new_id = Uuid::now_v7();
         let info_val: Option<Value> = t
             .info_json
@@ -446,7 +446,7 @@ impl PgStore {
         peer_id: &str,
         http_last_ip: Option<&str>,
     ) -> Result<(), StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let new_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO devices (
@@ -701,7 +701,7 @@ impl PgStore {
         status: &str,
         note: Option<&str>,
     ) -> Result<(), StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let owner_uid = match owner_user_id {
             Some(s) if !s.trim().is_empty() => Some(parse_uuid(s, "owner_user_id")?),
             _ => None,
@@ -761,7 +761,7 @@ impl PgStore {
             ..ImportHbbsSummary::default()
         };
 
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         for row in rows {
             let peer_id = row.id.trim().to_owned();

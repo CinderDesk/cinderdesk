@@ -5,7 +5,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use chrono::Utc;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac as _};
 use rand::RngCore as _;
@@ -14,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::fs;
 use std::path::Path;
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 pub const MASTER_KEY_BYTES: usize = 32;
@@ -214,7 +214,7 @@ impl AdminJwtSigner {
         let claims: AdminJwtClaims = serde_json::from_slice(&payload_bytes)
             .map_err(|_| CoreError::Crypto("invalid JWT claims JSON".to_owned()))?;
 
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         if claims.exp <= now {
             return Err(CoreError::Crypto("JWT token expired".to_owned()));
         }

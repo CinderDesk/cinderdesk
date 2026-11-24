@@ -4,10 +4,10 @@ use crate::models::{
     User,
 };
 use crate::postgres::{PgStore, is_pg_unique_violation, parse_uuid};
-use chrono::{DateTime, Utc};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
 use std::collections::HashMap;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 const DEFAULT_TAG_COLOR: i64 = 4_280_391_411;
@@ -114,7 +114,7 @@ impl PgStore {
         }
 
         let guid = Uuid::now_v7();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let inserted: Option<(Uuid,)> = sqlx::query_as(
             "INSERT INTO address_books (id, kind, owner_user_id, name, created_at, updated_at)
              VALUES ($1, 'personal', $2, 'Personal', $3, $4)
@@ -412,7 +412,7 @@ impl PgStore {
 
         let row_id = Uuid::now_v7();
         let row_id_str = row_id.to_string();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let password_enc = match input.password_plain.as_deref().filter(|s| !s.is_empty()) {
             Some(plain) => Some(self.envelope.encrypt(
                 "address_book_peers",
@@ -485,7 +485,7 @@ impl PgStore {
             ));
         }
         let ab_id = parse_uuid(ab_guid, "ab_guid")?;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         let mut tx = self.pool.begin().await?;
         let existing: Option<(Uuid,)> = sqlx::query_as(
@@ -686,7 +686,7 @@ impl PgStore {
         }
 
         let tag_id = Uuid::now_v7();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         sqlx::query(
             "INSERT INTO address_book_tags (id, ab_id, name, color, created_at)
              VALUES ($1, $2, $3, $4, $5)
@@ -793,7 +793,7 @@ async fn set_peer_tags_tx(
     ab_id: Uuid,
     ab_peer_id: Uuid,
     tags: &[String],
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<(), StoreError> {
     sqlx::query("DELETE FROM address_book_peer_tags WHERE ab_id = $1 AND ab_peer_id = $2")
         .bind(ab_id)

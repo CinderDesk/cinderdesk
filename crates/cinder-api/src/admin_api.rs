@@ -10,7 +10,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
-use chrono::{Duration as ChronoDuration, Utc};
 use cinder_core::{
     AdminAction, AdminJwtClaims, AuthzEvent, PeerBinding, Principal, Role, RuntimeEvent,
     generate_opaque_token, hash_password, hash_token_sha256, verify_password,
@@ -25,6 +24,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tracing::{debug, warn};
 
@@ -192,8 +192,8 @@ impl From<&User> for AdminUserDto {
             is_active: u.is_active,
             totp_enabled: u.totp_enabled,
             note: u.note.clone(),
-            last_login_at: u.last_login_at.map(|d| d.to_rfc3339()),
-            created_at: u.created_at.to_rfc3339(),
+            last_login_at: u.last_login_at.map(cinder_core::format_rfc3339),
+            created_at: cinder_core::format_rfc3339(u.created_at),
         }
     }
 }
@@ -247,10 +247,10 @@ impl From<Device> for AdminDeviceDto {
             device_group_id: d.device_group_id,
             device_group_name: d.device_group_name,
             note: d.note,
-            last_seen_at: d.last_seen_at.map(|t| t.to_rfc3339()),
-            http_last_seen_at: d.http_last_seen_at.map(|t| t.to_rfc3339()),
-            created_at: d.created_at.to_rfc3339(),
-            updated_at: d.updated_at.to_rfc3339(),
+            last_seen_at: d.last_seen_at.map(cinder_core::format_rfc3339),
+            http_last_seen_at: d.http_last_seen_at.map(cinder_core::format_rfc3339),
+            created_at: cinder_core::format_rfc3339(d.created_at),
+            updated_at: cinder_core::format_rfc3339(d.updated_at),
         }
     }
 }
@@ -539,7 +539,7 @@ async fn auth_login(
 
     let raw_refresh = generate_opaque_token();
     let refresh_hash = hash_token_sha256(&raw_refresh);
-    let refresh_exp = Utc::now() + ChronoDuration::days(ADMIN_REFRESH_TTL_DAYS);
+    let refresh_exp = OffsetDateTime::now_utc() + TimeDuration::days(ADMIN_REFRESH_TTL_DAYS);
 
     match state
         .store
@@ -600,7 +600,7 @@ async fn auth_refresh(
 
     let raw_new = generate_opaque_token();
     let new_hash = hash_token_sha256(&raw_new);
-    let new_exp = Utc::now() + ChronoDuration::days(ADMIN_REFRESH_TTL_DAYS);
+    let new_exp = OffsetDateTime::now_utc() + TimeDuration::days(ADMIN_REFRESH_TTL_DAYS);
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
 
     let user = match state
@@ -1033,7 +1033,7 @@ async fn events_stream(
                     "type": "peer.online",
                     "peer_id": peer_id,
                     "last_ip": last_ip,
-                    "observed_at": observed_at.to_rfc3339(),
+                    "observed_at": cinder_core::format_rfc3339(*observed_at),
                 });
                 Some(
                     Event::default()
@@ -1051,7 +1051,7 @@ async fn events_stream(
                     "seq": seq,
                     "type": "peer.offline",
                     "peer_id": peer_id,
-                    "observed_at": observed_at.to_rfc3339(),
+                    "observed_at": cinder_core::format_rfc3339(*observed_at),
                 });
                 Some(
                     Event::default()
@@ -1250,7 +1250,7 @@ async fn events_stream(
                                         "target_peer_id": target_peer_id,
                                         // Match M2 read-only REST contract (`can_kick: false`).
                                         "can_kick": false,
-                                        "started_at": started_at.to_rfc3339(),
+                                        "started_at": cinder_core::format_rfc3339(*started_at),
                                     });
                                     let ev = Event::default()
                                         .event("session")
@@ -1285,7 +1285,7 @@ async fn events_stream(
                                         "bytes_tx": bytes_tx,
                                         "bytes_rx": bytes_rx,
                                         "kicked": kicked,
-                                        "closed_at": closed_at.to_rfc3339(),
+                                        "closed_at": cinder_core::format_rfc3339(*closed_at),
                                     });
                                     let ev = Event::default()
                                         .event("session")
@@ -1858,7 +1858,7 @@ async fn list_sessions(
                 "source_peer_id": s.source_peer_id,
                 "source_ip": s.source_remote_addr.ip().to_string(),
                 "target_peer_id": s.target_peer_id,
-                "started_at": s.started_at.to_rfc3339(),
+                "started_at": cinder_core::format_rfc3339(s.started_at),
                 "bytes_tx": s.bytes_tx.load(std::sync::atomic::Ordering::Relaxed),
                 "bytes_rx": s.bytes_rx.load(std::sync::atomic::Ordering::Relaxed),
                 "can_kick": false, // M2 strictly read-only; live kick activated in Phase 2
@@ -1899,7 +1899,7 @@ async fn list_security_audits(
 // ---------------------------------------------------------------------------
 
 fn sign_user_jwt(state: &ApiState, user: &User) -> Result<String, ApiError> {
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     let claims = AdminJwtClaims {
         sub: user.id.clone(),
         username: user.username.clone(),
