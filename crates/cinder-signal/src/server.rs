@@ -88,7 +88,26 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         peer_store: Arc<P>,
         admission: Arc<A>,
     ) -> (Self, mpsc::Receiver<(RendezvousMessage, SocketAddr)>) {
-        let (udp_tx, udp_rx) = mpsc::channel(UDP_OUTBOUND_CAPACITY);
+        Self::new_with_udp_capacity(
+            config,
+            keys,
+            hub,
+            peer_store,
+            admission,
+            UDP_OUTBOUND_CAPACITY,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_udp_capacity(
+        config: SignalConfig,
+        keys: ServerKeys,
+        hub: Arc<RuntimeHub>,
+        peer_store: Arc<P>,
+        admission: Arc<A>,
+        udp_outbound_capacity: usize,
+    ) -> (Self, mpsc::Receiver<(RendezvousMessage, SocketAddr)>) {
+        let (udp_tx, udp_rx) = mpsc::channel(udp_outbound_capacity.max(1));
         let state = Self {
             config,
             keys,
@@ -289,10 +308,12 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         list[idx].clone()
     }
 
-    pub async fn send_udp(&self, msg: RendezvousMessage, addr: SocketAddr) {
+    pub async fn send_udp(&self, msg: RendezvousMessage, addr: SocketAddr) -> bool {
         if self.udp_tx.try_send((msg, addr)).is_err() {
             warn!(%addr, "dropping outbound UDP signaling message: queue full or closed");
+            return false;
         }
+        true
     }
 
     pub async fn send_to_peer(&self, peer_id: &str, msg: RendezvousMessage) -> bool {
@@ -358,8 +379,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             && !presence.via_tcp
             && (expected_binding.is_none() || presence.binding.as_ref() == expected_binding)
         {
-            self.send_udp(msg, presence.socket_addr).await;
-            return true;
+            return self.send_udp(msg, presence.socket_addr).await;
         }
         false
     }
@@ -375,8 +395,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         {
             return entry.tx.send(msg).await.is_ok();
         }
-        self.send_udp(msg, norm).await;
-        true
+        self.send_udp(msg, norm).await
     }
 
     /// Resolves the concrete transport target owned by `intent`.
@@ -411,20 +430,33 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         delivery: ControllerDelivery,
         msg: RendezvousMessage,
     ) -> bool {
-        // Re-verify intent validity immediately before enqueueing so a concurrent termination
-        // or handover between verification and delivery fails closed.
-        if !self.hub.is_intent_current(
-            intent.controller_addr,
-            intent.controller_conn_id,
-            intent.intent_gen,
-        ) {
-            return false;
-        }
         match delivery {
-            ControllerDelivery::Tcp { tx } => tx.send(msg).await.is_ok(),
-            ControllerDelivery::Udp(addr) => {
-                self.send_udp(msg, addr).await;
+            ControllerDelivery::Tcp { tx } => {
+                // Acquire channel capacity BEFORE re-checking intent validity, then enqueue
+                // synchronously with `permit.send(msg)` so a concurrent termination or handover
+                // while awaiting TCP backpressure can never deliver a stale frame.
+                let Ok(permit) = tx.reserve().await else {
+                    return false;
+                };
+                if !self.hub.is_intent_current(
+                    intent.controller_addr,
+                    intent.controller_conn_id,
+                    intent.intent_gen,
+                ) {
+                    return false;
+                }
+                permit.send(msg);
                 true
+            }
+            ControllerDelivery::Udp(addr) => {
+                if !self.hub.is_intent_current(
+                    intent.controller_addr,
+                    intent.controller_conn_id,
+                    intent.intent_gen,
+                ) {
+                    return false;
+                }
+                self.send_udp(msg, addr).await
             }
         }
     }
@@ -457,11 +489,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         host_id: Option<&str>,
         reply_kind: ReverseReplyKind<'_>,
     ) -> Option<(PendingConnectionIntent, ControllerDelivery)> {
-        let Some(intent) = self.hub.match_intent(controller_addr, host_id) else {
-            self.hub
-                .consume_unmatched_quarantine(controller_addr, host_id, reply_kind);
-            return None;
-        };
+        let intent = self.hub.match_intent(controller_addr, host_id)?;
         if intent.terminated {
             return None;
         }
@@ -1294,9 +1322,11 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             return;
         };
 
-        // Path 2 (Host-initiated relay fallback): host supplies a fresh `rr.uuid`.
+        // Path 2 (Host-initiated relay fallback): host supplies a fresh `rr.uuid` not already
+        // registered by a controller-initiated Path-1 `RequestRelay`.
         // Mint ONLY after intent validity and live controller delivery have been confirmed.
-        let minted_uuid = if !rr.uuid.is_empty() {
+        let is_path1_echo = !rr.uuid.is_empty() && intent.relay_uuids.iter().any(|u| u == &rr.uuid);
+        let minted_uuid = if !rr.uuid.is_empty() && !is_path1_echo {
             let now = Instant::now();
             if !self.hub.mint_relay_ticket(RelayTicket {
                 relay_uuid: rr.uuid.clone(),

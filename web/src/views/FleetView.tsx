@@ -22,6 +22,10 @@ import {
   canApplyFleetFocusRestore,
   doesListOwnActiveFocus,
 } from "../lib/fleetFocus";
+import {
+  type FleetDevicesQueryKey,
+  selectFleetPlaceholderData,
+} from "../lib/fleetQuery";
 import { formatRelativeTime } from "../lib/format";
 import {
   AdmissionBadge,
@@ -486,8 +490,15 @@ export function FleetView({
     return () => window.clearTimeout(timer);
   }, [search]);
 
+  const devicesQueryKey: FleetDevicesQueryKey = [
+    "devices",
+    userId,
+    statusFilter,
+    page,
+    debouncedSearch,
+  ];
   const devicesQuery = useQuery({
-    queryKey: ["devices", userId, statusFilter, page, debouncedSearch],
+    queryKey: devicesQueryKey,
     queryFn: () =>
       adminApi.listDevices({
         search: debouncedSearch || undefined,
@@ -495,7 +506,8 @@ export function FleetView({
         current: page,
         pageSize: FLEET_PAGE_SIZE,
       }),
-    placeholderData: (prev) => prev,
+    placeholderData: (prev, prevQuery) =>
+      selectFleetPlaceholderData(prev, prevQuery?.queryKey, devicesQueryKey),
     staleTime: 15_000,
     refetchInterval: 30_000,
   });
@@ -649,10 +661,20 @@ export function FleetView({
 
   // M2-11: Clamp page back into valid range if deletions shrink the dataset below current page.
   useEffect(() => {
-    if (devicesQuery.data && page > totalPages) {
+    if (
+      devicesQuery.data &&
+      !devicesQuery.isPlaceholderData &&
+      page > totalPages
+    ) {
       setPage(totalPages);
     }
-  }, [devicesQuery.data, page, totalPages, setPage]);
+  }, [
+    devicesQuery.data,
+    devicesQuery.isPlaceholderData,
+    page,
+    totalPages,
+    setPage,
+  ]);
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
@@ -734,6 +756,8 @@ export function FleetView({
               <button
                 key={mode}
                 type="button"
+                aria-pressed={onlineFilter === mode}
+                data-online-filter={mode}
                 onClick={() => setOnlineFilter(mode)}
                 className={`rounded-md px-2.5 py-1 font-medium capitalize transition-colors ${
                   onlineFilter === mode

@@ -1,31 +1,97 @@
-use time::OffsetDateTime;
+use crate::CoreError;
 use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
 
-/// Formats an [`OffsetDateTime`] as an RFC 3339 UTC timestamp string (e.g. `"2026-11-24T01:23:45.678Z"`).
-#[must_use]
-pub fn format_rfc3339(dt: OffsetDateTime) -> String {
-    dt.to_offset(time::UtcOffset::UTC)
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+/// Explicitly supported UTC timestamp range: `-9999-01-01T00:00:00Z` through
+/// `9999-12-31T23:59:59.999999999Z` (RFC 3339 4-digit year range shared by
+/// `time::OffsetDateTime` and PostgreSQL `TIMESTAMPTZ`).
+pub const MIN_SUPPORTED_UNIX_MS: i64 = -377_705_116_800_000;
+pub const MAX_SUPPORTED_UNIX_MS: i64 = 253_402_300_799_999;
+
+/// Formats an [`OffsetDateTime`] as an RFC 3339 UTC timestamp string (e.g. `"2026-11-24T01:23:45.678Z"`),
+/// returning a diagnostic error if normalizing to UTC overflows the supported `-9999..=9999` year range.
+pub fn try_format_rfc3339(dt: OffsetDateTime) -> Result<String, CoreError> {
+    let utc = dt.checked_to_offset(UtcOffset::UTC).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "timestamp {dt} overflows supported RFC 3339 UTC year range (-9999..=9999)"
+        ))
+    })?;
+    utc.format(&Rfc3339)
+        .map_err(|err| CoreError::Validation(format!("failed to format RFC 3339 timestamp: {err}")))
 }
 
-/// Parses an RFC 3339 timestamp string into a UTC [`OffsetDateTime`].
-pub fn parse_rfc3339(raw: &str) -> Result<OffsetDateTime, time::error::Parse> {
-    OffsetDateTime::parse(raw, &Rfc3339).map(|dt| dt.to_offset(time::UtcOffset::UTC))
+/// Formats an [`OffsetDateTime`] as an RFC 3339 UTC string for display/JSON DTOs.
+/// Falls back to formatting in the original offset if UTC normalization would overflow year 9999
+/// rather than silently substituting the Unix epoch (1970).
+#[must_use]
+pub fn format_rfc3339(dt: OffsetDateTime) -> String {
+    try_format_rfc3339(dt)
+        .or_else(|_| dt.format(&Rfc3339))
+        .unwrap_or_else(|_| dt.unix_timestamp().to_string())
+}
+
+/// Parses an RFC 3339 timestamp string into a UTC [`OffsetDateTime`] using checked offset
+/// conversion so out-of-range offsets (e.g. `9999-12-31T23:59:59-01:00`) return an explicit error
+/// instead of panicking.
+pub fn parse_rfc3339(raw: &str) -> Result<OffsetDateTime, CoreError> {
+    let parsed = OffsetDateTime::parse(raw, &Rfc3339).map_err(|err| {
+        CoreError::Validation(format!("invalid RFC 3339 timestamp '{raw}': {err}"))
+    })?;
+    parsed.checked_to_offset(UtcOffset::UTC).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "RFC 3339 timestamp '{raw}' overflows supported UTC year range (-9999..=9999)"
+        ))
+    })
+}
+
+/// Converts an [`OffsetDateTime`] to UTC epoch milliseconds with explicit bounds checking.
+pub fn try_to_unix_timestamp_millis(dt: OffsetDateTime) -> Result<i64, CoreError> {
+    let nanos = dt.unix_timestamp_nanos();
+    let ms = i64::try_from(nanos.div_euclid(1_000_000)).map_err(|_| {
+        CoreError::Validation(format!(
+            "timestamp {dt} overflows i64 UTC epoch milliseconds"
+        ))
+    })?;
+    if !(MIN_SUPPORTED_UNIX_MS..=MAX_SUPPORTED_UNIX_MS).contains(&ms) {
+        return Err(CoreError::Validation(format!(
+            "timestamp {ms} ms is outside supported UTC range ({MIN_SUPPORTED_UNIX_MS}..={MAX_SUPPORTED_UNIX_MS})"
+        )));
+    }
+    Ok(ms)
 }
 
 /// Converts an [`OffsetDateTime`] to UTC epoch milliseconds (matching the SQLite `INTEGER` contract).
 #[must_use]
 pub fn to_unix_timestamp_millis(dt: OffsetDateTime) -> i64 {
     let nanos = dt.unix_timestamp_nanos();
-    i64::try_from(nanos.div_euclid(1_000_000)).unwrap_or(0)
+    i64::try_from(nanos.div_euclid(1_000_000)).unwrap_or(if nanos < 0 {
+        i64::MIN
+    } else {
+        i64::MAX
+    })
+}
+
+/// Decodes UTC epoch milliseconds into a UTC [`OffsetDateTime`] with explicit bounds checking.
+/// Returns a diagnostic error for out-of-range values instead of silently returning 1970.
+pub fn try_from_unix_timestamp_millis(ms: i64) -> Result<OffsetDateTime, CoreError> {
+    if !(MIN_SUPPORTED_UNIX_MS..=MAX_SUPPORTED_UNIX_MS).contains(&ms) {
+        return Err(CoreError::Validation(format!(
+            "epoch millisecond value {ms} is outside supported UTC range ({MIN_SUPPORTED_UNIX_MS}..={MAX_SUPPORTED_UNIX_MS})"
+        )));
+    }
+    let nanos = i128::from(ms).checked_mul(1_000_000).ok_or_else(|| {
+        CoreError::Validation(format!("epoch millisecond value {ms} overflows i128"))
+    })?;
+    OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|err| {
+        CoreError::Validation(format!("invalid epoch millisecond value {ms}: {err}"))
+    })
 }
 
 /// Decodes UTC epoch milliseconds into a UTC [`OffsetDateTime`], preserving sub-second millisecond precision.
+/// Note: callers that must reject out-of-range database rows should use [`try_from_unix_timestamp_millis`].
 #[must_use]
 pub fn from_unix_timestamp_millis(ms: i64) -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
-        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+    try_from_unix_timestamp_millis(ms).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
 #[cfg(test)]
@@ -33,11 +99,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rfc3339_and_millisecond_roundtrip_preserve_subsecond_precision() {
+    fn rfc3339_offset_and_pre_epoch_milliseconds_roundtrip_same_instant() {
+        // Regular UTC with sub-second milliseconds
         let dt = parse_rfc3339("2026-11-21T08:15:30.789Z").unwrap();
-        let ms = to_unix_timestamp_millis(dt);
-        let decoded = from_unix_timestamp_millis(ms);
-        assert_eq!(to_unix_timestamp_millis(decoded), ms);
-        assert_eq!(format_rfc3339(decoded), "2026-11-21T08:15:30.789Z");
+        let ms = try_to_unix_timestamp_millis(dt).unwrap();
+        let decoded = try_from_unix_timestamp_millis(ms).unwrap();
+        assert_eq!(try_to_unix_timestamp_millis(decoded).unwrap(), ms);
+        assert_eq!(
+            try_format_rfc3339(decoded).unwrap(),
+            "2026-11-21T08:15:30.789Z"
+        );
+
+        // Non-UTC offset represents the exact same UTC instant
+        let with_offset = parse_rfc3339("2026-11-21T16:15:30.789+08:00").unwrap();
+        assert_eq!(with_offset, dt);
+        assert_eq!(try_to_unix_timestamp_millis(with_offset).unwrap(), ms);
+        assert_eq!(
+            try_format_rfc3339(with_offset).unwrap(),
+            "2026-11-21T08:15:30.789Z"
+        );
+
+        // Pre-epoch negative milliseconds (including sub-second negative rounding via div_euclid!)
+        let pre_epoch = parse_rfc3339("1969-12-31T23:59:59.250Z").unwrap();
+        let pre_ms = try_to_unix_timestamp_millis(pre_epoch).unwrap();
+        assert_eq!(pre_ms, -750);
+        let pre_decoded = try_from_unix_timestamp_millis(pre_ms).unwrap();
+        assert_eq!(pre_decoded, pre_epoch);
+        assert_eq!(
+            try_format_rfc3339(pre_decoded).unwrap(),
+            "1969-12-31T23:59:59.25Z"
+        );
+    }
+
+    #[test]
+    fn out_of_range_rfc3339_and_epoch_millis_fail_cleanly_without_panic_or_1970() {
+        // Year 9999 with negative offset pushes UTC into year 10000 -> MUST return Err, never panic!
+        let err_hi = parse_rfc3339("9999-12-31T23:59:59-01:00").unwrap_err();
+        assert!(
+            err_hi
+                .to_string()
+                .contains("overflows supported UTC year range")
+        );
+
+        // Year -9999 / invalid syntax -> Err, never panic
+        assert!(parse_rfc3339("10000-01-01T00:00:00Z").is_err());
+
+        // Out-of-range epoch milliseconds -> diagnostic Err (never silently 1970!)
+        assert!(try_from_unix_timestamp_millis(MAX_SUPPORTED_UNIX_MS + 1).is_err());
+        assert!(try_from_unix_timestamp_millis(MIN_SUPPORTED_UNIX_MS - 1).is_err());
+        assert!(try_from_unix_timestamp_millis(i64::MAX).is_err());
+        assert!(try_from_unix_timestamp_millis(i64::MIN).is_err());
+
+        // Exact boundary endpoints succeed cleanly
+        let min_dt = try_from_unix_timestamp_millis(MIN_SUPPORTED_UNIX_MS).unwrap();
+        let max_dt = try_from_unix_timestamp_millis(MAX_SUPPORTED_UNIX_MS).unwrap();
+        assert_eq!(
+            try_to_unix_timestamp_millis(min_dt).unwrap(),
+            MIN_SUPPORTED_UNIX_MS
+        );
+        assert_eq!(
+            try_to_unix_timestamp_millis(max_dt).unwrap(),
+            MAX_SUPPORTED_UNIX_MS
+        );
     }
 }

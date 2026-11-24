@@ -1702,29 +1702,27 @@ async fn run_signal_binding_identity_suite(store: &Store) {
                 if c.session_key == "sess-new-p1" && c.candidate == "candidate:host-fresh-new"
         ));
 
-        // Legitimate new-round PunchHoleSent -> MUST arrive on tcp_st_new with rotated PK!
+        // During the ambiguity window (old intent TTL not yet elapsed), even a SECOND unidentifiable
+        // PunchHoleSent is conservatively dropped rather than guessing FIFO arrival order!
         long_sig
             .handle_punch_hole_sent(
                 PunchHoleSent {
                     socket_addr: Bytes::from(AddrMangle::encode(same_target_addr)),
                     id: p1_id.to_owned(),
                     version: "1.5.0".to_owned(),
-                    webrtc_sdp_answer: "v=0-answer-fresh-new".to_owned(),
+                    webrtc_sdp_answer: "v=0-answer-ambiguous-second".to_owned(),
                     ..Default::default()
                 },
                 addr_p1,
                 false,
             )
             .await;
-        let fresh_phs = recv_non_kx_msg(&mut tcp_st_new, Duration::from_secs(1))
-            .await
-            .expect("legitimate new-round PunchHoleSent must reach tcp_st_new");
-        assert!(matches!(
-            fresh_phs.union,
-            Some(rendezvous_message::Union::PunchHoleResponse(r))
-                if r.webrtc_sdp_answer == "v=0-answer-fresh-new"
-                    && verify_id_pk(&r.pk, &server_vk).unwrap().pk.as_ref() == p1_pk_rot
-        ));
+        assert!(
+            recv_non_kx_msg(&mut tcp_st_new, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "unidentifiable PunchHoleSent MUST remain blocked for the entire ambiguity window (no FIFO counter guessing)"
+        );
 
         drop(tcp_st_old);
         tokio::time::timeout(Duration::from_secs(2), task_st_old)
@@ -1733,9 +1731,10 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             .expect("tcp_st_old must not panic")
             .expect("tcp_st_old handler must return Ok(())");
 
-        // Case A3-relay-ticket-handover (Path 2 host-initiated & Path 1 empty-UUID same-target handover):
-        // Subcase 1 (Path 2): old PunchHole -> handover -> new PunchHole -> late RelayResponse(stale_uuid)
-        // MUST be dropped WITHOUT minting any relay ticket; genuine RelayResponse(fresh_uuid) MUST mint & deliver!
+        // Case A3-relay-ticket-handover (Path 2 host-initiated & Path 1 same-target handover):
+        // Subcase 1 (Path 2): old PunchHole -> handover -> new PunchHole -> ANY unidentifiable
+        // Path-2 fresh-UUID RelayResponse during the ambiguity window MUST be dropped WITHOUT
+        // minting any relay ticket (no counter-decrement FIFO guessing).
         let relay_p2_addr =
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 86), 55006));
         let (mut tcp_r2_old, task_r2_old) =
@@ -1775,57 +1774,37 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             .await
             .expect("P1 receives PunchHole from tcp_r2_new");
 
-        let stale_p2_uuid = "a3-stale-host-fallback-uuid";
-        long_sig
-            .handle_relay_response(
-                RelayResponse {
-                    socket_addr: Bytes::from(AddrMangle::encode(relay_p2_addr)),
-                    uuid: stale_p2_uuid.to_owned(),
-                    version: "1.5.0".to_owned(),
-                    union: Some(relay_response::Union::Id(p1_id.to_owned())),
-                    ..Default::default()
-                },
-                addr_p1,
-            )
-            .await;
-        assert!(
-            recv_non_kx_msg(&mut tcp_r2_new, Duration::from_millis(120))
-                .await
-                .is_none(),
-            "stale Path-2 RelayResponse MUST NOT cross into new round"
-        );
-        assert!(
-            !long_hub.has_active_relay_ticket(stale_p2_uuid),
-            "stale quarantined Path-2 RelayResponse MUST NOT mint a relay ticket"
-        );
-
-        let fresh_p2_uuid = "a3-fresh-host-fallback-uuid";
-        long_sig
-            .handle_relay_response(
-                RelayResponse {
-                    socket_addr: Bytes::from(AddrMangle::encode(relay_p2_addr)),
-                    uuid: fresh_p2_uuid.to_owned(),
-                    version: "1.5.0".to_owned(),
-                    union: Some(relay_response::Union::Id(p1_id.to_owned())),
-                    ..Default::default()
-                },
-                addr_p1,
-            )
-            .await;
-        let fresh_rr2 = recv_non_kx_msg(&mut tcp_r2_new, Duration::from_secs(1))
-            .await
-            .expect("legitimate Path-2 RelayResponse must reach tcp_r2_new");
-        assert!(matches!(
-            fresh_rr2.union,
-            Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid == fresh_p2_uuid
-        ));
-        assert!(
-            long_hub.has_active_relay_ticket(fresh_p2_uuid),
-            "legitimate Path-2 RelayResponse must mint active relay ticket"
-        );
+        for ambiguous_uuid in [
+            "a3-stale-host-fallback-uuid",
+            "a3-second-host-fallback-uuid",
+        ] {
+            long_sig
+                .handle_relay_response(
+                    RelayResponse {
+                        socket_addr: Bytes::from(AddrMangle::encode(relay_p2_addr)),
+                        uuid: ambiguous_uuid.to_owned(),
+                        version: "1.5.0".to_owned(),
+                        union: Some(relay_response::Union::Id(p1_id.to_owned())),
+                        ..Default::default()
+                    },
+                    addr_p1,
+                )
+                .await;
+            assert!(
+                recv_non_kx_msg(&mut tcp_r2_new, Duration::from_millis(100))
+                    .await
+                    .is_none(),
+                "unidentifiable Path-2 RelayResponse ({ambiguous_uuid}) MUST NOT cross during ambiguity window"
+            );
+            assert!(
+                !long_hub.has_active_relay_ticket(ambiguous_uuid),
+                "quarantined Path-2 RelayResponse ({ambiguous_uuid}) MUST NOT mint a relay ticket"
+            );
+        }
 
         // Subcase 2 (Path 1): old RequestRelay(old_uuid) -> handover -> new RequestRelay(new_uuid)
-        // -> late empty-UUID and old-UUID RelayResponses dropped; genuine empty-UUID delivered!
+        // -> late old-UUID and unidentifiable empty-UUID RelayResponses are dropped during the
+        //    ambiguity window, while a correlated new-UUID RelayResponse succeeds IMMEDIATELY!
         let relay_p1_addr =
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 87), 55007));
         let (mut tcp_r1_old, task_r1_old) =
@@ -1876,35 +1855,37 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             )
             .await;
         assert!(
-            recv_non_kx_msg(&mut tcp_r1_new, Duration::from_millis(120))
+            recv_non_kx_msg(&mut tcp_r1_new, Duration::from_millis(100))
                 .await
                 .is_none(),
             "late old-UUID RelayResponse must be dropped"
         );
-        // Late empty-UUID RelayResponse from old round -> quarantined/dropped!
+        // Unidentifiable empty-UUID RelayResponses -> dropped for entire ambiguity window!
+        for _ in 0..2 {
+            long_sig
+                .handle_relay_response(
+                    RelayResponse {
+                        socket_addr: Bytes::from(AddrMangle::encode(relay_p1_addr)),
+                        uuid: String::new(),
+                        version: "1.5.0".to_owned(),
+                        ..Default::default()
+                    },
+                    addr_p1,
+                )
+                .await;
+            assert!(
+                recv_non_kx_msg(&mut tcp_r1_new, Duration::from_millis(80))
+                    .await
+                    .is_none(),
+                "unidentifiable empty-UUID RelayResponse must stay blocked during ambiguity window"
+            );
+        }
+        // Correlated new-UUID RelayResponse -> fast-path delivered IMMEDIATELY!
         long_sig
             .handle_relay_response(
                 RelayResponse {
                     socket_addr: Bytes::from(AddrMangle::encode(relay_p1_addr)),
-                    uuid: String::new(),
-                    version: "1.5.0".to_owned(),
-                    ..Default::default()
-                },
-                addr_p1,
-            )
-            .await;
-        assert!(
-            recv_non_kx_msg(&mut tcp_r1_new, Duration::from_millis(120))
-                .await
-                .is_none(),
-            "stale empty-UUID RelayResponse from old round must be dropped"
-        );
-        // Genuine empty-UUID RelayResponse for new round -> delivered!
-        long_sig
-            .handle_relay_response(
-                RelayResponse {
-                    socket_addr: Bytes::from(AddrMangle::encode(relay_p1_addr)),
-                    uuid: String::new(),
+                    uuid: "a3-new-ctrl-relay-uuid".to_owned(),
                     version: "1.5.0".to_owned(),
                     ..Default::default()
                 },
@@ -1913,10 +1894,10 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             .await;
         let fresh_rr1 = recv_non_kx_msg(&mut tcp_r1_new, Duration::from_secs(1))
             .await
-            .expect("legitimate empty-UUID RelayResponse must reach tcp_r1_new");
+            .expect("correlated new-UUID RelayResponse must reach tcp_r1_new immediately");
         assert!(matches!(
             fresh_rr1.union,
-            Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid.is_empty()
+            Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid == "a3-new-ctrl-relay-uuid"
         ));
 
         drop((
@@ -2807,4 +2788,457 @@ async fn signaling_handover_cas_overwrite_expiry_and_mid_lookup_termination() {
             .expect("task must not panic");
         assert!(res.is_ok(), "TCP handler must return Ok(()): {res:?}");
     }
+}
+
+/// Verifies that the time-bounded handover ambiguity window NEVER guesses FIFO arrival order
+/// across all four arrival scenarios (old-before-new, new-before-old, old-absent, old-duplicate),
+/// isolates UDP -> TCP same-address takeover, preserves immediate delivery for protocol-correlated
+/// `RequestRelay(uuid)` / `IceCandidate(session_key)`, and recovers deterministically once the
+/// ambiguity window expires.
+#[tokio::test]
+async fn signaling_handover_ambiguity_window_all_orderings_and_udp_to_tcp_isolation() {
+    let file = NamedTempFile::new().unwrap();
+    let store =
+        Store::connect_sqlite_file(file.path(), MasterKey::generate().db_envelope().unwrap())
+            .await
+            .unwrap();
+    store.migrate().await.unwrap();
+
+    let keys = ServerKeys::generate();
+    let server_vk = keys.verifying_key();
+    let pub_key = keys.public_key_base64().to_owned();
+    let hub = Arc::new(RuntimeHub::new());
+    let intent_ttl = Duration::from_millis(140);
+    let cfg = SignalConfig {
+        presence_ttl: Duration::from_secs(30),
+        intent_ttl,
+        tcp_idle_timeout: Duration::from_secs(10),
+        ..SignalConfig::default()
+    };
+    let (signal, _udp_rx) = SignalState::new(
+        cfg,
+        keys,
+        Arc::clone(&hub),
+        Arc::new(store.clone()),
+        Arc::new(AllowAllHook),
+    );
+    let signal = Arc::new(signal);
+    let shutdown = CancellationToken::new();
+
+    let host_id = "690000001";
+    let host_pk = [0xA7u8; 32];
+    let host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 120), 49201));
+    let (mut host_tcp, host_task) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), host_addr, shutdown.clone());
+    host_tcp
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: host_id.to_owned(),
+                uuid: Bytes::from_static(b"hw-ambig-host"),
+                pk: Bytes::copy_from_slice(&host_pk),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host registered");
+
+    // 1. Test all 4 arrival orderings under TCP -> TCP handover:
+    //    - old-before-new: [stale, fresh] -> BOTH blocked during window (0 stale delivered, 0 stale ticket)
+    //    - new-before-old: [fresh, stale] -> BOTH blocked during window (stale CANNOT slip through 2nd!)
+    //    - old-absent:     [fresh]        -> blocked during window, succeeds cleanly after window expiry
+    //    - old-duplicate:  [stale, stale, fresh] -> ALL blocked during window (duplicate CANNOT leak!)
+    let scenarios: &[(&str, u16, &[&str])] = &[
+        ("old-before-new", 57101, &["stale-1", "fresh-1"]),
+        ("new-before-old", 57102, &["fresh-2", "stale-2"]),
+        ("old-absent", 57103, &["fresh-3"]),
+        ("old-duplicate", 57104, &["stale-4a", "stale-4b", "fresh-4"]),
+    ];
+
+    for (name, port, arrivals) in scenarios {
+        let ctl_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 120), *port));
+        let (mut tcp_old, task_old) =
+            spawn_tcp_peer_stream(Arc::clone(&signal), ctl_addr, shutdown.clone());
+        let _ = tcp_old.recv_frame_timeout(Duration::from_secs(1)).await;
+        tcp_old
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: host_id.to_owned(),
+                        licence_key: pub_key.clone(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+            .await
+            .expect("host receives old PunchHole");
+
+        // Handover to new TCP on exact same SocketAddr after 30ms
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (mut tcp_new, task_new) =
+            spawn_tcp_peer_stream(Arc::clone(&signal), ctl_addr, shutdown.clone());
+        let _ = tcp_new.recv_frame_timeout(Duration::from_secs(1)).await;
+        tcp_new
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: host_id.to_owned(),
+                        licence_key: pub_key.clone(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+            .await
+            .expect("host receives new PunchHole");
+
+        // Replay the scenario's unidentifiable Path-2 RelayResponses + PunchHoleSent inside window
+        for tag in *arrivals {
+            let uuid = format!("ambig-{name}-{tag}");
+            signal
+                .handle_relay_response(
+                    RelayResponse {
+                        socket_addr: Bytes::from(AddrMangle::encode(ctl_addr)),
+                        uuid: uuid.clone(),
+                        version: "1.5.0".to_owned(),
+                        union: Some(relay_response::Union::Id(host_id.to_owned())),
+                        ..Default::default()
+                    },
+                    host_addr,
+                )
+                .await;
+            assert!(
+                !hub.has_active_relay_ticket(&uuid),
+                "scenario {name}: unidentifiable Path-2 reply ({uuid}) must NEVER mint a ticket during ambiguity window"
+            );
+            signal
+                .handle_punch_hole_sent(
+                    PunchHoleSent {
+                        socket_addr: Bytes::from(AddrMangle::encode(ctl_addr)),
+                        id: host_id.to_owned(),
+                        version: "1.5.0".to_owned(),
+                        ..Default::default()
+                    },
+                    host_addr,
+                    false,
+                )
+                .await;
+        }
+        assert!(
+            recv_non_kx_msg(&mut tcp_new, Duration::from_millis(35))
+                .await
+                .is_none(),
+            "scenario {name}: ZERO unidentifiable replies may cross into tcp_new during ambiguity window"
+        );
+
+        // Once the old intent's ambiguity window expires (>140ms), retry on tcp_new succeeds cleanly!
+        tokio::time::sleep(Duration::from_millis(125)).await;
+        tcp_new
+            .send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleRequest(
+                    PunchHoleRequest {
+                        id: host_id.to_owned(),
+                        licence_key: pub_key.clone(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+            .await
+            .expect("host receives post-window retry PunchHole");
+        signal
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: Bytes::from(AddrMangle::encode(ctl_addr)),
+                    id: host_id.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    ..Default::default()
+                },
+                host_addr,
+                false,
+            )
+            .await;
+        let recovered = recv_non_kx_msg(&mut tcp_new, Duration::from_secs(1))
+            .await
+            .unwrap_or_else(|| panic!("scenario {name}: post-window reply must recover cleanly"));
+        assert!(matches!(
+            recovered.union,
+            Some(rendezvous_message::Union::PunchHoleResponse(r))
+                if verify_id_pk(&r.pk, &server_vk).unwrap().pk.as_ref() == host_pk
+        ));
+
+        drop((tcp_old, tcp_new));
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_old).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_new).await;
+    }
+
+    // 2. UDP -> TCP same-address takeover isolation:
+    //    Stateless UDP PunchHoleRequest -> immediate TCP session on the exact same SocketAddr ->
+    //    unidentifiable late replies are quarantined during UDP's window (0 stale ticket/delivery),
+    //    while correlated RequestRelay(new_uuid) works immediately AND post-window PunchHole recovers!
+    let udp_to_tcp_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 121), 57201));
+    let udp_imm = signal
+        .handle_punch_hole_request(
+            PunchHoleRequest {
+                id: host_id.to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            },
+            udp_to_tcp_addr,
+            true,
+        )
+        .await;
+    assert!(udp_imm.is_none());
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host receives initial UDP PunchHole");
+
+    // TCP session takes over exact same SocketAddr while UDP intent is unexpired
+    let (mut tcp_takeover, task_takeover) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), udp_to_tcp_addr, shutdown.clone());
+    let _ = tcp_takeover
+        .recv_frame_timeout(Duration::from_secs(1))
+        .await;
+    tcp_takeover
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: host_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host receives TCP takeover PunchHole");
+
+    // Late unidentifiable PunchHoleSent & Path-2 RelayResponse from old UDP round MUST be quarantined
+    let stale_udp_uuid = "udp-to-tcp-stale-fallback-uuid";
+    signal
+        .handle_punch_hole_sent(
+            PunchHoleSent {
+                socket_addr: Bytes::from(AddrMangle::encode(udp_to_tcp_addr)),
+                id: host_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                ..Default::default()
+            },
+            host_addr,
+            false,
+        )
+        .await;
+    signal
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(udp_to_tcp_addr)),
+                uuid: stale_udp_uuid.to_owned(),
+                version: "1.5.0".to_owned(),
+                union: Some(relay_response::Union::Id(host_id.to_owned())),
+                ..Default::default()
+            },
+            host_addr,
+        )
+        .await;
+    assert!(
+        !hub.has_active_relay_ticket(stale_udp_uuid),
+        "UDP->TCP takeover: quarantined Path-2 RelayResponse must NOT mint a ticket"
+    );
+    assert!(
+        recv_non_kx_msg(&mut tcp_takeover, Duration::from_millis(60))
+            .await
+            .is_none(),
+        "UDP->TCP takeover: late UDP-era unidentifiable replies must NOT reach new TCP session"
+    );
+
+    // Correlated Path-1 RequestRelay(uuid) works IMMEDIATELY even inside the UDP->TCP window!
+    let corr_uuid = "udp-to-tcp-correlated-uuid";
+    tcp_takeover
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                id: host_id.to_owned(),
+                uuid: corr_uuid.to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host receives correlated RequestRelay");
+    signal
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(udp_to_tcp_addr)),
+                uuid: corr_uuid.to_owned(),
+                version: "1.5.0".to_owned(),
+                ..Default::default()
+            },
+            host_addr,
+        )
+        .await;
+    let corr_reply = recv_non_kx_msg(&mut tcp_takeover, Duration::from_secs(1))
+        .await
+        .expect("UDP->TCP takeover: correlated RequestRelay reply must succeed immediately");
+    assert!(matches!(
+        corr_reply.union,
+        Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid == corr_uuid
+    ));
+
+    drop((tcp_takeover, host_tcp));
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_takeover).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+    store.close().await;
+}
+
+/// P3: Verifies that `SignalState::send_udp` returns accurate enqueue feedback (`bool`) so full
+/// or closed UDP outbound queues trigger `rollback_outbound_*`, fail closed with Offline /
+/// refuse_reason, and revoke unclaimed relay tickets instead of silently dropping frames.
+#[tokio::test]
+async fn udp_outbound_queue_full_and_closed_rollbacks_and_revokes_tickets() {
+    let file = NamedTempFile::new().unwrap();
+    let store =
+        Store::connect_sqlite_file(file.path(), MasterKey::generate().db_envelope().unwrap())
+            .await
+            .unwrap();
+    store.migrate().await.unwrap();
+
+    let keys = ServerKeys::generate();
+    let pub_key = keys.public_key_base64().to_owned();
+    let hub = Arc::new(RuntimeHub::new());
+    // Capacity = 1 so we can deterministically fill the UDP outbound queue
+    let (signal, udp_rx) = SignalState::new_with_udp_capacity(
+        SignalConfig::default(),
+        keys,
+        Arc::clone(&hub),
+        Arc::new(store.clone()),
+        Arc::new(AllowAllHook),
+        1,
+    );
+    let signal = Arc::new(signal);
+
+    let host_id = "690000099";
+    let host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 199), 49999));
+    let ctl_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 199), 59999));
+
+    let (reg_resp, _) = signal
+        .handle_register_pk(
+            RegisterPk {
+                id: host_id.to_owned(),
+                uuid: Bytes::from_static(b"hw-udp-q-host"),
+                pk: Bytes::copy_from_slice(&[0x77u8; 32]),
+                ..Default::default()
+            },
+            host_addr,
+            false,
+        )
+        .await;
+    assert_eq!(reg_resp.result, register_pk_response::Result::Ok as i32);
+
+    // Fill the single UDP queue slot
+    assert!(
+        signal
+            .send_udp(RendezvousMessage { union: None }, host_addr)
+            .await,
+        "first UDP enqueue into empty capacity-1 queue must return true"
+    );
+    assert!(
+        !signal
+            .send_udp(RendezvousMessage { union: None }, host_addr)
+            .await,
+        "second UDP enqueue into full capacity-1 queue must return false"
+    );
+
+    // 1. PunchHoleRequest to UDP host while UDP queue is FULL -> must return Failure::Offline
+    //    AND roll back `outstanding_punch_replies` to 0!
+    let ph_resp = signal
+        .handle_punch_hole_request(
+            PunchHoleRequest {
+                id: host_id.to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            },
+            ctl_addr,
+            true,
+        )
+        .await
+        .expect("full UDP queue must fail closed with immediate PunchHoleResponse::Offline");
+    assert!(matches!(
+        ph_resp.union,
+        Some(rendezvous_message::Union::PunchHoleResponse(r))
+            if r.failure == punch_hole_response::Failure::Offline as i32
+    ));
+    let intent_after_ph = hub
+        .match_intent(ctl_addr, Some(host_id))
+        .expect("intent exists");
+    assert_eq!(
+        intent_after_ph.outstanding_punch_replies, 0,
+        "failed UDP enqueue must roll back outstanding_punch_replies"
+    );
+
+    // 2. RequestRelay to UDP host while UDP queue is FULL -> must return refuse_reason,
+    //    roll back `outstanding_relay_replies` to 0, AND revoke the unclaimed relay ticket!
+    let full_q_uuid = "udp-full-queue-path1-uuid";
+    let rr_resp = signal
+        .handle_request_relay(
+            RequestRelay {
+                id: host_id.to_owned(),
+                uuid: full_q_uuid.to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            },
+            ctl_addr,
+        )
+        .await
+        .expect("full UDP queue must fail closed with immediate RelayResponse refusal");
+    assert!(matches!(
+        rr_resp.union,
+        Some(rendezvous_message::Union::RelayResponse(r)) if !r.refuse_reason.is_empty()
+    ));
+    assert!(
+        !hub.has_active_relay_ticket(full_q_uuid),
+        "failed UDP RequestRelay enqueue MUST revoke the newly minted unclaimed relay ticket"
+    );
+    let intent_after_rr = hub
+        .match_intent(ctl_addr, Some(host_id))
+        .expect("intent exists");
+    assert_eq!(
+        intent_after_rr.outstanding_relay_replies, 0,
+        "failed UDP RequestRelay enqueue must roll back outstanding_relay_replies"
+    );
+
+    // 3. Closed UDP queue (`drop(udp_rx)`): Path-2 RelayResponse back to a UDP controller fails
+    //    delivery AND revokes the unclaimed Path-2 relay ticket!
+    drop(udp_rx);
+    let closed_q_uuid = "udp-closed-queue-path2-uuid";
+    signal
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(ctl_addr)),
+                uuid: closed_q_uuid.to_owned(),
+                version: "1.5.0".to_owned(),
+                union: Some(relay_response::Union::Id(host_id.to_owned())),
+                ..Default::default()
+            },
+            host_addr,
+        )
+        .await;
+    assert!(
+        !hub.has_active_relay_ticket(closed_q_uuid),
+        "Path-2 RelayResponse dropped by closed UDP queue MUST revoke its unclaimed relay ticket"
+    );
+
+    store.close().await;
 }

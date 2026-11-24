@@ -5,19 +5,29 @@
  * Usage:
  *   node scripts/m2_fleet_bench.mjs [--bin target/release/cinderdesk] [--out docs/bench_result.json] [--rate 75]
  *   node scripts/m2_fleet_bench.mjs --self-test
+ *   node scripts/m2_fleet_bench.mjs --verify docs/bench_result.json
  *
  * Requirements:
  *   - Node.js >= 22 (uses built-in `node:sqlite`, zero external npm dependencies)
  *   - Pre-built release binary (`cargo build --release -p cinderdesk`)
  *
+ * Safety & Isolation Guarantees:
+ *   - NEVER runs `rmSync` on any user-supplied directory; refuses to touch any existing non-empty `--data-dir`.
+ *   - Creates an atomic unique temporary directory via `mkdtempSync` by default.
+ *   - Scrubs ALL `CINDER_*` and `DATABASE_URL` environment variables from child processes and passes
+ *     explicit `--data-dir` + `--database-url sqlite://...` so parent shell DB/key settings can never be touched.
+ *
  * Acceptance gates enforced by `evaluateAcceptanceGates`:
- *   1. 60 Hz frame budget: 0 journey frames > 25 ms AND journey p95 - idle p95 < 1 ms
- *   2. Sustained load: 50-100 evt/s status transitions actively spanning disconnect, A/B flip, and return
- *   3. Real Zustand presence store bidirectional zero-diff at exact `(bootId, lastSeq)` watermark
- *      (including direct read of live `usePresenceStore.getState().byPeerId`), Device A offline, Device B online
- *   4. Consistent recovery (SSE error -> real app live + bidirectional zero-diff) < 2,000 ms
- *   5. Uninterrupted keyboard focus restoration on return from Device Detail + next Tab progression
- *   6. Real DOM verification under active `Online` filter searching `Device-B-ResyncNew`: B = 1, A = 0, total = 1
+ *   1. 60 Hz frame budget: 0 journey frames > 25 ms (no silent >=2000ms drop) AND journey p95 - idle p95 < 1 ms
+ *   2. Sustained load: 50-100 evt/s overall AND across all 3 phases (pre-disconnect, disconnect->return, post-return)
+ *   3. Exact M2 journey (ARCHITECTURE.md §6.2 & §8): active `Online` filter -> open online Device A (900000001)
+ *      detail -> SSE disconnect + A offline / B online -> return to Fleet with `Online` filter still active
+ *   4. Real Zustand presence store bidirectional zero-diff at exact `(bootId, lastSeq)` watermark
+ *      with full sorted `serverOnlinePeerIds` & `appOnlinePeerIds` archived for independent `--verify` recomputation
+ *   5. Consistent recovery (SSE error -> real app live + bidirectional zero-diff) < 2,000 ms
+ *   6. Uninterrupted keyboard focus fallback on return (adjacent visible online row != Device A, or search input)
+ *      + verified next `Tab` progression
+ *   7. Real DOM verification under active `Online` filter searching `Device-B-ResyncNew`: B = 1, A = 0, total = 1
  */
 
 import { DatabaseSync } from "node:sqlite";
@@ -27,7 +37,15 @@ import dgram from "node:dgram";
 import net from "node:net";
 import http from "node:http";
 import os from "node:os";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -35,10 +53,75 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const REPO_ROOT = resolve(__dirname, "..");
 
+export const DEVICE_A_PEER_ID = "900000001";
+export const DEVICE_B_PEER_ID = "900000002";
+
 export function computePercentile(sortedArr, p) {
   if (!Array.isArray(sortedArr) || sortedArr.length === 0) return null;
   const idx = Math.min(sortedArr.length - 1, Math.floor(sortedArr.length * p));
   return Number(sortedArr[idx].toFixed(3));
+}
+
+/**
+ * Strips all `CINDER_*`, `DATABASE_URL`, and `POSTGRES_*` variables from child process env
+ * so benchmark invocations can NEVER connect to or mutate an operator's configured database or keys.
+ */
+export function buildCleanChildEnv(baseEnv = process.env) {
+  const clean = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (
+      key.startsWith("CINDER_") ||
+      key === "DATABASE_URL" ||
+      key.startsWith("POSTGRES_")
+    ) {
+      continue;
+    }
+    clean[key] = value;
+  }
+  return clean;
+}
+
+/**
+ * Allocates an isolated benchmark data directory without ever destructively deleting user directories.
+ * - If `requestedDir` is omitted, creates a fresh unique directory via `mkdtempSync(join(workDir, ...))`.
+ * - If `requestedDir` is supplied and already exists & is non-empty, throws immediately without deleting it.
+ */
+export function createIsolatedRunDir({ requestedDir = null, workDir = os.tmpdir() } = {}) {
+  if (requestedDir) {
+    const abs = resolve(requestedDir);
+    if (existsSync(abs)) {
+      const entries = readdirSync(abs);
+      if (entries.length > 0) {
+        throw new Error(
+          `Refusing to use non-empty --data-dir "${abs}" (${entries.length} existing entries). Pass an empty/new directory or omit --data-dir to use an atomic temporary directory.`,
+        );
+      }
+      return { dataDir: abs, ownsTempDir: false };
+    }
+    mkdirSync(abs, { recursive: true });
+    return { dataDir: abs, ownsTempDir: false };
+  }
+  mkdirSync(workDir, { recursive: true });
+  const dataDir = mkdtempSync(join(workDir, "cinderdesk-m2-bench-"));
+  return { dataDir, ownsTempDir: true };
+}
+
+export function recomputeSetDiff(serverOnlinePeerIds, appOnlinePeerIds) {
+  const serverSet = new Set(serverOnlinePeerIds);
+  const appSet = new Set(appOnlinePeerIds);
+  const missingInApp = [...serverSet].filter((id) => !appSet.has(id)).sort();
+  const extraInApp = [...appSet].filter((id) => !serverSet.has(id)).sort();
+  return {
+    serverOnlineCount: serverSet.size,
+    appOnlineCount: appSet.size,
+    missingInApp,
+    extraInApp,
+    missingInAppCount: missingInApp.length,
+    extraInAppCount: extraInApp.length,
+    appHasDeviceA: appSet.has(DEVICE_A_PEER_ID),
+    appHasDeviceB: appSet.has(DEVICE_B_PEER_ID),
+  };
 }
 
 export function evaluateAcceptanceGates(fullReport) {
@@ -59,10 +142,10 @@ export function evaluateAcceptanceGates(fullReport) {
     failures.push(`p95_delta_exceeds_1ms:${ct.p95DeltaOverIdleMs ?? "null"}`);
   }
 
-  // 2. Sustained load spanning disconnect, A/B switch, and return
+  // 2. Sustained load strictly within 50-100 evt/s overall AND across all 3 journey phases
   const load = fullReport?.loadCoverage;
   const rate = fullReport?.achievedUdpEventsPerSec;
-  if (typeof rate !== "number" || rate < 50 || rate > 105) {
+  if (typeof rate !== "number" || rate < 50 || rate > 100) {
     failures.push(`udp_rate_out_of_range_50_100:${rate ?? "null"}`);
   }
   if (
@@ -74,9 +157,30 @@ export function evaluateAcceptanceGates(fullReport) {
     !(load.udpSentAfterReturn > 0)
   ) {
     failures.push("sustained_load_did_not_span_disconnect_ab_and_return");
+  } else {
+    for (const [phaseName, phaseRate] of [
+      ["preDisconnect", load.preDisconnectRatePerSec],
+      ["disconnectToReturn", load.disconnectToReturnRatePerSec],
+      ["postReturn", load.postReturnRatePerSec],
+    ]) {
+      if (typeof phaseRate !== "number" || phaseRate < 50 || phaseRate > 100) {
+        failures.push(`phase_rate_out_of_range_50_100:${phaseName}=${phaseRate ?? "null"}`);
+      }
+    }
   }
 
-  // 3. Real Zustand presence store full-set bidirectional zero-diff + A offline + B online
+  // 3. Exact M2 Online -> Device A (900000001) -> SSE drop -> Return under Online journey
+  if (ct.filterBeforeDetail !== "online") {
+    failures.push(`filter_before_detail_not_online:${ct.filterBeforeDetail ?? "null"}`);
+  }
+  if (ct.detailPeerIdVisited !== DEVICE_A_PEER_ID) {
+    failures.push(`detail_peer_not_device_a:${ct.detailPeerIdVisited ?? "null"}`);
+  }
+  if (ct.filterImmediatelyAfterReturn !== "online") {
+    failures.push(`filter_after_return_not_online:${ct.filterImmediatelyAfterReturn ?? "null"}`);
+  }
+
+  // 4. Real Zustand presence store full-set bidirectional zero-diff + A offline + B online
   const diff = ct.appStateBidirectionalDiff;
   if (!diff || !diff.exactSetMatch) {
     failures.push(
@@ -86,11 +190,18 @@ export function evaluateAcceptanceGates(fullReport) {
   if (!diff?.directStoreReadVerified) {
     failures.push("direct_zustand_store_read_not_verified");
   }
+  if (
+    !Array.isArray(diff?.serverOnlinePeerIds) ||
+    !Array.isArray(diff?.appOnlinePeerIds) ||
+    diff.serverOnlinePeerIds.length === 0
+  ) {
+    failures.push("missing_archived_online_peer_id_sets");
+  }
   if (diff?.appHasDeviceA !== false || diff?.appHasDeviceB !== true) {
     failures.push(`ab_membership_invalid:hasA=${diff?.appHasDeviceA},hasB=${diff?.appHasDeviceB}`);
   }
 
-  // 4. Recovery latency measured to real app live + consistent zero-diff (< 2,000 ms)
+  // 5. Recovery latency measured to real app live + consistent zero-diff (< 2,000 ms)
   const rec = ct.recoveryMs;
   if (
     !rec ||
@@ -104,13 +215,27 @@ export function evaluateAcceptanceGates(fullReport) {
     );
   }
 
-  // 5. Keyboard focus restoration on detail return + Tab progression
+  // 6. Keyboard focus fallback on return (adjacent visible online row != Device A, or search input) + Tab
   const f = ct.focusImmediatelyAfterReturn;
-  if (!f || f.tag !== "BUTTON" || !f.peerId) {
-    failures.push("return_focus_not_restored_to_peer_button");
+  const focusedValidOnlineRow =
+    Boolean(f) &&
+    f.tag === "BUTTON" &&
+    Boolean(f.peerId) &&
+    f.peerId !== DEVICE_A_PEER_ID &&
+    f.isOnlineInStore === true;
+  const focusedAllowedSearchInput =
+    Boolean(f) && f.tag === "INPUT" && f.type === "search";
+  if (!focusedValidOnlineRow && !focusedAllowedSearchInput) {
+    failures.push(
+      `return_focus_invalid:tag=${f?.tag ?? "null"},peerId=${f?.peerId ?? "null"},online=${f?.isOnlineInStore ?? "null"}`,
+    );
+  }
+  const fTab = ct.focusAfterTab;
+  if (!fTab || !fTab.tag || fTab.tag === "BODY" || fTab.tag === "HTML") {
+    failures.push(`focus_after_tab_invalid:tag=${fTab?.tag ?? "null"}`);
   }
 
-  // 6. Real DOM verification under active Online filter searching Device B
+  // 7. Real DOM verification under active Online filter searching Device B
   if (
     ct.onlineFilterActive !== true ||
     ct.deviceBCountInDom !== 1 ||
@@ -126,6 +251,7 @@ export function evaluateAcceptanceGates(fullReport) {
 }
 
 function runSelfTest() {
+  const onlineIds = [DEVICE_B_PEER_ID, "900000003", "900000004"];
   const validSample = {
     achievedUdpEventsPerSec: 74.2,
     loadCoverage: {
@@ -134,11 +260,17 @@ function runSelfTest() {
       loadActiveAtReturn: true,
       udpSentAfterDisconnect: 450,
       udpSentAfterReturn: 120,
+      preDisconnectRatePerSec: 73.5,
+      disconnectToReturnRatePerSec: 75.1,
+      postReturnRatePerSec: 72.8,
     },
     clientTelemetry: {
       frameSamples: 1400,
       droppedFramesOver25ms: 0,
       p95DeltaOverIdleMs: -0.1,
+      filterBeforeDetail: "online",
+      detailPeerIdVisited: DEVICE_A_PEER_ID,
+      filterImmediatelyAfterReturn: "online",
       appStateBidirectionalDiff: {
         exactSetMatch: true,
         directStoreReadVerified: true,
@@ -147,13 +279,24 @@ function runSelfTest() {
         watermarkAligned: true,
         appHasDeviceA: false,
         appHasDeviceB: true,
+        serverOnlinePeerIds: onlineIds,
+        appOnlinePeerIds: onlineIds,
       },
       recoveryMs: {
         snapshotResponseReady: 1120,
         appEnteredLive: 1128,
         appFirstConsistentZeroDiff: 1185,
       },
-      focusImmediatelyAfterReturn: { tag: "BUTTON", peerId: "900001147" },
+      focusImmediatelyAfterReturn: {
+        tag: "BUTTON",
+        peerId: DEVICE_B_PEER_ID,
+        isOnlineInStore: true,
+      },
+      focusAfterTab: {
+        tag: "BUTTON",
+        peerId: "900000003",
+        isOnlineInStore: true,
+      },
       onlineFilterActive: true,
       deviceBCountInDom: 1,
       deviceACountInDom: 0,
@@ -167,43 +310,107 @@ function runSelfTest() {
     process.exit(1);
   }
 
-  const badDiff = structuredClone(validSample);
-  badDiff.clientTelemetry.appStateBidirectionalDiff.exactSetMatch = false;
-  badDiff.clientTelemetry.appStateBidirectionalDiff.extraInAppCount = 1;
-  if (evaluateAcceptanceGates(badDiff).passed) {
-    console.error("[self-test] FAIL: non-zero app diff must fail");
-    process.exit(1);
+  // Verify negative gates fail closed
+  const badCases = [
+    ["non-zero app diff", (s) => { s.clientTelemetry.appStateBidirectionalDiff.exactSetMatch = false; }],
+    [">25ms frame", (s) => { s.clientTelemetry.droppedFramesOver25ms = 1; }],
+    ["rate > 100", (s) => { s.achievedUdpEventsPerSec = 102.5; }],
+    ["phase rate out of range", (s) => { s.loadCoverage.postReturnRatePerSec = 32.0; }],
+    ["filter before detail was All", (s) => { s.clientTelemetry.filterBeforeDetail = "all"; }],
+    ["detail visited was not Device A", (s) => { s.clientTelemetry.detailPeerIdVisited = "900000943"; }],
+    ["focus landed on offline row", (s) => { s.clientTelemetry.focusImmediatelyAfterReturn.isOnlineInStore = false; }],
+    ["focus landed on Device A", (s) => { s.clientTelemetry.focusImmediatelyAfterReturn.peerId = DEVICE_A_PEER_ID; }],
+    ["missing Tab verification", (s) => { s.clientTelemetry.focusAfterTab = null; }],
+    ["Device A visible in DOM", (s) => { s.clientTelemetry.deviceACountInDom = 1; }],
+    ["missing archived peer sets", (s) => { s.clientTelemetry.appStateBidirectionalDiff.serverOnlinePeerIds = []; }],
+  ];
+  for (const [label, mutate] of badCases) {
+    const sample = structuredClone(validSample);
+    mutate(sample);
+    if (evaluateAcceptanceGates(sample).passed) {
+      console.error(`[self-test] FAIL: "${label}" must fail closed`);
+      process.exit(1);
+    }
   }
 
-  const badFrame = structuredClone(validSample);
-  badFrame.clientTelemetry.droppedFramesOver25ms = 1;
-  if (evaluateAcceptanceGates(badFrame).passed) {
-    console.error("[self-test] FAIL: >25ms frame must fail");
-    process.exit(1);
+  // Data-safety & env-isolation self-test (P1): pre-populate non-empty sentinel dir + external SQLite DB
+  const sandboxRoot = mkdtempSync(join(os.tmpdir(), "cinderdesk-bench-isolation-test-"));
+  try {
+    const sentinelDir = join(sandboxRoot, "existing-prod-dir");
+    mkdirSync(sentinelDir, { recursive: true });
+    const sentinelFile = join(sentinelDir, "sentinel.txt");
+    writeFileSync(sentinelFile, "DO_NOT_DELETE");
+
+    const externalDbPath = join(sandboxRoot, "external-prod.sqlite3");
+    const extDb = new DatabaseSync(externalDbPath);
+    extDb.exec("CREATE TABLE prod_sentinel (val TEXT NOT NULL); INSERT INTO prod_sentinel VALUES ('UNTOUCHED');");
+    extDb.close();
+
+    // 1. Passing existing non-empty --data-dir MUST throw without deleting sentinel.txt
+    let refused = false;
+    try {
+      createIsolatedRunDir({ requestedDir: sentinelDir });
+    } catch {
+      refused = true;
+    }
+    if (!refused || readFileSync(sentinelFile, "utf8") !== "DO_NOT_DELETE") {
+      console.error("[self-test] FAIL: non-empty --data-dir was not refused safely");
+      process.exit(1);
+    }
+
+    // 2. Default allocation creates an atomic unique temp dir under workDir without touching sentinelDir
+    const { dataDir: autoDir, ownsTempDir } = createIsolatedRunDir({ workDir: sandboxRoot });
+    if (!ownsTempDir || !existsSync(autoDir) || autoDir === sentinelDir) {
+      console.error("[self-test] FAIL: atomic temp dir creation failed");
+      process.exit(1);
+    }
+
+    // 3. Clean child env strips all CINDER_* / DATABASE_URL / POSTGRES_* overrides
+    const cleanEnv = buildCleanChildEnv({
+      PATH: "/usr/bin",
+      CINDER_DATABASE_URL: `sqlite://${externalDbPath}`,
+      CINDER_DB_PATH: externalDbPath,
+      CINDER_DATA_DIR: sentinelDir,
+      CINDER_MASTER_KEY: "00".repeat(32),
+      DATABASE_URL: "postgres://prod:secret@127.0.0.1/prod",
+      POSTGRES_PASSWORD: "secret",
+    });
+    if (
+      cleanEnv.PATH !== "/usr/bin" ||
+      "CINDER_DATABASE_URL" in cleanEnv ||
+      "CINDER_DB_PATH" in cleanEnv ||
+      "CINDER_DATA_DIR" in cleanEnv ||
+      "CINDER_MASTER_KEY" in cleanEnv ||
+      "DATABASE_URL" in cleanEnv ||
+      "POSTGRES_PASSWORD" in cleanEnv
+    ) {
+      console.error("[self-test] FAIL: buildCleanChildEnv leaked restricted env vars:", cleanEnv);
+      process.exit(1);
+    }
+
+    // Confirm external SQLite DB is completely untouched
+    const checkDb = new DatabaseSync(externalDbPath, { readOnly: true });
+    const row = checkDb.prepare("SELECT val FROM prod_sentinel").get();
+    checkDb.close();
+    if (row?.val !== "UNTOUCHED") {
+      console.error("[self-test] FAIL: external SQLite sentinel mutated");
+      process.exit(1);
+    }
+  } finally {
+    rmSync(sandboxRoot, { recursive: true, force: true });
   }
 
-  const badLoad = structuredClone(validSample);
-  badLoad.loadCoverage.loadActiveAtDisconnect = false;
-  if (evaluateAcceptanceGates(badLoad).passed) {
-    console.error("[self-test] FAIL: missing load coverage at disconnect must fail");
-    process.exit(1);
-  }
-
-  const badDom = structuredClone(validSample);
-  badDom.clientTelemetry.deviceACountInDom = 1;
-  if (evaluateAcceptanceGates(badDom).passed) {
-    console.error("[self-test] FAIL: Device A visible in DOM must fail");
-    process.exit(1);
-  }
-
-  console.log("[self-test] PASS: valid sample passes; non-zero diff, >25ms frame, load gap, and DOM leak all fail closed.");
+  console.log(
+    "[self-test] PASS: strict Online->Device A gates, 50-100 segmented rate gates, and non-destructive data/env isolation verified.",
+  );
   process.exit(0);
 }
 
 function parseArgs(argv) {
   const opts = {
     bin: join(REPO_ROOT, "target/release/cinderdesk"),
-    dataDir: join(os.tmpdir(), `cinderdesk-m2-bench-${process.pid}`),
+    dataDir: null,
+    workDir: os.tmpdir(),
     out: join(REPO_ROOT, "docs/bench_result_latest.json"),
     rate: 75,
     maxLoadSecs: 65,
@@ -214,6 +421,7 @@ function parseArgs(argv) {
     proxyPort: 22180,
     selfTest: false,
     verifyPath: null,
+    keepData: false,
   };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
@@ -221,10 +429,12 @@ function parseArgs(argv) {
     else if (a === "--verify") opts.verifyPath = resolve(argv[++i]);
     else if (a === "--bin") opts.bin = resolve(argv[++i]);
     else if (a === "--data-dir") opts.dataDir = resolve(argv[++i]);
+    else if (a === "--work-dir") opts.workDir = resolve(argv[++i]);
     else if (a === "--out") opts.out = resolve(argv[++i]);
     else if (a === "--rate") opts.rate = Number(argv[++i]);
     else if (a === "--max-load-secs") opts.maxLoadSecs = Number(argv[++i]);
     else if (a === "--proxy-port") opts.proxyPort = Number(argv[++i]);
+    else if (a === "--keep-data") opts.keepData = true;
   }
   return opts;
 }
@@ -236,16 +446,54 @@ function runVerifyFile(jsonPath) {
     console.error("[verify] FAIL: missing raw frame delta arrays in", jsonPath);
     process.exit(1);
   }
+  const diff = ct.appStateBidirectionalDiff;
+  if (!diff || !Array.isArray(diff.serverOnlinePeerIds) || !Array.isArray(diff.appOnlinePeerIds)) {
+    console.error("[verify] FAIL: missing archived serverOnlinePeerIds / appOnlinePeerIds arrays in", jsonPath);
+    process.exit(1);
+  }
+
+  // Independently recompute frame quantiles & >25ms count from raw deltas
   const idleSorted = [...ct.rawIdleFrameDeltasMs].sort((a, b) => a - b);
   const loadSorted = [...ct.rawLoadFrameDeltasMs].sort((a, b) => a - b);
   const recomputedIdleP95 = computePercentile(idleSorted, 0.95);
   const recomputedLoadP95 = computePercentile(loadSorted, 0.95);
   const recomputedOver25 = loadSorted.filter((d) => d > 25).length;
   const recomputedDelta = Number((recomputedLoadP95 - recomputedIdleP95).toFixed(3));
+
+  // Independently recompute bidirectional set diff from archived full peer-ID arrays
+  const setDiff = recomputeSetDiff(diff.serverOnlinePeerIds, diff.appOnlinePeerIds);
+  const bootIdMatch = Boolean(diff.serverBootId && diff.appBootId === diff.serverBootId);
+  const watermarkAligned =
+    typeof diff.serverSnapshotSeq === "number" && diff.appLastSeq === diff.serverSnapshotSeq;
+  const directStoreReadVerified =
+    diff.directStoreReadVerified === true &&
+    setDiff.appOnlineCount === diff.appStoreOnlineCountField &&
+    diff.appFreshness === "live";
+  const exactSetMatch =
+    bootIdMatch &&
+    watermarkAligned &&
+    directStoreReadVerified &&
+    setDiff.missingInAppCount === 0 &&
+    setDiff.extraInAppCount === 0;
+
   const patched = structuredClone(raw);
   patched.clientTelemetry.frameSamples = loadSorted.length;
   patched.clientTelemetry.droppedFramesOver25ms = recomputedOver25;
   patched.clientTelemetry.p95DeltaOverIdleMs = recomputedDelta;
+  patched.clientTelemetry.appStateBidirectionalDiff = {
+    ...diff,
+    bootIdMatch,
+    watermarkAligned,
+    directStoreReadVerified,
+    serverOnlineCount: setDiff.serverOnlineCount,
+    appOnlineCount: setDiff.appOnlineCount,
+    missingInAppCount: setDiff.missingInAppCount,
+    extraInAppCount: setDiff.extraInAppCount,
+    appHasDeviceA: setDiff.appHasDeviceA,
+    appHasDeviceB: setDiff.appHasDeviceB,
+    exactSetMatch,
+  };
+
   const gate = evaluateAcceptanceGates(patched);
   console.log(
     JSON.stringify(
@@ -258,6 +506,13 @@ function runVerifyFile(jsonPath) {
           loadP95Ms: recomputedLoadP95,
           p95DeltaOverIdleMs: recomputedDelta,
           over25msFrames: recomputedOver25,
+          serverOnlineCount: setDiff.serverOnlineCount,
+          appOnlineCount: setDiff.appOnlineCount,
+          missingInAppCount: setDiff.missingInAppCount,
+          extraInAppCount: setDiff.extraInAppCount,
+          appHasDeviceA: setDiff.appHasDeviceA,
+          appHasDeviceB: setDiff.appHasDeviceB,
+          exactSetMatch,
         },
         ...gate,
       },
@@ -277,8 +532,13 @@ if (OPTS.verifyPath) {
 }
 
 const BIN = OPTS.bin;
-const DATA_DIR = OPTS.dataDir;
+const { dataDir: DATA_DIR, ownsTempDir: OWNS_TEMP_DIR } = createIsolatedRunDir({
+  requestedDir: OPTS.dataDir,
+  workDir: OPTS.workDir,
+});
 const DB_PATH = join(DATA_DIR, "cinderdesk.sqlite3");
+const DB_URL = `sqlite://${DB_PATH}`;
+const CHILD_ENV = buildCleanChildEnv(process.env);
 const SUMMARY_PATH = OPTS.out;
 const API_PORT = OPTS.apiPort;
 const NAT_PORT = OPTS.natPort;
@@ -336,12 +596,14 @@ function encodeRustDeskTcpFrame(payload) {
   return Buffer.concat([hdr, payload]);
 }
 
-// --- 1. Fresh DB + 5,000 seeded devices ---
-rmSync(DATA_DIR, { recursive: true, force: true });
-mkdirSync(DATA_DIR, { recursive: true });
+// --- 1. Fresh isolated DB + 5,000 seeded devices (never touches user DB or env vars) ---
 mkdirSync(dirname(SUMMARY_PATH), { recursive: true });
+console.log("[bench] Isolated benchmark run directory:", DATA_DIR);
 
-execFileSync(BIN, ["migrate", "--data-dir", DATA_DIR], { stdio: "inherit" });
+execFileSync(BIN, ["migrate", "--data-dir", DATA_DIR, "--database-url", DB_URL], {
+  stdio: "inherit",
+  env: CHILD_ENV,
+});
 execFileSync(
   BIN,
   [
@@ -349,6 +611,8 @@ execFileSync(
     "create",
     "--data-dir",
     DATA_DIR,
+    "--database-url",
+    DB_URL,
     "--username",
     "admin",
     "--password",
@@ -356,7 +620,7 @@ execFileSync(
     "--role",
     "admin",
   ],
-  { stdio: "inherit" },
+  { stdio: "inherit", env: CHILD_ENV },
 );
 
 const db = new DatabaseSync(DB_PATH);
@@ -403,15 +667,17 @@ for (let i = 1; i <= 5000; i += 1) {
 }
 db.exec("COMMIT");
 db.close();
-console.log("[bench] Seeded 5,000 devices in SQLite:", DB_PATH);
+console.log("[bench] Seeded 5,000 devices in isolated SQLite:", DB_PATH);
 
-// --- 2. Start real release cinderdesk serve ---
+// --- 2. Start real release cinderdesk serve (with scrubbed child env + explicit --database-url) ---
 const srv = spawn(
   BIN,
   [
     "serve",
     "--data-dir",
     DATA_DIR,
+    "--database-url",
+    DB_URL,
     "--bind-ip",
     "127.0.0.1",
     "--api-bind-ip",
@@ -426,7 +692,7 @@ const srv = spawn(
     String(RELAY_PORT),
     "--disable-metrics",
   ],
-  { stdio: ["ignore", "pipe", "pipe"] },
+  { stdio: ["ignore", "pipe", "pipe"], env: CHILD_ENV },
 );
 srv.stdout.on("data", (d) => process.stdout.write(`[cinderdesk] ${d}`));
 srv.stderr.on("data", (d) => process.stderr.write(`[cinderdesk] ${d}`));
@@ -468,7 +734,7 @@ async function connectDeviceATcp() {
   return new Promise((resolveConn, rejectConn) => {
     const sock = net.createConnection({ host: "127.0.0.1", port: SIGNAL_PORT }, () => {
       const regPk = encodeRegisterPk(
-        "900000001",
+        DEVICE_A_PEER_ID,
         Buffer.from("bench-hw-900000001"),
         Buffer.alloc(32, 2),
       );
@@ -583,6 +849,10 @@ const OBSERVER_SCRIPT = `
     storeFirstLivePerf: null,
     storeFirstConsistentPerf: null,
     midLoadConsistencyCheck: null,
+    lastObservedFleetFilter: null,
+    filterBeforeDetail: null,
+    detailPeerIdVisited: null,
+    filterImmediatelyAfterReturn: null,
     focusAfterReturn: null,
     focusCheckpoints: [],
     focusAfterTab: null,
@@ -638,10 +908,19 @@ const OBSERVER_SCRIPT = `
 
     if (obs.disconnectSeen && obs.storeFirstLivePerf === null && commit.freshness === "live") {
       obs.storeFirstLivePerf = commit.committedAtPerf;
-      // Trigger immediate mid-load zero-diff consistency check WITHOUT stopping the 75 evt/s stream!
       void runMidLoadConsistencyCheck(commit.committedAtPerf);
     }
   };
+
+  function detectActiveConnectivityFilter() {
+    const btns = Array.from(document.querySelectorAll('div[aria-label="Connectivity filter"] button'));
+    for (const b of btns) {
+      if (b.getAttribute("aria-pressed") === "true" || b.className.includes("bg-amber-500")) {
+        return (b.getAttribute("data-online-filter") || b.textContent || "").trim().toLowerCase();
+      }
+    }
+    return null;
+  }
 
   function reconstructStoreSetAtSeq(targetBootId, targetSeq) {
     if (!targetBootId || obs.latestBaseBootId !== targetBootId) return null;
@@ -733,7 +1012,8 @@ const OBSERVER_SCRIPT = `
   function tick(now) {
     const dt = now - lastRaf;
     lastRaf = now;
-    if (dt > 0 && dt < 2000) {
+    // Record EVERY positive rAF delta without discarding >=2000ms stalls so long freezes always fail closed.
+    if (dt > 0) {
       if (obs.samplingLoad) {
         const idx = obs.loadFrameDeltas.length;
         obs.loadFrameDeltas.push(dt);
@@ -798,10 +1078,16 @@ const OBSERVER_SCRIPT = `
   function captureActiveEl() {
     const el = document.activeElement;
     if (!el) return null;
+    const peerId = el.getAttribute("data-peer-id");
+    const onlineSet =
+      typeof obs.storeReadCurrentOnlineIds === "function"
+        ? new Set(obs.storeReadCurrentOnlineIds())
+        : obs.storeOnlineSet;
     return {
       tag: el.tagName,
       type: el.getAttribute("type"),
-      peerId: el.getAttribute("data-peer-id"),
+      peerId,
+      isOnlineInStore: peerId ? onlineSet.has(peerId) : null,
       placeholder: el.getAttribute("placeholder"),
       ariaLabel: el.getAttribute("aria-label"),
       text: (el.textContent || "").trim().slice(0, 80),
@@ -828,6 +1114,14 @@ const OBSERVER_SCRIPT = `
     obs.storeFirstLivePerf = null;
     obs.storeFirstConsistentPerf = null;
     obs.midLoadConsistencyCheck = null;
+    const currentFilter = detectActiveConnectivityFilter();
+    if (currentFilter) {
+      obs.lastObservedFleetFilter = currentFilter;
+    }
+    obs.filterBeforeDetail = currentFilter || obs.lastObservedFleetFilter;
+    const m = window.location.pathname.match(/\/devices\/([^/]+)/);
+    obs.detailPeerIdVisited = m ? m[1] : null;
+    obs.filterImmediatelyAfterReturn = null;
     obs.focusAfterReturn = null;
     obs.focusCheckpoints = [];
     obs.focusAfterTab = null;
@@ -874,14 +1168,15 @@ const OBSERVER_SCRIPT = `
           }
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-          const directOnlineIds = obs.storeReadCurrentOnlineIds();
+          const directOnlineIds = [...new Set(obs.storeReadCurrentOnlineIds())].sort();
           const directAppOnlineSet = new Set(directOnlineIds);
           const serverOnlineSet = new Set();
           for (const it of freshSnap.items || []) {
             if (it.online) serverOnlineSet.add(it.peer_id);
           }
-          const missingInApp = [...serverOnlineSet].filter((id) => !directAppOnlineSet.has(id));
-          const extraInApp = [...directAppOnlineSet].filter((id) => !serverOnlineSet.has(id));
+          const serverOnlineIds = [...serverOnlineSet].sort();
+          const missingInApp = serverOnlineIds.filter((id) => !directAppOnlineSet.has(id));
+          const extraInApp = directOnlineIds.filter((id) => !serverOnlineSet.has(id));
           const bootIdMatch = Boolean(freshSnap.boot_id && obs.storeBootId === freshSnap.boot_id);
           const watermarkAligned = obs.storeLastSeq === targetSeq;
           const directStoreReadVerified =
@@ -904,6 +1199,8 @@ const OBSERVER_SCRIPT = `
             extraInAppCount: extraInApp.length,
             missingInAppSample: missingInApp.slice(0, 10),
             extraInAppSample: extraInApp.slice(0, 10),
+            serverOnlinePeerIds: serverOnlineIds,
+            appOnlinePeerIds: directOnlineIds,
             appHasDeviceA: directAppOnlineSet.has("900000001"),
             appHasDeviceB: directAppOnlineSet.has("900000002"),
             exactSetMatch:
@@ -922,8 +1219,7 @@ const OBSERVER_SCRIPT = `
     const deviceACountInDom = peerButtons.filter((id) => id === "900000001").length;
     const searchInput = document.querySelector('input[type="search"]');
     const kpiCards = Array.from(document.querySelectorAll("div")).filter((d) => d.textContent && d.textContent.trim().startsWith("Online Now"));
-    const onlineFilterBtn = Array.from(document.querySelectorAll('div[aria-label="Connectivity filter"] button')).find((b) => b.textContent && b.textContent.trim().toLowerCase() === "online");
-    const onlineFilterActive = onlineFilterBtn ? onlineFilterBtn.className.includes("bg-amber-500") : null;
+    const onlineFilterActive = detectActiveConnectivityFilter() === "online";
 
     const recoveryMs = {
       snapshotResponseReady:
@@ -968,6 +1264,9 @@ const OBSERVER_SCRIPT = `
       recoveryMs,
       midLoadConsistencyCheck: obs.midLoadConsistencyCheck,
       appStateBidirectionalDiff,
+      filterBeforeDetail: obs.filterBeforeDetail,
+      detailPeerIdVisited: obs.detailPeerIdVisited,
+      filterImmediatelyAfterReturn: obs.filterImmediatelyAfterReturn,
       onlineFilterActive,
       searchValueAtReport: searchInput ? searchInput.value : null,
       focusImmediatelyAfterReturn: obs.focusAfterReturn,
@@ -1001,16 +1300,30 @@ const OBSERVER_SCRIPT = `
     return report;
   };
 
-  // Detect return from Device Detail back to Fleet list and mark return phase on server (without stopping load!)
+  // Track active connectivity filter on Fleet, detail peer_id entered, and return back to Fleet
   let sawDetailAfterDisconnect = false;
   setInterval(() => {
-    const hasFilter = !!document.querySelector('div[aria-label="Connectivity filter"]');
-    const isDetail = !hasFilter && window.location.pathname.includes("/devices/");
-    if (obs.disconnectSeen && isDetail) {
-      sawDetailAfterDisconnect = true;
+    const activeFilter = detectActiveConnectivityFilter();
+    const hasFilter = activeFilter !== null;
+    const detailMatch = window.location.pathname.match(/\/devices\/([^/]+)/);
+    const isDetail = !hasFilter && Boolean(detailMatch);
+    if (hasFilter && !sawDetailAfterDisconnect) {
+      obs.lastObservedFleetFilter = activeFilter;
+    }
+    if (isDetail && detailMatch) {
+      if (!obs.filterBeforeDetail && obs.lastObservedFleetFilter) {
+        obs.filterBeforeDetail = obs.lastObservedFleetFilter;
+      }
+      if (!obs.detailPeerIdVisited) {
+        obs.detailPeerIdVisited = detailMatch[1];
+      }
+      if (obs.disconnectSeen) {
+        sawDetailAfterDisconnect = true;
+      }
     }
     if (sawDetailAfterDisconnect && hasFilter && !obs.focusAfterReturn) {
       sawDetailAfterDisconnect = false;
+      obs.filterImmediatelyAfterReturn = activeFilter;
       obs.ssePresenceAtReturn = obs.ssePresenceCount;
       void origFetch("/__bench/mark-return", { method: "POST" });
       setTimeout(() => {
@@ -1024,7 +1337,7 @@ const OBSERVER_SCRIPT = `
         obs.focusCheckpoints.push({ offsetMs: 1500, active: captureActiveEl() });
       }, 1500);
     }
-  }, 100);
+  }, 50);
 
   // Mount unobtrusive benchmark bar strictly on benchmark proxy
   window.addEventListener("DOMContentLoaded", () => {
@@ -1255,7 +1568,14 @@ function shutdown() {
   proxy.close();
   srv.kill("SIGTERM");
   const exitCode = benchState.acceptanceGates?.passed === true ? 0 : 1;
-  setTimeout(() => process.exit(exitCode), 400);
+  setTimeout(() => {
+    if (OWNS_TEMP_DIR && !OPTS.keepData) {
+      try {
+        rmSync(DATA_DIR, { recursive: true, force: true });
+      } catch {}
+    }
+    process.exit(exitCode);
+  }, 400);
 }
 
 process.on("SIGTERM", shutdown);

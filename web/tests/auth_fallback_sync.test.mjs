@@ -17,7 +17,7 @@ async function createBundledHarness() {
   const entryFile = join(dir, "entry.ts");
   writeFileSync(
     entryFile,
-    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/fleetFocus.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/presenceQueue.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/store/presence.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
+    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/fleetFocus.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/fleetQuery.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/presenceQueue.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/store/presence.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
   );
   await build({
     root: WEB_ROOT,
@@ -1030,4 +1030,69 @@ test("Item B: Fleet return focus guard blocks cold-cache & queued rAF focus stea
   assert.equal(runTryFocus(listRow), false);
   assert.equal(focusedEl, null);
   assert.equal(activeElement, searchInput);
+});
+
+test("Fleet placeholderData: only retains previous rows on search-only updates, never across status/page/user switches", async () => {
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=fleet-placeholder`);
+  const approvedPage1 = { total: 2, data: [{ peer_id: "900000001", status: "approved" }] };
+
+  // 1. Search refinement on same user + same statusFilter + same page -> retains previous rows (no flicker)
+  assert.equal(
+    mod.selectFleetPlaceholderData(
+      approvedPage1,
+      ["devices", "u-1", "approved", 1, ""],
+      ["devices", "u-1", "approved", 1, "host-a"],
+    ),
+    approvedPage1,
+  );
+
+  // 2. Switching admission status (Approved -> Blocked) -> MUST return undefined so Approved rows never show under Blocked!
+  assert.equal(
+    mod.selectFleetPlaceholderData(
+      approvedPage1,
+      ["devices", "u-1", "approved", 1, ""],
+      ["devices", "u-1", "blocked", 1, ""],
+    ),
+    undefined,
+  );
+
+  // 3. Switching admission status (Approved -> All) -> MUST return undefined
+  assert.equal(
+    mod.selectFleetPlaceholderData(
+      approvedPage1,
+      ["devices", "u-1", "approved", 1, ""],
+      ["devices", "u-1", "", 1, ""],
+    ),
+    undefined,
+  );
+
+  // 4. Navigating to another uncached page (page 1 -> page 2) -> MUST return undefined
+  assert.equal(
+    mod.selectFleetPlaceholderData(
+      approvedPage1,
+      ["devices", "u-1", "approved", 1, ""],
+      ["devices", "u-1", "approved", 2, ""],
+    ),
+    undefined,
+  );
+
+  // 5. Switching authenticated principal (u-1 -> u-2) -> MUST return undefined
+  assert.equal(
+    mod.selectFleetPlaceholderData(
+      approvedPage1,
+      ["devices", "u-1", "approved", 1, ""],
+      ["devices", "u-2", "approved", 1, ""],
+    ),
+    undefined,
+  );
+
+  // 6. Missing previous query metadata -> fails closed (undefined)
+  assert.equal(
+    mod.selectFleetPlaceholderData(
+      approvedPage1,
+      undefined,
+      ["devices", "u-1", "approved", 1, "host-a"],
+    ),
+    undefined,
+  );
 });

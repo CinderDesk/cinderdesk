@@ -1,32 +1,50 @@
 //! Isolated clean-node Backup & Restore Disaster Recovery Drill (SQLite + PostgreSQL 16).
 //!
 //! Verifies end-to-end backup and clean-node restore of the same batch of database + keys:
-//! 1. Restored node presents the exact pre-backup Ed25519 public key (`id_ed25519`).
-//! 2. Existing clients retain cryptographic trust (`verify_id_pk` against pre-backup verifying key).
-//! 3. Stored `master.key` canary verifies cleanly (`CanaryCheckStatus::Verified`).
-//! 4. Historical AEAD-encrypted credential (`address_book_peers.password_enc`) decrypts to exact
-//!    pre-backup plaintext (and is confirmed non-plaintext on disk).
-//! 5. Opening the restored database with a wrong `MasterKey` fails closed (`Mismatch`).
+//! 1. Independent backup artifact:
+//!    - SQLite: hot `VACUUM INTO` snapshot file + `id_ed25519` + `master.key`.
+//!    - PostgreSQL 16: standalone `pg_dump --format=plain --no-owner --no-privileges` `.sql` file
+//!      + `id_ed25519` + `master.key`, followed by `DROP DATABASE` on the source database BEFORE
+//!        restoring into a brand-new blank database via `psql -v ON_ERROR_STOP=1 -f <backup.sql>`.
+//! 2. Restored node presents the exact pre-backup Ed25519 public key (`id_ed25519`).
+//! 3. Existing clients retain cryptographic trust (`verify_id_pk` against pre-backup verifying key).
+//! 4. Stored `master.key` canary verifies cleanly (`CanaryCheckStatus::Verified`) and opening the
+//!    restored database with a wrong `MasterKey` fails closed (`Mismatch`).
+//! 5. `_sqlx_migrations`, devices, personal/shared address books, tags, `address_book_rules` ACLs,
+//!    connection & security audits, and historical AEAD-encrypted credentials (`password_enc`)
+//!    survive cleanly and decrypt to the exact pre-backup plaintext.
 
 use cinder_core::{MasterKey, PeerRecord, PeerStore, ServerKeys};
 use cinder_proto::{sign_id_pk, verify_id_pk};
-use cinder_store::{AddAbPeerInput, CanaryCheckStatus, CreateUserInput, Store};
+use cinder_store::{
+    AddAbPeerInput, CanaryCheckStatus, ConnAuditInput, CreateUserInput, SecurityAuditInput, Store,
+};
 use sqlx::postgres::PgPoolOptions;
+use std::process::Command;
 use tempfile::TempDir;
 use uuid::Uuid;
 
 const HISTORICAL_PEER_ID: &str = "880000777";
 const HISTORICAL_PK: [u8; 32] = [0x7Au8; 32];
 const HISTORICAL_SECRET_PLAINTEXT: &str = "Dr-Historical-Secret-Ciphertext-v0.1!";
+const HISTORICAL_TAG_NAME: &str = "prod-vault";
+const HISTORICAL_TAG_COLOR: i64 = 0xFF00_AA55;
+const HISTORICAL_CONN_ID: &str = "dr-conn-audit-001";
+const HISTORICAL_SEC_EVENT: &str = "dr_pre_backup_marker";
 
-async fn seed_pre_backup_state(store: &Store) -> String {
+struct SeededDrFixture {
+    personal_ab_guid: String,
+    shared_ab_guid: String,
+}
+
+async fn seed_pre_backup_state(store: &Store) -> SeededDrFixture {
     store.migrate().await.expect("source migrate");
     store
         .verify_or_init_master_key_canary()
         .await
         .expect("init master-key canary");
 
-    let user = store
+    let operator = store
         .create_user(CreateUserInput {
             username: "dr_operator".to_owned(),
             email: Some("dr@fixture.invalid".to_owned()),
@@ -37,6 +55,18 @@ async fn seed_pre_backup_state(store: &Store) -> String {
         })
         .await
         .expect("create dr_operator");
+
+    let viewer = store
+        .create_user(CreateUserInput {
+            username: "dr_viewer".to_owned(),
+            email: Some("viewer@fixture.invalid".to_owned()),
+            display_name: Some("DR Viewer".to_owned()),
+            password_hash: None,
+            role: "user".to_owned(),
+            note: Some("Pre-backup ACL viewer".to_owned()),
+        })
+        .await
+        .expect("create dr_viewer");
 
     let _ = store
         .register_peer_pk(PeerRecord {
@@ -50,15 +80,25 @@ async fn seed_pre_backup_state(store: &Store) -> String {
         .await
         .expect("register historical device");
 
-    let ab_guid = store
-        .get_or_create_personal_ab(&user)
+    let personal_ab_guid = store
+        .get_or_create_personal_ab(&operator)
         .await
         .expect("create personal address book");
 
     store
+        .add_ab_tag(
+            &operator,
+            &personal_ab_guid,
+            HISTORICAL_TAG_NAME,
+            HISTORICAL_TAG_COLOR,
+        )
+        .await
+        .expect("add historical address book tag");
+
+    store
         .add_ab_peer(
-            &user,
-            &ab_guid,
+            &operator,
+            &personal_ab_guid,
             AddAbPeerInput {
                 peer_id: HISTORICAL_PEER_ID.to_owned(),
                 alias: Some("Historical Vault Host".to_owned()),
@@ -71,24 +111,120 @@ async fn seed_pre_backup_state(store: &Store) -> String {
                 rdp_port: None,
                 rdp_username: None,
                 note: Some("Encrypted historical sample".to_owned()),
-                tags: Vec::new(),
+                tags: vec![HISTORICAL_TAG_NAME.to_owned()],
             },
         )
         .await
         .expect("add encrypted historical address-book peer");
 
-    ab_guid
+    // Seed a shared address book + ACL rule granting `dr_viewer` read-only access (rule = 1)
+    let shared_ab_uuid = Uuid::now_v7();
+    let rule_uuid = Uuid::now_v7();
+    let shared_ab_guid = shared_ab_uuid.to_string();
+    match store {
+        Store::Sqlite(sq) => {
+            let now_ms = cinder_core::to_unix_timestamp_millis(time::OffsetDateTime::now_utc());
+            sqlx::query(
+                "INSERT INTO address_books (id, kind, owner_user_id, name, note, created_at, updated_at)
+                 VALUES (?, 'shared', ?, 'DR Shared Fleet', 'ACL backup check', ?, ?)",
+            )
+            .bind(&shared_ab_guid)
+            .bind(&operator.id)
+            .bind(now_ms)
+            .bind(now_ms)
+            .execute(sq.write_pool())
+            .await
+            .expect("insert sqlite shared address book");
+
+            sqlx::query(
+                "INSERT INTO address_book_rules (id, ab_id, principal_type, principal_id, rule)
+                 VALUES (?, ?, 'user', ?, 1)",
+            )
+            .bind(rule_uuid.to_string())
+            .bind(&shared_ab_guid)
+            .bind(&viewer.id)
+            .execute(sq.write_pool())
+            .await
+            .expect("insert sqlite address book ACL rule");
+        }
+        Store::Postgres(pg) => {
+            let now = time::OffsetDateTime::now_utc();
+            let op_uid = Uuid::parse_str(&operator.id).expect("operator uuid");
+            let vw_uid = Uuid::parse_str(&viewer.id).expect("viewer uuid");
+            sqlx::query(
+                "INSERT INTO address_books (id, kind, owner_user_id, name, note, created_at, updated_at)
+                 VALUES ($1, 'shared', $2, 'DR Shared Fleet', 'ACL backup check', $3, $4)",
+            )
+            .bind(shared_ab_uuid)
+            .bind(op_uid)
+            .bind(now)
+            .bind(now)
+            .execute(pg.pool())
+            .await
+            .expect("insert postgres shared address book");
+
+            sqlx::query(
+                "INSERT INTO address_book_rules (id, ab_id, principal_type, principal_id, rule)
+                 VALUES ($1, $2, 'user', $3, 1)",
+            )
+            .bind(rule_uuid)
+            .bind(shared_ab_uuid)
+            .bind(vw_uid)
+            .execute(pg.pool())
+            .await
+            .expect("insert postgres address book ACL rule");
+        }
+    }
+
+    // Seed connection audit + security audit rows
+    let recorded = store
+        .record_conn_audit(ConnAuditInput {
+            target_peer_id: HISTORICAL_PEER_ID.to_owned(),
+            target_hw_uuid: Some(b"hw-dr-historical-777".to_vec()),
+            conn_id: Some(HISTORICAL_CONN_ID.to_owned()),
+            session_id: None,
+            client_nonce: Some("dr-nonce-001".to_owned()),
+            conn_type: Some(0),
+            action: Some("new".to_owned()),
+            source_peer_id: Some("999000111".to_owned()),
+            source_name: Some("ops-workstation".to_owned()),
+            source_ip: Some("203.0.113.55".to_owned()),
+            info_json: Some("{\"dr\":true}".to_owned()),
+        })
+        .await
+        .expect("record historical conn audit");
+    assert!(recorded);
+
+    store
+        .record_security_audit(SecurityAuditInput {
+            event_type: HISTORICAL_SEC_EVENT,
+            actor_user_id: Some(&operator.id),
+            actor_username: Some(&operator.username),
+            actor_ip: Some("203.0.113.55"),
+            target_type: Some("device"),
+            target_id: Some(HISTORICAL_PEER_ID),
+            metadata_json: Some("{\"drill\":\"backup_restore\"}"),
+        })
+        .await
+        .expect("record historical security audit");
+
+    SeededDrFixture {
+        personal_ab_guid,
+        shared_ab_guid,
+    }
 }
 
 async fn verify_clean_restored_node(
     dst_dir: &std::path::Path,
     restored_db_url: &str,
     expected_keys: &ServerKeys,
-    ab_guid: &str,
+    fixture: &SeededDrFixture,
     engine: &str,
+    method: &str,
 ) {
     let expected_pub_key_b64 = expected_keys.public_key_base64();
     let expected_verifying_key = expected_keys.verifying_key();
+
     // 1. Restored ServerKeys match expected public key and preserve existing client trust
     let (restored_keys, keys_created) =
         ServerKeys::load_or_generate(dst_dir).expect("load restored server keys");
@@ -133,16 +269,31 @@ async fn verify_clean_restored_node(
         "wrong master key must fail closed with Mismatch, got {wrong_status:?}"
     );
 
-    // 3. Connect restored Store, verify migration & canary, verify historical device & ciphertext
+    // 3. Connect restored Store, verify `_sqlx_migrations` survived before idempotent migrate()
     let store = Store::connect(restored_db_url, restored_env)
         .await
         .expect("connect restored store");
-    store.migrate().await.expect("restored migrate");
+    let migrations_before: i64 = match &store {
+        Store::Sqlite(sq) => sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(sq.read_pool())
+            .await
+            .expect("query sqlite _sqlx_migrations"),
+        Store::Postgres(pg) => sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(pg.pool())
+            .await
+            .expect("query postgres _sqlx_migrations"),
+    };
+    assert!(
+        migrations_before >= 1,
+        "_sqlx_migrations history must survive restore intact before running migrate()"
+    );
+    store.migrate().await.expect("restored idempotent migrate");
     store
         .verify_or_init_master_key_canary()
         .await
         .expect("restored canary check");
 
+    // 4. Verify historical device, tags, ACLs, audits, and ciphertext decryption
     let dev = store
         .get_device_by_peer_id(HISTORICAL_PEER_ID)
         .await
@@ -151,13 +302,27 @@ async fn verify_clean_restored_node(
     assert_eq!(dev.pk.as_deref(), Some(HISTORICAL_PK.as_slice()));
     assert_eq!(dev.peer_id_binding_version, 1);
 
-    let user = store
+    let operator = store
         .get_user_by_username("dr_operator")
         .await
         .expect("query dr_operator")
         .expect("dr_operator must survive restore");
+    let viewer = store
+        .get_user_by_username("dr_viewer")
+        .await
+        .expect("query dr_viewer")
+        .expect("dr_viewer must survive restore");
+
+    let tags = store
+        .list_ab_tags(&operator, &fixture.personal_ab_guid)
+        .await
+        .expect("list restored address book tags");
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].name, HISTORICAL_TAG_NAME);
+    assert_eq!(tags[0].color, HISTORICAL_TAG_COLOR);
+
     let peers = store
-        .list_ab_peers(&user, ab_guid, 1, 10)
+        .list_ab_peers(&operator, &fixture.personal_ab_guid, 1, 10)
         .await
         .expect("list restored address book peers");
     assert_eq!(peers.total, 1);
@@ -167,12 +332,49 @@ async fn verify_clean_restored_node(
         peers.data[0].password, HISTORICAL_SECRET_PLAINTEXT,
         "historical encrypted password_enc must decrypt to exact pre-backup plaintext"
     );
+    assert_eq!(peers.data[0].tags, vec![HISTORICAL_TAG_NAME.to_owned()]);
     assert!(peers.data[0].force_always_relay);
+
+    let acl_rule = store
+        .authorize_ab_access(&viewer, &fixture.shared_ab_guid)
+        .await
+        .expect("dr_viewer ACL rule on shared address book must survive restore");
+    assert_eq!(acl_rule, 1);
+
+    let conn_audits = store
+        .list_conn_audits(Some(HISTORICAL_PEER_ID), 10)
+        .await
+        .expect("list restored connection audits");
+    assert_eq!(conn_audits.len(), 1);
+    assert_eq!(conn_audits[0].conn_id.as_deref(), Some(HISTORICAL_CONN_ID));
+
+    let sec_audits = store
+        .list_security_audits(Some(HISTORICAL_SEC_EVENT), 10)
+        .await
+        .expect("list restored security audits");
+    assert_eq!(sec_audits.len(), 1);
+    assert_eq!(sec_audits[0].event_type, HISTORICAL_SEC_EVENT);
 
     store.close().await;
     eprintln!(
-        "[BACKUP-RESTORE DRILL] PASS engine={engine} pub_key={expected_pub_key_b64} canary=Verified historical_ciphertext_decrypted=true client_trust_preserved=true wrong_key_rejected=true"
+        "[BACKUP-RESTORE DRILL] PASS engine={engine} method={method} migrations={migrations_before} pub_key={expected_pub_key_b64} canary=Verified acl=1 tags=1 conn_audits=1 sec_audits=1 historical_ciphertext_decrypted=true client_trust_preserved=true wrong_key_rejected=true"
     );
+}
+
+fn replace_pg_url_database(base_url: &str, new_db: &str) -> String {
+    let (without_query, query_suffix) = match base_url.split_once('?') {
+        Some((head, q)) => (head, format!("?{q}")),
+        None => (base_url, String::new()),
+    };
+    let scheme_end = without_query
+        .find("://")
+        .map(|i| i + 3)
+        .expect("valid postgres URL with ://");
+    let slash_idx = without_query[scheme_end..]
+        .find('/')
+        .map(|i| scheme_end + i)
+        .unwrap_or(without_query.len());
+    format!("{}/{new_db}{query_suffix}", &without_query[..slash_idx])
 }
 
 #[tokio::test]
@@ -191,7 +393,7 @@ async fn sqlite_isolated_clean_node_backup_and_restore_drill() {
     let src_store = Store::connect_sqlite_file(&src_db_path, src_mk.db_envelope().unwrap())
         .await
         .unwrap();
-    let ab_guid = seed_pre_backup_state(&src_store).await;
+    let fixture = seed_pre_backup_state(&src_store).await;
 
     // Confirm historical password is stored as ciphertext (not plaintext) in SQLite before backup
     let (raw_enc,): (String,) =
@@ -221,6 +423,9 @@ async fn sqlite_isolated_clean_node_backup_and_restore_drill() {
         std::fs::copy(src_dir.path().join(fname), backup_dir.path().join(fname)).unwrap();
     }
 
+    // Destroy source directory before restore to prove restore only uses backup artifacts
+    drop(src_dir);
+
     // --- Clean isolated target node ---
     let dst_db_path = dst_dir.path().join("cinderdesk.db");
     std::fs::copy(&backup_db_path, &dst_db_path).unwrap();
@@ -232,8 +437,9 @@ async fn sqlite_isolated_clean_node_backup_and_restore_drill() {
         dst_dir.path(),
         dst_db_path.to_str().unwrap(),
         &src_keys,
-        &ab_guid,
+        &fixture,
         "sqlite",
+        "vacuum_into+drop_src",
     )
     .await;
 }
@@ -253,27 +459,25 @@ async fn postgres_isolated_clean_node_backup_and_restore_drill() {
     };
 
     let src_dir = TempDir::new().unwrap();
+    let backup_dir = TempDir::new().unwrap();
     let dst_dir = TempDir::new().unwrap();
-    let src_schema = format!("cinder_dr_src_{}", Uuid::now_v7().simple());
-    let dst_schema = format!("cinder_dr_dst_{}", Uuid::now_v7().simple());
+
+    let suffix = Uuid::now_v7().simple().to_string();
+    let src_db = format!("cinder_dr_src_{suffix}");
+    let dst_db = format!("cinder_dr_dst_{suffix}");
+    let src_url = replace_pg_url_database(&base_pg_url, &src_db);
+    let dst_url = replace_pg_url_database(&base_pg_url, &dst_db);
 
     let admin_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(&base_pg_url)
         .await
         .expect("connect PG admin");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {src_schema}")))
-        .execute(&admin_pool)
-        .await
-        .expect("create src schema");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {dst_schema}")))
-        .execute(&admin_pool)
-        .await
-        .expect("create dst schema");
 
-    let sep = if base_pg_url.contains('?') { '&' } else { '?' };
-    let src_url = format!("{base_pg_url}{sep}options=-csearch_path%3D{src_schema}");
-    let dst_url = format!("{base_pg_url}{sep}options=-csearch_path%3D{dst_schema}");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {src_db}")))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated source PG database");
 
     // --- Source PG node ---
     let (src_keys, _) = ServerKeys::load_or_generate(src_dir.path()).unwrap();
@@ -282,52 +486,110 @@ async fn postgres_isolated_clean_node_backup_and_restore_drill() {
     let src_store = Store::connect_postgres(&src_url, src_mk.db_envelope().unwrap())
         .await
         .expect("connect PG src store");
-    let ab_guid = seed_pre_backup_state(&src_store).await;
+    let fixture = seed_pre_backup_state(&src_store).await;
 
-    // Confirm ciphertext on PG before backup
+    // Confirm ciphertext on PG before pg_dump
     let (raw_enc,): (String,) =
         sqlx::query_as("SELECT password_enc FROM address_book_peers WHERE peer_id = $1")
             .bind(HISTORICAL_PEER_ID)
             .fetch_one(src_store.as_postgres().unwrap().pool())
             .await
             .unwrap();
-    assert!(!raw_enc.contains(HISTORICAL_SECRET_PLAINTEXT));
+    assert!(
+        !raw_enc.contains(HISTORICAL_SECRET_PLAINTEXT),
+        "PG password_enc must be ciphertext before pg_dump"
+    );
     src_store.close().await;
 
-    // Simulate clean-node PG backup & restore: initialize dst schema & copy exact table rows from src
-    let dst_seed = Store::connect_postgres(&dst_url, src_mk.db_envelope().unwrap())
-        .await
-        .expect("connect PG dst schema");
-    dst_seed.migrate().await.expect("initialize dst schema");
-    dst_seed.close().await;
+    // 1. Export standalone backup artifact using real `pg_dump` (matching README runbook)
+    let dump_path = backup_dir.path().join("cinderdesk_pg16_backup.sql");
+    let dump_out = Command::new("pg_dump")
+        .arg("--format=plain")
+        .arg("--no-owner")
+        .arg("--no-privileges")
+        .arg("--file")
+        .arg(&dump_path)
+        .arg(&src_url)
+        .output()
+        .expect("execute pg_dump (install postgresql-client)");
+    assert!(
+        dump_out.status.success(),
+        "pg_dump failed (status={}): stdout={} stderr={}",
+        dump_out.status,
+        String::from_utf8_lossy(&dump_out.stdout),
+        String::from_utf8_lossy(&dump_out.stderr),
+    );
 
-    for table in [
-        "system_settings",
-        "users",
-        "devices",
-        "address_books",
-        "address_book_peers",
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {dst_schema}.{table} SELECT * FROM {src_schema}.{table}"
-        )))
-        .execute(&admin_pool)
-        .await
-        .unwrap_or_else(|e| panic!("restore PG table {table}: {e}"));
-    }
+    let dump_sql = std::fs::read_to_string(&dump_path).expect("read pg_dump artifact");
+    assert!(
+        dump_sql.contains("_sqlx_migrations"),
+        "pg_dump artifact must include _sqlx_migrations history"
+    );
+    assert!(
+        dump_sql.contains("address_book_rules") && dump_sql.contains("address_book_tags"),
+        "pg_dump artifact must include ACLs and tags schema/data"
+    );
+    assert!(
+        !dump_sql.contains(HISTORICAL_SECRET_PLAINTEXT),
+        "pg_dump artifact must NEVER contain plaintext historical password"
+    );
 
     for fname in ["id_ed25519", "id_ed25519.pub", "master.key"] {
-        std::fs::copy(src_dir.path().join(fname), dst_dir.path().join(fname)).unwrap();
+        std::fs::copy(src_dir.path().join(fname), backup_dir.path().join(fname)).unwrap();
     }
 
-    // --- Verify clean restored PG node ---
-    verify_clean_restored_node(dst_dir.path(), &dst_url, &src_keys, &ab_guid, "postgres").await;
+    // 2. Completely DROP source database & source key directory BEFORE restoring so clean-node
+    //    recovery is guaranteed to read ONLY from the standalone backup artifacts!
+    drop(src_dir);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {src_db} WITH (FORCE)"
+    )))
+    .execute(&admin_pool)
+    .await
+    .expect("drop source PG database before restore");
 
-    for schema in [&src_schema, &dst_schema] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin_pool)
-            .await
-            .expect("drop DR schema");
+    // 3. Create brand-new BLANK target database and restore solely via `psql` + backed-up keys
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {dst_db}")))
+        .execute(&admin_pool)
+        .await
+        .expect("create blank target PG database");
+
+    let restore_out = Command::new("psql")
+        .arg("--set")
+        .arg("ON_ERROR_STOP=1")
+        .arg("--file")
+        .arg(&dump_path)
+        .arg(&dst_url)
+        .output()
+        .expect("execute psql (install postgresql-client)");
+    assert!(
+        restore_out.status.success(),
+        "psql restore failed (status={}): stdout={} stderr={}",
+        restore_out.status,
+        String::from_utf8_lossy(&restore_out.stdout),
+        String::from_utf8_lossy(&restore_out.stderr),
+    );
+
+    for fname in ["id_ed25519", "id_ed25519.pub", "master.key"] {
+        std::fs::copy(backup_dir.path().join(fname), dst_dir.path().join(fname)).unwrap();
     }
+
+    // 4. Verify clean restored PG node
+    verify_clean_restored_node(
+        dst_dir.path(),
+        &dst_url,
+        &src_keys,
+        &fixture,
+        "postgres",
+        "pg_dump+drop_src_db+psql_blank_db",
+    )
+    .await;
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {dst_db} WITH (FORCE)"
+    )))
+    .execute(&admin_pool)
+    .await
+    .expect("drop target DR database");
     admin_pool.close().await;
 }

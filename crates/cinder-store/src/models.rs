@@ -20,7 +20,7 @@ pub struct User {
     pub totp_enabled: bool,
     pub token_version: i64,
     pub note: Option<String>,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_login_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -91,9 +91,9 @@ pub struct Device {
     pub info_json: Option<Value>,
     pub status: String,
     pub note: Option<String>,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_seen_at: Option<OffsetDateTime>,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub http_last_seen_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -260,7 +260,7 @@ pub struct ConnectionAuditRecord {
     pub bytes_rx: Option<i64>,
     #[serde(with = "time::serde::rfc3339")]
     pub opened_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub closed_at: Option<OffsetDateTime>,
     pub duration_ms: Option<i64>,
 }
@@ -346,4 +346,208 @@ pub struct SecurityAuditRecord {
     pub metadata_json: Option<Value>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn optional_timestamp_fields_accept_omitted_null_and_rfc3339() {
+        let ts = "2026-11-24T10:30:00Z";
+
+        // User.last_login_at: omitted, explicit null, and valid RFC 3339
+        let user_omitted: User = serde_json::from_value(json!({
+            "id": "u1",
+            "username": "alice",
+            "email": null,
+            "display_name": null,
+            "password_hash": null,
+            "role": "admin",
+            "is_active": true,
+            "totp_enabled": false,
+            "token_version": 1,
+            "note": null,
+            "created_at": ts,
+            "updated_at": ts
+        }))
+        .expect("User should deserialize when last_login_at is omitted");
+        assert!(user_omitted.last_login_at.is_none());
+
+        let user_null: User = serde_json::from_value(json!({
+            "id": "u1",
+            "username": "alice",
+            "email": null,
+            "display_name": null,
+            "password_hash": null,
+            "role": "admin",
+            "is_active": true,
+            "totp_enabled": false,
+            "token_version": 1,
+            "note": null,
+            "last_login_at": null,
+            "created_at": ts,
+            "updated_at": ts
+        }))
+        .expect("User should deserialize when last_login_at is null");
+        assert!(user_null.last_login_at.is_none());
+
+        let user_some: User = serde_json::from_value(json!({
+            "id": "u1",
+            "username": "alice",
+            "email": null,
+            "display_name": null,
+            "password_hash": null,
+            "role": "admin",
+            "is_active": true,
+            "totp_enabled": false,
+            "token_version": 1,
+            "note": null,
+            "last_login_at": ts,
+            "created_at": ts,
+            "updated_at": ts
+        }))
+        .expect("User should deserialize when last_login_at is valid RFC 3339");
+        assert_eq!(user_some.last_login_at, Some(user_some.created_at));
+
+        // Device.last_seen_at & http_last_seen_at: omitted, explicit null, and valid RFC 3339
+        let device_omitted: Device = serde_json::from_value(json!({
+            "id": "d1",
+            "legacy_guid": null,
+            "peer_id": "900000001",
+            "peer_id_binding_version": 1,
+            "hw_uuid": null,
+            "pk": null,
+            "owner_user_id": null,
+            "owner_username": null,
+            "device_group_id": null,
+            "device_group_name": null,
+            "alias": null,
+            "hostname": null,
+            "os_username": null,
+            "platform": null,
+            "os": null,
+            "cpu": null,
+            "memory": null,
+            "client_version": null,
+            "last_ip": null,
+            "http_last_ip": null,
+            "mac_address": null,
+            "info_json": null,
+            "status": "approved",
+            "note": null,
+            "created_at": ts,
+            "updated_at": ts
+        }))
+        .expect("Device should deserialize when optional timestamps are omitted");
+        assert!(device_omitted.last_seen_at.is_none());
+        assert!(device_omitted.http_last_seen_at.is_none());
+
+        let device_some: Device = serde_json::from_value(json!({
+            "id": "d1",
+            "legacy_guid": null,
+            "peer_id": "900000001",
+            "peer_id_binding_version": 1,
+            "hw_uuid": null,
+            "pk": null,
+            "owner_user_id": null,
+            "owner_username": null,
+            "device_group_id": null,
+            "device_group_name": null,
+            "alias": null,
+            "hostname": null,
+            "os_username": null,
+            "platform": null,
+            "os": null,
+            "cpu": null,
+            "memory": null,
+            "client_version": null,
+            "last_ip": null,
+            "http_last_ip": null,
+            "mac_address": null,
+            "info_json": null,
+            "status": "approved",
+            "note": null,
+            "last_seen_at": null,
+            "http_last_seen_at": ts,
+            "created_at": ts,
+            "updated_at": ts
+        }))
+        .expect("Device should deserialize when optional timestamps are null or RFC 3339");
+        assert!(device_some.last_seen_at.is_none());
+        assert_eq!(device_some.http_last_seen_at, Some(device_some.created_at));
+
+        // ConnectionAuditRecord.closed_at: omitted, explicit null, and valid RFC 3339
+        let audit_omitted: ConnectionAuditRecord = serde_json::from_value(json!({
+            "id": "a1",
+            "conn_id": null,
+            "session_id": null,
+            "relay_uuid": null,
+            "client_nonce": null,
+            "source": "relay",
+            "conn_type": null,
+            "action": null,
+            "source_peer_id": null,
+            "source_name": null,
+            "source_ip": null,
+            "target_peer_id": "900000001",
+            "actor_user_id": null,
+            "relay_mode": null,
+            "bytes_tx": null,
+            "bytes_rx": null,
+            "opened_at": ts,
+            "duration_ms": null
+        }))
+        .expect("ConnectionAuditRecord should deserialize when closed_at is omitted");
+        assert!(audit_omitted.closed_at.is_none());
+
+        let audit_null: ConnectionAuditRecord = serde_json::from_value(json!({
+            "id": "a1",
+            "conn_id": null,
+            "session_id": null,
+            "relay_uuid": null,
+            "client_nonce": null,
+            "source": "relay",
+            "conn_type": null,
+            "action": null,
+            "source_peer_id": null,
+            "source_name": null,
+            "source_ip": null,
+            "target_peer_id": "900000001",
+            "actor_user_id": null,
+            "relay_mode": null,
+            "bytes_tx": null,
+            "bytes_rx": null,
+            "opened_at": ts,
+            "closed_at": null,
+            "duration_ms": null
+        }))
+        .expect("ConnectionAuditRecord should deserialize when closed_at is null");
+        assert!(audit_null.closed_at.is_none());
+
+        let audit_some: ConnectionAuditRecord = serde_json::from_value(json!({
+            "id": "a1",
+            "conn_id": null,
+            "session_id": null,
+            "relay_uuid": null,
+            "client_nonce": null,
+            "source": "relay",
+            "conn_type": null,
+            "action": null,
+            "source_peer_id": null,
+            "source_name": null,
+            "source_ip": null,
+            "target_peer_id": "900000001",
+            "actor_user_id": null,
+            "relay_mode": null,
+            "bytes_tx": null,
+            "bytes_rx": null,
+            "opened_at": ts,
+            "closed_at": ts,
+            "duration_ms": 0
+        }))
+        .expect("ConnectionAuditRecord should deserialize when closed_at is valid RFC 3339");
+        assert_eq!(audit_some.closed_at, Some(audit_some.opened_at));
+    }
 }
