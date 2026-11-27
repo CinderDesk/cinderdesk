@@ -481,6 +481,7 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let id = Uuid::now_v7().to_string();
         let now = now_ms();
+        let meta_json = crate::models::encode_audit_json_sqlite(input.metadata_json);
         sqlx::query(
             "INSERT INTO security_audit_logs (
                 id, event_type, actor_user_id, actor_username, actor_ip,
@@ -494,7 +495,7 @@ impl SqliteStore {
         .bind(input.actor_ip)
         .bind(input.target_type)
         .bind(input.target_id)
-        .bind(input.metadata_json)
+        .bind(&meta_json)
         .bind(now)
         .execute(&mut **tx)
         .await?;

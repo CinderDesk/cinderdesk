@@ -1080,25 +1080,57 @@ pub(crate) fn sanitize_observed_signaling(raw: Option<String>) -> Option<String>
     }
 }
 
-/// Normalizes optional raw audit JSON text into a guaranteed valid `serde_json::Value` (N05).
-/// Plain non-JSON strings are wrapped into `{"raw": "..."}` identically across SQLite and
-/// PostgreSQL so neither engine drops content nor trips `CHECK(json_valid(...))`.
+/// Recursively strips NUL (`\u{0000}`) characters from JSON strings and object keys so
+/// PostgreSQL `JSONB` (which rejects `\u0000` with SQLSTATE `22P05`) and SQLite behave
+/// identically (M04).
+fn strip_json_nul(val: serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::String(s) => {
+            if s.contains('\0') {
+                serde_json::Value::String(s.replace('\0', ""))
+            } else {
+                serde_json::Value::String(s)
+            }
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(strip_json_nul).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let clean_k = if k.contains('\0') {
+                    k.replace('\0', "")
+                } else {
+                    k
+                };
+                out.insert(clean_k, strip_json_nul(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+/// Normalizes optional raw audit JSON text into a guaranteed valid, NUL-free `serde_json::Value`
+/// (N05 + M04). Plain non-JSON strings are wrapped into `{"raw": "..."}` identically across SQLite
+/// and PostgreSQL so neither engine drops content, trips `CHECK(json_valid(...))`, or hits PG `22P05`.
 pub(crate) fn normalize_audit_json_value(raw: Option<&str>) -> Option<serde_json::Value> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
         return None;
     }
-    match serde_json::from_str::<serde_json::Value>(trimmed) {
-        Ok(val) => Some(val),
+    let val = match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(val) => val,
         Err(_) => {
             let mut map = serde_json::Map::new();
             map.insert(
                 "raw".to_owned(),
                 serde_json::Value::String(trimmed.to_owned()),
             );
-            Some(serde_json::Value::Object(map))
+            serde_json::Value::Object(map)
         }
-    }
+    };
+    Some(strip_json_nul(val))
 }
 
 /// Encodes optional raw audit JSON text for SQLite `CHECK(json_valid(...))` columns with exact

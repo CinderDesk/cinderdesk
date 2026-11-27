@@ -1064,16 +1064,25 @@ async fn login(
     }
 
     let username_norm = username.to_ascii_lowercase();
-    if let Err(retry_secs) = state
+    let attempt_permit = match state
         .login_rate_limiter
-        .check(&username_norm, client_ip.as_deref())
+        .try_begin_attempt(&username_norm, client_ip.as_deref())
     {
-        return Err(ApiError::TooManyRequests(format!(
-            "Too many failed login attempts; try again in {retry_secs} seconds"
-        )));
-    }
+        Ok(permit) => permit,
+        Err(retry_secs) => {
+            return Err(ApiError::TooManyRequests(format!(
+                "Too many failed login attempts; try again in {retry_secs} seconds"
+            )));
+        }
+    };
 
-    let user_opt = state.store.get_user_by_username(username).await?;
+    let user_opt = match state.store.get_user_by_username(username).await {
+        Ok(u) => u,
+        Err(err) => {
+            attempt_permit.abort();
+            return Err(ApiError::from(err));
+        }
+    };
     let (candidate_user, hash_to_verify, can_authenticate) = match user_opt {
         Some(u) if u.is_active && u.password_hash.is_some() => {
             let h = u.password_hash.clone().unwrap_or_default();
@@ -1086,20 +1095,27 @@ async fn login(
         ),
     };
 
-    let verified =
-        tokio::task::spawn_blocking(move || verify_password(&password_plain, &hash_to_verify))
-            .await
-            .map_err(|e| ApiError::Internal(format!("password verification task failed: {e}")))?;
+    let verified = match tokio::task::spawn_blocking(move || {
+        verify_password(&password_plain, &hash_to_verify)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            attempt_permit.abort();
+            return Err(ApiError::Internal(format!(
+                "password verification task failed: {e}"
+            )));
+        }
+    };
 
     let Some(user) = candidate_user.filter(|_| can_authenticate && verified) else {
-        state
-            .login_rate_limiter
-            .record_failure(&username_norm, client_ip.as_deref());
+        attempt_permit.fail();
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_owned(),
         ));
     };
-    state.login_rate_limiter.record_success(&username_norm);
+    attempt_permit.succeed();
 
     // P2-5 Round 1 -> Challenge for TOTP-enabled users (precedes must_change_password!).
     if user.totp_enabled {
@@ -1604,7 +1620,8 @@ const MAX_AUDIT_SHORT_FIELD_BYTES: usize = 256;
 fn validate_optional_peer_id(raw: Option<String>, field: &str) -> Result<Option<String>, ApiError> {
     match raw {
         Some(s) => {
-            let trimmed = s.trim();
+            let sanitized = s.replace('\0', "");
+            let trimmed = sanitized.trim();
             if trimmed.is_empty() {
                 Ok(None)
             } else if trimmed.len() > 100 {
@@ -1619,27 +1636,123 @@ fn validate_optional_peer_id(raw: Option<String>, field: &str) -> Result<Option<
     }
 }
 
-fn check_field_max_bytes(val: Option<&str>, max_bytes: usize, field: &str) -> Result<(), ApiError> {
-    if let Some(s) = val
-        && s.len() > max_bytes
-    {
-        return Err(ApiError::PayloadTooLarge(format!(
-            "audit field '{field}' exceeds maximum size of {max_bytes} bytes"
-        )));
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
     }
-    Ok(())
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn sanitize_and_cap_opt(
+    val: Option<String>,
+    max_bytes: usize,
+    endpoint: &'static str,
+    field: &'static str,
+) -> Option<String> {
+    let raw = val?;
+    let no_nul = if raw.contains('\0') {
+        raw.replace('\0', "")
+    } else {
+        raw
+    };
+    let trimmed = no_nul.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() > max_bytes {
+        metrics::counter!(
+            "cinder_audit_fields_truncated_total",
+            "endpoint" => endpoint,
+            "field" => field
+        )
+        .increment(1);
+        Some(truncate_utf8_bytes(trimmed, max_bytes))
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn cap_audit_path(raw: String) -> String {
+    let clean = if raw.contains('\0') {
+        raw.replace('\0', "")
+    } else {
+        raw
+    };
+    if clean.len() <= MAX_AUDIT_PATH_BYTES {
+        return clean;
+    }
+    metrics::counter!(
+        "cinder_audit_fields_truncated_total",
+        "endpoint" => "file",
+        "field" => "path"
+    )
+    .increment(1);
+    const SUFFIX: &str = "...[truncated]";
+    let prefix_budget = MAX_AUDIT_PATH_BYTES.saturating_sub(SUFFIX.len());
+    let mut out = truncate_utf8_bytes(&clean, prefix_budget);
+    out.push_str(SUFFIX);
+    out
+}
+
+fn extract_file_count_from_audit_info(raw_val: Option<&Value>) -> Option<usize> {
+    let val = raw_val?;
+    match val {
+        Value::Object(map) => map.get("files").and_then(Value::as_array).map(Vec::len),
+        Value::Array(arr) => Some(arr.len()),
+        Value::String(s) => {
+            let parsed = serde_json::from_str::<Value>(s.trim()).ok()?;
+            match parsed {
+                Value::Object(map) => map.get("files").and_then(Value::as_array).map(Vec::len),
+                Value::Array(arr) => Some(arr.len()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn cap_audit_info_json(
+    raw_json_str: Option<String>,
+    raw_value: Option<&Value>,
+    extracted_ip: Option<&str>,
+    endpoint: &'static str,
+) -> Option<String> {
+    let s = raw_json_str?;
+    if s.len() <= MAX_AUDIT_INFO_BYTES {
+        return Some(s);
+    }
+    metrics::counter!(
+        "cinder_audit_fields_truncated_total",
+        "endpoint" => endpoint,
+        "field" => "info"
+    )
+    .increment(1);
+    let mut summary = serde_json::Map::new();
+    summary.insert("truncated".to_owned(), Value::Bool(true));
+    summary.insert("original_bytes".to_owned(), json!(s.len()));
+    if let Some(ip) = extracted_ip {
+        summary.insert("ip".to_owned(), Value::String(ip.to_owned()));
+    }
+    if let Some(count) = extract_file_count_from_audit_info(raw_value) {
+        summary.insert("files_count".to_owned(), json!(count));
+    }
+    Some(Value::Object(summary).to_string())
 }
 
 async fn audit_conn(
     State(state): State<ApiState>,
     LenientJson(req): LenientJson<ConnAuditRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
-    let target_peer_id = req.id.trim().to_owned();
+    let target_peer_id = req.id.replace('\0', "").trim().to_owned();
     if target_peer_id.is_empty() || target_peer_id.len() > 100 {
         return Err(ApiError::BadRequest("invalid peer id".to_owned()));
     }
 
-    let (source_peer_id_raw, source_name) = match req.peer {
+    let (source_peer_id_raw, source_name_raw) = match req.peer {
         Some(items) => (
             items.first().cloned().filter(|s| !s.is_empty()),
             items.get(1).cloned().filter(|s| !s.is_empty()),
@@ -1649,32 +1762,47 @@ async fn audit_conn(
     let source_peer_id = validate_optional_peer_id(source_peer_id_raw, "source peer id")?;
     // Strictly preserve the connecting peer IP reported by the host (never substitute
     // the reporting host's own HTTP egress address).
-    let source_ip = clean_opt(req.ip);
-    let conn_id = value_to_opt_string(req.conn_id);
-    let session_id = value_to_opt_string(req.session_id);
-    let client_nonce = value_to_opt_string(req.nonce);
-    let action = clean_opt(req.action);
-    let info_json = value_to_opt_json_string(req.info);
-
-    check_field_max_bytes(conn_id.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "conn_id")?;
-    check_field_max_bytes(
-        session_id.as_deref(),
+    let source_ip =
+        sanitize_and_cap_opt(clean_opt(req.ip), MAX_AUDIT_SHORT_FIELD_BYTES, "conn", "ip");
+    let conn_id = sanitize_and_cap_opt(
+        value_to_opt_string(req.conn_id),
         MAX_AUDIT_SHORT_FIELD_BYTES,
+        "conn",
+        "conn_id",
+    );
+    let session_id = sanitize_and_cap_opt(
+        value_to_opt_string(req.session_id),
+        MAX_AUDIT_SHORT_FIELD_BYTES,
+        "conn",
         "session_id",
-    )?;
-    check_field_max_bytes(
-        client_nonce.as_deref(),
+    );
+    let client_nonce = sanitize_and_cap_opt(
+        value_to_opt_string(req.nonce),
         MAX_AUDIT_SHORT_FIELD_BYTES,
+        "conn",
         "nonce",
-    )?;
-    check_field_max_bytes(action.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "action")?;
-    check_field_max_bytes(
-        source_name.as_deref(),
+    );
+    let action = sanitize_and_cap_opt(
+        clean_opt(req.action),
         MAX_AUDIT_SHORT_FIELD_BYTES,
+        "conn",
+        "action",
+    );
+    let source_name = sanitize_and_cap_opt(
+        source_name_raw,
+        MAX_AUDIT_SHORT_FIELD_BYTES,
+        "conn",
         "source_name",
-    )?;
-    check_field_max_bytes(source_ip.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "ip")?;
-    check_field_max_bytes(info_json.as_deref(), MAX_AUDIT_INFO_BYTES, "info")?;
+    );
+    // M03: Truncate/summarize oversized `info` while returning empty `200 OK` so official clients
+    // never enter an infinite retry loop.
+    let info_ip = extract_ip_from_audit_info(req.info.as_ref());
+    let info_json = cap_audit_info_json(
+        value_to_opt_json_string(req.info.clone()),
+        req.info.as_ref(),
+        info_ip.as_deref(),
+        "conn",
+    );
 
     if let Some(ct) = req.conn_type
         && i16::try_from(ct).is_err()
@@ -1716,28 +1844,40 @@ async fn audit_file(
     State(state): State<ApiState>,
     LenientJson(req): LenientJson<FileAuditRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
-    let target_peer_id = req.id.trim().to_owned();
+    let target_peer_id = req.id.replace('\0', "").trim().to_owned();
     if target_peer_id.is_empty() || target_peer_id.len() > 100 {
         return Err(ApiError::BadRequest("invalid peer id".to_owned()));
     }
     let source_peer_id = validate_optional_peer_id(req.peer_id, "source peer id")?;
     // F15: Official RustDesk `connection.rs:1598` embeds the connecting peer IP inside
-    // `info` (JSON string or object) under `"ip"`. Never fall back to the reporting host's HTTP IP.
-    let source_ip = clean_opt(req.ip).or_else(|| extract_ip_from_audit_info(req.info.as_ref()));
-    let conn_id = value_to_opt_string(req.conn_id);
-    let client_nonce = value_to_opt_string(req.nonce);
-    let path = req.path.unwrap_or_default();
-    let files_json = value_to_opt_json_string(req.info);
-
-    check_field_max_bytes(conn_id.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "conn_id")?;
-    check_field_max_bytes(
-        client_nonce.as_deref(),
+    // `info` (JSON string or object) under `"ip"`. Extract BEFORE truncating oversized `info`.
+    let source_ip = sanitize_and_cap_opt(
+        clean_opt(req.ip).or_else(|| extract_ip_from_audit_info(req.info.as_ref())),
         MAX_AUDIT_SHORT_FIELD_BYTES,
+        "file",
+        "ip",
+    );
+    let conn_id = sanitize_and_cap_opt(
+        value_to_opt_string(req.conn_id),
+        MAX_AUDIT_SHORT_FIELD_BYTES,
+        "file",
+        "conn_id",
+    );
+    let client_nonce = sanitize_and_cap_opt(
+        value_to_opt_string(req.nonce),
+        MAX_AUDIT_SHORT_FIELD_BYTES,
+        "file",
         "nonce",
-    )?;
-    check_field_max_bytes(source_ip.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "ip")?;
-    check_field_max_bytes(Some(path.as_str()), MAX_AUDIT_PATH_BYTES, "path")?;
-    check_field_max_bytes(files_json.as_deref(), MAX_AUDIT_INFO_BYTES, "info")?;
+    );
+    // M03: Truncate oversized `path` and summarize oversized `info` (preserving `files_count` + `ip`)
+    // instead of returning 413 so legitimate large directory transfers persist cleanly and stop retrying.
+    let path = cap_audit_path(req.path.unwrap_or_default());
+    let files_json = cap_audit_info_json(
+        value_to_opt_json_string(req.info.clone()),
+        req.info.as_ref(),
+        source_ip.as_deref(),
+        "file",
+    );
 
     state
         .store
@@ -1764,35 +1904,61 @@ async fn audit_alarm(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     LenientJson(req): LenientJson<AlarmAuditRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
+    let target_peer_id = validate_optional_peer_id(req.id, "peer id")?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let rate_key = client_ip.as_deref().unwrap_or("unknown");
-    if let Err(retry_secs) = state.alarm_rate_limiter.check_and_record(rate_key) {
-        return Err(ApiError::TooManyRequests(format!(
-            "Too many alarm audit requests; try again in {retry_secs} seconds"
-        )));
+    if state.alarm_rate_limiter.check_and_record(rate_key).is_err() {
+        // M03: Drop rate-limited anonymous alarms silently with empty `200 OK` so official
+        // clients behind shared NAT do not retry-storm, while preventing DB / export bloat.
+        metrics::counter!(
+            "cinder_audit_alarm_dropped_total",
+            "reason" => "rate_limited"
+        )
+        .increment(1);
+        debug!(rate_key, "dropped rate-limited client alarm audit");
+        return Ok((StatusCode::OK, ""));
     }
 
-    let target_peer_id = validate_optional_peer_id(req.id, "peer id")?;
-    let conn_id = value_to_opt_string(req.conn_id);
-    let nonce = value_to_opt_string(req.nonce);
-    let info_serialized = req.info.as_ref().map(Value::to_string);
-    check_field_max_bytes(conn_id.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "conn_id")?;
-    check_field_max_bytes(nonce.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "nonce")?;
-    check_field_max_bytes(info_serialized.as_deref(), MAX_AUDIT_INFO_BYTES, "info")?;
+    let conn_id = sanitize_and_cap_opt(
+        value_to_opt_string(req.conn_id),
+        MAX_AUDIT_SHORT_FIELD_BYTES,
+        "alarm",
+        "conn_id",
+    );
+    let nonce = sanitize_and_cap_opt(
+        value_to_opt_string(req.nonce),
+        MAX_AUDIT_SHORT_FIELD_BYTES,
+        "alarm",
+        "nonce",
+    );
+    let info_val = match req.info {
+        Some(v) => {
+            let serialized = v.to_string();
+            if serialized.len() > MAX_AUDIT_INFO_BYTES {
+                metrics::counter!(
+                    "cinder_audit_fields_truncated_total",
+                    "endpoint" => "alarm",
+                    "field" => "info"
+                )
+                .increment(1);
+                Some(json!({
+                    "truncated": true,
+                    "original_bytes": serialized.len(),
+                }))
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
 
     let metadata = json!({
         "typ": req.typ,
         "conn_id": conn_id,
         "nonce": nonce,
-        "info": req.info,
+        "info": info_val,
     });
     let metadata_str = metadata.to_string();
-    if metadata_str.len() > MAX_AUDIT_INFO_BYTES + 1024 {
-        return Err(ApiError::PayloadTooLarge(format!(
-            "alarm metadata exceeds maximum size of {} bytes",
-            MAX_AUDIT_INFO_BYTES + 1024
-        )));
-    }
     if let Err(err) = state
         .store
         .record_security_audit(SecurityAuditInput {

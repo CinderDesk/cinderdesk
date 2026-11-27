@@ -763,21 +763,31 @@ async fn auth_login(
         ));
     }
 
-    // N08: Rate-limit & apply exponential backoff before spending Argon2 CPU time.
+    // N08 + M01: Atomically reserve per-(username, ip), per-ip, distributed-account slots
+    // and a global Argon2 concurrency permit BEFORE querying DB or spawning Argon2.
     let login_client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let username_norm = username.to_ascii_lowercase();
-    if let Err(retry_secs) = state
+    let attempt_permit = match state
         .login_rate_limiter
-        .check(&username_norm, login_client_ip.as_deref())
+        .try_begin_attempt(&username_norm, login_client_ip.as_deref())
     {
-        return Err(ApiError::TooManyRequests(format!(
-            "Too many failed login attempts; try again in {retry_secs} seconds"
-        )));
-    }
+        Ok(permit) => permit,
+        Err(retry_secs) => {
+            return Err(ApiError::TooManyRequests(format!(
+                "Too many failed login attempts; try again in {retry_secs} seconds"
+            )));
+        }
+    };
 
     // N08: Always execute Argon2 verification (using a dummy hash for nonexistent, disabled,
     // or passwordless accounts) and return a uniform error to prevent account enumeration.
-    let user_opt = state.store.get_user_by_username(username).await?;
+    let user_opt = match state.store.get_user_by_username(username).await {
+        Ok(u) => u,
+        Err(err) => {
+            attempt_permit.abort();
+            return Err(ApiError::from(err));
+        }
+    };
     let (candidate_user, hash_to_verify, can_authenticate) = match user_opt {
         Some(u) if u.is_active && u.password_hash.is_some() => {
             let h = u.password_hash.clone().unwrap_or_default();
@@ -791,20 +801,27 @@ async fn auth_login(
     };
 
     let password_plain = req.password;
-    let verified =
-        tokio::task::spawn_blocking(move || verify_password(&password_plain, &hash_to_verify))
-            .await
-            .map_err(|e| ApiError::Internal(format!("password verification task failed: {e}")))?;
+    let verified = match tokio::task::spawn_blocking(move || {
+        verify_password(&password_plain, &hash_to_verify)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            attempt_permit.abort();
+            return Err(ApiError::Internal(format!(
+                "password verification task failed: {e}"
+            )));
+        }
+    };
 
     let Some(user) = candidate_user.filter(|_| can_authenticate && verified) else {
-        state
-            .login_rate_limiter
-            .record_failure(&username_norm, login_client_ip.as_deref());
+        attempt_permit.fail();
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_owned(),
         ));
     };
-    state.login_rate_limiter.record_success(&username_norm);
+    attempt_permit.succeed();
 
     // D1a: Validate wire DTO serialization BEFORE revoking any previous refresh cookie or
     // mutating any auth state so a corrupt/BC user timestamp fails cleanly with zero mutation.

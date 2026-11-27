@@ -2,6 +2,7 @@
 //! N01, N02 (PG barrier concurrency), N05, N06, N08, N10, N11, N13.
 
 use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
 use cinder_api::rate_limit::PasswordLoginRateLimiter;
 use cinder_api::{ApiState, build_router};
@@ -16,6 +17,7 @@ use cinder_store::{
 };
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -88,12 +90,17 @@ async fn cleanup_postgres_schema(base_url: &str, schema: &str, store: Store) {
     }
 }
 
-fn build_app(store: Store, allow_insecure_cookies: bool) -> axum::Router {
+fn build_app_with_limiter(
+    store: Store,
+    allow_insecure_cookies: bool,
+    limiter: PasswordLoginRateLimiter,
+) -> axum::Router {
     let mk = MasterKey::generate();
     let hub = Arc::new(RuntimeHub::new());
     let cfg = ApiConfig {
         public_web_url: Some("https://rd.example.com".to_owned()),
         allow_insecure_cookies,
+        trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
         ..ApiConfig::default()
     };
     let state = ApiState::new(
@@ -115,15 +122,65 @@ fn build_app(store: Store, allow_insecure_cookies: bool) -> axum::Router {
         CancellationToken::new(),
     )
     .with_alarm_rate_limit(3, Duration::from_secs(60))
-    .with_login_rate_limiter(PasswordLoginRateLimiter::new(
-        3,
-        Duration::from_secs(60),
-        Duration::from_secs(30),
-        Duration::from_secs(120),
-        10,
-        Duration::from_secs(60),
-    ));
+    .with_login_rate_limiter(limiter);
     build_router(state)
+}
+
+fn build_app(store: Store, allow_insecure_cookies: bool) -> axum::Router {
+    build_app_with_limiter(
+        store,
+        allow_insecure_cookies,
+        PasswordLoginRateLimiter::new(
+            3,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            Duration::from_secs(120),
+            10,
+            Duration::from_secs(60),
+        ),
+    )
+}
+
+async fn send_req_with_ip(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    bearer: Option<&str>,
+    host: Option<&str>,
+    forwarded_for: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if let Some(h) = host {
+        builder = builder.header(header::HOST, h);
+    }
+    if let Some(xff) = forwarded_for {
+        builder = builder.header("x-forwarded-for", xff);
+    }
+    let mut req = if let Some(b) = body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    if forwarded_for.is_some() {
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45678))));
+    }
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 async fn send_req(
@@ -134,30 +191,7 @@ async fn send_req(
     host: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, axum::http::HeaderMap, String) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if let Some(tok) = bearer {
-        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
-    }
-    if let Some(h) = host {
-        builder = builder.header(header::HOST, h);
-    }
-    let req = if let Some(b) = body {
-        builder
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(b.to_string()))
-            .unwrap()
-    } else {
-        builder.body(Body::empty()).unwrap()
-    };
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-    (
-        status,
-        headers,
-        String::from_utf8_lossy(&bytes).into_owned(),
-    )
+    send_req_with_ip(app, method, uri, bearer, host, None, body).await
 }
 
 async fn run_dual_engine_round3_suite(store: &Store) {
@@ -413,90 +447,164 @@ async fn run_dual_engine_round3_suite(store: &Store) {
     }
 
     // =========================================================================
-    // N06: Field size limits on audit endpoints & per-IP rate limit on /api/audit/alarm
+    // N06 + M03 + M04: Official client audit endpoints ALWAYS return empty 200 OK,
+    //                  truncate/summarize oversized fields, drop rate-limited alarms
+    //                  silently without DB bloat, and strip JSON NUL (\u0000) bytes
     // =========================================================================
     let huge_info = "A".repeat(18 * 1024);
     let huge_path = "/".repeat(5 * 1024);
 
-    let (st_conn_huge, _, _) = send_req(
+    let (st_conn_huge, _, body_conn_huge) = send_req(
         &app,
         Method::POST,
         "/api/audit/conn",
         None,
         None,
-        Some(json!({ "id": "900111222", "info": huge_info })),
+        Some(json!({
+            "id": "900111223",
+            "conn_id": "m03-conn-huge",
+            "info": { "ip": "198.51.100.77", "blob": huge_info }
+        })),
     )
     .await;
-    assert_eq!(st_conn_huge, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(st_conn_huge, StatusCode::OK);
+    assert_eq!(body_conn_huge, "");
 
-    let (st_file_huge, _, _) = send_req(
+    let (st_file_huge, _, body_file_huge) = send_req(
         &app,
         Method::POST,
         "/api/audit/file",
         None,
         None,
-        Some(json!({ "id": "900111222", "path": huge_path })),
+        Some(json!({
+            "id": "900111223",
+            "conn_id": "m03-file-huge",
+            "path": huge_path,
+            "info": { "ip": "198.51.100.88", "files": [["a.bin", 1], ["b.bin", 2]], "blob": huge_info }
+        })),
     )
     .await;
-    assert_eq!(st_file_huge, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(st_file_huge, StatusCode::OK);
+    assert_eq!(body_file_huge, "");
+    let file_rows = store.list_file_audits(Some("900111223"), 10).await.unwrap();
+    assert_eq!(file_rows.len(), 1);
+    assert!(
+        file_rows[0].path.len() <= 4 * 1024,
+        "M03: persisted file audit path must be truncated <= 4 KiB"
+    );
+    assert!(file_rows[0].path.ends_with("...[truncated]"));
+    assert_eq!(
+        file_rows[0].source_ip.as_deref(),
+        Some("198.51.100.88"),
+        "M03: connecting IP must be extracted before truncating oversized info"
+    );
 
-    // Use a fresh router for alarm size + rate limit test so the earlier 400 didn't consume quota
+    // M04: JSON strings containing \u0000 must succeed with 200 on BOTH SQLite and PG JSONB
+    for (uri, payload) in [
+        (
+            "/api/audit/conn",
+            json!({ "id": "900111224", "conn_id": "m04-nul-conn", "info": { "msg": "hi\u{0000}nul" } }),
+        ),
+        (
+            "/api/audit/file",
+            json!({ "id": "900111224", "conn_id": "m04-nul-file", "path": "/tmp/a\u{0000}b", "info": "raw\u{0000}text" }),
+        ),
+        (
+            "/api/audit/alarm",
+            json!({ "id": "900111224", "typ": 1, "info": { "key\u{0000}x": "val\u{0000}y" } }),
+        ),
+    ] {
+        let (st_nul, _, body_nul) =
+            send_req(&app, Method::POST, uri, None, None, Some(payload)).await;
+        assert_eq!(
+            st_nul,
+            StatusCode::OK,
+            "M04: NUL byte in {uri} must return 200 on both SQLite and PG, got {st_nul}: {body_nul}"
+        );
+        assert_eq!(body_nul, "");
+    }
+
+    // Use a fresh router for alarm truncation + silent rate-limit drop test (limit = 3)
     let alarm_app = build_app(store.clone(), true);
     let alarms_before = store
         .list_security_audits(Some("client.alarm"), 50)
         .await
         .unwrap()
         .len();
-    let (st_alarm_huge, _, _) = send_req(
+    let (st_alarm_huge, _, body_alarm_huge) = send_req(
         &alarm_app,
         Method::POST,
         "/api/audit/alarm",
         None,
         None,
-        Some(json!({ "id": "900111222", "typ": 1, "info": huge_info })),
+        Some(json!({ "id": "900111225", "typ": 1, "info": huge_info })),
     )
     .await;
-    assert_eq!(st_alarm_huge, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(st_alarm_huge, StatusCode::OK);
+    assert_eq!(body_alarm_huge, "");
+    let alarms_after_huge = store
+        .list_security_audits(Some("client.alarm"), 50)
+        .await
+        .unwrap();
+    assert_eq!(alarms_after_huge.len(), alarms_before + 1);
+    let latest_meta = alarms_after_huge[0].metadata_json.as_ref().unwrap();
+    assert_eq!(latest_meta["info"]["truncated"], json!(true));
+    assert!(
+        latest_meta.to_string().len() < 1024,
+        "M03: oversized alarm info must be persisted as a compact truncated summary"
+    );
+
+    // 2 more alarms succeed (reaching limit=3); 4th and 5th return empty 200 OK AND are dropped from DB
+    for _ in 0..2 {
+        let (st_ok, _, body_ok) = send_req(
+            &alarm_app,
+            Method::POST,
+            "/api/audit/alarm",
+            None,
+            None,
+            Some(json!({ "id": "900111225", "typ": 1, "info": { "ok": true } })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(body_ok, "");
+    }
+    let count_at_limit = store
+        .list_security_audits(Some("client.alarm"), 50)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(count_at_limit, alarms_before + 3);
+
+    for _ in 0..2 {
+        let (st_drop, _, body_drop) = send_req(
+            &alarm_app,
+            Method::POST,
+            "/api/audit/alarm",
+            None,
+            None,
+            Some(json!({ "id": "900111225", "typ": 1, "info": { "ok": true } })),
+        )
+        .await;
+        assert_eq!(
+            st_drop,
+            StatusCode::OK,
+            "M03: rate-limited /api/audit/alarm must return empty 200 OK so clients do not retry-storm"
+        );
+        assert_eq!(body_drop, "");
+    }
     assert_eq!(
         store
             .list_security_audits(Some("client.alarm"), 50)
             .await
             .unwrap()
             .len(),
-        alarms_before,
-        "N06: oversized alarm must be rejected BEFORE DB insertion"
-    );
-
-    // Note: the oversized alarm consumed 1 rate-limit slot (limit=3), so 2 more succeed and the 4th returns 429
-    for _ in 0..2 {
-        let (st_ok, _, _) = send_req(
-            &alarm_app,
-            Method::POST,
-            "/api/audit/alarm",
-            None,
-            None,
-            Some(json!({ "id": "900111222", "typ": 1, "info": { "ok": true } })),
-        )
-        .await;
-        assert_eq!(st_ok, StatusCode::OK);
-    }
-    let (st_rl, _, _) = send_req(
-        &alarm_app,
-        Method::POST,
-        "/api/audit/alarm",
-        None,
-        None,
-        Some(json!({ "id": "900111222", "typ": 1, "info": { "ok": true } })),
-    )
-    .await;
-    assert_eq!(
-        st_rl,
-        StatusCode::TOO_MANY_REQUESTS,
-        "N06: anonymous /api/audit/alarm must enforce per-IP rate limit"
+        count_at_limit,
+        "M03: rate-limited alarms must be dropped without persisting to DB"
     );
 
     // =========================================================================
-    // N08: Login rate-limiting & uniform error (no disabled-account enumeration)
+    // N08 + M01: Uniform errors, atomic concurrent burst throttling, Argon2 cap,
+    //            and per-(username, ip) lockout isolation (no cross-IP account DoS)
     // =========================================================================
     let disabled_user = store
         .create_user(CreateUserInput {
@@ -523,12 +631,16 @@ async fn run_dual_engine_round3_suite(store: &Store) {
 
     for endpoint in ["/admin/api/auth/login", "/api/login"] {
         let login_app = build_app(store.clone(), true);
-        let (st_dis, _, body_dis) = send_req(
+        let attacker_ip = "198.51.100.10";
+        let legit_ip = "203.0.113.20";
+
+        let (st_dis, _, body_dis) = send_req_with_ip(
             &login_app,
             Method::POST,
             endpoint,
             None,
             None,
+            Some(attacker_ip),
             Some(json!({ "username": "r3_disabled", "password": "DisabledPass!2026" })),
         )
         .await;
@@ -539,12 +651,13 @@ async fn run_dual_engine_round3_suite(store: &Store) {
             "N08: disabled account on {endpoint} must not leak 'Account is disabled'"
         );
 
-        let (st_no, _, body_no) = send_req(
+        let (st_no, _, body_no) = send_req_with_ip(
             &login_app,
             Method::POST,
             endpoint,
             None,
             None,
+            Some(attacker_ip),
             Some(json!({ "username": "r3_no_such_user", "password": "WrongPassword123!" })),
         )
         .await;
@@ -552,34 +665,134 @@ async fn run_dual_engine_round3_suite(store: &Store) {
         let no_err: Value = serde_json::from_str(&body_no).unwrap();
         assert_eq!(no_err["error"], dis_err["error"]);
 
-        // Trigger account lockout after 3 failed password attempts
-        for _ in 0..3 {
-            let (st_bad, _, _) = send_req(
-                &login_app,
-                Method::POST,
-                endpoint,
-                None,
-                None,
-                Some(json!({ "username": "r3_victim", "password": "WrongPassword!" })),
-            )
-            .await;
-            assert_eq!(st_bad, StatusCode::UNAUTHORIZED);
+        // M01a: 12 CONCURRENT wrong-password requests for `r3_victim` from attacker_ip (pair limit=3).
+        // Atomic slot reservation MUST admit at most 3 into Argon2 and reject >= 9 with 429!
+        let burst = 12usize;
+        let barrier = Arc::new(Barrier::new(burst));
+        let mut handles = Vec::with_capacity(burst);
+        for _ in 0..burst {
+            let app_clone = login_app.clone();
+            let b = Arc::clone(&barrier);
+            let ep = endpoint.to_owned();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let (st, _, _) = send_req_with_ip(
+                    &app_clone,
+                    Method::POST,
+                    &ep,
+                    None,
+                    None,
+                    Some(attacker_ip),
+                    Some(json!({ "username": "r3_victim", "password": "WrongPassword!" })),
+                )
+                .await;
+                st
+            }));
         }
-        let (st_locked, _, _) = send_req(
+        let mut count_401 = 0usize;
+        let mut count_429 = 0usize;
+        for h in handles {
+            match h.await.unwrap() {
+                StatusCode::UNAUTHORIZED => count_401 += 1,
+                StatusCode::TOO_MANY_REQUESTS => count_429 += 1,
+                other => {
+                    panic!("M01 unexpected status during concurrent burst on {endpoint}: {other}")
+                }
+            }
+        }
+        assert!(
+            count_401 <= 3,
+            "M01: concurrent burst on {endpoint} bypassed pair limit=3 (got {count_401} x 401, {count_429} x 429)"
+        );
+        assert!(
+            count_429 >= burst - 3,
+            "M01: concurrent burst on {endpoint} must throttle excess requests with 429 (got {count_429})"
+        );
+
+        // Attacker IP is now locked out on `r3_victim` -> 429 even with correct password
+        let (st_attacker_locked, _, _) = send_req_with_ip(
             &login_app,
             Method::POST,
             endpoint,
             None,
             None,
+            Some(attacker_ip),
             Some(json!({ "username": "r3_victim", "password": "AnotherStrong#LongTerm99!" })),
         )
         .await;
         assert_eq!(
-            st_locked,
+            st_attacker_locked,
             StatusCode::TOO_MANY_REQUESTS,
-            "N08: {endpoint} must throttle after repeated failed password attempts"
+            "M01: attacker IP must remain locked out on {endpoint}"
+        );
+
+        // M01b: Legitimate user from a DIFFERENT IP MUST still succeed with the right password!
+        let (st_legit_ok, _, body_legit_ok) = send_req_with_ip(
+            &login_app,
+            Method::POST,
+            endpoint,
+            None,
+            None,
+            Some(legit_ip),
+            Some(json!({ "username": "r3_victim", "password": "AnotherStrong#LongTerm99!" })),
+        )
+        .await;
+        assert_eq!(
+            st_legit_ok,
+            StatusCode::OK,
+            "M01: attacker lockout from {attacker_ip} must NOT lock out legitimate login from {legit_ip} on {endpoint}: {body_legit_ok}"
         );
     }
+
+    // M01c: Global Argon2 concurrency semaphore sheds excess simultaneous random-username floods
+    let cap_app = build_app_with_limiter(
+        store.clone(),
+        true,
+        PasswordLoginRateLimiter::new_with_limits(
+            5,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            Duration::from_secs(120),
+            20,
+            Duration::from_secs(60),
+            50,
+            Duration::from_secs(60),
+            2, // strict max 2 concurrent Argon2 verifications
+        ),
+    );
+    let flood = 12usize;
+    let flood_barrier = Arc::new(Barrier::new(flood));
+    let mut flood_handles = Vec::with_capacity(flood);
+    for idx in 0..flood {
+        let app_clone = cap_app.clone();
+        let b = Arc::clone(&flood_barrier);
+        flood_handles.push(tokio::spawn(async move {
+            b.wait().await;
+            let (st, _, _) = send_req_with_ip(
+                &app_clone,
+                Method::POST,
+                "/admin/api/auth/login",
+                None,
+                None,
+                Some(&format!("198.51.101.{idx}")),
+                Some(
+                    json!({ "username": format!("rand_user_{idx}"), "password": "WrongPassword!" }),
+                ),
+            )
+            .await;
+            st
+        }));
+    }
+    let mut flood_429 = 0usize;
+    for h in flood_handles {
+        if h.await.unwrap() == StatusCode::TOO_MANY_REQUESTS {
+            flood_429 += 1;
+        }
+    }
+    assert!(
+        flood_429 >= 1,
+        "M01: global Argon2 concurrency cap (2) must shed simultaneous random-username flood with 429"
+    );
 
     // =========================================================================
     // N10: Regular user PATCH device gets 403 Forbidden before owner/group 404,
@@ -956,8 +1169,8 @@ async fn postgres_p2_round3_fixes_and_n02_concurrency() {
             },
             &hash_token_sha256("n02-oidc-init-refresh"),
             now + TimeDuration::days(1),
-            Some("127.0.0.1"),
             None,
+            Some("127.0.0.1"),
         )
         .await
         .unwrap();
@@ -1020,8 +1233,11 @@ async fn postgres_p2_round3_fixes_and_n02_concurrency() {
         let s2 = store.clone();
         let b2 = Arc::clone(&barrier);
         let pid2 = oidc_prov.id.clone();
+        let oh2 = old_hash.clone();
         let t_oidc = tokio::spawn(async move {
             b2.wait().await;
+            // M02: Argument order is (prev_refresh_token_hash, actor_ip) so OIDC truly acquires
+            // the refresh family advisory lock BEFORE L1/L2 and revokes `old_hash` atomically!
             s2.complete_web_oidc_login(
                 &code_hash,
                 &pid2,
@@ -1035,8 +1251,8 @@ async fn postgres_p2_round3_fixes_and_n02_concurrency() {
                 },
                 &new_hash,
                 now + TimeDuration::days(1),
+                Some(&oh2),
                 Some("127.0.0.1"),
-                Some(&old_hash),
             )
             .await
         });
@@ -1054,6 +1270,17 @@ async fn postgres_p2_round3_fixes_and_n02_concurrency() {
             r_oidc.is_ok(),
             "N02 round {round}: complete_web_oidc_login must succeed without deadlock: {r_oidc:?}"
         );
+        // Verify `old_hash` (and any rotated child in that family) was actually revoked by OIDC!
+        let post_rot = store
+            .rotate_admin_refresh_session(
+                &old_hash,
+                &hash_token_sha256(&format!("n02-oidc-post-{round}")),
+                None,
+                now + TimeDuration::days(1),
+            )
+            .await
+            .expect_err("M02: prior refresh family must be revoked after OIDC login");
+        assert!(matches!(post_rot, StoreError::Forbidden(_)));
     }
 
     cleanup_postgres_schema(&base_url, &schema, store).await;

@@ -49,6 +49,7 @@ struct SeededDrFixture {
     oidc_provider_id: String,
     user_group_id: String,
     device_group_id: String,
+    totp_recovery_code: String,
 }
 
 async fn seed_pre_backup_state(store: &Store) -> SeededDrFixture {
@@ -345,6 +346,7 @@ async fn seed_pre_backup_state(store: &Store) -> SeededDrFixture {
         oidc_provider_id: oidc_provider.id,
         user_group_id: user_group.id,
         device_group_id: device_group.id,
+        totp_recovery_code: recovery_codes[0].clone(),
     }
 }
 
@@ -530,6 +532,45 @@ async fn verify_clean_restored_node(
     assert!(
         matches!(mfa_out, MfaVerifyOutcome::Verified { .. }),
         "restored encrypted TOTP seed must decrypt and validate live code, got {mfa_out:?}"
+    );
+
+    // M06: Also verify encrypted `totp_recovery_codes_enc` decrypts and redeems cleanly after restore.
+    let rec_ch_hash = hash_token_sha256("dr-restored-recovery-verify");
+    store
+        .create_auth_challenge(CreateAuthChallengeInput {
+            purpose: AuthChallengePurpose::WebMfa,
+            token_hash: rec_ch_hash.clone(),
+            user_id: operator.id.clone(),
+            expected_token_version: operator.token_version,
+            peer_id: None,
+            device_uuid: None,
+            device_info_json: None,
+            expires_at: OffsetDateTime::now_utc() + TimeDuration::minutes(5),
+        })
+        .await
+        .expect("create restored recovery-code verify challenge");
+    let rec_out = store
+        .verify_mfa_challenge(VerifyMfaChallengeInput {
+            token_hash: rec_ch_hash,
+            expected_purpose: AuthChallengePurpose::WebMfa,
+            code: fixture.totp_recovery_code.clone(),
+            allow_recovery_code: true,
+            expected_username: None,
+            expected_peer_id: None,
+            expected_device_uuid: None,
+            actor_ip: Some("203.0.113.55".to_owned()),
+        })
+        .await
+        .expect("verify restored TOTP recovery code decryption");
+    assert!(
+        matches!(
+            rec_out,
+            MfaVerifyOutcome::Verified {
+                used_recovery_code: true,
+                ..
+            }
+        ),
+        "restored encrypted TOTP recovery codes must decrypt and redeem cleanly, got {rec_out:?}"
     );
 
     let restored_oidc = store
@@ -805,6 +846,10 @@ async fn postgres_isolated_clean_node_backup_and_restore_drill() {
     assert!(
         !decoded_sql.contains(DR_PKCE_VERIFIER),
         "pg_dump archive must NEVER contain plaintext PKCE verifier"
+    );
+    assert!(
+        !decoded_sql.contains(&fixture.totp_recovery_code),
+        "pg_dump archive must NEVER contain plaintext TOTP recovery code"
     );
 
     for fname in ["id_ed25519", "id_ed25519.pub", "master.key"] {

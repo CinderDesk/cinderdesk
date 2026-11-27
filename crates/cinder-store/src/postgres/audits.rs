@@ -468,9 +468,8 @@ impl PgStore {
     ) -> Result<(), StoreError> {
         let id = Uuid::now_v7();
         let now = OffsetDateTime::now_utc();
-        let meta_val: Option<Value> = input
-            .metadata_json
-            .and_then(|s| serde_json::from_str(s).ok());
+        let meta_val: Option<Value> =
+            crate::models::normalize_audit_json_value(input.metadata_json);
         sqlx::query(
             "INSERT INTO security_audit_logs (
                 id, event_type, actor_user_id, actor_username, actor_ip,

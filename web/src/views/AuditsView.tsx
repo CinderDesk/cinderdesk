@@ -1017,9 +1017,19 @@ export default function AuditsView() {
             </div>
           </div>
 
-          <div className="cinder-surface rounded-xl p-4">
+          <div
+            className="cinder-surface rounded-xl p-4"
+            title="Calculated strictly over sessions with a confirmed data-plane transport (direct vs server relay). Unconfirmed/signaling-only sessions are excluded."
+          >
             <div className="cinder-muted flex items-center justify-between text-[11px] font-medium uppercase">
-              <span>Direct P2P Rate</span>
+              <span>
+                Direct P2P Rate
+                {stats.confirmedTransportCount > 0 && (
+                  <span className="ml-1 font-normal normal-case opacity-80">
+                    (confirmed only)
+                  </span>
+                )}
+              </span>
               <Zap className="h-3.5 w-3.5 text-emerald-500" />
             </div>
             <div className="mt-1.5 flex items-baseline gap-2">
@@ -1033,7 +1043,7 @@ export default function AuditsView() {
                   ? "Unconfirmed (no confirmed transport samples)"
                   : `${stats.directCount} direct / ${stats.relayCount} relay`}
                 {stats.directRatePct != null && stats.unknownCount > 0
-                  ? ` · ${stats.unknownCount} unknown`
+                  ? ` · ${stats.unknownCount} unconfirmed`
                   : ""}
               </span>
             </div>
