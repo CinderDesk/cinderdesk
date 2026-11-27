@@ -3,13 +3,27 @@ import { Layout } from "./components/Layout";
 import { useEventStream } from "./hooks/useEventStream";
 import { refreshSession } from "./lib/api";
 import { useAuthStore } from "./store/auth";
+import { usePresenceStore } from "./store/presence";
 import { FleetView } from "./views/FleetView";
 import DeviceDetailView from "./views/DeviceDetailView";
 import { LoginView } from "./views/LoginView";
 
+function isDevDemoMode(): boolean {
+  return (
+    import.meta.env.DEV &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("demo") === "1"
+  );
+}
+
 const AddressBookView = lazy(() => import("./views/AddressBookView"));
+const GroupsView = lazy(() => import("./views/GroupsView"));
 const UsersView = lazy(() => import("./views/UsersView"));
 const SetupGuideView = lazy(() => import("./views/SetupGuideView"));
+const AccountView = lazy(() => import("./views/AccountView"));
+const SessionsView = lazy(() => import("./views/SessionsView"));
+const AuditsView = lazy(() => import("./views/AuditsView"));
+const SettingsView = lazy(() => import("./views/SettingsView"));
 
 function RouteSpinner() {
   return (
@@ -41,6 +55,45 @@ export function App() {
   // Silent session bootstrap via HttpOnly rotating refresh cookie
   useEffect(() => {
     if (!bootstrapped) {
+      if (isDevDemoMode()) {
+        useAuthStore.getState().setSession("dev-demo-token", {
+          id: "dev-demo-admin",
+          username: "admin",
+          display_name: "Administrator",
+          email: "admin@cudev.ztoy.me",
+          role: "admin",
+          is_active: true,
+          totp_enabled: true,
+          must_change_password: false,
+          has_password: true,
+          password_changed_at: null,
+          note: null,
+          last_login_at: new Date().toISOString(),
+          created_at: "2026-11-20T06:00:00Z",
+        });
+        const nowIso = new Date().toISOString();
+        usePresenceStore.getState().hydrateSnapshotAndReplay("dev-demo", 1, [
+          {
+            peer_id: "185669937",
+            online: true,
+            last_ip: "119.180.16.85",
+            last_seen_utc: nowIso,
+          },
+          {
+            peer_id: "271429826",
+            online: true,
+            last_ip: "221.0.76.231",
+            last_seen_utc: nowIso,
+          },
+          {
+            peer_id: "270697900",
+            online: true,
+            last_ip: "221.0.76.231",
+            last_seen_utc: nowIso,
+          },
+        ]);
+        return;
+      }
       void refreshSession();
     }
   }, [bootstrapped]);
@@ -73,8 +126,18 @@ export function App() {
           />
         ) : path === "/address-book" ? (
           <AddressBookView />
+        ) : path === "/groups" ? (
+          <GroupsView />
         ) : path === "/users" ? (
           <UsersView />
+        ) : path === "/sessions" ? (
+          <SessionsView />
+        ) : path === "/audits" ? (
+          <AuditsView />
+        ) : path === "/settings" ? (
+          <SettingsView />
+        ) : path === "/account" ? (
+          <AccountView />
         ) : path === "/setup" ? (
           <SetupGuideView />
         ) : (

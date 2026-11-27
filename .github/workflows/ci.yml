@@ -29,13 +29,10 @@ jobs:
       - run: pnpm --dir web lint
       - run: pnpm --dir web test
       - run: node scripts/m2_fleet_bench.mjs --self-test
+      - run: node scripts/m2_fleet_bench.mjs --verify scripts/fixtures/bench_result_23be2d7.json
       - run: pnpm --dir web build
-      - name: Enforce < 150 KB gzipped initial JS bundle budget
-        run: |
-          ENTRY_JS=$(ls web/dist/assets/index-*.js | head -n 1)
-          GZIP_BYTES=$(gzip -9 -c "$ENTRY_JS" | wc -c)
-          echo "Initial JS: $ENTRY_JS -> $GZIP_BYTES bytes gzipped"
-          test "$GZIP_BYTES" -lt 153600
+      - name: Enforce < 150 KB gzipped initial JS bundle budget (recursive Vite manifest)
+        run: node scripts/check_web_bundle_budget.mjs web/dist
       - uses: actions/upload-artifact@v7
         with:
           name: web-dist

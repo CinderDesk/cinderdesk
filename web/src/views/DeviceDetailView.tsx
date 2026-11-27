@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Copy, Save, Trash2 } from "lucide-react";
+import UserSearchSelect from "../components/UserSearchSelect";
 import { adminApi } from "../lib/api";
 import {
   copyToClipboard,
@@ -25,8 +26,9 @@ export default function DeviceDetailView({
   const queryClient = useQueryClient();
   const user = useAuthStore((s) => s.user);
   const userId = user?.id ?? "anon";
-  const canEdit = user?.role === "admin" || user?.role === "operator";
-  const canDelete = user?.role === "admin";
+  const isAdmin = user?.role === "admin";
+  const isOpOrAdmin = isAdmin || user?.role === "operator";
+  const canDelete = isAdmin;
 
   const live = usePresenceStore((s) => s.byPeerId[peerId]);
   const freshness = usePresenceStore((s) => s.freshness);
@@ -37,14 +39,25 @@ export default function DeviceDetailView({
     queryFn: () => adminApi.getDevice(peerId),
   });
 
+  const deviceGroupsQuery = useQuery({
+    queryKey: ["device-groups", userId],
+    queryFn: () => adminApi.listDeviceGroups(),
+    enabled: isOpOrAdmin,
+  });
+
   const auditsQuery = useQuery({
     queryKey: ["device-audits", userId, peerId],
     queryFn: () => adminApi.listConnAudits(peerId, 25),
-    enabled: canEdit,
+    enabled: isOpOrAdmin,
   });
 
   const [alias, setAlias] = useState("");
   const [note, setNote] = useState("");
+  const [status, setStatus] = useState<"approved" | "pending" | "blocked">(
+    "approved",
+  );
+  const [ownerUserId, setOwnerUserId] = useState("");
+  const [deviceGroupId, setDeviceGroupId] = useState("");
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
 
@@ -52,23 +65,60 @@ export default function DeviceDetailView({
     if (deviceQuery.data) {
       setAlias(deviceQuery.data.alias ?? "");
       setNote(deviceQuery.data.note ?? "");
+      setStatus(deviceQuery.data.status);
+      setOwnerUserId(deviceQuery.data.owner_user_id ?? "");
+      setDeviceGroupId(deviceQuery.data.device_group_id ?? "");
     }
   }, [deviceQuery.data]);
 
+  const effectivePerm =
+    deviceQuery.data?.effective_permission ?? (isOpOrAdmin ? "full" : "ro");
+  const canEditBasic =
+    isOpOrAdmin || effectivePerm === "rw" || effectivePerm === "full";
+  const canTogglePendingApproved =
+    !isOpOrAdmin &&
+    effectivePerm === "full" &&
+    deviceQuery.data?.status !== "blocked";
+
   const updateMut = useMutation({
-    mutationFn: () => {
+    mutationFn: (overrideStatus?: "approved" | "pending" | "blocked") => {
       const target = deviceQuery.data;
-      return adminApi.updateDevice(peerId, {
+      const patch: {
+        alias?: string | null;
+        note?: string | null;
+        status?: "approved" | "pending" | "blocked";
+        owner_user_id?: string | null;
+        device_group_id?: string | null;
+        expected_device_id?: string;
+        expected_binding_version?: number;
+      } = {
         alias: alias.trim() || null,
         note: note.trim() || null,
         expected_device_id: target?.id,
         expected_binding_version: target?.binding_version,
-      });
+      };
+      if (isOpOrAdmin) {
+        patch.status = overrideStatus ?? status;
+        patch.device_group_id = deviceGroupId || null;
+        if (isAdmin) {
+          patch.owner_user_id = ownerUserId || null;
+        }
+      } else if (canTogglePendingApproved) {
+        const nextSt = overrideStatus ?? status;
+        if (nextSt === "approved" || nextSt === "pending") {
+          patch.status = nextSt;
+        }
+      }
+      return adminApi.updateDevice(peerId, patch);
     },
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      setStatus(updated.status);
+      setOwnerUserId(updated.owner_user_id ?? "");
+      setDeviceGroupId(updated.device_group_id ?? "");
       setSavedMsg("Saved");
       void queryClient.invalidateQueries({ queryKey: ["device", userId, peerId] });
       void queryClient.invalidateQueries({ queryKey: ["devices", userId] });
+      void queryClient.invalidateQueries({ queryKey: ["overview", userId] });
       window.setTimeout(() => setSavedMsg(null), 2000);
     },
   });
@@ -90,7 +140,7 @@ export default function DeviceDetailView({
 
   const handleSave = (e: FormEvent) => {
     e.preventDefault();
-    updateMut.mutate();
+    updateMut.mutate(undefined);
   };
 
   if (deviceQuery.isLoading) {
@@ -138,7 +188,9 @@ export default function DeviceDetailView({
             type="button"
             disabled={deleteMut.isPending}
             onClick={() => {
-              if (window.confirm(`Delete device ${d.peer_id} from inventory?`)) {
+              if (
+                window.confirm(`Delete device ${d.peer_id} from inventory?`)
+              ) {
                 deleteMut.mutate();
               }
             }}
@@ -177,7 +229,9 @@ export default function DeviceDetailView({
               {d.alias || d.hostname || d.peer_id}
             </h1>
             <div className="mt-1 flex items-center gap-2">
-              <span className="cinder-muted font-mono text-sm">{d.peer_id}</span>
+              <span className="cinder-muted font-mono text-sm">
+                {d.peer_id}
+              </span>
               <button
                 type="button"
                 onClick={() => {
@@ -196,6 +250,11 @@ export default function DeviceDetailView({
             </div>
           </div>
           <div className="flex items-center gap-2">
+            {!isOpOrAdmin && d.effective_permission && (
+              <span className="cinder-elevated rounded-full px-2.5 py-0.5 font-mono text-[11px] uppercase">
+                ACL: {d.effective_permission}
+              </span>
+            )}
             <ConnectivityBadge
               state={connectivity}
               stale={freshness !== "live"}
@@ -231,8 +290,11 @@ export default function DeviceDetailView({
             </dd>
           </div>
           <div>
-            <dt className="cinder-muted">Owner</dt>
-            <dd className="mt-0.5 font-medium">{d.owner_username || "Unassigned"}</dd>
+            <dt className="cinder-muted">Owner / Group</dt>
+            <dd className="mt-0.5 font-medium">
+              {d.owner_username || "Unassigned"} ·{" "}
+              {d.device_group_name || "No Group"}
+            </dd>
           </div>
           <div>
             <dt className="cinder-muted">Signaling IP (Verified)</dt>
@@ -255,8 +317,8 @@ export default function DeviceDetailView({
         </dl>
       </div>
 
-      {/* Editable Metadata (Admin / Operator) */}
-      {canEdit && (
+      {/* Editable Metadata (Admin / Operator OR Regular User with rw/full permission) */}
+      {canEditBasic && (
         <form
           onSubmit={handleSave}
           className="cinder-surface space-y-4 rounded-xl p-5"
@@ -269,7 +331,7 @@ export default function DeviceDetailView({
               </span>
             )}
           </div>
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-4 sm:grid-cols-3">
             <div>
               <label
                 htmlFor="dev-alias"
@@ -286,12 +348,40 @@ export default function DeviceDetailView({
                 className="cinder-elevated w-full rounded-lg px-3 py-2 text-sm outline-none focus:border-amber-500"
               />
             </div>
+
+            {(isOpOrAdmin || canTogglePendingApproved) && (
+              <div>
+                <label
+                  htmlFor="dev-status"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  Admission Status
+                </label>
+                <select
+                  id="dev-status"
+                  value={status}
+                  onChange={(e) =>
+                    setStatus(
+                      e.target.value as "approved" | "pending" | "blocked",
+                    )
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 text-sm outline-none focus:border-amber-500"
+                >
+                  <option value="approved">Approved (Allowed)</option>
+                  <option value="pending">Pending Approval (Denied)</option>
+                  {isOpOrAdmin && (
+                    <option value="blocked">Blocked (Denied)</option>
+                  )}
+                </select>
+              </div>
+            )}
+
             <div>
               <label
                 htmlFor="dev-note"
                 className="mb-1 block text-xs font-medium"
               >
-                Operator Note
+                Note
               </label>
               <input
                 id="dev-note"
@@ -302,7 +392,71 @@ export default function DeviceDetailView({
                 className="cinder-elevated w-full rounded-lg px-3 py-2 text-sm outline-none focus:border-amber-500"
               />
             </div>
+
+            {isOpOrAdmin && (
+              <div>
+                <label
+                  htmlFor="dev-group"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  Device Group
+                </label>
+                <select
+                  id="dev-group"
+                  value={deviceGroupId}
+                  onChange={(e) => setDeviceGroupId(e.target.value)}
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 text-sm outline-none focus:border-amber-500"
+                >
+                  <option value="">Unassigned</option>
+                  {(deviceGroupsQuery.data?.data ?? []).map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {isAdmin && (
+              <div>
+                <label
+                  htmlFor="dev-owner"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  Owner
+                </label>
+                <UserSearchSelect
+                  id="dev-owner"
+                  value={ownerUserId}
+                  selectedLabel={
+                    deviceQuery.data.owner_username
+                      ? `@${deviceQuery.data.owner_username}`
+                      : undefined
+                  }
+                  onChange={setOwnerUserId}
+                  emptyOptionLabel="Unassigned"
+                />
+              </div>
+            )}
           </div>
+
+          {d.status !== "approved" && (isOpOrAdmin || canTogglePendingApproved) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+              <span>
+                This device is currently <strong>{d.status}</strong> and blocked
+                from signaling &amp; relay connections.
+              </span>
+              <button
+                type="button"
+                disabled={updateMut.isPending}
+                onClick={() => updateMut.mutate("approved")}
+                className="rounded-md bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                Approve Now
+              </button>
+            </div>
+          )}
+
           {updateMut.isError && (
             <p className="text-xs text-rose-500">
               {(updateMut.error as Error).message}
@@ -322,7 +476,7 @@ export default function DeviceDetailView({
       )}
 
       {/* Read-Only Connection Audits for this Device */}
-      {canEdit && (
+      {isOpOrAdmin && (
         <div className="cinder-surface overflow-hidden rounded-xl">
           <div className="cinder-border border-b px-5 py-3">
             <h2 className="text-sm font-semibold">

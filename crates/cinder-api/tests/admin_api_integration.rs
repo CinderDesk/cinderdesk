@@ -2449,6 +2449,10 @@ async fn verify_p1_delete_user_sse_revocation_and_s1_device_cas(
                 50000,
             )),
             target_peer_id: "990002".to_owned(),
+            target_binding: None,
+            verified_caller: None,
+            checked_epoch: 1,
+            cancel: tokio_util::sync::CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
         },
@@ -2604,7 +2608,11 @@ async fn sqlite_p1_delete_user_sse_revocation_and_s1_device_cas() {
 ///   endpoints without panicking/aborting inside `serde_json::json!` and without emitting bare
 ///   Unix seconds.
 /// - Healthy endpoints continue serving `200 OK` immediately afterward.
-async fn verify_d1_anomalous_historical_timestamps(store: &Store, router: &axum::Router) {
+async fn verify_d1_anomalous_historical_timestamps(
+    store: &Store,
+    hub: &RuntimeHub,
+    router: &axum::Router,
+) {
     // Log in as admin to obtain a real Bearer JWT
     let (st, _, login_body) = req_full(
         router,
@@ -2848,12 +2856,311 @@ async fn verify_d1_anomalous_historical_timestamps(store: &Store, router: &axum:
     );
     let good_aud: Value = serde_json::from_str(&good_aud_body).unwrap();
     assert_eq!(good_aud["total"], 1);
+
+    // -----------------------------------------------------------------------
+    // D1a: Mutating auth (login/refresh) & admin PATCH rollback atomicity
+    // -----------------------------------------------------------------------
+    // 1) Create an operator user (`d1a_op`), sign them in so they hold an active
+    //    refresh cookie and an active SSE stream, then corrupt `created_at` to a
+    //    non-RFC3339 BC/out-of-range value.
+    let d1a_op = store
+        .create_user(CreateUserInput {
+            username: "d1a_op".to_owned(),
+            email: Some("d1a_op@example.com".to_owned()),
+            display_name: Some("D1a Operator".to_owned()),
+            password_hash: Some(hash_password("Pass!123456").unwrap()),
+            role: "operator".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let (st_op_login, op_login_headers, _) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("content-type", "application/json")],
+        json!({ "username": "d1a_op", "password": "Pass!123456" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_op_login, StatusCode::OK);
+    let op_refresh_cookie = extract_cookie_pair(&op_login_headers);
+
+    let (st_admin_login2, admin_headers2, _) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("content-type", "application/json")],
+        json!({ "username": "admin", "password": "Pass!123456" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_admin_login2, StatusCode::OK);
+    let admin_refresh_cookie = extract_cookie_pair(&admin_headers2);
+
+    // Corrupt `d1a_op.created_at` to a negative/BC year (or out-of-range ms in SQLite)
+    match store {
+        Store::Sqlite(sq) => {
+            // Year -0002 UTC in milliseconds (decodable by `time`, rejected by RFC 3339 formatter)
+            let neg_ms = -62_230_291_200_000_i64;
+            sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+                .bind(neg_ms)
+                .bind(&d1a_op.id)
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+        }
+        Store::Postgres(pg) => {
+            let op_uid = uuid::Uuid::parse_str(&d1a_op.id).unwrap();
+            sqlx::query(
+                "UPDATE users SET created_at = '0002-01-01 00:00:00+00 BC'::timestamptz WHERE id = $1",
+            )
+            .bind(op_uid)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+        }
+    }
+
+    // 1a) Login as `d1a_op` while carrying admin's valid refresh cookie MUST fail 500
+    //     BEFORE revoking admin's prior cookie family or inserting any new token.
+    let (st_bad_login, bad_login_headers, bad_login_body) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[
+            ("content-type", "application/json"),
+            ("cookie", &admin_refresh_cookie),
+        ],
+        json!({ "username": "d1a_op", "password": "Pass!123456" }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        st_bad_login,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "D1a login on BC user must return 500: {bad_login_body}"
+    );
+    assert!(
+        bad_login_headers.get("set-cookie").is_none(),
+        "failed D1a login must not emit Set-Cookie"
+    );
+    // Admin's existing refresh cookie MUST still be intact and rotatable!
+    let (st_admin_ref, _, admin_ref_body) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[("cookie", &admin_refresh_cookie)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        st_admin_ref,
+        StatusCode::OK,
+        "prior admin refresh cookie must remain valid after failed D1a login: {admin_ref_body}"
+    );
+
+    // 1b) Refresh as `d1a_op` MUST return 500 AND roll back WITHOUT consuming `op_refresh_cookie`.
+    let (st_bad_ref, bad_ref_headers, bad_ref_body) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[("cookie", &op_refresh_cookie)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        st_bad_ref,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "D1a refresh on BC user must return 500: {bad_ref_body}"
+    );
+    assert!(
+        bad_ref_headers.get("set-cookie").is_none(),
+        "failed D1a refresh must not emit Set-Cookie"
+    );
+
+    // 1c) PATCH `d1a_op` (attempting disable + demote) MUST return 500, roll back
+    //     atomically so DB state remains `is_active = true, role = 'operator'`, and emit
+    //     NO spurious `AuthzEvent::UserChanged` for the rolled-back mutation.
+    let mut authz_rx = hub.subscribe_authz();
+    let (st_bad_patch_u, _, bad_patch_u_body) = req_full(
+        router,
+        Method::PATCH,
+        &format!("/admin/api/users/{}", d1a_op.id),
+        Some(&jwt),
+        &[("content-type", "application/json")],
+        json!({ "is_active": false, "role": "user" }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        st_bad_patch_u,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "D1a PATCH on BC user must return 500: {bad_patch_u_body}"
+    );
+    assert!(
+        authz_rx.try_recv().is_err(),
+        "rolled-back D1a user PATCH must not emit AuthzEvent"
+    );
+    let op_after_failed_patch = store
+        .get_user_by_id(&d1a_op.id)
+        .await
+        .unwrap()
+        .expect("d1a_op still exists");
+    assert!(
+        op_after_failed_patch.is_active && op_after_failed_patch.role == "operator",
+        "D1a failed user PATCH must have rolled back completely, got active={} role={}",
+        op_after_failed_patch.is_active,
+        op_after_failed_patch.role
+    );
+
+    // SQLite-only extra check: out-of-range i64::MAX millisecond in `users.created_at`
+    // (fails `try_into()` decoding) MUST ALSO roll back refresh & PATCH cleanly.
+    if let Store::Sqlite(sq) = store {
+        sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+            .bind(i64::MAX)
+            .bind(&d1a_op.id)
+            .execute(sq.write_pool())
+            .await
+            .unwrap();
+        let (st_oor_ref, _, _) = req_full(
+            router,
+            Method::POST,
+            "/admin/api/auth/refresh",
+            None,
+            &[("cookie", &op_refresh_cookie)],
+            String::new(),
+        )
+        .await;
+        assert_eq!(st_oor_ref, StatusCode::INTERNAL_SERVER_ERROR);
+
+        let (st_oor_patch, _, _) = req_full(
+            router,
+            Method::PATCH,
+            &format!("/admin/api/users/{}", d1a_op.id),
+            Some(&jwt),
+            &[("content-type", "application/json")],
+            json!({ "is_active": false, "role": "user" }).to_string(),
+        )
+        .await;
+        assert_eq!(st_oor_patch, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            authz_rx.try_recv().is_err(),
+            "rolled-back out-of-range SQLite PATCH must not emit AuthzEvent"
+        );
+        let (active_flag, role_raw): (i64, String) =
+            sqlx::query_as("SELECT is_active, role FROM users WHERE id = ?")
+                .bind(&d1a_op.id)
+                .fetch_one(sq.read_pool())
+                .await
+                .unwrap();
+        assert_eq!((active_flag, role_raw.as_str()), (1, "operator"));
+    }
+
+    // 1d) PATCH anomalous device `neg_pid` MUST return 500 and roll back alias/status changes.
+    let (st_bad_patch_d, _, bad_patch_d_body) = req_full(
+        router,
+        Method::PATCH,
+        &format!("/admin/api/devices/{neg_pid}"),
+        Some(&jwt),
+        &[("content-type", "application/json")],
+        json!({ "alias": "should-rollback", "status": "blocked" }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        st_bad_patch_d,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "D1a PATCH on BC device must return 500: {bad_patch_d_body}"
+    );
+    let neg_dev_after = store
+        .get_device_by_peer_id(neg_pid)
+        .await
+        .unwrap()
+        .expect("neg_pid device still exists");
+    assert_ne!(
+        neg_dev_after.alias.as_deref(),
+        Some("should-rollback"),
+        "D1a failed device PATCH must have rolled back alias"
+    );
+    assert_eq!(
+        neg_dev_after.status, "approved",
+        "D1a failed device PATCH must have rolled back status"
+    );
+
+    // 1e) Now repair `d1a_op.created_at` to a valid RFC 3339 timestamp: the EXACT same
+    //     unconsumed `op_refresh_cookie` MUST still rotate cleanly with 200 OK!
+    match store {
+        Store::Sqlite(sq) => {
+            sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+                .bind(1_735_689_600_000_i64)
+                .bind(&d1a_op.id)
+                .execute(sq.write_pool())
+                .await
+                .unwrap();
+        }
+        Store::Postgres(pg) => {
+            let op_uid = uuid::Uuid::parse_str(&d1a_op.id).unwrap();
+            sqlx::query(
+                "UPDATE users SET created_at = '2025-01-01 00:00:00+00'::timestamptz WHERE id = $1",
+            )
+            .bind(op_uid)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+        }
+    }
+    let (st_recovered_ref, _, recovered_ref_body) = req_full(
+        router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[("cookie", &op_refresh_cookie)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        st_recovered_ref,
+        StatusCode::OK,
+        "unconsumed refresh cookie must still succeed after timestamp repair: {recovered_ref_body}"
+    );
+
+    // 1f) Once repaired, PATCH succeeds 200 OK, persists disable/demote, AND emits `UserChanged`
+    //     immediately for live SSE enforcement.
+    let (st_ok_patch, _, ok_patch_body) = req_full(
+        router,
+        Method::PATCH,
+        &format!("/admin/api/users/{}", d1a_op.id),
+        Some(&jwt),
+        &[("content-type", "application/json")],
+        json!({ "is_active": false, "role": "user" }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        st_ok_patch,
+        StatusCode::OK,
+        "repaired user PATCH must succeed: {ok_patch_body}"
+    );
+    match authz_rx.try_recv().expect("UserChanged emitted on commit") {
+        cinder_core::AuthzEvent::UserChanged {
+            user_id,
+            is_active,
+            role,
+            ..
+        } => {
+            assert_eq!(user_id, d1a_op.id);
+            assert!(!is_active);
+            assert_eq!(role, "user");
+        }
+        other => panic!("expected UserChanged, got {other:?}"),
+    }
 }
 
 #[tokio::test]
 async fn sqlite_d1_anomalous_historical_timestamps_fail_cleanly_without_panic_or_1970() {
-    let (_tmp, store, _hub, router) = setup_admin_env().await;
-    verify_d1_anomalous_historical_timestamps(&store, &router).await;
+    let (_tmp, store, hub, router) = setup_admin_env().await;
+    verify_d1_anomalous_historical_timestamps(&store, &hub, &router).await;
     store.close().await;
 }
 
@@ -2924,7 +3231,7 @@ async fn postgres_d1_anomalous_historical_timestamps_fail_cleanly_without_panic_
     );
     let router = build_router(state);
 
-    verify_d1_anomalous_historical_timestamps(&store, &router).await;
+    verify_d1_anomalous_historical_timestamps(&store, &hub, &router).await;
     eprintln!("[PG16 D1 ANOMALOUS TIMESTAMPS] PASS on isolated schema {test_schema}");
 
     store.close().await;
@@ -2934,5 +3241,1291 @@ async fn postgres_d1_anomalous_historical_timestamps_fail_cleanly_without_panic_
     .execute(admin_pg.pool())
     .await
     .expect("drop isolated D1 schema");
+    admin_store.close().await;
+}
+
+/// Shared dual-engine P2-2 regression suite:
+/// - Typed Settings whitelist & internal-key isolation (`403`/`400` whole-batch fail-closed + atomic audit)
+/// - Tiered password policy, self-service change-password (all 3 roles, wrong current, same pw, CAS, OIDC-only)
+/// - Forced first-login password rotation (Web challenge contract, replay/purpose/expiry, Client 403 w/ & w/o PUBLIC_WEB_URL)
+/// - Admin `reset-password` temporary generator & refresh revocation on `must_change_password`
+/// - Active SSE DB revalidation catching out-of-process CLI password resets on idle & active streams
+async fn verify_p2_2_settings_password_rotation_and_sse_revalidation(
+    store: &Store,
+    key: &MasterKey,
+) {
+    use cinder_core::{hash_token_sha256, validate_public_web_url};
+    use cinder_store::{AuthChallengePurpose, CreateAuthChallengeInput, StoreError};
+    use futures_util::StreamExt;
+    use time::{Duration as TimeDuration, OffsetDateTime};
+
+    async fn req_json(
+        router: &axum::Router,
+        method: Method,
+        uri: &str,
+        bearer: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: String,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let (st, hdrs, raw) = req_full(router, method, uri, bearer, extra_headers, body).await;
+        let parsed = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        (st, hdrs, parsed)
+    }
+
+    // 0. Validate CINDER_PUBLIC_WEB_URL rules
+    assert_eq!(
+        validate_public_web_url("https://rd.example.com/").unwrap(),
+        "https://rd.example.com"
+    );
+    assert_eq!(
+        validate_public_web_url("http://127.0.0.1:21114/").unwrap(),
+        "http://127.0.0.1:21114"
+    );
+    assert!(validate_public_web_url("http://rd.example.com").is_err());
+    assert!(validate_public_web_url("https://user:pass@rd.example.com").is_err());
+    assert!(validate_public_web_url("https://rd.example.com?x=1").is_err());
+
+    // 1. Fresh DB bootstrap rejects weak password without writing completion marker
+    assert!(matches!(
+        store.ensure_bootstrap_admin("boot_admin", "password").await,
+        Err(StoreError::Core(cinder_core::CoreError::Validation(_)))
+    ));
+    assert_eq!(store.count_users().await.unwrap(), 0);
+    assert!(
+        store
+            .get_system_setting("auth.bootstrap_admin_completed")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Valid bootstrap succeeds, and subsequent bootstrap with weak password skips cleanly
+    let boot = store
+        .ensure_bootstrap_admin("admin", "BootKey!2026")
+        .await
+        .unwrap()
+        .expect("fresh bootstrap must create admin");
+    assert_eq!(boot.role, "admin");
+    assert!(!boot.must_change_password);
+    assert!(boot.password_changed_at.is_some());
+    assert!(
+        store
+            .ensure_bootstrap_admin("admin", "weak")
+            .await
+            .unwrap()
+            .is_none(),
+        "already-initialized DB must skip bootstrap even if env has weak password"
+    );
+
+    // Create operator + regular user + pure OIDC user (password_hash = None)
+    let _op = store
+        .create_user(CreateUserInput {
+            username: "op1".to_owned(),
+            email: Some("op1@example.com".to_owned()),
+            display_name: Some("Op 1".to_owned()),
+            password_hash: Some(hash_password("OpPass!2026").unwrap()),
+            role: "operator".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let _user = store
+        .create_user(CreateUserInput {
+            username: "user1".to_owned(),
+            email: Some("user1@example.com".to_owned()),
+            display_name: Some("User 1".to_owned()),
+            password_hash: Some(hash_password("UserPass!2026").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let oidc_only = store
+        .create_user(CreateUserInput {
+            username: "oidc_user".to_owned(),
+            email: Some("oidc@example.com".to_owned()),
+            display_name: Some("OIDC User".to_owned()),
+            password_hash: None,
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    // Build two routers sharing store: one WITHOUT public_web_url and one WITH public_web_url
+    let hub = Arc::new(RuntimeHub::new());
+    let mut state_no_url = ApiState::new(
+        ApiConfig::default(),
+        store.clone(),
+        Arc::clone(&hub),
+        key.admin_jwt_signer().unwrap(),
+        Duration::from_secs(90),
+        ServerSetupInfo::default(),
+        CancellationToken::new(),
+    );
+    state_no_url.sse_revalidation_interval = Duration::from_millis(120);
+    state_no_url.sse_revalidation_timeout = Duration::from_millis(500);
+    state_no_url.sse_revalidation_min_gap = Duration::from_millis(80);
+    let router = build_router(state_no_url);
+
+    let state_with_url = ApiState::new(
+        ApiConfig {
+            public_web_url: Some("https://rd.example.com".to_owned()),
+            ..ApiConfig::default()
+        },
+        store.clone(),
+        Arc::clone(&hub),
+        key.admin_jwt_signer().unwrap(),
+        Duration::from_secs(90),
+        ServerSetupInfo::default(),
+        CancellationToken::new(),
+    );
+    let router_with_url = build_router(state_with_url);
+
+    // Login as admin, operator, user
+    let (st_adm, _hdrs_adm, body_adm) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[],
+        json!({ "username": "admin", "password": "BootKey!2026" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_adm, StatusCode::OK);
+    let admin_jwt = body_adm["access_token"].as_str().unwrap().to_owned();
+
+    let (st_op, _, body_op) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[],
+        json!({ "username": "op1", "password": "OpPass!2026" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_op, StatusCode::OK);
+    let op_jwt = body_op["access_token"].as_str().unwrap().to_owned();
+
+    let (st_u, hdrs_u, body_u) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[],
+        json!({ "username": "user1", "password": "UserPass!2026" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_u, StatusCode::OK);
+    let user_jwt = body_u["access_token"].as_str().unwrap().to_owned();
+    let user_cookie = extract_cookie_pair(&hdrs_u);
+
+    // 2. Typed Settings RBAC & internal-key isolation
+    let (st_op_get, _, _) = req_json(
+        &router,
+        Method::GET,
+        "/admin/api/settings",
+        Some(&op_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st_op_get, StatusCode::FORBIDDEN);
+    let (st_u_patch, _, _) = req_json(
+        &router,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&user_jwt),
+        &[],
+        json!({ "auth.password_policy": { "min_length": 10, "max_length": 128, "min_char_classes": 2, "forbid_username": true, "reject_common_passwords": true } }).to_string(),
+    )
+    .await;
+    assert_eq!(st_u_patch, StatusCode::FORBIDDEN);
+
+    // Internal keys MUST be rejected 403 even when bundled with a valid key (whole batch fails closed)
+    for internal_key in [
+        "security.master_key_canary",
+        "authz.device_identity_version",
+        "auth.bootstrap_admin_completed",
+    ] {
+        let (st_int, _, _) = req_json(
+            &router,
+            Method::PATCH,
+            "/admin/api/settings",
+            Some(&admin_jwt),
+            &[],
+            json!({
+                "auth.password_policy": { "min_length": 12, "max_length": 128, "min_char_classes": 3, "forbid_username": true, "reject_common_passwords": true },
+                internal_key: "tampered"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(
+            st_int,
+            StatusCode::FORBIDDEN,
+            "internal key {internal_key} must return 403"
+        );
+    }
+    // Verify valid key from rejected mixed batch was NOT written
+    let (st_get_set, _, set_body) = req_json(
+        &router,
+        Method::GET,
+        "/admin/api/settings",
+        Some(&admin_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st_get_set, StatusCode::OK);
+    assert_eq!(set_body["auth.password_policy"]["min_length"], 8);
+
+    // Unknown key & invalid bounds return 400
+    let (st_unk, _, _) = req_json(
+        &router,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&admin_jwt),
+        &[],
+        json!({ "unknown.key": 123 }).to_string(),
+    )
+    .await;
+    assert_eq!(st_unk, StatusCode::BAD_REQUEST);
+    let (st_bad_pol, _, _) = req_json(
+        &router,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&admin_jwt),
+        &[],
+        json!({ "auth.password_policy": { "min_length": 7, "max_length": 128, "min_char_classes": 2, "forbid_username": true, "reject_common_passwords": true } }).to_string(),
+    )
+    .await;
+    assert_eq!(st_bad_pol, StatusCode::BAD_REQUEST);
+
+    // Valid PATCH persists policy + writes `settings.updated` audit in the same tx
+    let (st_ok_pol, _, pol_body) = req_json(
+        &router,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&admin_jwt),
+        &[],
+        json!({ "auth.password_policy": { "min_length": 10, "max_length": 128, "min_char_classes": 3, "forbid_username": true, "reject_common_passwords": true } }).to_string(),
+    )
+    .await;
+    assert_eq!(st_ok_pol, StatusCode::OK);
+    assert_eq!(pol_body["auth.password_policy"]["min_length"], 10);
+    assert_eq!(pol_body["auth.password_policy"]["min_char_classes"], 3);
+    let audits = store
+        .list_security_audits(Some("settings.updated"), 10)
+        .await
+        .unwrap();
+    assert!(
+        !audits.is_empty(),
+        "PATCH /settings must atomically record settings.updated audit"
+    );
+
+    // 3. Self-service password change (regular user): wrong current -> 400; same pw -> 400; weak -> 400; valid -> 200 + revokes old tokens
+    let (st_client_pre, _, client_pre) = req_json(
+        &router,
+        Method::POST,
+        "/api/login",
+        None,
+        &[],
+        json!({ "username": "user1", "password": "UserPass!2026", "id": "880000011" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_client_pre, StatusCode::OK);
+    let old_client_bearer = client_pre["access_token"].as_str().unwrap().to_owned();
+
+    let (st_wrong_cur, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/change-password",
+        Some(&user_jwt),
+        &[],
+        json!({ "current_password": "WrongPassword!1", "new_password": "NewUserPass!99" })
+            .to_string(),
+    )
+    .await;
+    assert_eq!(st_wrong_cur, StatusCode::BAD_REQUEST);
+
+    let (st_same_pw, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/change-password",
+        Some(&user_jwt),
+        &[],
+        json!({ "current_password": "UserPass!2026", "new_password": "UserPass!2026" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_same_pw, StatusCode::BAD_REQUEST);
+
+    // Violates active 10-char / 3-class policy
+    let (st_weak_pw, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/change-password",
+        Some(&user_jwt),
+        &[],
+        json!({ "current_password": "UserPass!2026", "new_password": "short123A" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_weak_pw, StatusCode::BAD_REQUEST);
+
+    // Valid self-service change succeeds and revokes old JWT, old refresh cookie, and old client bearer!
+    let (st_chg, hdrs_chg, body_chg) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/change-password",
+        Some(&user_jwt),
+        &[],
+        json!({ "current_password": "UserPass!2026", "new_password": "BrandNewKey!2026" })
+            .to_string(),
+    )
+    .await;
+    assert_eq!(st_chg, StatusCode::OK);
+    assert_eq!(body_chg["kind"], "authenticated");
+    let new_user_jwt = body_chg["access_token"].as_str().unwrap().to_owned();
+    assert!(
+        hdrs_chg.get(header::SET_COOKIE).is_some(),
+        "must issue new refresh cookie"
+    );
+
+    // Old JWT, old refresh cookie, and old client bearer MUST all be rejected 401
+    let (st_old_jwt, _, _) = req_json(
+        &router,
+        Method::GET,
+        "/admin/api/auth/me",
+        Some(&user_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st_old_jwt, StatusCode::UNAUTHORIZED);
+    let (st_old_ref, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[("cookie", &user_cookie)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st_old_ref, StatusCode::UNAUTHORIZED);
+    let (st_old_cli, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/api/currentUser",
+        Some(&old_client_bearer),
+        &[],
+        json!({ "id": "880000011" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_old_cli, StatusCode::UNAUTHORIZED);
+
+    // New JWT works immediately
+    let (st_new_me, _, me_body) = req_json(
+        &router,
+        Method::GET,
+        "/admin/api/auth/me",
+        Some(&new_user_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st_new_me, StatusCode::OK);
+    assert_eq!(me_body["must_change_password"], false);
+    assert!(me_body["password_changed_at"].as_str().is_some());
+
+    // Pure OIDC account cannot call change-password (returns 400)
+    let oidc_jwt = key
+        .admin_jwt_signer()
+        .unwrap()
+        .sign(&cinder_core::AdminJwtClaims {
+            sub: oidc_only.id.clone(),
+            username: oidc_only.username.clone(),
+            role: oidc_only.role.clone(),
+            tv: oidc_only.token_version,
+            iat: OffsetDateTime::now_utc().unix_timestamp(),
+            exp: OffsetDateTime::now_utc().unix_timestamp() + 900,
+            oid: None,
+            fid: None,
+        })
+        .unwrap();
+    let (st_oidc_chg, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/change-password",
+        Some(&oidc_jwt),
+        &[],
+        json!({ "current_password": "anything", "new_password": "LongEnough!2026" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_oidc_chg, StatusCode::BAD_REQUEST);
+
+    // 4. Forced first-login password rotation (Admin create defaults must_change_password=true)
+    let (st_create_temp, _, created_temp) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/users",
+        Some(&admin_jwt),
+        &[],
+        json!({
+            "username": "newbie",
+            "password": "kestrelm",
+            "role": "user"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_create_temp, StatusCode::CREATED);
+    assert_eq!(created_temp["must_change_password"], true);
+    assert!(created_temp["password_changed_at"].is_null());
+    let newbie_id = created_temp["id"].as_str().unwrap().to_owned();
+
+    // Client login MUST return 403 WITHOUT URL when PUBLIC_WEB_URL is unset, and WITH URL when set
+    let (st_cli_no_url, _, body_cli_no_url) = req_json(
+        &router,
+        Method::POST,
+        "/api/login",
+        None,
+        &[],
+        json!({ "username": "newbie", "password": "kestrelm", "id": "880000022" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_cli_no_url, StatusCode::FORBIDDEN);
+    assert!(!body_cli_no_url["error"].as_str().unwrap().contains("http"));
+
+    let (st_cli_url, _, body_cli_url) = req_json(
+        &router_with_url,
+        Method::POST,
+        "/api/login",
+        None,
+        &[],
+        json!({ "username": "newbie", "password": "kestrelm", "id": "880000022" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_cli_url, StatusCode::FORBIDDEN);
+    assert!(
+        body_cli_url["error"]
+            .as_str()
+            .unwrap()
+            .contains("https://rd.example.com/login")
+    );
+
+    // Web login issues opaque challenge token (NO cookie, NO JWT)
+    let (st_web_ch1, hdrs_ch1, body_ch1) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[],
+        json!({ "username": "newbie", "password": "kestrelm" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_web_ch1, StatusCode::OK);
+    assert_eq!(body_ch1["kind"], "password_change_required");
+    assert!(hdrs_ch1.get(header::SET_COOKIE).is_none());
+    let ch1 = body_ch1["challenge_token"].as_str().unwrap().to_owned();
+
+    // Mint a sibling challenge BEFORE completion to verify it gets invalidated upon completion
+    let (_, _, body_ch2) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[],
+        json!({ "username": "newbie", "password": "kestrelm" }).to_string(),
+    )
+    .await;
+    let ch2 = body_ch2["challenge_token"].as_str().unwrap().to_owned();
+
+    // Wrong-purpose challenge (`web_mfa`) and expired challenge MUST be rejected 401
+    let mfa_raw = "wrong-purpose-challenge-token";
+    store
+        .create_auth_challenge(CreateAuthChallengeInput {
+            purpose: AuthChallengePurpose::WebMfa,
+            token_hash: hash_token_sha256(mfa_raw),
+            user_id: newbie_id.clone(),
+            expected_token_version: 1,
+            peer_id: None,
+            device_uuid: None,
+            device_info_json: None,
+            expires_at: OffsetDateTime::now_utc() + TimeDuration::minutes(5),
+        })
+        .await
+        .unwrap();
+    let (st_wrong_purp, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/complete-password-change",
+        None,
+        &[],
+        json!({ "challenge_token": mfa_raw, "new_password": "StrongNewbie!2026" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_wrong_purp, StatusCode::UNAUTHORIZED);
+
+    let exp_raw = "expired-challenge-token";
+    store
+        .create_auth_challenge(CreateAuthChallengeInput {
+            purpose: AuthChallengePurpose::WebForcePwChange,
+            token_hash: hash_token_sha256(exp_raw),
+            user_id: newbie_id.clone(),
+            expected_token_version: 1,
+            peer_id: None,
+            device_uuid: None,
+            device_info_json: None,
+            expires_at: OffsetDateTime::now_utc() - TimeDuration::seconds(5),
+        })
+        .await
+        .unwrap();
+    let (st_exp_ch, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/complete-password-change",
+        None,
+        &[],
+        json!({ "challenge_token": exp_raw, "new_password": "StrongNewbie!2026" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_exp_ch, StatusCode::UNAUTHORIZED);
+
+    // Same password or weak password fails 400 WITHOUT consuming ch1
+    let (st_ch_weak, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/complete-password-change",
+        None,
+        &[],
+        json!({ "challenge_token": ch1, "new_password": "kestrelm" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_ch_weak, StatusCode::BAD_REQUEST);
+
+    // Valid completion succeeds 200 and sets cookie + clears must_change_password
+    let (st_comp, hdrs_comp, body_comp) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/complete-password-change",
+        None,
+        &[],
+        json!({ "challenge_token": ch1, "new_password": "StrongPass!2026" }).to_string(),
+    )
+    .await;
+    assert_eq!(st_comp, StatusCode::OK);
+    assert_eq!(body_comp["kind"], "authenticated");
+    assert_eq!(body_comp["user"]["must_change_password"], false);
+    assert!(body_comp["user"]["password_changed_at"].as_str().is_some());
+    let newbie_cookie = extract_cookie_pair(&hdrs_comp);
+
+    // Replaying ch1 OR sibling ch2 MUST fail 401
+    for replay in [&ch1, &ch2] {
+        let (st_rep, _, _) = req_json(
+            &router,
+            Method::POST,
+            "/admin/api/auth/complete-password-change",
+            None,
+            &[],
+            json!({ "challenge_token": replay, "new_password": "AnotherStrong!2026" }).to_string(),
+        )
+        .await;
+        assert_eq!(st_rep, StatusCode::UNAUTHORIZED);
+    }
+
+    // Client login now succeeds 200 with new password
+    let (st_cli_ok, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/api/login",
+        None,
+        &[],
+        json!({ "username": "newbie", "password": "StrongPass!2026", "id": "880000022" })
+            .to_string(),
+    )
+    .await;
+    assert_eq!(st_cli_ok, StatusCode::OK);
+
+    // 5. Admin reset-password generates 8-char temporary password, flips must_change_password=true, revokes cookie
+    let (st_rst, _, body_rst) = req_json(
+        &router,
+        Method::POST,
+        &format!("/admin/api/users/{newbie_id}/reset-password"),
+        Some(&admin_jwt),
+        &[],
+        json!({ "generate_temporary": true }).to_string(),
+    )
+    .await;
+    assert_eq!(st_rst, StatusCode::OK);
+    let temp_pw = body_rst["temporary_password"]
+        .as_str()
+        .expect("generated temp password");
+    assert_eq!(temp_pw.chars().count(), 8);
+    assert_eq!(body_rst["user"]["must_change_password"], true);
+    assert!(body_rst["user"]["password_changed_at"].is_null());
+
+    // Old refresh cookie MUST fail 401 after reset
+    let (st_ref_after_rst, _, _) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[("cookie", &newbie_cookie)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st_ref_after_rst, StatusCode::UNAUTHORIZED);
+
+    // 6. Active SSE DB revalidation catches out-of-process CLI password reset (idle stream + active stream)
+    let (st_t1, _, body_t1) = req_json(
+        &router,
+        Method::POST,
+        "/admin/api/events/ticket",
+        Some(&op_jwt),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st_t1, StatusCode::OK);
+    let ticket1 = body_t1["ticket"].as_str().unwrap();
+    let sse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/admin/api/events?ticket={ticket1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_stream = sse_resp.into_body().into_data_stream();
+
+    // Read initial `hello` frame
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), sse_stream.next())
+        .await
+        .expect("hello frame timeout")
+        .expect("hello frame present")
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&first_chunk)
+            .unwrap()
+            .contains("event: hello")
+    );
+
+    // Read one idle keepalive proving the periodic DB check is active and passes while valid
+    let keepalive_chunk = tokio::time::timeout(Duration::from_secs(2), sse_stream.next())
+        .await
+        .expect("keepalive timeout")
+        .expect("keepalive present")
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&keepalive_chunk)
+            .unwrap()
+            .contains("keepalive")
+    );
+
+    // Out-of-process CLI password reset on `op1` (directly via Store, ZERO in-process AuthzEvent emitted!)
+    let op_user = store.get_user_by_username("op1").await.unwrap().unwrap();
+    let cli_hash = hash_password("CliResetOp!2026").unwrap();
+    store
+        .reset_user_password_admin(&op_user.id, &cli_hash, false, None)
+        .await
+        .unwrap();
+
+    // Idle SSE stream MUST close promptly on the next periodic revalidation tick!
+    let closed_idle = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match sse_stream.next().await {
+                None => break true,
+                Some(Ok(bytes)) => {
+                    let s = std::str::from_utf8(&bytes).unwrap_or("");
+                    assert!(
+                        !s.contains("event: presence"),
+                        "idle revoked stream must never emit business frames: {s}"
+                    );
+                }
+                Some(Err(_)) => break true,
+            }
+        }
+    })
+    .await
+    .expect("idle SSE stream must close promptly after out-of-process CLI password reset");
+    assert!(closed_idle);
+}
+
+#[tokio::test]
+async fn sqlite_p2_2_settings_password_rotation_and_sse_revalidation() {
+    let file = NamedTempFile::new().unwrap();
+    let key = MasterKey::generate();
+    let store = Store::connect_sqlite_file(file.path(), key.db_envelope().unwrap())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.ensure_default_system_settings().await.unwrap();
+
+    verify_p2_2_settings_password_rotation_and_sse_revalidation(&store, &key).await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn postgres_p2_2_settings_password_rotation_and_sse_revalidation() {
+    let Ok(base_pg_url) = std::env::var("CINDER_TEST_POSTGRES_URL") else {
+        if std::env::var("CI").is_ok() {
+            panic!("CI requires CINDER_TEST_POSTGRES_URL for postgres_p2_2 test");
+        }
+        eprintln!(
+            "skipping postgres_p2_2_settings_password_rotation_and_sse_revalidation: CINDER_TEST_POSTGRES_URL not set"
+        );
+        return;
+    };
+
+    let test_schema = format!("cinder_p2_2_{}", uuid::Uuid::now_v7().simple());
+    let key = MasterKey::generate();
+    let admin_store = Store::connect_postgres(&base_pg_url, key.db_envelope().unwrap())
+        .await
+        .expect("connect PG admin");
+    let admin_pg = admin_store.as_postgres().expect("pg");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {test_schema}")))
+        .execute(admin_pg.pool())
+        .await
+        .expect("create isolated P2-2 schema");
+
+    let sep = if base_pg_url.contains('?') { '&' } else { '?' };
+    let pg_url = format!("{base_pg_url}{sep}options=-csearch_path%3D{test_schema}");
+    let store = Store::connect_postgres(&pg_url, key.db_envelope().unwrap())
+        .await
+        .expect("connect isolated P2-2 PG store");
+    store.migrate().await.unwrap();
+    store.ensure_default_system_settings().await.unwrap();
+
+    verify_p2_2_settings_password_rotation_and_sse_revalidation(&store, &key).await;
+
+    store.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {test_schema} CASCADE"
+    )))
+    .execute(admin_pg.pool())
+    .await
+    .expect("drop isolated P2-2 schema");
+    admin_store.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// P2-3: Admission Settings, Live Relay Kick RBAC, Single-Winner Concurrency,
+// Natural Close Winner, and Audit Write Failure Degradation (SQLite + PG16)
+// ---------------------------------------------------------------------------
+
+async fn verify_p2_3_admission_settings_and_live_kick(store: &Store, key: &MasterKey) {
+    use cinder_core::{AttemptId, RelayTicket, RuntimeEvent};
+
+    async fn req_json(
+        router: &axum::Router,
+        method: Method,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let raw = body.map(|v| v.to_string()).unwrap_or_default();
+        let (st, _, text) = req_full(router, method, uri, bearer, &[], raw).await;
+        let parsed = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        (st, parsed)
+    }
+
+    let hub = Arc::new(RuntimeHub::new());
+    let state = ApiState::new(
+        ApiConfig::default(),
+        store.clone(),
+        Arc::clone(&hub),
+        key.admin_jwt_signer().unwrap(),
+        Duration::from_secs(90),
+        ServerSetupInfo::default(),
+        CancellationToken::new(),
+    );
+    let app = build_router(state);
+
+    let admin_pw = "BootKey!2026";
+    let op_pw = "OpKickKey!2026";
+    let user_pw = "UserKey!2026";
+
+    store
+        .create_user(CreateUserInput {
+            username: "admin".to_owned(),
+            email: None,
+            display_name: Some("Admin".to_owned()),
+            password_hash: Some(hash_password(admin_pw).unwrap()),
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    store
+        .create_user(CreateUserInput {
+            username: "op_kick".to_owned(),
+            email: None,
+            display_name: Some("Operator".to_owned()),
+            password_hash: Some(hash_password(op_pw).unwrap()),
+            role: "operator".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    store
+        .create_user(CreateUserInput {
+            username: "regular_u".to_owned(),
+            email: None,
+            display_name: Some("Regular".to_owned()),
+            password_hash: Some(hash_password(user_pw).unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let (st, admin_login) = req_json(
+        &app,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": admin_pw })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_jwt = admin_login["access_token"].as_str().unwrap().to_owned();
+
+    let (st, op_login) = req_json(
+        &app,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        Some(json!({ "username": "op_kick", "password": op_pw })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let op_jwt = op_login["access_token"].as_str().unwrap().to_owned();
+
+    let (st, user_login) = req_json(
+        &app,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        Some(json!({ "username": "regular_u", "password": user_pw })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let user_jwt = user_login["access_token"].as_str().unwrap().to_owned();
+
+    // 1. Admission Settings GET/PATCH + validation + SystemPolicyChanged epoch bump
+    let (st, settings) = req_json(
+        &app,
+        Method::GET,
+        "/admin/api/settings",
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(settings["admission.policy_mode"], "open");
+    assert_eq!(settings["admission.default_device_status"], "approved");
+
+    let (st, _) = req_json(
+        &app,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&admin_jwt),
+        Some(json!({ "admission.policy_mode": "invalid_mode" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = req_json(
+        &app,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&admin_jwt),
+        Some(json!({ "admission.default_device_status": "blocked" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let epoch_before = hub.policy_epoch();
+    let (st, updated_settings) = req_json(
+        &app,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&admin_jwt),
+        Some(json!({
+            "admission.policy_mode": "strict_acl",
+            "admission.default_device_status": "pending",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated_settings["admission.policy_mode"], "strict_acl");
+    assert_eq!(
+        updated_settings["admission.default_device_status"],
+        "pending"
+    );
+    assert!(
+        hub.policy_epoch() > epoch_before,
+        "PATCH admission policy must bump hub policy_epoch"
+    );
+
+    // Helper to spawn a live duplex relay pump registered on `hub`
+    let spawn_live_session = |hub: Arc<RuntimeHub>, relay_uuid: &str, target: &str| {
+        let now = std::time::Instant::now();
+        let ticket = RelayTicket {
+            relay_uuid: relay_uuid.to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: Some("100001".to_owned()),
+            source_remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 54001)),
+            target_peer_id: target.to_owned(),
+            target_binding: None,
+            verified_caller: None,
+            checked_epoch: hub.policy_epoch(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(30),
+        };
+        let parent_cancel = tokio_util::sync::CancellationToken::new();
+        let guard = hub.register_relay_session(&ticket, &parent_cancel);
+        let sid = guard.session_id();
+        let (client_a, server_a) = tokio::io::duplex(4096);
+        let (client_b, server_b) = tokio::io::duplex(4096);
+        let cancel = guard.cancel_token().clone();
+        let task = tokio::spawn(async move {
+            let (mut ra, mut wa) = tokio::io::split(server_a);
+            let (mut rb, mut wb) = tokio::io::split(server_b);
+            let mut ba = [0u8; 256];
+            let mut bb = [0u8; 256];
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    res = tokio::io::AsyncReadExt::read(&mut ra, &mut ba) => {
+                        match res {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let _ = tokio::io::AsyncWriteExt::write_all(&mut wb, &ba[..n]).await;
+                            }
+                        }
+                    }
+                    res = tokio::io::AsyncReadExt::read(&mut rb, &mut bb) => {
+                        match res {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let _ = tokio::io::AsyncWriteExt::write_all(&mut wa, &bb[..n]).await;
+                            }
+                        }
+                    }
+                }
+            }
+            drop(guard);
+        });
+        (sid, client_a, client_b, task)
+    };
+
+    // 2. Active session visible with `can_kick: true`, RBAC enforces `user -> 403`,
+    //    concurrent double Kick has exact single winner (1x 200 + 1x 404), 1 audit, EOF < 500ms!
+    let mut event_rx = hub.subscribe();
+    let (sid1, mut leg_a1, mut leg_b1, task1) =
+        spawn_live_session(Arc::clone(&hub), "kick-race-1", "200001");
+
+    let (st, list_body) = req_json(
+        &app,
+        Method::GET,
+        "/admin/api/sessions",
+        Some(&op_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_body["total"], 1);
+    assert_eq!(list_body["data"][0]["can_kick"], true);
+
+    // Regular user MUST get 403 Forbidden
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        &format!("/admin/api/sessions/{sid1}/kick"),
+        Some(&user_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Invalid UUID -> 400 Bad Request
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/admin/api/sessions/not-a-uuid/kick",
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Concurrent double Kick (admin vs operator)
+    let t_kick_start = std::time::Instant::now();
+    let path1 = format!("/admin/api/sessions/{sid1}/kick");
+    let (res_a, res_b) = tokio::join!(
+        req_json(&app, Method::POST, &path1, Some(&admin_jwt), None),
+        req_json(&app, Method::POST, &path1, Some(&op_jwt), None),
+    );
+    let statuses = [res_a.0, res_b.0];
+    assert!(
+        (statuses[0] == StatusCode::OK && statuses[1] == StatusCode::NOT_FOUND)
+            || (statuses[0] == StatusCode::NOT_FOUND && statuses[1] == StatusCode::OK),
+        "concurrent double kick must have exact single winner (200 + 404), got {statuses:?}"
+    );
+    let winner_body = if res_a.0 == StatusCode::OK {
+        res_a.1
+    } else {
+        res_b.1
+    };
+    assert_eq!(winner_body["kicked"], true);
+    assert_eq!(winner_body["audit_recorded"], true);
+
+    // Both duplex legs MUST observe EOF well within 500ms!
+    let mut buf_a = [0u8; 16];
+    let mut buf_b = [0u8; 16];
+    let n_a = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::io::AsyncReadExt::read(&mut leg_a1, &mut buf_a),
+    )
+    .await
+    .expect("leg A EOF within 500ms")
+    .unwrap();
+    let n_b = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::io::AsyncReadExt::read(&mut leg_b1, &mut buf_b),
+    )
+    .await
+    .expect("leg B EOF within 500ms")
+    .unwrap();
+    assert_eq!(n_a, 0);
+    assert_eq!(n_b, 0);
+    assert!(t_kick_start.elapsed() < Duration::from_millis(500));
+    task1.await.unwrap();
+
+    // Verify `SessionClosed.kicked == true` and exactly 1 `session.kicked` security audit row
+    let mut saw_closed_kicked = false;
+    while let Ok(ev) = event_rx.try_recv() {
+        if let RuntimeEvent::SessionClosed {
+            session_id, kicked, ..
+        } = ev.event
+            && session_id == sid1
+        {
+            assert!(
+                kicked,
+                "kicked session MUST emit SessionClosed.kicked == true"
+            );
+            saw_closed_kicked = true;
+        }
+    }
+    assert!(saw_closed_kicked);
+    let kick_audits = store
+        .list_security_audits(Some("session.kicked"), 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        kick_audits.len(),
+        1,
+        "concurrent double kick MUST record exactly 1 session.kicked audit"
+    );
+
+    // 3. Natural close wins -> subsequent Kick returns 404, SessionClosed.kicked == false, 0 new audits
+    let (sid2, leg_a2, leg_b2, task2) =
+        spawn_live_session(Arc::clone(&hub), "natural-close-2", "200002");
+    drop(leg_a2);
+    drop(leg_b2);
+    task2.await.unwrap();
+
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        &format!("/admin/api/sessions/{sid2}/kick"),
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let mut saw_natural_closed = false;
+    while let Ok(ev) = event_rx.try_recv() {
+        if let RuntimeEvent::SessionClosed {
+            session_id, kicked, ..
+        } = ev.event
+            && session_id == sid2
+        {
+            assert!(
+                !kicked,
+                "natural close MUST emit SessionClosed.kicked == false"
+            );
+            saw_natural_closed = true;
+        }
+    }
+    assert!(saw_natural_closed);
+    let kick_audits2 = store
+        .list_security_audits(Some("session.kicked"), 50)
+        .await
+        .unwrap();
+    assert_eq!(kick_audits2.len(), 1);
+
+    // 4. Audit DB write failure degradation: Kick STILL cancels relay (< 500ms EOF),
+    //    returns 200 { kicked: true, audit_recorded: false }, 0 additional audit rows,
+    //    and SessionClosed.kicked == true!
+    match store {
+        Store::Sqlite(sq) => {
+            sqlx::query(
+                "CREATE TRIGGER fail_kick_audit
+                 BEFORE INSERT ON security_audit_logs
+                 WHEN NEW.event_type = 'session.kicked'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated audit failure');
+                 END;",
+            )
+            .execute(sq.write_pool())
+            .await
+            .unwrap();
+        }
+        Store::Postgres(pg) => {
+            sqlx::query(
+                "CREATE OR REPLACE FUNCTION fail_kick_audit_fn() RETURNS trigger AS $$
+                 BEGIN
+                     IF NEW.event_type = 'session.kicked' THEN
+                         RAISE EXCEPTION 'simulated audit failure';
+                     END IF;
+                     RETURN NEW;
+                 END;
+                 $$ LANGUAGE plpgsql;",
+            )
+            .execute(pg.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER fail_kick_audit
+                 BEFORE INSERT ON security_audit_logs
+                 FOR EACH ROW EXECUTE FUNCTION fail_kick_audit_fn();",
+            )
+            .execute(pg.pool())
+            .await
+            .unwrap();
+        }
+    }
+
+    let (sid3, mut leg_a3, mut leg_b3, task3) =
+        spawn_live_session(Arc::clone(&hub), "kick-audit-fail-3", "200003");
+    let (st, fail_body) = req_json(
+        &app,
+        Method::POST,
+        &format!("/admin/api/sessions/{sid3}/kick"),
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fail_body["kicked"], true);
+    assert_eq!(fail_body["audit_recorded"], false);
+
+    // Relay legs MUST still close immediately (< 500ms)!
+    let n_a3 = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::io::AsyncReadExt::read(&mut leg_a3, &mut buf_a),
+    )
+    .await
+    .expect("degraded kick leg A EOF within 500ms")
+    .unwrap();
+    let n_b3 = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::io::AsyncReadExt::read(&mut leg_b3, &mut buf_b),
+    )
+    .await
+    .expect("degraded kick leg B EOF within 500ms")
+    .unwrap();
+    assert_eq!(n_a3, 0);
+    assert_eq!(n_b3, 0);
+    task3.await.unwrap();
+
+    let mut saw_degraded_kicked = false;
+    while let Ok(ev) = event_rx.try_recv() {
+        if let RuntimeEvent::SessionClosed {
+            session_id, kicked, ..
+        } = ev.event
+            && session_id == sid3
+        {
+            assert!(
+                kicked,
+                "audit-degraded kick MUST still emit SessionClosed.kicked == true"
+            );
+            saw_degraded_kicked = true;
+        }
+    }
+    assert!(saw_degraded_kicked);
+    let kick_audits3 = store
+        .list_security_audits(Some("session.kicked"), 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        kick_audits3.len(),
+        1,
+        "audit failure trigger must produce zero extra session.kicked rows"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_p2_3_admission_settings_and_live_kick_audit_contracts() {
+    let file = NamedTempFile::new().unwrap();
+    let key = MasterKey::generate();
+    let store = Store::connect_sqlite_file(file.path(), key.db_envelope().unwrap())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.ensure_default_system_settings().await.unwrap();
+
+    verify_p2_3_admission_settings_and_live_kick(&store, &key).await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn postgres_p2_3_admission_settings_and_live_kick_audit_contracts() {
+    let Ok(base_pg_url) = std::env::var("CINDER_TEST_POSTGRES_URL") else {
+        if std::env::var("CI").is_ok() {
+            panic!("CI requires CINDER_TEST_POSTGRES_URL for postgres_p2_3 test");
+        }
+        eprintln!(
+            "skipping postgres_p2_3_admission_settings_and_live_kick_audit_contracts: CINDER_TEST_POSTGRES_URL not set"
+        );
+        return;
+    };
+
+    let test_schema = format!("cinder_p2_3_{}", uuid::Uuid::now_v7().simple());
+    let key = MasterKey::generate();
+    let admin_store = Store::connect_postgres(&base_pg_url, key.db_envelope().unwrap())
+        .await
+        .expect("connect PG admin");
+    let admin_pg = admin_store.as_postgres().expect("pg");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {test_schema}")))
+        .execute(admin_pg.pool())
+        .await
+        .expect("create isolated P2-3 schema");
+
+    let sep = if base_pg_url.contains('?') { '&' } else { '?' };
+    let pg_url = format!("{base_pg_url}{sep}options=-csearch_path%3D{test_schema}");
+    let store = Store::connect_postgres(&pg_url, key.db_envelope().unwrap())
+        .await
+        .expect("connect isolated P2-3 PG store");
+    store.migrate().await.unwrap();
+    store.ensure_default_system_settings().await.unwrap();
+
+    verify_p2_3_admission_settings_and_live_kick(&store, &key).await;
+
+    store.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {test_schema} CASCADE"
+    )))
+    .execute(admin_pg.pool())
+    .await
+    .expect("drop isolated P2-3 schema");
     admin_store.close().await;
 }

@@ -1014,3 +1014,82 @@ async fn client_api_peers_acl_and_pagination_overflow_postgres() {
         .expect("drop schema");
     admin_store.close().await;
 }
+
+#[tokio::test]
+async fn audit_conn_with_hub_observed_signaling_hints_never_violates_check_constraint() {
+    let tmp = NamedTempFile::new().unwrap();
+    let key = MasterKey::generate();
+    let store = open_store(tmp.path(), &key).await;
+    let state = test_api_state(store.clone(), &key);
+    let hub = state.hub.clone();
+    let router = build_router(state);
+
+    let hints = [
+        (
+            "198.51.100.11",
+            cinder_core::TransportHintKind::WebRtc,
+            "observed_webrtc",
+        ),
+        (
+            "198.51.100.12",
+            cinder_core::TransportHintKind::UdpDirect,
+            "observed_udp",
+        ),
+        (
+            "198.51.100.13",
+            cinder_core::TransportHintKind::TcpDirect,
+            "observed_tcp",
+        ),
+        (
+            "198.51.100.14",
+            cinder_core::TransportHintKind::LanDirect,
+            "observed_lan",
+        ),
+    ];
+
+    for (idx, (ip, kind, expected_obs)) in hints.iter().enumerate() {
+        let parsed_ip: std::net::IpAddr = ip.parse().unwrap();
+        hub.record_transport_hint("888777666", Some(parsed_ip), *kind);
+
+        let payload = json!({
+            "id": "888777666",
+            "conn_id": 100 + idx,
+            "session_id": format!("sess-hint-{idx}"),
+            "action": "new",
+            "ip": ip,
+            "info": {"client_ip": ip},
+            "nonce": format!("nonce-hint-{idx}")
+        })
+        .to_string();
+
+        let (status, body) = send_req(
+            &router,
+            Method::POST,
+            "/api/audit/conn",
+            None,
+            Some("application/json"),
+            payload,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "POST /api/audit/conn must succeed for {expected_obs}, got body={body}"
+        );
+        assert!(body.is_empty());
+    }
+
+    let audits = store.list_conn_audits(Some("888777666"), 20).await.unwrap();
+    assert_eq!(audits.len(), hints.len());
+    for (idx, (_, _, expected_obs)) in hints.iter().enumerate() {
+        let nonce = format!("nonce-hint-{idx}");
+        let row = audits
+            .iter()
+            .find(|r| r.client_nonce.as_deref() == Some(nonce.as_str()))
+            .expect("audit row present");
+        assert_eq!(row.relay_mode.as_deref(), Some("unknown"));
+        assert_eq!(row.observed_signaling.as_deref(), Some(*expected_obs));
+    }
+
+    store.close().await;
+}

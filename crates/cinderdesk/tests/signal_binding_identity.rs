@@ -4003,3 +4003,482 @@ async fn tcp_backpressure_reserve_await_handover_drops_stale_frame_and_revokes_t
     }
     store.close().await;
 }
+
+/// S2a regression suite:
+/// 1) Handover occurring while an outbound `RequestRelay` is still in-flight and subsequently fails
+///    settles cleanly out of quarantine so the new round's retry of the same UUID succeeds.
+/// 2) Path-2 host-initiated relay fallback: after the first notification succeeds, a failed
+///    duplicate delivery MUST NOT revoke the still-valid unclaimed ticket.
+/// 3) An intent whose only outbound `PunchHole` failed has NO Path-2 fallback eligibility and
+///    MUST NOT mint a relay ticket.
+#[tokio::test]
+async fn s2a_in_flight_handover_rollback_and_path2_ticket_eligibility_and_duplicate_delivery() {
+    let file = NamedTempFile::new().unwrap();
+    let store =
+        Store::connect_sqlite_file(file.path(), MasterKey::generate().db_envelope().unwrap())
+            .await
+            .unwrap();
+    store.migrate().await.unwrap();
+
+    let keys = ServerKeys::generate();
+    let pub_key = keys.public_key_base64().to_owned();
+    let hub = Arc::new(RuntimeHub::new());
+    let cfg = SignalConfig {
+        intent_ttl: Duration::from_secs(5),
+        ..SignalConfig::default()
+    };
+    let (signal, _udp_rx) = SignalState::new_with_capacities(
+        cfg,
+        keys,
+        Arc::clone(&hub),
+        Arc::new(store.clone()),
+        Arc::new(AllowAllHook),
+        16,
+        16,
+    );
+    let signal = Arc::new(signal);
+    let shutdown = CancellationToken::new();
+
+    let host_id = "s2a-host-001";
+    let host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 91), 43001));
+    let (mut host_tcp, task_host) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), host_addr, shutdown.clone());
+    let _ = host_tcp.recv_frame_timeout(Duration::from_secs(1)).await;
+    host_tcp
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: host_id.to_owned(),
+                uuid: Bytes::from_static(b"uuid-s2a-host-001"),
+                pk: Bytes::copy_from_slice(&[0x61u8; 32]),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host registered");
+
+    // --- Part 1: Handover overlapping a failing in-flight RequestRelay ---
+    let ctl_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 191), 59001));
+    let (mut ctl_old, task_ctl_old) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), ctl_addr, shutdown.clone());
+    let _ = ctl_old.recv_frame_timeout(Duration::from_secs(1)).await;
+    // Establish intent on ctl_old via an initial PunchHole
+    ctl_old
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: host_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host receives initial PunchHole");
+    let old_intent = hub
+        .match_intent(ctl_addr, Some(host_id))
+        .expect("old intent present");
+
+    // Simulate an in-flight forward RequestRelay on old_intent BEFORE handover!
+    let overlap_uuid = "s2a-inflight-overlap-uuid";
+    let in_flight_token = hub
+        .record_outbound_relay_request(
+            ctl_addr,
+            old_intent.controller_conn_id,
+            old_intent.intent_gen,
+            overlap_uuid,
+        )
+        .expect("record in-flight RequestRelay");
+
+    // Handover occurs on `ctl_addr` WHILE `in_flight_token` is still pending!
+    let (mut ctl_new, task_ctl_new) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), ctl_addr, shutdown.clone());
+    let _ = ctl_new.recv_frame_timeout(Duration::from_secs(1)).await;
+
+    // Now the old in-flight send FAILS and settles against quarantine!
+    hub.settle_outbound_relay_request(
+        ctl_addr,
+        old_intent.controller_conn_id,
+        old_intent.intent_gen,
+        in_flight_token,
+        false,
+    );
+
+    // `ctl_new` retries the EXACT same `overlap_uuid` -> MUST succeed and receive host echo!
+    ctl_new
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                id: host_id.to_owned(),
+                uuid: overlap_uuid.to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let host_rr = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host receives retried RequestRelay");
+    assert!(matches!(
+        host_rr.union,
+        Some(rendezvous_message::Union::RequestRelay(r)) if r.uuid == overlap_uuid
+    ));
+    signal
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(ctl_addr)),
+                uuid: overlap_uuid.to_owned(),
+                version: "1.5.0".to_owned(),
+                union: Some(relay_response::Union::Id(host_id.to_owned())),
+                ..Default::default()
+            },
+            host_addr,
+        )
+        .await;
+    let echo = recv_non_kx_msg(&mut ctl_new, Duration::from_secs(1))
+        .await
+        .expect("ctl_new MUST receive echo for overlap_uuid after failed old in-flight settled");
+    assert!(matches!(
+        echo.union,
+        Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid == overlap_uuid
+    ));
+
+    // --- Part 2: Path-2 duplicate notification failure after first delivery succeeded ---
+    let ctl2_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 192), 59002));
+    let (mut ctl2, task_ctl2) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), ctl2_addr, shutdown.clone());
+    let _ = ctl2.recv_frame_timeout(Duration::from_secs(1)).await;
+    ctl2.send_message(&RendezvousMessage {
+        union: Some(rendezvous_message::Union::PunchHoleRequest(
+            PunchHoleRequest {
+                id: host_id.to_owned(),
+                licence_key: pub_key.clone(),
+                ..Default::default()
+            },
+        )),
+    })
+    .await
+    .unwrap();
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host receives ctl2 PunchHole");
+    let intent2 = hub
+        .match_intent(ctl2_addr, Some(host_id))
+        .expect("intent2 exists");
+
+    let path2_uuid = "s2a-path2-dup-survives-uuid";
+    // First Path-2 notification succeeds -> delivered to ctl2
+    signal
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(ctl2_addr)),
+                uuid: path2_uuid.to_owned(),
+                version: "1.5.0".to_owned(),
+                union: Some(relay_response::Union::Id(host_id.to_owned())),
+                ..Default::default()
+            },
+            host_addr,
+        )
+        .await;
+    let first_rr = recv_non_kx_msg(&mut ctl2, Duration::from_secs(1))
+        .await
+        .expect("ctl2 receives first Path-2 RelayResponse");
+    assert!(matches!(
+        first_rr.union,
+        Some(rendezvous_message::Union::RelayResponse(r)) if r.uuid == path2_uuid
+    ));
+    assert!(hub.has_active_relay_ticket(path2_uuid));
+
+    // Duplicate Path-2 notification for same attempt reuses ticket, then fails delivery:
+    // MUST NOT revoke the already-delivered ticket!
+    let now = std::time::Instant::now();
+    let reuse_outcome = hub.mint_relay_ticket_checked(cinder_core::RelayTicket {
+        relay_uuid: path2_uuid.to_owned(),
+        attempt_id: intent2.attempt_id,
+        source_peer_id: intent2.source_peer_id.clone(),
+        source_remote_addr: intent2.controller_addr,
+        target_peer_id: intent2.target_peer_id.clone(),
+        target_binding: intent2.target_binding.clone(),
+        verified_caller: intent2.verified_caller.clone(),
+        checked_epoch: hub.policy_epoch(),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        created_at: now,
+        expires_at: now + Duration::from_secs(5),
+    });
+    assert_eq!(
+        reuse_outcome,
+        cinder_core::MintTicketOutcome::ReusedExisting
+    );
+    let revoked = hub.settle_relay_ticket_delivery(path2_uuid, intent2.attempt_id, false);
+    assert!(
+        !revoked,
+        "failed duplicate delivery must NOT revoke ticket whose first notification already succeeded"
+    );
+    assert!(
+        hub.has_active_relay_ticket(path2_uuid),
+        "ticket must remain active and claimable"
+    );
+    assert!(hub.try_claim_relay_ticket(path2_uuid).is_some());
+
+    // --- Part 3: Failed-only punch intent has NO Path-2 fallback eligibility ---
+    let ctl3_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 193), 59003));
+    let (mut ctl3, task_ctl3) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), ctl3_addr, shutdown.clone());
+    let _ = ctl3.recv_frame_timeout(Duration::from_secs(1)).await;
+    // Install intent on ctl3, simulate a punch attempt that FAILED, then host sends Path-2 RelayResponse
+    let host_rec = store
+        .get_device_by_peer_id(host_id)
+        .await
+        .unwrap()
+        .expect("host device");
+    let intent3 = hub
+        .upsert_intent_checked(cinder_core::IntentUpsertRequest {
+            attempt_id: cinder_core::AttemptId::new(),
+            controller_addr: ctl3_addr,
+            controller_conn_id: hub
+                .match_intent(ctl3_addr, None)
+                .and_then(|i| i.controller_conn_id)
+                .or_else(|| hub.active_tcp_conn_id(ctl3_addr)),
+            source_peer_id: None,
+            target_peer_id: host_id.to_owned(),
+            target_binding: Some(cinder_core::PeerBinding {
+                device_id: host_rec.id.clone(),
+                binding_version: host_rec.peer_id_binding_version,
+            }),
+            target_pk: host_rec.pk.clone().unwrap(),
+            verified_caller: None,
+            checked_epoch: hub.policy_epoch(),
+            now: std::time::Instant::now(),
+            expires_at: std::time::Instant::now() + Duration::from_secs(5),
+        })
+        .expect("intent3 created");
+    let failed_punch = hub
+        .record_outbound_punch_hole(
+            ctl3_addr,
+            intent3.controller_conn_id,
+            intent3.intent_gen,
+            false,
+        )
+        .expect("record punch");
+    hub.settle_outbound_punch_hole(
+        ctl3_addr,
+        intent3.controller_conn_id,
+        intent3.intent_gen,
+        failed_punch,
+        false,
+    );
+
+    let ineligible_uuid = "s2a-failed-only-punch-no-ticket";
+    signal
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(ctl3_addr)),
+                uuid: ineligible_uuid.to_owned(),
+                version: "1.5.0".to_owned(),
+                union: Some(relay_response::Union::Id(host_id.to_owned())),
+                ..Default::default()
+            },
+            host_addr,
+        )
+        .await;
+    assert!(
+        !hub.has_active_relay_ticket(ineligible_uuid),
+        "S2a: intent whose only PunchHole failed MUST NOT mint a Path-2 fallback ticket"
+    );
+    assert!(
+        recv_non_kx_msg(&mut ctl3, Duration::from_millis(60))
+            .await
+            .is_none(),
+        "S2a: ineligible Path-2 RelayResponse MUST NOT be delivered"
+    );
+
+    drop((ctl_old, ctl_new, ctl2, ctl3, host_tcp));
+    shutdown.cancel();
+    for t in [task_ctl_old, task_ctl_new, task_ctl2, task_ctl3, task_host] {
+        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    }
+    store.close().await;
+}
+
+/// S1a regression suite:
+/// - Before the new controller sends its first IceCandidate, an early reverse host candidate
+///   matching the current offer's DTLS fingerprint MUST be delivered immediately, while an
+///   old-round candidate MUST be dropped — even if the old round never registered its key via
+///   controller IceCandidate AND even after quarantine's 128-item history table overflows!
+#[tokio::test]
+async fn s1a_early_reverse_ice_offer_correlation_and_quarantine_overflow_isolation() {
+    let file = NamedTempFile::new().unwrap();
+    let store =
+        Store::connect_sqlite_file(file.path(), MasterKey::generate().db_envelope().unwrap())
+            .await
+            .unwrap();
+    store.migrate().await.unwrap();
+
+    let keys = ServerKeys::generate();
+    let pub_key = keys.public_key_base64().to_owned();
+    let hub = Arc::new(RuntimeHub::new());
+    let cfg = SignalConfig {
+        intent_ttl: Duration::from_secs(10),
+        ..SignalConfig::default()
+    };
+    let (signal, _udp_rx) = SignalState::new_with_capacities(
+        cfg,
+        keys,
+        Arc::clone(&hub),
+        Arc::new(store.clone()),
+        Arc::new(AllowAllHook),
+        16,
+        64,
+    );
+    let signal = Arc::new(signal);
+    let shutdown = CancellationToken::new();
+
+    let host_id = "s1a-host-001";
+    let host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 95), 43095));
+    let (mut host_tcp, task_host) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), host_addr, shutdown.clone());
+    let _ = host_tcp.recv_frame_timeout(Duration::from_secs(1)).await;
+    host_tcp
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: host_id.to_owned(),
+                uuid: Bytes::from_static(b"uuid-s1a-host-001"),
+                pk: Bytes::copy_from_slice(&[0x71u8; 32]),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host registered");
+
+    let ctl_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 195), 59095));
+    let mut old_tasks = Vec::new();
+    let mut old_streams = Vec::new();
+
+    // Overflow quarantine's 128-item `superseded_ice_session_keys` table across 5 handovers
+    // (5 rounds * 30 keys = 150 distinct keys; keys beyond 128 cannot fit in quarantine!)
+    for round in 0..5u32 {
+        let (mut ctl, task) =
+            spawn_tcp_peer_stream(Arc::clone(&signal), ctl_addr, shutdown.clone());
+        let _ = ctl.recv_frame_timeout(Duration::from_secs(1)).await;
+        let round_fp = format!("AA:BB:CC:DD:EE:{round:02X}");
+        let offer = format!(
+            "v=0\r\no=- {round} 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 {round_fp}\r\n"
+        );
+        ctl.send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: host_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    webrtc_sdp_offer: offer,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+            .await
+            .expect("host receives round PunchHole");
+        for k in 0..30u32 {
+            ctl.send_message(&RendezvousMessage {
+                union: Some(rendezvous_message::Union::IceCandidate(IceCandidate {
+                    id: host_id.to_owned(),
+                    socket_addr: Bytes::new(),
+                    candidate: format!("candidate:r{round}-k{k}"),
+                    session_key: format!("overflow-old-r{round}-k{k}"),
+                })),
+            })
+            .await
+            .unwrap();
+            let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+                .await
+                .expect("host receives round ICE");
+        }
+        old_streams.push(ctl);
+        old_tasks.push(task);
+    }
+
+    // Final handover: new round sends ONLY a PunchHoleRequest with its own DTLS fingerprint
+    // and has NOT sent any forward IceCandidate yet!
+    let (mut ctl_final, task_final) =
+        spawn_tcp_peer_stream(Arc::clone(&signal), ctl_addr, shutdown.clone());
+    let _ = ctl_final.recv_frame_timeout(Duration::from_secs(1)).await;
+    let current_fp = "FF:EE:DD:CC:BB:AA";
+    let current_offer =
+        format!("v=0\r\no=- 99 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 {current_fp}\r\n");
+    ctl_final
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: host_id.to_owned(),
+                    licence_key: pub_key.clone(),
+                    webrtc_sdp_offer: current_offer,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let _ = recv_non_kx_msg(&mut host_tcp, Duration::from_secs(1))
+        .await
+        .expect("host receives final PunchHole");
+
+    // 1) Old-round candidate whose key overflowed past quarantine's 128-item cap (or was never
+    //    sent by old controller) MUST be rejected and NEVER enter `ctl_final`!
+    for stale_key in ["overflow-old-r4-k29", "never-registered-old-fp"] {
+        signal
+            .handle_ice_candidate(
+                IceCandidate {
+                    id: String::new(),
+                    socket_addr: Bytes::from(AddrMangle::encode(ctl_addr)),
+                    candidate: format!("candidate:stale-{stale_key}"),
+                    session_key: stale_key.to_owned(),
+                },
+                host_addr,
+            )
+            .await;
+    }
+    assert!(
+        recv_non_kx_msg(&mut ctl_final, Duration::from_millis(60))
+            .await
+            .is_none(),
+        "S1a: stale/overflowed old-round ICE candidate MUST NOT enter new controller"
+    );
+
+    // 2) Legitimate early host candidate matching current offer's DTLS fingerprint MUST be
+    //    delivered immediately even before `ctl_final` sends its first IceCandidate!
+    signal
+        .handle_ice_candidate(
+            IceCandidate {
+                id: String::new(),
+                socket_addr: Bytes::from(AddrMangle::encode(ctl_addr)),
+                candidate: "candidate:legit-early-current".to_owned(),
+                session_key: current_fp.to_owned(),
+            },
+            host_addr,
+        )
+        .await;
+    let delivered = recv_non_kx_msg(&mut ctl_final, Duration::from_secs(1))
+        .await
+        .expect("S1a: legitimate early host ICE matching current offer fingerprint MUST arrive");
+    assert!(matches!(
+        delivered.union,
+        Some(rendezvous_message::Union::IceCandidate(c))
+            if c.session_key == current_fp && c.candidate == "candidate:legit-early-current"
+    ));
+
+    drop((old_streams, ctl_final, host_tcp));
+    shutdown.cancel();
+    for t in old_tasks.into_iter().chain([task_final, task_host]) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    }
+    store.close().await;
+}

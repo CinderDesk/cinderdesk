@@ -2,6 +2,11 @@ pub mod address_books;
 pub mod admin;
 pub mod audits;
 pub mod devices;
+pub mod groups;
+pub mod oidc;
+pub mod pruner;
+pub mod settings;
+pub mod totp;
 pub mod users;
 
 use crate::error::StoreError;
@@ -86,6 +91,22 @@ fn sqlite_migrator() -> Migrator {
                 Cow::Borrowed("m3_binding_version"),
                 MigrationType::Simple,
                 include_str!("../../../../migrations/sqlite/0004_m3_binding_version.sql")
+                    .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                5,
+                Cow::Borrowed("p2_security_and_auth"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/sqlite/0005_p2_security_and_auth.sql")
+                    .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                6,
+                Cow::Borrowed("oidc_token_auth_method"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/sqlite/0006_oidc_token_auth_method.sql")
                     .into_sql_str(),
                 false,
             ),

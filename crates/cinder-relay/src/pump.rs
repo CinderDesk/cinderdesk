@@ -209,6 +209,10 @@ mod tests {
             source_peer_id: None,
             source_remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55555)),
             target_peer_id: "200000001".to_owned(),
+            target_binding: None,
+            verified_caller: None,
+            checked_epoch: 1,
+            cancel: CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
         }
@@ -250,7 +254,7 @@ mod tests {
         assert_eq!(&got_a, b"leftover-b-hello-a");
 
         // Trigger live kick cancellation
-        assert!(hub.kick_session(session_id));
+        assert!(hub.kick_session(session_id).is_some());
         let outcome = pump_task.await.unwrap();
         assert_eq!(outcome, PumpOutcome::Cancelled);
 

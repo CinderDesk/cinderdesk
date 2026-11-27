@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-api"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64",
@@ -295,10 +295,15 @@ dependencies = [
  "cinder-store",
  "dashmap",
  "futures-util",
+ "http",
+ "httparse",
  "metrics",
  "metrics-exporter-prometheus",
  "mime_guess",
+ "ring",
  "rust-embed",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sqlx",
@@ -310,12 +315,15 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
+ "url",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "cinder-core"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "base64",
@@ -327,6 +335,7 @@ dependencies = [
  "hmac 0.12.1",
  "metrics",
  "rand 0.8.8",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -334,13 +343,14 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "url",
  "uuid",
  "zeroize",
 ]
 
 [[package]]
 name = "cinder-proto"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "blake2",
@@ -361,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-relay"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "cinder-core",
@@ -377,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-signal"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "cinder-core",
@@ -395,9 +405,10 @@ dependencies = [
 
 [[package]]
 name = "cinder-store"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "cinder-core",
+ "futures-util",
  "metrics",
  "serde",
  "serde_json",
@@ -413,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "cinderdesk"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "cinder-api",

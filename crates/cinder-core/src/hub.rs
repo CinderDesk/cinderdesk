@@ -1,10 +1,11 @@
 use crate::ids::{AttemptId, SessionId};
+use crate::traits::VerifiedUserToken;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tokio::sync::{Notify, broadcast};
@@ -14,6 +15,36 @@ use uuid::Uuid;
 const DEFAULT_EVENT_BUS_CAPACITY: usize = 4096;
 const DEFAULT_AUTHZ_BUS_CAPACITY: usize = 512;
 const MAX_RECENT_COMPLETED_SESSIONS: usize = 1024;
+const TRANSPORT_HINT_TTL: Duration = Duration::from_secs(45);
+const MAX_TRANSPORT_HINTS: usize = 4096;
+
+/// Observed host-side signaling hint for a target peer (A07: explicitly prefixed
+/// `observed_*` because signaling attempts do not prove the winning data-plane transport).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportHintKind {
+    LanDirect,
+    WebRtc,
+    UdpDirect,
+    TcpDirect,
+}
+
+impl TransportHintKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LanDirect => "observed_lan",
+            Self::WebRtc => "observed_webrtc",
+            Self::UdpDirect => "observed_udp",
+            Self::TcpDirect => "observed_tcp",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecentTransportHint {
+    kind: TransportHintKind,
+    updated_at: Instant,
+}
 
 /// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 so cross-socket
 /// lookups match regardless of dual-stack listener representation.
@@ -77,7 +108,8 @@ pub struct PresenceSnapshot {
     pub items: Vec<PeerPresenceView>,
 }
 
-/// Real-time authorization and ownership invalidation events consumed by live SSE streams (M2-01).
+/// Real-time authorization and ownership invalidation events consumed by live SSE streams
+/// and targeted waiting-ticket revocation (`RuntimeHub::emit_authz`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AuthzEvent {
     UserChanged {
@@ -90,6 +122,23 @@ pub enum AuthzEvent {
         peer_id: String,
         prev_owner_user_id: Option<String>,
         next_owner_user_id: Option<String>,
+    },
+    DevicePolicyChanged {
+        peer_id: String,
+        status: String,
+    },
+    GroupAclChanged {
+        device_group_id: Option<String>,
+        user_group_id: Option<String>,
+    },
+    SystemPolicyChanged,
+    TokenRevoked {
+        token_id: String,
+        user_id: String,
+    },
+    IdentityRevoked {
+        identity_id: String,
+        user_id: String,
     },
 }
 
@@ -145,25 +194,73 @@ pub struct SequencedEvent {
 pub const MAX_INTENT_CORRELATION_ITEMS: usize = 32;
 const MAX_QUARANTINE_CORRELATION_ITEMS: usize = MAX_INTENT_CORRELATION_ITEMS * 4;
 
-/// Transactional delta token returned by [`RuntimeHub::record_outbound_punch_hole`] so failed
-/// local enqueueing rolls back strictly this attempt's increment and flags without disturbing
-/// earlier successful sends on the same intent (S2).
-#[derive(Debug, Clone, Copy)]
-pub struct OutboundPunchToken {
-    pub has_webrtc_offer: bool,
+/// Extracts normalized lowercase DTLS certificate fingerprints from a WebRTC SDP offer's
+/// `a=fingerprint:<alg> <hex>` lines (used by RustDesk 1.5.0+ as `IceCandidate.session_key`)
+/// so early host ICE candidates can be unambiguously attributed to the current offer even
+/// before the controller sends its first `IceCandidate` or when quarantine history is full (S1a).
+#[must_use]
+pub fn extract_sdp_dtls_fingerprints(sdp: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in sdp.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line
+            .strip_prefix("a=fingerprint:")
+            .or_else(|| line.strip_prefix("A=FINGERPRINT:"))
+        else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let first = parts.next();
+        let second = parts.next();
+        let token = match (first, second) {
+            (_, Some(fp)) => fp,
+            (Some(fp), None) => fp,
+            (None, None) => continue,
+        };
+        let norm = token.trim().to_ascii_lowercase();
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+            if out.len() >= MAX_INTENT_CORRELATION_ITEMS {
+                break;
+            }
+        }
+    }
+    out
 }
 
-/// Transactional delta token returned by [`RuntimeHub::record_outbound_relay_request`] so failed
-/// local enqueueing removes strictly a newly inserted `relay_uuid` and counter increment (S2).
+/// Transactional delta token returned by [`RuntimeHub::record_outbound_punch_hole`] so
+/// delivery completion (or failure) settles strictly this attempt's in-flight state,
+/// even if a handover moved the intent into quarantine while delivery was in flight (S2a).
+#[derive(Debug, Clone)]
+pub struct OutboundPunchToken {
+    pub target_peer_id: String,
+    pub has_webrtc_offer: bool,
+    pub offer_fingerprints: Vec<String>,
+}
+
+/// Transactional delta token returned by [`RuntimeHub::record_outbound_relay_request`] so
+/// delivery completion (or failure) settles strictly this attempt's in-flight state,
+/// even across an overlapping handover (S2a).
 #[derive(Debug, Clone)]
 pub struct OutboundRelayToken {
-    pub inserted_uuid: Option<String>,
+    pub target_peer_id: String,
+    pub relay_uuid: String,
 }
 
 /// Transactional delta token returned by [`RuntimeHub::record_outbound_ice_session_key`].
 #[derive(Debug, Clone)]
 pub struct OutboundIceToken {
-    pub inserted_session_key: Option<String>,
+    pub target_peer_id: String,
+    pub session_key: String,
+}
+
+/// Outcome of minting a `RelayTicket` so callers distinguish a freshly created ticket from
+/// idempotent reuse on duplicate Path-2 notifications (S2a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MintTicketOutcome {
+    MintedNew,
+    ReusedExisting,
+    RejectedConflict,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +279,10 @@ pub struct PendingConnectionIntent {
     pub target_binding: Option<PeerBinding>,
     /// Host Ed25519/Curve25519 public key locked when this negotiation started (#1-A).
     pub target_pk: Vec<u8>,
+    /// Cryptographically verified caller principal from initial signaling admission (P2-3).
+    pub verified_caller: Option<VerifiedUserToken>,
+    /// Hub `policy_epoch` observed when this intent was last authoritatively validated (P2-3).
+    pub checked_epoch: u64,
     /// Set once a mid-negotiation peer_id binding or public-key change is detected so
     /// subsequent requests on the same controller socket remain blocked instead of rebinding
     /// to a different device or key (#1-A).
@@ -190,25 +291,38 @@ pub struct PendingConnectionIntent {
     pub expires_at: Instant,
     /// Whether this intent has successfully forwarded at least one `PunchHole` / `FetchLocalAddr`.
     pub ever_sent_punch_hole: bool,
-    /// Total accepted outbound `PunchHole` / `FetchLocalAddr` sends (separate from unanswered count
-    /// so duplicate late replies after an earlier pre-handover answer still build an ambiguity window).
+    /// Total confirmed-succeeded outbound `PunchHole` / `FetchLocalAddr` sends.
     pub sent_punch_count: u32,
+    /// Currently in-flight outbound `PunchHole` / `FetchLocalAddr` sends (S2a).
+    pub in_flight_punch_count: u32,
     /// Number of currently unanswered outbound `PunchHole` / `FetchLocalAddr` requests.
     pub outstanding_punch_replies: u32,
     /// Whether this intent has successfully forwarded at least one `RequestRelay`.
     pub ever_sent_relay_request: bool,
-    /// Total accepted outbound `RequestRelay` sends.
+    /// Total confirmed-succeeded outbound `RequestRelay` sends.
     pub sent_relay_count: u32,
+    /// Currently in-flight outbound `RequestRelay` sends (S2a).
+    pub in_flight_relay_count: u32,
     /// Number of currently unanswered outbound `RequestRelay` requests.
     pub outstanding_relay_replies: u32,
-    /// Controller-initiated `RequestRelay.uuid` values bound to this intent.
+    /// Controller-initiated `RequestRelay.uuid` values bound to this intent (in-flight or confirmed).
     pub relay_uuids: Vec<String>,
+    /// Per-UUID `(in_flight, confirmed)` counts for exact handover settlement (S2a).
+    pub relay_uuid_counts: HashMap<String, (u32, u32)>,
     /// Controller-initiated `IceCandidate.session_key` values bound to this intent.
     pub ice_session_keys: Vec<String>,
-    /// Whether this intent has forwarded at least one WebRTC SDP offer.
+    /// Per-key `(in_flight, confirmed)` counts for controller ICE keys (S2a).
+    pub ice_key_counts: HashMap<String, (u32, u32)>,
+    /// Normalized DTLS fingerprint session keys extracted from outbound WebRTC SDP offers (S1a).
+    pub offer_ice_session_keys: Vec<String>,
+    /// Per-offer-fingerprint `(in_flight, confirmed)` counts for exact handover settlement (S1a/S2a).
+    pub offer_ice_key_counts: HashMap<String, (u32, u32)>,
+    /// Whether this intent has confirmed-forwarded at least one WebRTC SDP offer.
     pub has_webrtc_offer: bool,
-    /// Total accepted outbound WebRTC SDP offers on this intent (enables exact S2 rollback).
+    /// Total confirmed-succeeded outbound WebRTC SDP offers on this intent.
     pub webrtc_offer_count: u32,
+    /// Currently in-flight outbound WebRTC SDP offers on this intent (S2a).
+    pub in_flight_webrtc_offer_count: u32,
 }
 
 /// Classification of a reverse host -> controller signaling frame for protocol-level
@@ -239,6 +353,8 @@ pub struct IntentUpsertRequest {
     pub target_peer_id: String,
     pub target_binding: Option<PeerBinding>,
     pub target_pk: Vec<u8>,
+    pub verified_caller: Option<VerifiedUserToken>,
+    pub checked_epoch: u64,
     pub now: Instant,
     pub expires_at: Instant,
 }
@@ -255,8 +371,16 @@ struct HandoverQuarantine {
     /// Active ambiguity window during which empty-UUID `RelayResponse` frames cannot be
     /// reliably distinguished between a superseded `RequestRelay` and a new one.
     ambiguous_empty_relay_until: Option<Instant>,
+    confirmed_punch_count: u32,
+    in_flight_punch_count: u32,
+    confirmed_relay_count: u32,
+    in_flight_relay_count: u32,
+    confirmed_webrtc_offer_count: u32,
+    in_flight_webrtc_offer_count: u32,
     superseded_relay_uuids: Vec<String>,
+    relay_uuid_counts: HashMap<String, (u32, u32)>,
     superseded_ice_session_keys: Vec<String>,
+    ice_key_counts: HashMap<String, (u32, u32)>,
     superseded_had_webrtc: bool,
 }
 
@@ -276,23 +400,47 @@ impl HandoverQuarantine {
             && self.superseded_relay_uuids.is_empty()
             && self.superseded_ice_session_keys.is_empty()
             && !self.superseded_had_webrtc
+            && self.in_flight_punch_count == 0
+            && self.in_flight_relay_count == 0
+            && self.in_flight_webrtc_offer_count == 0
     }
 
     fn merge_from_intent(&mut self, intent: &PendingConnectionIntent) {
         if intent.expires_at > self.expires_at {
             self.expires_at = intent.expires_at;
         }
-        // S1: Build ambiguity window whenever the superseded intent EVER forwarded an
-        // unidentifiable PunchHole/FetchLocalAddr or RequestRelay — even if its first reply
-        // already arrived before handover and reduced `outstanding_*` to 0 — so late duplicate
-        // replies cannot enter a new negotiation sharing `controller_addr`.
-        if intent.ever_sent_punch_hole || intent.outstanding_punch_replies > 0 {
+        self.confirmed_punch_count = self
+            .confirmed_punch_count
+            .saturating_add(intent.sent_punch_count);
+        self.in_flight_punch_count = self
+            .in_flight_punch_count
+            .saturating_add(intent.in_flight_punch_count);
+        self.confirmed_relay_count = self
+            .confirmed_relay_count
+            .saturating_add(intent.sent_relay_count);
+        self.in_flight_relay_count = self
+            .in_flight_relay_count
+            .saturating_add(intent.in_flight_relay_count);
+        self.confirmed_webrtc_offer_count = self
+            .confirmed_webrtc_offer_count
+            .saturating_add(intent.webrtc_offer_count);
+        self.in_flight_webrtc_offer_count = self
+            .in_flight_webrtc_offer_count
+            .saturating_add(intent.in_flight_webrtc_offer_count);
+
+        // S1 / S2a: Build ambiguity window whenever the superseded intent has confirmed OR
+        // currently in-flight outbound PunchHole/FetchLocalAddr or RequestRelay sends.
+        if intent.ever_sent_punch_hole
+            || intent.in_flight_punch_count > 0
+            || intent.outstanding_punch_replies > 0
+        {
             self.ambiguous_punch_until = Some(
                 self.ambiguous_punch_until
                     .map_or(intent.expires_at, |cur| cur.max(intent.expires_at)),
             );
         }
         if intent.ever_sent_relay_request
+            || intent.in_flight_relay_count > 0
             || intent.outstanding_relay_replies > 0
             || !intent.relay_uuids.is_empty()
         {
@@ -301,22 +449,159 @@ impl HandoverQuarantine {
                     .map_or(intent.expires_at, |cur| cur.max(intent.expires_at)),
             );
         }
-        for uuid in &intent.relay_uuids {
+        for (uuid, &(inf, conf)) in &intent.relay_uuid_counts {
+            if inf == 0 && conf == 0 {
+                continue;
+            }
+            let entry = self.relay_uuid_counts.entry(uuid.clone()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(inf);
+            entry.1 = entry.1.saturating_add(conf);
             if !self.superseded_relay_uuids.contains(uuid)
                 && self.superseded_relay_uuids.len() < MAX_QUARANTINE_CORRELATION_ITEMS
             {
                 self.superseded_relay_uuids.push(uuid.clone());
             }
         }
-        for key in &intent.ice_session_keys {
-            if !self.superseded_ice_session_keys.contains(key)
+        for (key, &(inf, conf)) in &intent.ice_key_counts {
+            if inf == 0 && conf == 0 {
+                continue;
+            }
+            let norm = key.trim().to_ascii_lowercase();
+            let entry = self.ice_key_counts.entry(norm.clone()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(inf);
+            entry.1 = entry.1.saturating_add(conf);
+            if !self.superseded_ice_session_keys.contains(&norm)
                 && self.superseded_ice_session_keys.len() < MAX_QUARANTINE_CORRELATION_ITEMS
             {
-                self.superseded_ice_session_keys.push(key.clone());
+                self.superseded_ice_session_keys.push(norm);
             }
         }
-        if intent.has_webrtc_offer || !intent.ice_session_keys.is_empty() {
+        for (fp, &(inf, conf)) in &intent.offer_ice_key_counts {
+            if inf == 0 && conf == 0 {
+                continue;
+            }
+            let norm = fp.trim().to_ascii_lowercase();
+            let entry = self.ice_key_counts.entry(norm.clone()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(inf);
+            entry.1 = entry.1.saturating_add(conf);
+            if !self.superseded_ice_session_keys.contains(&norm)
+                && self.superseded_ice_session_keys.len() < MAX_QUARANTINE_CORRELATION_ITEMS
+            {
+                self.superseded_ice_session_keys.push(norm);
+            }
+        }
+        if intent.has_webrtc_offer
+            || intent.in_flight_webrtc_offer_count > 0
+            || !intent.ice_session_keys.is_empty()
+            || !intent.offer_ice_session_keys.is_empty()
+        {
             self.superseded_had_webrtc = true;
+        }
+    }
+
+    fn settle_in_flight_punch(&mut self, token: &OutboundPunchToken, succeeded: bool) {
+        if self.in_flight_punch_count > 0 {
+            self.in_flight_punch_count -= 1;
+            if succeeded {
+                self.confirmed_punch_count = self.confirmed_punch_count.saturating_add(1);
+            }
+        }
+        if token.has_webrtc_offer && self.in_flight_webrtc_offer_count > 0 {
+            self.in_flight_webrtc_offer_count -= 1;
+            if succeeded {
+                self.confirmed_webrtc_offer_count =
+                    self.confirmed_webrtc_offer_count.saturating_add(1);
+            }
+        }
+        for fp in &token.offer_fingerprints {
+            let norm = fp.trim().to_ascii_lowercase();
+            if let Some(counts) = self.ice_key_counts.get_mut(&norm) {
+                counts.0 = counts.0.saturating_sub(1);
+                if succeeded {
+                    counts.1 = counts.1.saturating_add(1);
+                }
+                if counts.0 == 0 && counts.1 == 0 {
+                    self.ice_key_counts.remove(&norm);
+                    if let Some(pos) = self
+                        .superseded_ice_session_keys
+                        .iter()
+                        .position(|k| k == &norm)
+                    {
+                        self.superseded_ice_session_keys.remove(pos);
+                    }
+                }
+            }
+        }
+        if self.confirmed_punch_count == 0 && self.in_flight_punch_count == 0 {
+            self.ambiguous_punch_until = None;
+        }
+        if self.confirmed_webrtc_offer_count == 0
+            && self.in_flight_webrtc_offer_count == 0
+            && self.superseded_ice_session_keys.is_empty()
+        {
+            self.superseded_had_webrtc = false;
+        }
+    }
+
+    fn settle_in_flight_relay(&mut self, relay_uuid: &str, succeeded: bool) {
+        if self.in_flight_relay_count > 0 {
+            self.in_flight_relay_count -= 1;
+            if succeeded {
+                self.confirmed_relay_count = self.confirmed_relay_count.saturating_add(1);
+            }
+        }
+        if !relay_uuid.is_empty()
+            && let Some(counts) = self.relay_uuid_counts.get_mut(relay_uuid)
+        {
+            counts.0 = counts.0.saturating_sub(1);
+            if succeeded {
+                counts.1 = counts.1.saturating_add(1);
+            }
+            if counts.0 == 0 && counts.1 == 0 {
+                self.relay_uuid_counts.remove(relay_uuid);
+                if let Some(pos) = self
+                    .superseded_relay_uuids
+                    .iter()
+                    .position(|u| u == relay_uuid)
+                {
+                    self.superseded_relay_uuids.remove(pos);
+                }
+            }
+        }
+        if self.confirmed_relay_count == 0
+            && self.in_flight_relay_count == 0
+            && self.superseded_relay_uuids.is_empty()
+        {
+            self.ambiguous_empty_relay_until = None;
+        }
+    }
+
+    fn settle_in_flight_ice(&mut self, session_key: &str, succeeded: bool) {
+        if session_key.is_empty() {
+            return;
+        }
+        let norm = session_key.trim().to_ascii_lowercase();
+        if let Some(counts) = self.ice_key_counts.get_mut(&norm) {
+            counts.0 = counts.0.saturating_sub(1);
+            if succeeded {
+                counts.1 = counts.1.saturating_add(1);
+            }
+            if counts.0 == 0 && counts.1 == 0 {
+                self.ice_key_counts.remove(&norm);
+                if let Some(pos) = self
+                    .superseded_ice_session_keys
+                    .iter()
+                    .position(|k| k == &norm)
+                {
+                    self.superseded_ice_session_keys.remove(pos);
+                }
+            }
+        }
+        if self.confirmed_webrtc_offer_count == 0
+            && self.in_flight_webrtc_offer_count == 0
+            && self.superseded_ice_session_keys.is_empty()
+        {
+            self.superseded_had_webrtc = false;
         }
     }
 }
@@ -347,12 +632,16 @@ impl ControllerAddrState {
             return;
         }
         if !intent.ever_sent_punch_hole
+            && intent.in_flight_punch_count == 0
             && !intent.ever_sent_relay_request
+            && intent.in_flight_relay_count == 0
             && intent.outstanding_punch_replies == 0
             && intent.outstanding_relay_replies == 0
             && intent.relay_uuids.is_empty()
             && intent.ice_session_keys.is_empty()
+            && intent.offer_ice_session_keys.is_empty()
             && !intent.has_webrtc_offer
+            && intent.in_flight_webrtc_offer_count == 0
         {
             return;
         }
@@ -363,8 +652,16 @@ impl ControllerAddrState {
                 expires_at: intent.expires_at,
                 ambiguous_punch_until: None,
                 ambiguous_empty_relay_until: None,
+                confirmed_punch_count: 0,
+                in_flight_punch_count: 0,
+                confirmed_relay_count: 0,
+                in_flight_relay_count: 0,
+                confirmed_webrtc_offer_count: 0,
+                in_flight_webrtc_offer_count: 0,
                 superseded_relay_uuids: Vec::new(),
+                relay_uuid_counts: HashMap::new(),
                 superseded_ice_session_keys: Vec::new(),
+                ice_key_counts: HashMap::new(),
                 superseded_had_webrtc: false,
             });
         entry.merge_from_intent(intent);
@@ -382,6 +679,10 @@ pub struct RelayTicket {
     pub source_peer_id: Option<String>,
     pub source_remote_addr: SocketAddr,
     pub target_peer_id: String,
+    pub target_binding: Option<PeerBinding>,
+    pub verified_caller: Option<VerifiedUserToken>,
+    pub checked_epoch: u64,
+    pub cancel: CancellationToken,
     pub created_at: Instant,
     pub expires_at: Instant,
 }
@@ -390,6 +691,28 @@ pub struct RelayTicket {
 struct RelayTicketEntry {
     ticket: RelayTicket,
     claimed_legs: u8,
+    in_flight_deliveries: u32,
+    ever_delivered: bool,
+}
+
+/// Shared atomic terminal state slot between `ActiveSession::kick_session` and `SessionGuard::drop`
+/// guaranteeing an exact single winner between concurrent Kick and natural close (P2-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionTerminalState {
+    Active,
+    Kicked,
+    ClosedNaturally,
+}
+
+/// Snapshot returned to the single winning `kick_session` caller for security audit persistence.
+#[derive(Debug, Clone)]
+pub struct KickedSessionSnapshot {
+    pub session_id: SessionId,
+    pub attempt_id: AttemptId,
+    pub relay_uuid: String,
+    pub source_peer_id: Option<String>,
+    pub source_remote_addr: SocketAddr,
+    pub target_peer_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -404,7 +727,7 @@ pub struct ActiveSession {
     pub bytes_tx: Arc<AtomicU64>,
     pub bytes_rx: Arc<AtomicU64>,
     pub cancel: CancellationToken,
-    pub kicked: Arc<AtomicBool>,
+    pub terminal_state: Arc<Mutex<SessionTerminalState>>,
     pub can_kick: bool,
 }
 
@@ -440,10 +763,12 @@ pub struct RuntimeHub {
     state: RwLock<LinearizedState>,
     events_tx: broadcast::Sender<SequencedEvent>,
     authz_tx: broadcast::Sender<AuthzEvent>,
+    policy_epoch: AtomicU64,
     next_intent_gen: AtomicU64,
     controller_states: DashMap<SocketAddr, ControllerAddrState>,
     relay_tickets: DashMap<String, RelayTicketEntry>,
     ticket_waiters: DashMap<String, Arc<Notify>>,
+    recent_transport_hints: DashMap<(String, Option<IpAddr>), RecentTransportHint>,
     active_sessions: DashMap<SessionId, ActiveSession>,
     completed_sessions: RwLock<VecDeque<CompletedSession>>,
     pending_audits: RwLock<VecDeque<CompletedSession>>,
@@ -477,10 +802,12 @@ impl RuntimeHub {
             state: RwLock::new(LinearizedState::default()),
             events_tx,
             authz_tx,
+            policy_epoch: AtomicU64::new(1),
             next_intent_gen: AtomicU64::new(1),
             controller_states: DashMap::new(),
             relay_tickets: DashMap::new(),
             ticket_waiters: DashMap::new(),
+            recent_transport_hints: DashMap::new(),
             active_sessions: DashMap::new(),
             completed_sessions: RwLock::new(VecDeque::new()),
             pending_audits: RwLock::new(VecDeque::new()),
@@ -503,7 +830,144 @@ impl RuntimeHub {
         self.authz_tx.subscribe()
     }
 
+    #[must_use]
+    pub fn policy_epoch(&self) -> u64 {
+        self.policy_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_policy_epoch(&self) -> u64 {
+        self.policy_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Publishes an in-process authorization/policy invalidation event, increments `policy_epoch`
+    /// as a re-evaluation dirty marker, and performs **targeted cancellation ONLY** of waiting
+    /// relay tickets and pending signaling intents that match a confirmed-invalidated principal
+    /// or blocked/pending target device. Unrelated waiting tickets are never cancelled — they
+    /// simply observe the bumped `policy_epoch` and re-evaluate against the DB.
     pub fn emit_authz(&self, event: AuthzEvent) {
+        let _ = self.bump_policy_epoch();
+        let now = Instant::now();
+        match &event {
+            AuthzEvent::DevicePolicyChanged { peer_id, status } if status != "approved" => {
+                let mut to_cancel = Vec::new();
+                self.relay_tickets.retain(|_, entry| {
+                    if entry.ticket.target_peer_id == *peer_id {
+                        to_cancel.push(entry.ticket.cancel.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for c in to_cancel {
+                    c.cancel();
+                }
+                for mut state in self.controller_states.iter_mut() {
+                    if let Some(intent) = state.intent.as_mut()
+                        && intent.target_peer_id == *peer_id
+                    {
+                        intent.terminated = true;
+                        intent.expires_at = intent.expires_at.min(now + Duration::from_secs(30));
+                    }
+                }
+            }
+            AuthzEvent::UserChanged {
+                user_id,
+                token_version,
+                is_active,
+                ..
+            } => {
+                let mut to_cancel = Vec::new();
+                self.relay_tickets.retain(|_, entry| {
+                    let hit = entry.ticket.verified_caller.as_ref().is_some_and(|c| {
+                        c.user_id == *user_id && (!*is_active || c.token_version != *token_version)
+                    });
+                    if hit {
+                        to_cancel.push(entry.ticket.cancel.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for c in to_cancel {
+                    c.cancel();
+                }
+                for mut state in self.controller_states.iter_mut() {
+                    if let Some(intent) = state.intent.as_mut()
+                        && intent.verified_caller.as_ref().is_some_and(|c| {
+                            c.user_id == *user_id
+                                && (!*is_active || c.token_version != *token_version)
+                        })
+                    {
+                        intent.terminated = true;
+                        intent.expires_at = intent.expires_at.min(now + Duration::from_secs(30));
+                    }
+                }
+            }
+            AuthzEvent::TokenRevoked { token_id, .. } => {
+                let mut to_cancel = Vec::new();
+                self.relay_tickets.retain(|_, entry| {
+                    let hit = entry
+                        .ticket
+                        .verified_caller
+                        .as_ref()
+                        .is_some_and(|c| c.token_id == *token_id);
+                    if hit {
+                        to_cancel.push(entry.ticket.cancel.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for c in to_cancel {
+                    c.cancel();
+                }
+                for mut state in self.controller_states.iter_mut() {
+                    if let Some(intent) = state.intent.as_mut()
+                        && intent
+                            .verified_caller
+                            .as_ref()
+                            .is_some_and(|c| c.token_id == *token_id)
+                    {
+                        intent.terminated = true;
+                        intent.expires_at = intent.expires_at.min(now + Duration::from_secs(30));
+                    }
+                }
+            }
+            AuthzEvent::IdentityRevoked { identity_id, .. } => {
+                let mut to_cancel = Vec::new();
+                self.relay_tickets.retain(|_, entry| {
+                    let hit = entry.ticket.verified_caller.as_ref().is_some_and(|c| {
+                        c.oidc_identity_id.as_deref() == Some(identity_id.as_str())
+                    });
+                    if hit {
+                        to_cancel.push(entry.ticket.cancel.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for c in to_cancel {
+                    c.cancel();
+                }
+                for mut state in self.controller_states.iter_mut() {
+                    if let Some(intent) = state.intent.as_mut()
+                        && intent.verified_caller.as_ref().is_some_and(|c| {
+                            c.oidc_identity_id.as_deref() == Some(identity_id.as_str())
+                        })
+                    {
+                        intent.terminated = true;
+                        intent.expires_at = intent.expires_at.min(now + Duration::from_secs(30));
+                    }
+                }
+            }
+            AuthzEvent::DevicePolicyChanged { .. }
+            | AuthzEvent::DeviceOwnershipChanged { .. }
+            | AuthzEvent::GroupAclChanged { .. }
+            | AuthzEvent::SystemPolicyChanged => {
+                // Policy epoch already bumped; waiting tickets/intents re-validate against DB
+                // without blindly disconnecting unrelated devices.
+            }
+        }
         let _ = self.authz_tx.send(event);
     }
 
@@ -831,6 +1295,15 @@ impl RuntimeHub {
         removed_intent
     }
 
+    /// Returns the currently active TCP connection instance ID for `controller_addr`, if any.
+    #[must_use]
+    pub fn active_tcp_conn_id(&self, controller_addr: SocketAddr) -> Option<u64> {
+        let key = normalize_socket_addr(controller_addr);
+        self.controller_states
+            .get(&key)
+            .and_then(|s| s.active_tcp_conn_id)
+    }
+
     /// Atomically creates or refreshes a `PendingConnectionIntent` under the single per-address
     /// ownership lock.
     ///
@@ -865,6 +1338,8 @@ impl RuntimeHub {
                     existing.expires_at = req.expires_at;
                     return None;
                 }
+                existing.verified_caller = req.verified_caller;
+                existing.checked_epoch = req.checked_epoch;
                 existing.expires_at = req.expires_at;
                 return Some(existing.clone());
             }
@@ -883,19 +1358,28 @@ impl RuntimeHub {
                 target_peer_id: req.target_peer_id,
                 target_binding: req.target_binding,
                 target_pk: req.target_pk,
+                verified_caller: req.verified_caller,
+                checked_epoch: req.checked_epoch,
                 terminated: false,
                 created_at: req.now,
                 expires_at: req.expires_at,
                 ever_sent_punch_hole: false,
                 sent_punch_count: 0,
+                in_flight_punch_count: 0,
                 outstanding_punch_replies: 0,
                 ever_sent_relay_request: false,
                 sent_relay_count: 0,
+                in_flight_relay_count: 0,
                 outstanding_relay_replies: 0,
                 relay_uuids: Vec::new(),
+                relay_uuid_counts: HashMap::new(),
                 ice_session_keys: Vec::new(),
+                ice_key_counts: HashMap::new(),
+                offer_ice_session_keys: Vec::new(),
+                offer_ice_key_counts: HashMap::new(),
                 has_webrtc_offer: false,
                 webrtc_offer_count: 0,
+                in_flight_webrtc_offer_count: 0,
             };
             entry.intent = Some(fresh.clone());
             return Some(fresh);
@@ -916,6 +1400,8 @@ impl RuntimeHub {
                     existing.expires_at = req.expires_at;
                     return None;
                 }
+                existing.verified_caller = req.verified_caller;
+                existing.checked_epoch = req.checked_epoch;
                 existing.expires_at = req.expires_at;
                 return Some(existing.clone());
             }
@@ -933,19 +1419,28 @@ impl RuntimeHub {
             target_peer_id: req.target_peer_id,
             target_binding: req.target_binding,
             target_pk: req.target_pk,
+            verified_caller: req.verified_caller,
+            checked_epoch: req.checked_epoch,
             terminated: false,
             created_at: req.now,
             expires_at: req.expires_at,
             ever_sent_punch_hole: false,
             sent_punch_count: 0,
+            in_flight_punch_count: 0,
             outstanding_punch_replies: 0,
             ever_sent_relay_request: false,
             sent_relay_count: 0,
+            in_flight_relay_count: 0,
             outstanding_relay_replies: 0,
             relay_uuids: Vec::new(),
+            relay_uuid_counts: HashMap::new(),
             ice_session_keys: Vec::new(),
+            ice_key_counts: HashMap::new(),
+            offer_ice_session_keys: Vec::new(),
+            offer_ice_key_counts: HashMap::new(),
             has_webrtc_offer: false,
             webrtc_offer_count: 0,
+            in_flight_webrtc_offer_count: 0,
         };
         entry.intent = Some(fresh.clone());
         Some(fresh)
@@ -1036,15 +1531,72 @@ impl RuntimeHub {
         }
     }
 
-    /// Records an outbound `PunchHole` / `FetchLocalAddr` on `(expected_conn_id, expected_gen)`.
-    /// Returns a transactional [`OutboundPunchToken`] on success, or `None` if the intent was
-    /// terminated, expired, or superseded.
+    /// Terminates a specific intent generation after a real-time revalidation gate rejects it.
+    pub fn terminate_intent_by_gen(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+    ) {
+        let key = normalize_socket_addr(controller_addr);
+        if let Some(mut state) = self.controller_states.get_mut(&key)
+            && let Some(intent) = state.intent.as_mut()
+            && intent.controller_conn_id == expected_conn_id
+            && intent.intent_gen == expected_gen
+        {
+            intent.terminated = true;
+        }
+    }
+
+    /// Refreshes an intent's `checked_epoch` and verified caller after passing real-time DB revalidation.
+    pub fn refresh_intent_revalidation(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        new_epoch: u64,
+        refreshed_caller: Option<VerifiedUserToken>,
+    ) {
+        let key = normalize_socket_addr(controller_addr);
+        if let Some(mut state) = self.controller_states.get_mut(&key)
+            && let Some(intent) = state.intent.as_mut()
+            && !intent.terminated
+            && intent.controller_conn_id == expected_conn_id
+            && intent.intent_gen == expected_gen
+        {
+            intent.checked_epoch = new_epoch;
+            intent.verified_caller = refreshed_caller;
+        }
+    }
+
+    /// Records an in-flight outbound `PunchHole` / `FetchLocalAddr` on `(expected_conn_id, expected_gen)`.
+    /// Callers MUST later call [`Self::settle_outbound_punch_hole`] with the delivery outcome so
+    /// in-flight sends settle accurately even if a handover occurred while awaiting delivery (S2a).
     pub fn record_outbound_punch_hole(
         &self,
         controller_addr: SocketAddr,
         expected_conn_id: Option<u64>,
         expected_gen: u64,
         has_webrtc_offer: bool,
+    ) -> Option<OutboundPunchToken> {
+        self.record_outbound_punch_hole_with_offer(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            has_webrtc_offer,
+            "",
+        )
+    }
+
+    /// Variant of [`Self::record_outbound_punch_hole`] that also extracts DTLS fingerprint
+    /// session keys from `webrtc_sdp_offer` for S1a early reverse ICE attribution.
+    pub fn record_outbound_punch_hole_with_offer(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        has_webrtc_offer: bool,
+        webrtc_sdp_offer: &str,
     ) -> Option<OutboundPunchToken> {
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
@@ -1062,14 +1614,102 @@ impl RuntimeHub {
         {
             return None;
         }
-        intent.sent_punch_count = intent.sent_punch_count.saturating_add(1);
-        intent.ever_sent_punch_hole = true;
+        let offer_fingerprints = if has_webrtc_offer {
+            extract_sdp_dtls_fingerprints(webrtc_sdp_offer)
+        } else {
+            Vec::new()
+        };
+        let new_fp_count = offer_fingerprints
+            .iter()
+            .filter(|fp| !intent.offer_ice_session_keys.contains(fp))
+            .count();
+        if intent.offer_ice_session_keys.len() + new_fp_count > MAX_INTENT_CORRELATION_ITEMS {
+            return None;
+        }
+        intent.in_flight_punch_count = intent.in_flight_punch_count.saturating_add(1);
         intent.outstanding_punch_replies = intent.outstanding_punch_replies.saturating_add(1);
         if has_webrtc_offer {
-            intent.webrtc_offer_count = intent.webrtc_offer_count.saturating_add(1);
-            intent.has_webrtc_offer = true;
+            intent.in_flight_webrtc_offer_count =
+                intent.in_flight_webrtc_offer_count.saturating_add(1);
+            for fp in &offer_fingerprints {
+                if !intent.offer_ice_session_keys.contains(fp) {
+                    intent.offer_ice_session_keys.push(fp.clone());
+                }
+                let entry = intent
+                    .offer_ice_key_counts
+                    .entry(fp.clone())
+                    .or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(1);
+            }
         }
-        Some(OutboundPunchToken { has_webrtc_offer })
+        Some(OutboundPunchToken {
+            target_peer_id: intent.target_peer_id.clone(),
+            has_webrtc_offer,
+            offer_fingerprints,
+        })
+    }
+
+    /// Settles an in-flight outbound `PunchHole` / `FetchLocalAddr` delivery on either the still-active
+    /// intent OR the handover quarantine bucket if a handover superseded the intent mid-flight (S2a).
+    pub fn settle_outbound_punch_hole(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        token: OutboundPunchToken,
+        succeeded: bool,
+    ) {
+        use dashmap::mapref::entry::Entry;
+
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+            return;
+        };
+        let state = occ.get_mut();
+        if let Some(intent) = state.intent.as_mut()
+            && intent.intent_gen == expected_gen
+            && intent.controller_conn_id == expected_conn_id
+        {
+            intent.in_flight_punch_count = intent.in_flight_punch_count.saturating_sub(1);
+            if succeeded {
+                intent.sent_punch_count = intent.sent_punch_count.saturating_add(1);
+                intent.ever_sent_punch_hole = true;
+            } else {
+                intent.outstanding_punch_replies =
+                    intent.outstanding_punch_replies.saturating_sub(1);
+            }
+            if token.has_webrtc_offer {
+                intent.in_flight_webrtc_offer_count =
+                    intent.in_flight_webrtc_offer_count.saturating_sub(1);
+                if succeeded {
+                    intent.webrtc_offer_count = intent.webrtc_offer_count.saturating_add(1);
+                    intent.has_webrtc_offer = true;
+                }
+                for fp in &token.offer_fingerprints {
+                    if let Some(counts) = intent.offer_ice_key_counts.get_mut(fp) {
+                        counts.0 = counts.0.saturating_sub(1);
+                        if succeeded {
+                            counts.1 = counts.1.saturating_add(1);
+                        }
+                        if counts.0 == 0 && counts.1 == 0 {
+                            intent.offer_ice_key_counts.remove(fp);
+                            if let Some(pos) =
+                                intent.offer_ice_session_keys.iter().position(|k| k == fp)
+                            {
+                                intent.offer_ice_session_keys.remove(pos);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(q) = state.quarantines.get_mut(&token.target_peer_id) {
+            q.settle_in_flight_punch(&token, succeeded);
+        }
+        state.prune_expired(now);
+        if state.is_reclaimable() {
+            occ.remove();
+        }
     }
 
     pub fn rollback_outbound_punch_hole(
@@ -1079,26 +1719,19 @@ impl RuntimeHub {
         expected_gen: u64,
         token: OutboundPunchToken,
     ) {
-        let key = normalize_socket_addr(controller_addr);
-        if let Some(mut state) = self.controller_states.get_mut(&key)
-            && let Some(intent) = state.intent.as_mut()
-            && intent.intent_gen == expected_gen
-            && intent.controller_conn_id == expected_conn_id
-        {
-            intent.sent_punch_count = intent.sent_punch_count.saturating_sub(1);
-            intent.ever_sent_punch_hole = intent.sent_punch_count > 0;
-            intent.outstanding_punch_replies = intent.outstanding_punch_replies.saturating_sub(1);
-            if token.has_webrtc_offer {
-                intent.webrtc_offer_count = intent.webrtc_offer_count.saturating_sub(1);
-                intent.has_webrtc_offer = intent.webrtc_offer_count > 0;
-            }
-        }
+        self.settle_outbound_punch_hole(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            token,
+            false,
+        );
     }
 
-    /// Records an outbound controller-initiated `RequestRelay` on `(expected_conn_id, expected_gen)`.
+    /// Records an in-flight outbound controller-initiated `RequestRelay` on `(expected_conn_id, expected_gen)`.
     /// Returns a transactional [`OutboundRelayToken`] on success, or `None` if the intent was
     /// terminated, expired, superseded, OR if the correlation table reached
-    /// [`MAX_INTENT_CORRELATION_ITEMS`] (S2: fail closed BEFORE minting a ticket or forwarding).
+    /// [`MAX_INTENT_CORRELATION_ITEMS`] (S2/S2a: fail closed BEFORE minting a ticket or forwarding).
     pub fn record_outbound_relay_request(
         &self,
         controller_addr: SocketAddr,
@@ -1122,19 +1755,82 @@ impl RuntimeHub {
         {
             return None;
         }
-        let mut inserted_uuid = None;
-        if !relay_uuid.is_empty() && !intent.relay_uuids.iter().any(|u| u == relay_uuid) {
-            if intent.relay_uuids.len() >= MAX_INTENT_CORRELATION_ITEMS {
-                return None;
+        if !relay_uuid.is_empty() {
+            if !intent.relay_uuids.iter().any(|u| u == relay_uuid) {
+                if intent.relay_uuids.len() >= MAX_INTENT_CORRELATION_ITEMS {
+                    return None;
+                }
+                intent.relay_uuids.push(relay_uuid.to_owned());
             }
-            let owned = relay_uuid.to_owned();
-            intent.relay_uuids.push(owned.clone());
-            inserted_uuid = Some(owned);
+            let entry = intent
+                .relay_uuid_counts
+                .entry(relay_uuid.to_owned())
+                .or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
         }
-        intent.sent_relay_count = intent.sent_relay_count.saturating_add(1);
-        intent.ever_sent_relay_request = true;
+        intent.in_flight_relay_count = intent.in_flight_relay_count.saturating_add(1);
         intent.outstanding_relay_replies = intent.outstanding_relay_replies.saturating_add(1);
-        Some(OutboundRelayToken { inserted_uuid })
+        Some(OutboundRelayToken {
+            target_peer_id: intent.target_peer_id.clone(),
+            relay_uuid: relay_uuid.to_owned(),
+        })
+    }
+
+    /// Settles an in-flight outbound `RequestRelay` on either the still-active intent OR the
+    /// handover quarantine bucket if a handover occurred while delivery was awaiting (S2a).
+    pub fn settle_outbound_relay_request(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        token: OutboundRelayToken,
+        succeeded: bool,
+    ) {
+        use dashmap::mapref::entry::Entry;
+
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+            return;
+        };
+        let state = occ.get_mut();
+        if let Some(intent) = state.intent.as_mut()
+            && intent.intent_gen == expected_gen
+            && intent.controller_conn_id == expected_conn_id
+        {
+            intent.in_flight_relay_count = intent.in_flight_relay_count.saturating_sub(1);
+            if succeeded {
+                intent.sent_relay_count = intent.sent_relay_count.saturating_add(1);
+                intent.ever_sent_relay_request = true;
+            } else {
+                intent.outstanding_relay_replies =
+                    intent.outstanding_relay_replies.saturating_sub(1);
+            }
+            if !token.relay_uuid.is_empty()
+                && let Some(counts) = intent.relay_uuid_counts.get_mut(&token.relay_uuid)
+            {
+                counts.0 = counts.0.saturating_sub(1);
+                if succeeded {
+                    counts.1 = counts.1.saturating_add(1);
+                }
+                if counts.0 == 0 && counts.1 == 0 {
+                    intent.relay_uuid_counts.remove(&token.relay_uuid);
+                    if let Some(pos) = intent
+                        .relay_uuids
+                        .iter()
+                        .position(|u| u == &token.relay_uuid)
+                    {
+                        intent.relay_uuids.remove(pos);
+                    }
+                }
+            }
+        } else if let Some(q) = state.quarantines.get_mut(&token.target_peer_id) {
+            q.settle_in_flight_relay(&token.relay_uuid, succeeded);
+        }
+        state.prune_expired(now);
+        if state.is_reclaimable() {
+            occ.remove();
+        }
     }
 
     pub fn rollback_outbound_relay_request(
@@ -1144,25 +1840,17 @@ impl RuntimeHub {
         expected_gen: u64,
         token: OutboundRelayToken,
     ) {
-        let key = normalize_socket_addr(controller_addr);
-        if let Some(mut state) = self.controller_states.get_mut(&key)
-            && let Some(intent) = state.intent.as_mut()
-            && intent.intent_gen == expected_gen
-            && intent.controller_conn_id == expected_conn_id
-        {
-            intent.sent_relay_count = intent.sent_relay_count.saturating_sub(1);
-            intent.ever_sent_relay_request = intent.sent_relay_count > 0;
-            intent.outstanding_relay_replies = intent.outstanding_relay_replies.saturating_sub(1);
-            if let Some(uuid) = token.inserted_uuid
-                && let Some(pos) = intent.relay_uuids.iter().position(|u| u == &uuid)
-            {
-                intent.relay_uuids.remove(pos);
-            }
-        }
+        self.settle_outbound_relay_request(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            token,
+            false,
+        );
     }
 
-    /// Records a controller -> host `IceCandidate.session_key` on `(expected_conn_id, expected_gen)`.
-    /// Returns `None` if the intent is inactive or `ice_session_keys` reached capacity (S2).
+    /// Records an in-flight controller -> host `IceCandidate.session_key` on `(expected_conn_id, expected_gen)`.
+    /// Returns `None` if the intent is inactive or `ice_session_keys` reached capacity (S2/S2a).
     pub fn record_outbound_ice_session_key(
         &self,
         controller_addr: SocketAddr,
@@ -1186,18 +1874,73 @@ impl RuntimeHub {
         {
             return None;
         }
-        let mut inserted_session_key = None;
-        if !session_key.is_empty() && !intent.ice_session_keys.iter().any(|k| k == session_key) {
-            if intent.ice_session_keys.len() >= MAX_INTENT_CORRELATION_ITEMS {
-                return None;
+        if !session_key.is_empty() {
+            if !intent
+                .ice_session_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(session_key))
+            {
+                if intent.ice_session_keys.len() >= MAX_INTENT_CORRELATION_ITEMS {
+                    return None;
+                }
+                intent.ice_session_keys.push(session_key.to_owned());
             }
-            let owned = session_key.to_owned();
-            intent.ice_session_keys.push(owned.clone());
-            inserted_session_key = Some(owned);
+            let norm = session_key.trim().to_ascii_lowercase();
+            let entry = intent.ice_key_counts.entry(norm).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
         }
         Some(OutboundIceToken {
-            inserted_session_key,
+            target_peer_id: intent.target_peer_id.clone(),
+            session_key: session_key.to_owned(),
         })
+    }
+
+    pub fn settle_outbound_ice_session_key(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        token: OutboundIceToken,
+        succeeded: bool,
+    ) {
+        use dashmap::mapref::entry::Entry;
+
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+            return;
+        };
+        let state = occ.get_mut();
+        if let Some(intent) = state.intent.as_mut()
+            && intent.intent_gen == expected_gen
+            && intent.controller_conn_id == expected_conn_id
+        {
+            if !token.session_key.is_empty() {
+                let norm = token.session_key.trim().to_ascii_lowercase();
+                if let Some(counts) = intent.ice_key_counts.get_mut(&norm) {
+                    counts.0 = counts.0.saturating_sub(1);
+                    if succeeded {
+                        counts.1 = counts.1.saturating_add(1);
+                    }
+                    if counts.0 == 0 && counts.1 == 0 {
+                        intent.ice_key_counts.remove(&norm);
+                        if let Some(pos) = intent
+                            .ice_session_keys
+                            .iter()
+                            .position(|k| k.eq_ignore_ascii_case(&token.session_key))
+                        {
+                            intent.ice_session_keys.remove(pos);
+                        }
+                    }
+                }
+            }
+        } else if let Some(q) = state.quarantines.get_mut(&token.target_peer_id) {
+            q.settle_in_flight_ice(&token.session_key, succeeded);
+        }
+        state.prune_expired(now);
+        if state.is_reclaimable() {
+            occ.remove();
+        }
     }
 
     pub fn rollback_outbound_ice_session_key(
@@ -1207,16 +1950,13 @@ impl RuntimeHub {
         expected_gen: u64,
         token: OutboundIceToken,
     ) {
-        let key = normalize_socket_addr(controller_addr);
-        if let Some(mut state) = self.controller_states.get_mut(&key)
-            && let Some(intent) = state.intent.as_mut()
-            && intent.intent_gen == expected_gen
-            && intent.controller_conn_id == expected_conn_id
-            && let Some(k) = token.inserted_session_key
-            && let Some(pos) = intent.ice_session_keys.iter().position(|item| item == &k)
-        {
-            intent.ice_session_keys.remove(pos);
-        }
+        self.settle_outbound_ice_session_key(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            token,
+            false,
+        );
     }
 
     /// Atomically verifies that `(expected_conn_id, expected_gen)` is still the active intent,
@@ -1302,7 +2042,9 @@ impl RuntimeHub {
                     // a superseded punch window is still open (never guess arrival order).
                     ReverseReplyAction::DropQuarantined
                 } else if let Some(intent) = state.intent.as_mut() {
-                    if !intent.ever_sent_punch_hole && intent.ever_sent_relay_request {
+                    // S2a: Require at least one confirmed or currently in-flight outbound punch
+                    // so intents with ONLY failed punch sends never accept reverse punch replies.
+                    if !intent.ever_sent_punch_hole && intent.in_flight_punch_count == 0 {
                         ReverseReplyAction::DropProtocolMismatch
                     } else {
                         intent.outstanding_punch_replies =
@@ -1334,7 +2076,10 @@ impl RuntimeHub {
                         // from a superseded PunchHole during the ambiguity window; never mint a ticket.
                         ReverseReplyAction::DropQuarantined
                     } else if let Some(intent) = state.intent.as_mut() {
-                        if !intent.ever_sent_punch_hole && intent.ever_sent_relay_request {
+                        // S2a: Path 2 host-initiated relay fallback is ONLY eligible if the intent
+                        // actually forwarded (or currently has in flight) a PunchHole/FetchLocalAddr.
+                        // Intents whose only punch attempt failed NEVER qualify for Path 2 tickets.
+                        if !intent.ever_sent_punch_hole && intent.in_flight_punch_count == 0 {
                             ReverseReplyAction::DropProtocolMismatch
                         } else {
                             intent.outstanding_punch_replies =
@@ -1366,11 +2111,12 @@ impl RuntimeHub {
                 }
             }
             ReverseReplyKind::IceCandidate { session_key } => {
-                let is_superseded_key = !session_key.is_empty()
+                let key_norm = session_key.trim().to_ascii_lowercase();
+                let is_superseded_key = !key_norm.is_empty()
                     && state.quarantines.values().any(|q| {
                         q.superseded_ice_session_keys
                             .iter()
-                            .any(|k| k == session_key)
+                            .any(|k| k.eq_ignore_ascii_case(&key_norm))
                     });
                 let any_superseded_webrtc =
                     state.quarantines.values().any(|q| q.superseded_had_webrtc);
@@ -1379,16 +2125,45 @@ impl RuntimeHub {
                 if is_superseded_key {
                     ReverseReplyAction::DropQuarantined
                 } else if let Some(intent) = state.intent.as_ref() {
-                    if !intent.ice_session_keys.is_empty()
-                        && !intent.ice_session_keys.iter().any(|k| k == session_key)
+                    if !intent.ice_session_keys.is_empty() {
+                        if intent
+                            .ice_session_keys
+                            .iter()
+                            .any(|k| k.eq_ignore_ascii_case(&key_norm))
+                        {
+                            ReverseReplyAction::Accept
+                        } else {
+                            ReverseReplyAction::DropProtocolMismatch
+                        }
+                    } else if !intent.offer_ice_session_keys.is_empty() {
+                        // S1a: Current round's WebRTC SDP offer carried explicit DTLS fingerprint(s).
+                        // Early host candidates matching the current offer are accepted immediately
+                        // even before the controller's first IceCandidate AND even if quarantine's
+                        // 128-item history overflowed, while any non-matching old-round candidate
+                        // is strictly rejected!
+                        if !key_norm.is_empty()
+                            && intent
+                                .offer_ice_session_keys
+                                .iter()
+                                .any(|fp| fp == &key_norm)
+                        {
+                            ReverseReplyAction::Accept
+                        } else if any_superseded_webrtc {
+                            ReverseReplyAction::DropQuarantined
+                        } else {
+                            ReverseReplyAction::DropProtocolMismatch
+                        }
+                    } else if any_superseded_webrtc || (key_norm.is_empty() && addr_punch_ambiguous)
+                    {
+                        // S1a: Without offer fingerprint or controller-registered session_key during
+                        // an active WebRTC handover ambiguity window, never guess attribution.
+                        ReverseReplyAction::DropQuarantined
+                    } else if !intent.has_webrtc_offer
+                        && intent.in_flight_webrtc_offer_count == 0
+                        && !intent.ever_sent_punch_hole
+                        && intent.in_flight_punch_count == 0
                     {
                         ReverseReplyAction::DropProtocolMismatch
-                    } else if (intent.ice_session_keys.is_empty()
-                        && !intent.has_webrtc_offer
-                        && any_superseded_webrtc)
-                        || (session_key.is_empty() && addr_punch_ambiguous)
-                    {
-                        ReverseReplyAction::DropQuarantined
                     } else {
                         ReverseReplyAction::Accept
                     }
@@ -1405,8 +2180,8 @@ impl RuntimeHub {
         action
     }
 
-    /// Revokes a newly minted relay ticket if it belongs to `attempt_id` and has not yet been
-    /// claimed by either leg (used to avoid orphan tickets if outbound delivery fails).
+    /// Revokes a relay ticket if it belongs to `attempt_id`, has not yet been claimed by either
+    /// leg, AND has never had a successful notification delivered (S2a).
     pub fn revoke_relay_ticket_if_unclaimed(
         &self,
         relay_uuid: &str,
@@ -1414,67 +2189,143 @@ impl RuntimeHub {
     ) -> bool {
         self.relay_tickets
             .remove_if(relay_uuid, |_, entry| {
-                entry.ticket.attempt_id == attempt_id && entry.claimed_legs == 0
+                entry.ticket.attempt_id == attempt_id
+                    && entry.claimed_legs == 0
+                    && !entry.ever_delivered
+                    && entry.in_flight_deliveries == 0
             })
             .is_some()
     }
 
-    /// Returns `true` iff an unexpired relay ticket currently exists for `relay_uuid`.
+    /// Settles one in-flight ticket notification delivery (Path 1 host forward or Path 2 controller
+    /// delivery). Revokes the ticket ONLY when ALL in-flight deliveries have failed, NONE ever
+    /// succeeded, AND neither relay leg has claimed it (S2a). Returns `true` if the ticket was revoked.
+    pub fn settle_relay_ticket_delivery(
+        &self,
+        relay_uuid: &str,
+        attempt_id: AttemptId,
+        delivered: bool,
+    ) -> bool {
+        use dashmap::mapref::entry::Entry;
+
+        let Entry::Occupied(mut occ) = self.relay_tickets.entry(relay_uuid.to_owned()) else {
+            return false;
+        };
+        let entry = occ.get_mut();
+        if entry.ticket.attempt_id != attempt_id {
+            return false;
+        }
+        entry.in_flight_deliveries = entry.in_flight_deliveries.saturating_sub(1);
+        if delivered {
+            entry.ever_delivered = true;
+            return false;
+        }
+        if !entry.ever_delivered && entry.in_flight_deliveries == 0 && entry.claimed_legs == 0 {
+            entry.ticket.cancel.cancel();
+            occ.remove();
+            return true;
+        }
+        false
+    }
+
+    /// Cancels and removes a relay ticket for `(relay_uuid, attempt_id)` (e.g. when a real-time
+    /// pairing revalidation gate rejects an active ticket) so any waiting leg wakes immediately.
+    pub fn cancel_relay_ticket(&self, relay_uuid: &str, attempt_id: AttemptId) -> bool {
+        if let Some((_, entry)) = self
+            .relay_tickets
+            .remove_if(relay_uuid, |_, e| e.ticket.attempt_id == attempt_id)
+        {
+            entry.ticket.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` iff an unexpired, uncancelled relay ticket currently exists for `relay_uuid`.
     #[must_use]
     pub fn has_active_relay_ticket(&self, relay_uuid: &str) -> bool {
         let now = Instant::now();
         self.relay_tickets
             .get(relay_uuid)
-            .is_some_and(|e| e.ticket.expires_at > now)
+            .is_some_and(|e| e.ticket.expires_at > now && !e.ticket.cancel.is_cancelled())
     }
 
-    /// Mints a relay ticket for `ticket.relay_uuid`.
+    /// Mints or reuses a relay ticket for `ticket.relay_uuid`, tracking in-flight notification
+    /// deliveries so a failed duplicate delivery never revokes an already-delivered ticket (S2a).
+    pub fn mint_relay_ticket_checked(&self, ticket: RelayTicket) -> MintTicketOutcome {
+        use dashmap::mapref::entry::Entry;
+
+        let now = Instant::now();
+        let relay_uuid = ticket.relay_uuid.clone();
+        let outcome = match self.relay_tickets.entry(relay_uuid.clone()) {
+            Entry::Vacant(vac) => {
+                vac.insert(RelayTicketEntry {
+                    ticket,
+                    claimed_legs: 0,
+                    in_flight_deliveries: 1,
+                    ever_delivered: false,
+                });
+                MintTicketOutcome::MintedNew
+            }
+            Entry::Occupied(mut occ) => {
+                let existing = occ.get_mut();
+                if existing.ticket.expires_at <= now {
+                    occ.insert(RelayTicketEntry {
+                        ticket,
+                        claimed_legs: 0,
+                        in_flight_deliveries: 1,
+                        ever_delivered: false,
+                    });
+                    MintTicketOutcome::MintedNew
+                } else if existing.ticket.attempt_id == ticket.attempt_id {
+                    // Same attempt idempotent re-mint: preserve existing claimed_legs & ever_delivered,
+                    // and track this additional in-flight delivery.
+                    existing.in_flight_deliveries = existing.in_flight_deliveries.saturating_add(1);
+                    MintTicketOutcome::ReusedExisting
+                } else {
+                    MintTicketOutcome::RejectedConflict
+                }
+            }
+        };
+
+        if outcome != MintTicketOutcome::RejectedConflict
+            && let Some(waiter) = self.ticket_waiters.get(&relay_uuid)
+        {
+            waiter.notify_waiters();
+        }
+        outcome
+    }
+
+    /// Mints a relay ticket for `ticket.relay_uuid` (direct/test helper marking delivery settled).
     ///
     /// Security invariant (F10):
     /// - Re-minting for the SAME `attempt_id` preserves `claimed_legs` (never resets quota).
     /// - Re-minting an active (unexpired) `relay_uuid` for a DIFFERENT `attempt_id` is
     ///   rejected (`false`) so duplicate UUIDs cannot reset quota or cross-pair legs.
     pub fn mint_relay_ticket(&self, ticket: RelayTicket) -> bool {
-        use dashmap::mapref::entry::Entry;
-
-        let now = Instant::now();
-        let relay_uuid = ticket.relay_uuid.clone();
-        let accepted = match self.relay_tickets.entry(relay_uuid.clone()) {
-            Entry::Vacant(vac) => {
-                vac.insert(RelayTicketEntry {
-                    ticket,
-                    claimed_legs: 0,
-                });
+        let uuid = ticket.relay_uuid.clone();
+        let attempt_id = ticket.attempt_id;
+        match self.mint_relay_ticket_checked(ticket) {
+            MintTicketOutcome::MintedNew | MintTicketOutcome::ReusedExisting => {
+                // Direct callers of `mint_relay_ticket` (outside signal's checked delivery path)
+                // do not separately call `settle_relay_ticket_delivery`, so decrement in_flight.
+                if let Some(mut entry) = self.relay_tickets.get_mut(&uuid)
+                    && entry.ticket.attempt_id == attempt_id
+                {
+                    entry.in_flight_deliveries = entry.in_flight_deliveries.saturating_sub(1);
+                }
                 true
             }
-            Entry::Occupied(mut occ) => {
-                let existing = occ.get();
-                if existing.ticket.expires_at <= now {
-                    occ.insert(RelayTicketEntry {
-                        ticket,
-                        claimed_legs: 0,
-                    });
-                    true
-                } else if existing.ticket.attempt_id == ticket.attempt_id {
-                    // Same attempt idempotent re-mint: preserve existing claimed_legs.
-                    true
-                } else {
-                    false
-                }
-            }
-        };
-
-        if accepted && let Some(waiter) = self.ticket_waiters.get(&relay_uuid) {
-            waiter.notify_waiters();
+            MintTicketOutcome::RejectedConflict => false,
         }
-        accepted
     }
 
     #[must_use]
     pub fn try_claim_relay_ticket(&self, relay_uuid: &str) -> Option<RelayTicket> {
         let now = Instant::now();
         let mut entry = self.relay_tickets.get_mut(relay_uuid)?;
-        if entry.ticket.expires_at <= now {
+        if entry.ticket.expires_at <= now || entry.ticket.cancel.is_cancelled() {
             drop(entry);
             self.relay_tickets.remove(relay_uuid);
             return None;
@@ -1568,6 +2419,101 @@ impl RuntimeHub {
         });
     }
 
+    /// Records a bounded, short-lived signaling observation hint keyed by `(target_peer_id, caller_ip)`
+    /// when host-side negotiation progress (WebRTC ICE/answer, UDP/TCP punch, or LAN local address
+    /// reply) is observed by `cinder-signal`. Keying by caller IP prevents concurrent callers
+    /// targeting the same peer from overwriting or inheriting each other's hints (A07).
+    pub fn record_transport_hint(
+        &self,
+        target_peer_id: &str,
+        caller_ip: Option<IpAddr>,
+        kind: TransportHintKind,
+    ) {
+        if target_peer_id.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let key = (target_peer_id.to_owned(), caller_ip);
+        if self.recent_transport_hints.len() >= MAX_TRANSPORT_HINTS
+            && !self.recent_transport_hints.contains_key(&key)
+        {
+            self.recent_transport_hints
+                .retain(|_, h| now.saturating_duration_since(h.updated_at) <= TRANSPORT_HINT_TTL);
+            if self.recent_transport_hints.len() >= MAX_TRANSPORT_HINTS {
+                return;
+            }
+        }
+        self.recent_transport_hints.insert(
+            key,
+            RecentTransportHint {
+                kind,
+                updated_at: now,
+            },
+        );
+    }
+
+    /// Infers the transport mode or observed signaling hint for an incoming `/api/audit/conn`
+    /// report (A07):
+    /// - Returns `Some("relay")` ONLY when a server-confirmed active relay session with
+    ///   substantive traffic (> 1 KiB, excluding sub-1 KiB race probes) matches.
+    /// - Otherwise returns `Some("observed_webrtc" | "observed_udp" | "observed_tcp" | "observed_lan")`
+    ///   strictly when an unambiguous non-expired signaling observation matches `(target_peer_id, caller_ip)`.
+    ///   Observed hints are never treated as confirmed direct data-plane transport.
+    #[must_use]
+    pub fn infer_recent_transport_mode(
+        &self,
+        target_peer_id: &str,
+        source_ip: Option<&str>,
+    ) -> Option<&'static str> {
+        let parsed_ip = source_ip.and_then(|s| s.trim().parse::<IpAddr>().ok());
+        for entry in self.active_sessions.iter() {
+            let s = entry.value();
+            if s.target_peer_id != target_peer_id {
+                continue;
+            }
+            if let Some(ip) = parsed_ip
+                && s.source_remote_addr.ip() != ip
+            {
+                continue;
+            }
+            let total_bytes =
+                s.bytes_tx.load(Ordering::Acquire) + s.bytes_rx.load(Ordering::Acquire);
+            if total_bytes > 1024 {
+                return Some("relay");
+            }
+        }
+        let now = Instant::now();
+        if let Some(ip) = parsed_ip {
+            if let Some(hint) = self
+                .recent_transport_hints
+                .get(&(target_peer_id.to_owned(), Some(ip)))
+                && now.saturating_duration_since(hint.updated_at) <= TRANSPORT_HINT_TTL
+            {
+                return Some(hint.kind.as_str());
+            }
+            return None;
+        }
+        // When `source_ip` is absent on the audit row, only attach an observed hint if all
+        // active non-expired hints for `target_peer_id` agree unambiguously on a single kind.
+        let mut unique_kind: Option<TransportHintKind> = None;
+        for entry in self.recent_transport_hints.iter() {
+            let (pid, _) = entry.key();
+            if pid != target_peer_id {
+                continue;
+            }
+            let hint = entry.value();
+            if now.saturating_duration_since(hint.updated_at) > TRANSPORT_HINT_TTL {
+                continue;
+            }
+            match unique_kind {
+                None => unique_kind = Some(hint.kind),
+                Some(prev) if prev == hint.kind => {}
+                Some(_) => return None,
+            }
+        }
+        unique_kind.map(TransportHintKind::as_str)
+    }
+
     pub fn prune_expired(&self) {
         let now = Instant::now();
         self.controller_states.retain(|_, state| {
@@ -1575,6 +2521,8 @@ impl RuntimeHub {
             !state.is_reclaimable()
         });
         self.relay_tickets.retain(|_, v| v.ticket.expires_at > now);
+        self.recent_transport_hints
+            .retain(|_, h| now.saturating_duration_since(h.updated_at) <= TRANSPORT_HINT_TTL);
     }
 
     /// Registers an active relay session and returns an RAII `SessionGuard` that
@@ -1590,7 +2538,7 @@ impl RuntimeHub {
         let bytes_tx = Arc::new(AtomicU64::new(0));
         let bytes_rx = Arc::new(AtomicU64::new(0));
         let cancel = parent_cancel.child_token();
-        let kicked = Arc::new(AtomicBool::new(false));
+        let terminal_state = Arc::new(Mutex::new(SessionTerminalState::Active));
 
         let session = ActiveSession {
             session_id,
@@ -1603,7 +2551,7 @@ impl RuntimeHub {
             bytes_tx: Arc::clone(&bytes_tx),
             bytes_rx: Arc::clone(&bytes_rx),
             cancel: cancel.clone(),
-            kicked: Arc::clone(&kicked),
+            terminal_state: Arc::clone(&terminal_state),
             can_kick: true,
         };
         self.active_sessions.insert(session_id, session);
@@ -1633,18 +2581,42 @@ impl RuntimeHub {
             bytes_tx,
             bytes_rx,
             cancel,
-            kicked,
+            terminal_state,
         }
     }
 
-    pub fn kick_session(&self, session_id: SessionId) -> bool {
-        if let Some(session) = self.active_sessions.get(&session_id) {
-            session.kicked.store(true, Ordering::Release);
-            session.cancel.cancel();
-            true
-        } else {
-            false
+    /// Atomically transitions an active relay session from `Active -> Kicked`, cancels its
+    /// bidirectional pump, and returns a snapshot for security audit persistence.
+    ///
+    /// Guarantees an exact single winner between concurrent Kick calls and natural close:
+    /// duplicate concurrent kicks or a session that already entered `ClosedNaturally` return `None`.
+    pub fn kick_session(&self, session_id: SessionId) -> Option<KickedSessionSnapshot> {
+        let session = self.active_sessions.get(&session_id)?;
+        let won = {
+            let mut state = session
+                .terminal_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *state == SessionTerminalState::Active {
+                *state = SessionTerminalState::Kicked;
+                true
+            } else {
+                false
+            }
+        };
+        if !won {
+            return None;
         }
+        let snapshot = KickedSessionSnapshot {
+            session_id: session.session_id,
+            attempt_id: session.attempt_id,
+            relay_uuid: session.relay_uuid.clone(),
+            source_peer_id: session.source_peer_id.clone(),
+            source_remote_addr: session.source_remote_addr,
+            target_peer_id: session.target_peer_id.clone(),
+        };
+        session.cancel.cancel();
+        Some(snapshot)
     }
 
     #[must_use]
@@ -1802,7 +2774,7 @@ pub struct SessionGuard {
     bytes_tx: Arc<AtomicU64>,
     bytes_rx: Arc<AtomicU64>,
     cancel: CancellationToken,
-    kicked: Arc<AtomicBool>,
+    terminal_state: Arc<Mutex<SessionTerminalState>>,
 }
 
 impl SessionGuard {
@@ -1842,6 +2814,20 @@ impl SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
+        let kicked = {
+            let mut state = self
+                .terminal_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match *state {
+                SessionTerminalState::Active => {
+                    *state = SessionTerminalState::ClosedNaturally;
+                    false
+                }
+                SessionTerminalState::Kicked => true,
+                SessionTerminalState::ClosedNaturally => false,
+            }
+        };
         let completed = CompletedSession {
             session_id: self.session_id,
             attempt_id: self.attempt_id,
@@ -1853,7 +2839,7 @@ impl Drop for SessionGuard {
             closed_at: OffsetDateTime::now_utc(),
             bytes_tx: self.bytes_tx.load(Ordering::Acquire),
             bytes_rx: self.bytes_rx.load(Ordering::Acquire),
-            kicked: self.kicked.load(Ordering::Acquire),
+            kicked,
         };
         self.hub.finish_session(completed);
     }
@@ -1884,6 +2870,10 @@ mod tests {
                     50001,
                 )),
                 target_peer_id: "200000001".to_owned(),
+                target_binding: None,
+                verified_caller: None,
+                checked_epoch: 1,
+                cancel: CancellationToken::new(),
                 created_at: now,
                 expires_at: now + Duration::from_secs(30),
             });
@@ -1941,6 +2931,10 @@ mod tests {
                 50001,
             )),
             target_peer_id: "200000001".to_owned(),
+            target_binding: None,
+            verified_caller: None,
+            checked_epoch: 1,
+            cancel: CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
         };
@@ -1949,7 +2943,12 @@ mod tests {
             guard.add_tx(1024);
             guard.add_rx(2048);
             assert_eq!(hub.active_sessions().len(), 1);
-            assert!(hub.kick_session(guard.session_id()));
+            let kicked_snap = hub
+                .kick_session(guard.session_id())
+                .expect("first kick wins");
+            assert_eq!(kicked_snap.session_id, guard.session_id());
+            // Second concurrent kick MUST return None (single-winner terminal state)
+            assert!(hub.kick_session(guard.session_id()).is_none());
             assert!(guard.cancel_token().is_cancelled());
             guard.session_id()
         };
@@ -1960,6 +2959,88 @@ mod tests {
         assert_eq!(completed[0].bytes_tx, 1024);
         assert_eq!(completed[0].bytes_rx, 2048);
         assert!(completed[0].kicked);
+
+        // Natural close wins -> subsequent kick returns None and completed.kicked == false
+        let natural_sid = {
+            let guard = hub.register_relay_session(&ticket, &parent);
+            guard.session_id()
+        };
+        assert!(hub.kick_session(natural_sid).is_none());
+        let completed2 = hub.completed_sessions();
+        assert_eq!(completed2.len(), 2);
+        assert_eq!(completed2[1].session_id, natural_sid);
+        assert!(!completed2[1].kicked);
+    }
+
+    #[test]
+    fn targeted_authz_revocation_cancels_only_matching_waiting_tickets() {
+        let hub = RuntimeHub::new();
+        let now = Instant::now();
+        let mk_ticket = |uuid: &str, uid: &str, tok_id: &str, target: &str| RelayTicket {
+            relay_uuid: uuid.to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: None,
+            source_remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50000)),
+            target_peer_id: target.to_owned(),
+            target_binding: None,
+            verified_caller: Some(VerifiedUserToken {
+                user_id: uid.to_owned(),
+                token_id: tok_id.to_owned(),
+                token_version: 1,
+                role: crate::Role::User,
+                oidc_identity_id: None,
+                token_expires_at: None,
+                reported_peer_id: None,
+            }),
+            checked_epoch: hub.policy_epoch(),
+            cancel: CancellationToken::new(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(30),
+        };
+
+        let t_a1 = mk_ticket("t-a1", "user-a", "tok-a1", "peer-1");
+        let t_a2 = mk_ticket("t-a2", "user-a", "tok-a2", "peer-1");
+        let t_b1 = mk_ticket("t-b1", "user-b", "tok-b1", "peer-2");
+        let c_a1 = t_a1.cancel.clone();
+        let c_a2 = t_a2.cancel.clone();
+        let c_b1 = t_b1.cancel.clone();
+
+        assert!(hub.mint_relay_ticket(t_a1));
+        assert!(hub.mint_relay_ticket(t_a2));
+        assert!(hub.mint_relay_ticket(t_b1));
+
+        // 1. Revoking tok-a1 cancels ONLY t-a1; same user's tok-a2 and unrelated user-b survive!
+        let ep0 = hub.policy_epoch();
+        hub.emit_authz(AuthzEvent::TokenRevoked {
+            token_id: "tok-a1".to_owned(),
+            user_id: "user-a".to_owned(),
+        });
+        assert!(hub.policy_epoch() > ep0);
+        assert!(c_a1.is_cancelled());
+        assert!(!hub.has_active_relay_ticket("t-a1"));
+        assert!(!c_a2.is_cancelled());
+        assert!(hub.has_active_relay_ticket("t-a2"));
+        assert!(!c_b1.is_cancelled());
+        assert!(hub.has_active_relay_ticket("t-b1"));
+
+        // 2. SystemPolicyChanged bumps epoch ONLY — never blindly cancels unrelated waiting tickets!
+        let ep1 = hub.policy_epoch();
+        hub.emit_authz(AuthzEvent::SystemPolicyChanged);
+        assert!(hub.policy_epoch() > ep1);
+        assert!(!c_a2.is_cancelled());
+        assert!(!c_b1.is_cancelled());
+        assert!(hub.has_active_relay_ticket("t-a2"));
+        assert!(hub.has_active_relay_ticket("t-b1"));
+
+        // 3. Blocking peer-1 cancels t-a2 targeting peer-1, while peer-2's t-b1 survives!
+        hub.emit_authz(AuthzEvent::DevicePolicyChanged {
+            peer_id: "peer-1".to_owned(),
+            status: "blocked".to_owned(),
+        });
+        assert!(c_a2.is_cancelled());
+        assert!(!hub.has_active_relay_ticket("t-a2"));
+        assert!(!c_b1.is_cancelled());
+        assert!(hub.has_active_relay_ticket("t-b1"));
     }
 
     #[test]
@@ -2119,6 +3200,81 @@ mod tests {
             d_rebind.as_secs_f64() * 1000.0,
             d_offline.as_secs_f64() * 1000.0,
             (d_online + d_rebind + d_offline).as_secs_f64() * 1000.0,
+        );
+    }
+
+    #[test]
+    fn transport_hint_and_active_relay_precedence() {
+        let hub = Arc::new(RuntimeHub::new());
+        let parent = CancellationToken::new();
+        let caller_ip = IpAddr::V4(Ipv4Addr::new(119, 180, 16, 85));
+
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            None
+        );
+
+        hub.record_transport_hint("185669937", Some(caller_ip), TransportHintKind::WebRtc);
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            Some("observed_webrtc")
+        );
+        // Mismatched caller IP must not inherit another caller's hint.
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.99")),
+            None
+        );
+
+        // Concurrent caller targeting the same peer records its own independent hint without
+        // overwriting caller_ip's hint, and IP-less lookup refuses to guess when hints conflict.
+        let other_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+        hub.record_transport_hint("185669937", Some(other_ip), TransportHintKind::UdpDirect);
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            Some("observed_webrtc")
+        );
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.99")),
+            Some("observed_udp")
+        );
+        assert_eq!(hub.infer_recent_transport_mode("185669937", None), None);
+
+        // A sub-1 KiB race-probe relay session must NOT override an observed signaling hint.
+        let now = Instant::now();
+        let ticket = RelayTicket {
+            relay_uuid: "probe-relay-1".to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: None,
+            source_remote_addr: SocketAddr::new(caller_ip, 51000),
+            target_peer_id: "185669937".to_owned(),
+            target_binding: None,
+            verified_caller: None,
+            checked_epoch: 1,
+            cancel: CancellationToken::new(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(30),
+        };
+        let guard = hub.register_relay_session(&ticket, &parent);
+        guard.add_tx(240);
+        guard.add_rx(120);
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            Some("observed_webrtc")
+        );
+
+        // Once relay traffic exceeds 1 KiB, confirmed active relay takes precedence.
+        guard.add_tx(2048);
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            Some("relay")
+        );
+        drop(guard);
+
+        // After relay ends, subsequent UDP signaling observation is returned as `observed_udp`.
+        hub.record_transport_hint("185669937", Some(caller_ip), TransportHintKind::UdpDirect);
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            Some("observed_udp")
         );
     }
 }

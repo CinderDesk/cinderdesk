@@ -2,6 +2,11 @@ pub mod address_books;
 pub mod admin;
 pub mod audits;
 pub mod devices;
+pub mod groups;
+pub mod oidc;
+pub mod pruner;
+pub mod settings;
+pub mod totp;
 pub mod users;
 
 use crate::error::StoreError;
@@ -84,6 +89,22 @@ fn pg_migrator() -> Migrator {
                 Cow::Borrowed("m3_binding_version"),
                 MigrationType::Simple,
                 include_str!("../../../../migrations/postgres/0002_m3_binding_version.sql")
+                    .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                3,
+                Cow::Borrowed("p2_security_and_auth"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/postgres/0003_p2_security_and_auth.sql")
+                    .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                4,
+                Cow::Borrowed("oidc_token_auth_method"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/postgres/0004_oidc_token_auth_method.sql")
                     .into_sql_str(),
                 false,
             ),

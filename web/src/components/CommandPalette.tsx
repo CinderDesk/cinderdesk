@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Activity,
   BookUser,
+  FileSearch,
+  KeyRound,
+  Layers,
   Monitor,
   Moon,
   Search,
+  Settings,
   Sun,
   Terminal,
   Users,
@@ -44,13 +49,42 @@ export function CommandPalette({
       icon: Monitor,
       action: () => navigate("/devices"),
     },
+    ...(user?.role === "admin" || user?.role === "operator"
+      ? [
+          {
+            id: "sessions",
+            label: "Go to Active Relay Sessions",
+            hint: "Monitor & kick live relayed sessions",
+            icon: Activity,
+            action: () => navigate("/sessions"),
+          },
+          {
+            id: "audits",
+            label: "Go to Audit Logs",
+            hint: "Search & export connection, file, and security audits",
+            icon: FileSearch,
+            action: () => navigate("/audits"),
+          },
+        ]
+      : []),
     {
       id: "ab",
-      label: "Go to Personal Address Book",
-      hint: "Manage saved peers & tags",
+      label: "Go to Address Books",
+      hint: "Personal & shared address books, peers & tags",
       icon: BookUser,
       action: () => navigate("/address-book"),
     },
+    ...(user?.role === "admin" || user?.role === "operator"
+      ? [
+          {
+            id: "groups",
+            label: "Go to Groups & Device ACLs",
+            hint: "User groups, device groups & ACL permissions",
+            icon: Layers,
+            action: () => navigate("/groups"),
+          },
+        ]
+      : []),
     ...(user?.role === "admin"
       ? [
           {
@@ -60,8 +94,22 @@ export function CommandPalette({
             icon: Users,
             action: () => navigate("/users"),
           },
+          {
+            id: "settings",
+            label: "Go to System Settings",
+            hint: "Admission, retention, password policy & OIDC SSO",
+            icon: Settings,
+            action: () => navigate("/settings"),
+          },
         ]
       : []),
+    {
+      id: "account",
+      label: "Go to Account & Security",
+      hint: "Change password & review account info",
+      icon: KeyRound,
+      action: () => navigate("/account"),
+    },
     {
       id: "setup",
       label: "Go to Setup Guide & Activity",

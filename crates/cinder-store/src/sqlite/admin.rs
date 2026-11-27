@@ -1,10 +1,11 @@
 use crate::error::StoreError;
 use crate::models::{
-    Device, DeviceSummaryCounts, ExpectedDeviceBinding, Page, SecurityAuditInput,
-    SecurityAuditRecord, UpdateDeviceAdminInput, UpdateUserAdminInput, User,
+    CreateAdminRefreshInput, Device, DeviceSummaryCounts, ExpectedDeviceBinding, Page,
+    RotatedAdminSession, SecurityAuditInput, SecurityAuditRecord, UpdateDeviceAdminInput,
+    UpdateUserAdminInput, User,
 };
 use crate::sqlite::{
-    SqliteStore, dt_to_ms, is_unique_violation, now_ms, try_ms_to_dt, try_opt_ms_to_dt,
+    SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms, try_ms_to_dt, try_opt_ms_to_dt,
 };
 use cinder_core::{PeerBinding, Principal, normalize_identifier};
 use serde_json::Value;
@@ -15,7 +16,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug)]
-struct AdminUserRow {
+pub(crate) struct AdminUserRow {
     id: String,
     username: String,
     email: Option<String>,
@@ -24,6 +25,11 @@ struct AdminUserRow {
     role: String,
     is_active: i64,
     totp_enabled: i64,
+    must_change_password: i64,
+    password_changed_at: Option<i64>,
+    totp_last_used_step: Option<i64>,
+    mfa_failed_attempts: i64,
+    mfa_locked_until: Option<i64>,
     token_version: i64,
     note: Option<String>,
     last_login_at: Option<i64>,
@@ -42,6 +48,11 @@ impl<'r> FromRow<'r, SqliteRow> for AdminUserRow {
             role: row.try_get("role")?,
             is_active: row.try_get("is_active")?,
             totp_enabled: row.try_get("totp_enabled")?,
+            must_change_password: row.try_get("must_change_password")?,
+            password_changed_at: row.try_get("password_changed_at")?,
+            totp_last_used_step: row.try_get("totp_last_used_step")?,
+            mfa_failed_attempts: row.try_get("mfa_failed_attempts")?,
+            mfa_locked_until: row.try_get("mfa_locked_until")?,
             token_version: row.try_get("token_version")?,
             note: row.try_get("note")?,
             last_login_at: row.try_get("last_login_at")?,
@@ -64,6 +75,14 @@ impl TryFrom<AdminUserRow> for User {
             role: r.role,
             is_active: r.is_active != 0,
             totp_enabled: r.totp_enabled != 0,
+            must_change_password: r.must_change_password != 0,
+            password_changed_at: try_opt_ms_to_dt(
+                r.password_changed_at,
+                "users.password_changed_at",
+            )?,
+            totp_last_used_step: r.totp_last_used_step,
+            mfa_failed_attempts: i32::try_from(r.mfa_failed_attempts).unwrap_or(i32::MAX),
+            mfa_locked_until: try_opt_ms_to_dt(r.mfa_locked_until, "users.mfa_locked_until")?,
             token_version: r.token_version,
             note: r.note,
             last_login_at: try_opt_ms_to_dt(r.last_login_at, "users.last_login_at")?,
@@ -79,8 +98,12 @@ struct RefreshTokenRow {
     user_id: String,
     family_id: Option<String>,
     replaced_by_id: Option<String>,
+    auth_method: String,
+    oidc_identity_id: Option<String>,
+    family_authenticated_at: Option<i64>,
     expires_at: i64,
     revoked_at: Option<i64>,
+    created_at: i64,
 }
 
 impl<'r> FromRow<'r, SqliteRow> for RefreshTokenRow {
@@ -90,8 +113,12 @@ impl<'r> FromRow<'r, SqliteRow> for RefreshTokenRow {
             user_id: row.try_get("user_id")?,
             family_id: row.try_get("family_id")?,
             replaced_by_id: row.try_get("replaced_by_id")?,
+            auth_method: row.try_get("auth_method")?,
+            oidc_identity_id: row.try_get("oidc_identity_id")?,
+            family_authenticated_at: row.try_get("family_authenticated_at")?,
             expires_at: row.try_get("expires_at")?,
             revoked_at: row.try_get("revoked_at")?,
+            created_at: row.try_get("created_at")?,
         })
     }
 }
@@ -204,11 +231,12 @@ impl TryFrom<AdminDeviceRow> for Device {
 }
 
 #[derive(Debug)]
-struct SecurityAuditRow {
+pub(crate) struct SecurityAuditRow {
     id: String,
     event_type: String,
     actor_user_id: Option<String>,
     actor_username: Option<String>,
+    resolved_actor_username: Option<String>,
     actor_ip: Option<String>,
     target_type: Option<String>,
     target_id: Option<String>,
@@ -223,6 +251,7 @@ impl<'r> FromRow<'r, SqliteRow> for SecurityAuditRow {
             event_type: row.try_get("event_type")?,
             actor_user_id: row.try_get("actor_user_id")?,
             actor_username: row.try_get("actor_username")?,
+            resolved_actor_username: row.try_get("resolved_actor_username").ok().flatten(),
             actor_ip: row.try_get("actor_ip")?,
             target_type: row.try_get("target_type")?,
             target_id: row.try_get("target_id")?,
@@ -236,11 +265,17 @@ impl TryFrom<SecurityAuditRow> for SecurityAuditRecord {
     type Error = StoreError;
 
     fn try_from(r: SecurityAuditRow) -> Result<Self, StoreError> {
+        let actor_display = crate::models::format_audit_actor_display(
+            r.resolved_actor_username.as_deref(),
+            r.actor_user_id.as_deref(),
+            r.actor_username.as_deref(),
+        );
         Ok(Self {
             id: r.id,
             event_type: r.event_type,
             actor_user_id: r.actor_user_id,
             actor_username: r.actor_username,
+            actor_display: Some(actor_display),
             actor_ip: r.actor_ip,
             target_type: r.target_type,
             target_id: r.target_id,
@@ -267,20 +302,46 @@ impl SqliteStore {
         expires_at: OffsetDateTime,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(String, String), StoreError> {
+        self.create_admin_refresh_session(
+            CreateAdminRefreshInput {
+                user_id: user_id.to_owned(),
+                expected_token_version,
+                token_hash: token_hash.to_owned(),
+                family_id: None,
+                auth_method: "password".to_owned(),
+                oidc_identity_id: None,
+                family_authenticated_at: OffsetDateTime::now_utc(),
+                created_ip: created_ip.map(ToOwned::to_owned),
+                expires_at,
+                prev_refresh_token_hash: None,
+            },
+            audit,
+        )
+        .await
+    }
+
+    pub async fn create_admin_refresh_session(
+        &self,
+        input: CreateAdminRefreshInput,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<(String, String), StoreError> {
         let id = Uuid::now_v7().to_string();
-        let family_id = Uuid::now_v7().to_string();
+        let family_id = input
+            .family_id
+            .unwrap_or_else(|| Uuid::now_v7().to_string());
         let now = now_ms();
-        let exp_ms = dt_to_ms(expires_at);
+        let exp_ms = dt_to_ms(input.expires_at);
+        let fam_auth_ms = dt_to_ms(input.family_authenticated_at);
 
         let mut tx = self.begin_write().await?;
         // M2-02: Atomically verify account is still active and token_version matches verified password.
         let state: Option<(i64, i64)> =
             sqlx::query_as("SELECT is_active, token_version FROM users WHERE id = ?")
-                .bind(user_id)
+                .bind(&input.user_id)
                 .fetch_optional(&mut *tx)
                 .await?;
         match state {
-            Some((is_active, tv)) if is_active != 0 && tv == expected_token_version => {}
+            Some((is_active, tv)) if is_active != 0 && tv == input.expected_token_version => {}
             _ => {
                 tx.rollback().await?;
                 return Err(StoreError::Forbidden(
@@ -291,15 +352,18 @@ impl SqliteStore {
 
         sqlx::query(
             "INSERT INTO access_tokens (
-                id, user_id, token_hash, scope, family_id, created_ip,
-                last_used_at, expires_at, created_at
-             ) VALUES (?, ?, ?, 'admin_refresh', ?, ?, ?, ?, ?)",
+                id, user_id, token_hash, scope, family_id, auth_method, oidc_identity_id,
+                family_authenticated_at, created_ip, last_used_at, expires_at, created_at
+             ) VALUES (?, ?, ?, 'admin_refresh', ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
-        .bind(user_id)
-        .bind(token_hash)
+        .bind(&input.user_id)
+        .bind(&input.token_hash)
         .bind(&family_id)
-        .bind(created_ip)
+        .bind(&input.auth_method)
+        .bind(&input.oidc_identity_id)
+        .bind(fam_auth_ms)
+        .bind(&input.created_ip)
         .bind(now)
         .bind(exp_ms)
         .bind(now)
@@ -311,12 +375,36 @@ impl SqliteStore {
         )
         .bind(now)
         .bind(now)
-        .bind(user_id)
+        .bind(&input.user_id)
         .execute(&mut *tx)
         .await?;
 
         if let Some(audit_input) = audit {
             Self::insert_security_audit_tx(&mut tx, audit_input).await?;
+        }
+
+        // R10: Atomically revoke any prior browser refresh family inside the same committing
+        // transaction so a failed login / stale token_version never destroys the prior session.
+        if let Some(ref prev_hash) = input.prev_refresh_token_hash
+            && prev_hash != &input.token_hash
+        {
+            let prev: Option<(String, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, user_id, family_id FROM access_tokens
+                 WHERE token_hash = ? AND scope = 'admin_refresh'",
+            )
+            .bind(prev_hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((prev_id, prev_uid, prev_fam)) = prev {
+                Self::revoke_refresh_chain_tx(
+                    &mut tx,
+                    &prev_id,
+                    &prev_uid,
+                    prev_fam.as_deref(),
+                    now,
+                )
+                .await?;
+            }
         }
 
         tx.commit().await?;
@@ -325,7 +413,7 @@ impl SqliteStore {
 
     /// Revokes an admin refresh token family AND any verified `replaced_by_id` ancestor/descendant
     /// chain strictly scoped to the same `(user_id, scope = 'admin_refresh')` (R06).
-    async fn revoke_refresh_chain_tx(
+    pub(crate) async fn revoke_refresh_chain_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         root_id: &str,
         user_id: &str,
@@ -339,54 +427,35 @@ impl SqliteStore {
             families.insert(fam.to_owned());
         }
 
-        let down: Vec<(String, Option<String>)> = sqlx::query_as(
-            "WITH RECURSIVE chain(id, family_id, replaced_by_id, depth) AS (
-                 SELECT id, family_id, replaced_by_id, 0
+        // R04: Deduplicated (`UNION`, cycle-safe, unbounded depth) connected-component traversal
+        // across bidirectional `replaced_by_id` edges and shared `family_id`, matching pruner
+        // reachability so arbitrarily long historical chains revoke completely from any predecessor.
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "WITH RECURSIVE
+             user_refresh AS (
+                 SELECT id, family_id, replaced_by_id
                  FROM access_tokens
-                 WHERE id = ? AND user_id = ? AND scope = 'admin_refresh'
-                 UNION ALL
-                 SELECT t.id, t.family_id, t.replaced_by_id, c.depth + 1
-                 FROM access_tokens t
-                 JOIN chain c ON t.id = c.replaced_by_id
-                 WHERE c.depth < 64
-                   AND t.user_id = ?
-                   AND t.scope = 'admin_refresh'
+                 WHERE user_id = ? AND scope = 'admin_refresh'
+             ),
+             chain(id, family_id, replaced_by_id) AS (
+                 SELECT id, family_id, replaced_by_id
+                 FROM user_refresh
+                 WHERE id = ?
+                 UNION
+                 SELECT t.id, t.family_id, t.replaced_by_id
+                 FROM user_refresh t
+                 JOIN chain c
+                   ON t.id = c.replaced_by_id
+                   OR t.replaced_by_id = c.id
+                   OR (c.family_id IS NOT NULL AND t.family_id = c.family_id)
              )
              SELECT id, family_id FROM chain",
         )
+        .bind(user_id)
         .bind(root_id)
-        .bind(user_id)
-        .bind(user_id)
         .fetch_all(&mut **tx)
         .await?;
-        for (id, fam) in down {
-            chain_ids.insert(id);
-            if let Some(f) = fam {
-                families.insert(f);
-            }
-        }
-
-        let up: Vec<(String, Option<String>)> = sqlx::query_as(
-            "WITH RECURSIVE chain(id, family_id, depth) AS (
-                 SELECT id, family_id, 0
-                 FROM access_tokens
-                 WHERE id = ? AND user_id = ? AND scope = 'admin_refresh'
-                 UNION ALL
-                 SELECT t.id, t.family_id, c.depth + 1
-                 FROM access_tokens t
-                 JOIN chain c ON t.replaced_by_id = c.id
-                 WHERE c.depth < 64
-                   AND t.user_id = ?
-                   AND t.scope = 'admin_refresh'
-             )
-             SELECT id, family_id FROM chain",
-        )
-        .bind(root_id)
-        .bind(user_id)
-        .bind(user_id)
-        .fetch_all(&mut **tx)
-        .await?;
-        for (id, fam) in up {
+        for (id, fam) in rows {
             chain_ids.insert(id);
             if let Some(f) = fam {
                 families.insert(f);
@@ -433,13 +502,31 @@ impl SqliteStore {
         created_ip: Option<&str>,
         new_expires_at: OffsetDateTime,
     ) -> Result<User, StoreError> {
+        self.rotate_admin_refresh_session(
+            old_token_hash,
+            new_token_hash,
+            created_ip,
+            new_expires_at,
+        )
+        .await
+        .map(|s| s.user)
+    }
+
+    pub async fn rotate_admin_refresh_session(
+        &self,
+        old_token_hash: &str,
+        new_token_hash: &str,
+        created_ip: Option<&str>,
+        new_expires_at: OffsetDateTime,
+    ) -> Result<RotatedAdminSession, StoreError> {
         let now = now_ms();
         let new_id = Uuid::now_v7().to_string();
         let new_exp_ms = dt_to_ms(new_expires_at);
 
         let mut tx = self.begin_write().await?;
         let row: Option<RefreshTokenRow> = sqlx::query_as(
-            "SELECT id, user_id, family_id, replaced_by_id, expires_at, revoked_at
+            "SELECT id, user_id, family_id, replaced_by_id, auth_method, oidc_identity_id,
+                    family_authenticated_at, expires_at, revoked_at, created_at
              FROM access_tokens
              WHERE token_hash = ? AND scope = 'admin_refresh'",
         )
@@ -478,11 +565,11 @@ impl SqliteStore {
             return Err(StoreError::Forbidden("refresh token expired".to_owned()));
         }
 
-        let user_row: Option<AdminUserRow> = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE id = ?",
-        )
+        let user_row: Option<AdminUserRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            sql_user_cols!(),
+            " FROM users WHERE id = ?"
+        ))
         .bind(&tok.user_id)
         .fetch_optional(&mut *tx)
         .await?;
@@ -504,9 +591,105 @@ impl SqliteStore {
             return Err(StoreError::Forbidden("user account is disabled".to_owned()));
         }
 
-        // R06: For legacy NULL-family roots, promote the stable root `tok.id` as `family_id`
-        // so every generation and concurrent revocation derives the exact same family identity.
+        // P2-2: Password-origin refresh sessions MUST be revoked when `must_change_password = true`.
+        if tok.auth_method == "password" && user_row.must_change_password != 0 {
+            Self::revoke_refresh_chain_tx(
+                &mut tx,
+                &tok.id,
+                &tok.user_id,
+                tok.family_id.as_deref(),
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(StoreError::Forbidden(
+                "password change required; session family revoked".to_owned(),
+            ));
+        }
+
+        // P2-5/§2.4 invariant: OIDC refresh requires bound identity & enabled provider.
+        if tok.auth_method == "oidc" {
+            let valid_oidc = if let Some(ref oid_id) = tok.oidc_identity_id {
+                let active: Option<(i64,)> = sqlx::query_as(
+                    "SELECT p.is_enabled
+                     FROM user_identities ui
+                     INNER JOIN oidc_providers p ON p.id = ui.provider_id
+                     WHERE ui.id = ? AND ui.user_id = ?",
+                )
+                .bind(oid_id)
+                .bind(&tok.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                matches!(active, Some((enabled,)) if enabled != 0)
+            } else {
+                false
+            };
+            if !valid_oidc {
+                Self::revoke_refresh_chain_tx(
+                    &mut tx,
+                    &tok.id,
+                    &tok.user_id,
+                    tok.family_id.as_deref(),
+                    now,
+                )
+                .await?;
+                tx.commit().await?;
+                return Err(StoreError::Forbidden(
+                    "OIDC identity or provider is no longer active".to_owned(),
+                ));
+            }
+        }
+
+        // D1a: Decode and validate the user snapshot BEFORE consuming or rotating the old refresh
+        // token so a corrupt/non-RFC3339 timestamp never consumes a valid session without delivering
+        // the replacement cookie.
+        let user: User = match user_row.try_into() {
+            Ok(u) => u,
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err);
+            }
+        };
+        if let Err(err) = user.validate_rfc3339_timestamps() {
+            tx.rollback().await?;
+            return Err(err);
+        }
+
+        // R06 + F08: For legacy NULL-family roots, promote the stable root `tok.id` as `family_id`
+        // AND backfill all historical `replaced_by_id` ancestors in the same transaction so every
+        // generation shares one unified family identity for both revocation and retention pruning.
+        let promoted_legacy = tok.family_id.is_none();
         let family_id = tok.family_id.unwrap_or_else(|| tok.id.clone());
+        let fam_auth_ms = tok.family_authenticated_at.unwrap_or(tok.created_at);
+        let family_authenticated_at = ms_to_dt(fam_auth_ms);
+
+        if promoted_legacy {
+            // R04: Cycle-safe `UNION` traversal without a 64-hop cutoff so arbitrarily long
+            // legacy NULL-family chains backfill every ancestor into the promoted family.
+            sqlx::query(
+                "WITH RECURSIVE ancestors(id) AS (
+                     SELECT id
+                     FROM access_tokens
+                     WHERE id = ? AND user_id = ? AND scope = 'admin_refresh'
+                     UNION
+                     SELECT t.id
+                     FROM access_tokens t
+                     JOIN ancestors a ON t.replaced_by_id = a.id
+                     WHERE t.user_id = ?
+                       AND t.scope = 'admin_refresh'
+                 )
+                 UPDATE access_tokens
+                 SET family_id = ?
+                 WHERE id IN (SELECT id FROM ancestors)
+                   AND family_id IS NULL",
+            )
+            .bind(&tok.id)
+            .bind(&tok.user_id)
+            .bind(&tok.user_id)
+            .bind(&family_id)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         sqlx::query(
             "UPDATE access_tokens
@@ -523,14 +706,17 @@ impl SqliteStore {
 
         sqlx::query(
             "INSERT INTO access_tokens (
-                id, user_id, token_hash, scope, family_id, created_ip,
-                last_used_at, expires_at, created_at
-             ) VALUES (?, ?, ?, 'admin_refresh', ?, ?, ?, ?, ?)",
+                id, user_id, token_hash, scope, family_id, auth_method, oidc_identity_id,
+                family_authenticated_at, created_ip, last_used_at, expires_at, created_at
+             ) VALUES (?, ?, ?, 'admin_refresh', ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&new_id)
         .bind(&tok.user_id)
         .bind(new_token_hash)
         .bind(&family_id)
+        .bind(&tok.auth_method)
+        .bind(&tok.oidc_identity_id)
+        .bind(fam_auth_ms)
         .bind(created_ip)
         .bind(now)
         .bind(new_exp_ms)
@@ -539,7 +725,13 @@ impl SqliteStore {
         .await?;
 
         tx.commit().await?;
-        user_row.try_into()
+        Ok(RotatedAdminSession {
+            user,
+            auth_method: tok.auth_method,
+            oidc_identity_id: tok.oidc_identity_id,
+            family_id,
+            family_authenticated_at,
+        })
     }
 
     pub async fn revoke_admin_refresh_family_by_hash(
@@ -608,15 +800,15 @@ impl SqliteStore {
                     });
                 };
 
-                let r: Vec<AdminUserRow> = sqlx::query_as(
-                    "SELECT id, username, email, display_name, password_hash, role, is_active,
-                            totp_enabled, token_version, note, last_login_at, created_at, updated_at
-                     FROM users
+                let r: Vec<AdminUserRow> = sqlx::query_as(concat!(
+                    "SELECT ",
+                    sql_user_cols!(),
+                    " FROM users
                      WHERE username_norm LIKE ? OR COALESCE(email_norm, '') LIKE ?
                         OR LOWER(COALESCE(display_name, '')) LIKE ?
                      ORDER BY username_norm ASC
-                     LIMIT ? OFFSET ?",
-                )
+                     LIMIT ? OFFSET ?"
+                ))
                 .bind(&pat)
                 .bind(&pat)
                 .bind(&pat)
@@ -636,13 +828,13 @@ impl SqliteStore {
                         data: Vec::new(),
                     });
                 };
-                let r: Vec<AdminUserRow> = sqlx::query_as(
-                    "SELECT id, username, email, display_name, password_hash, role, is_active,
-                            totp_enabled, token_version, note, last_login_at, created_at, updated_at
-                     FROM users
+                let r: Vec<AdminUserRow> = sqlx::query_as(concat!(
+                    "SELECT ",
+                    sql_user_cols!(),
+                    " FROM users
                      ORDER BY username_norm ASC
-                     LIMIT ? OFFSET ?",
-                )
+                     LIMIT ? OFFSET ?"
+                ))
                 .bind(pagination.limit)
                 .bind(offset)
                 .fetch_all(&self.read_pool)
@@ -660,20 +852,59 @@ impl SqliteStore {
         })
     }
 
+    /// Re-verifies a privileged Web Console actor's live `(is_active, role, token_version)`
+    /// inside an active `BEGIN IMMEDIATE` write transaction (R01).
+    pub(crate) async fn verify_actor_guard_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        guard: crate::models::ActorAuthGuard<'_>,
+    ) -> Result<(), StoreError> {
+        let row: Option<(i64, String, i64)> =
+            sqlx::query_as("SELECT is_active, role, token_version FROM users WHERE id = ?")
+                .bind(guard.user_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        let Some((is_active, role, token_version)) = row else {
+            return Err(StoreError::Forbidden("account no longer exists".to_owned()));
+        };
+        if is_active == 0 || token_version != guard.expected_token_version {
+            return Err(StoreError::Forbidden(
+                "account status or credentials changed; please sign in again".to_owned(),
+            ));
+        }
+        if !guard.allowed_roles.contains(&role.as_str()) {
+            return Err(StoreError::Forbidden("insufficient permissions".to_owned()));
+        }
+        Ok(())
+    }
+
     pub async fn update_user_admin(
         &self,
         user_id: &str,
         input: UpdateUserAdminInput,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<User, StoreError> {
+        self.update_user_admin_guarded(user_id, input, audit, None)
+            .await
+    }
+
+    pub async fn update_user_admin_guarded(
+        &self,
+        user_id: &str,
+        input: UpdateUserAdminInput,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<User, StoreError> {
         let now = now_ms();
         let mut tx = self.begin_write().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
 
-        let existing: Option<AdminUserRow> = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE id = ?",
-        )
+        let existing: Option<AdminUserRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            sql_user_cols!(),
+            " FROM users WHERE id = ?"
+        ))
         .bind(user_id)
         .fetch_optional(&mut *tx)
         .await?;
@@ -694,13 +925,51 @@ impl SqliteStore {
             None => cur.role.clone(),
         };
         let next_active = input.is_active.unwrap_or(cur.is_active != 0);
+        let cur_must_change = cur.must_change_password != 0;
+        let next_must_change = input.must_change_password.unwrap_or(cur_must_change);
+        let flipped_must_change_true = !cur_must_change && next_must_change;
 
-        // Protect against removing or disabling the last active admin account.
+        // N01: Enforce password policy tier inside the write transaction.
+        if input.password_hash.is_some() {
+            if let Some(validated_for_must_change) = input.password_validated_for_must_change {
+                if validated_for_must_change != next_must_change {
+                    tx.rollback().await?;
+                    return Err(StoreError::Conflict(
+                        "user must_change_password state changed concurrently; retry password update"
+                            .to_owned(),
+                    ));
+                }
+            } else if cur_must_change && !next_must_change {
+                tx.rollback().await?;
+                return Err(StoreError::Validation(
+                    "clearing must_change_password requires a new password validated against the long-term password policy"
+                        .to_owned(),
+                ));
+            }
+        } else if cur.password_hash.is_some() && cur_must_change && !next_must_change {
+            tx.rollback().await?;
+            return Err(StoreError::Validation(
+                "cannot clear must_change_password without setting a new password that satisfies the password policy"
+                    .to_owned(),
+            ));
+        }
+
+        // F04: Protect against removing or disabling the last signable active admin account
+        // (matching OIDC provider disable/delete/unlink semantics).
         let losing_admin =
             cur.role == "admin" && cur.is_active != 0 && (next_role != "admin" || !next_active);
         if losing_admin {
             let (other_admins,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+                "SELECT COUNT(*) FROM users u
+                 WHERE u.role = 'admin' AND u.is_active = 1 AND u.id != ?
+                   AND (
+                       u.password_hash IS NOT NULL
+                       OR EXISTS (
+                           SELECT 1 FROM user_identities ui
+                           INNER JOIN oidc_providers p ON p.id = ui.provider_id
+                           WHERE ui.user_id = u.id AND p.is_enabled = 1
+                       )
+                   )",
             )
             .bind(user_id)
             .fetch_one(&mut *tx)
@@ -740,8 +1009,15 @@ impl SqliteStore {
         };
         let password_changed = input.password_hash.is_some();
         let next_password_hash = input.password_hash.or(cur.password_hash);
-        let bump_token_version =
-            password_changed || next_role != cur.role || next_active != (cur.is_active != 0);
+        let next_password_changed_at = if password_changed {
+            if next_must_change { None } else { Some(now) }
+        } else {
+            cur.password_changed_at
+        };
+        let bump_token_version = password_changed
+            || next_role != cur.role
+            || next_active != (cur.is_active != 0)
+            || flipped_must_change_true;
         let next_token_version = if bump_token_version {
             cur.token_version.saturating_add(1)
         } else {
@@ -751,7 +1027,11 @@ impl SqliteStore {
         let res = sqlx::query(
             "UPDATE users
              SET email = ?, email_norm = ?, display_name = ?, password_hash = ?,
-                 role = ?, is_active = ?, token_version = ?, note = ?, updated_at = ?
+                 role = ?, is_active = ?, must_change_password = ?, password_changed_at = ?,
+                 totp_pending_secret_enc = CASE WHEN ? != 0 THEN NULL ELSE totp_pending_secret_enc END,
+                 totp_pending_setup_id = CASE WHEN ? != 0 THEN NULL ELSE totp_pending_setup_id END,
+                 totp_pending_expires_at = CASE WHEN ? != 0 THEN NULL ELSE totp_pending_expires_at END,
+                 token_version = ?, note = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&next_email)
@@ -760,6 +1040,11 @@ impl SqliteStore {
         .bind(&next_password_hash)
         .bind(&next_role)
         .bind(i64::from(next_active))
+        .bind(i64::from(next_must_change))
+        .bind(next_password_changed_at)
+        .bind(i64::from(bump_token_version))
+        .bind(i64::from(bump_token_version))
+        .bind(i64::from(bump_token_version))
         .bind(next_token_version)
         .bind(&next_note)
         .bind(now)
@@ -775,7 +1060,7 @@ impl SqliteStore {
             return Err(StoreError::Sqlx(err));
         }
 
-        if !next_active || password_changed {
+        if bump_token_version {
             sqlx::query(
                 "UPDATE access_tokens SET revoked_at = ?
                  WHERE user_id = ? AND revoked_at IS NULL",
@@ -790,17 +1075,32 @@ impl SqliteStore {
             Self::insert_security_audit_tx(&mut tx, audit_input).await?;
         }
 
-        let updated: AdminUserRow = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE id = ?",
-        )
+        let updated: AdminUserRow = sqlx::query_as(concat!(
+            "SELECT ",
+            sql_user_cols!(),
+            " FROM users WHERE id = ?"
+        ))
         .bind(user_id)
         .fetch_one(&mut *tx)
         .await?;
 
+        // D1a: Complete all fallible model decoding & RFC 3339 wire validation BEFORE committing
+        // so an anomalous timestamp rolls back atomically instead of committing without emitting
+        // `AuthzEvent::UserChanged` or returning a 500 after a committed mutation.
+        let user: User = match updated.try_into() {
+            Ok(u) => u,
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err);
+            }
+        };
+        if let Err(err) = user.validate_rfc3339_timestamps() {
+            tx.rollback().await?;
+            return Err(err);
+        }
+
         tx.commit().await?;
-        updated.try_into()
+        Ok(user)
     }
 
     pub async fn delete_user_admin(
@@ -809,7 +1109,21 @@ impl SqliteStore {
         forbid_self_user_id: Option<&str>,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<String, StoreError> {
+        self.delete_user_admin_guarded(user_id, forbid_self_user_id, audit, None)
+            .await
+    }
+
+    pub async fn delete_user_admin_guarded(
+        &self,
+        user_id: &str,
+        forbid_self_user_id: Option<&str>,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<String, StoreError> {
         let mut tx = self.begin_write().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
         let existing: Option<(String, String, i64)> =
             sqlx::query_as("SELECT id, role, is_active FROM users WHERE id = ?")
                 .bind(user_id)
@@ -829,7 +1143,16 @@ impl SqliteStore {
 
         if role == "admin" && is_active != 0 {
             let (other_admins,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+                "SELECT COUNT(*) FROM users u
+                 WHERE u.role = 'admin' AND u.is_active = 1 AND u.id != ?
+                   AND (
+                       u.password_hash IS NOT NULL
+                       OR EXISTS (
+                           SELECT 1 FROM user_identities ui
+                           INNER JOIN oidc_providers p ON p.id = ui.provider_id
+                           WHERE ui.user_id = u.id AND p.is_enabled = 1
+                       )
+                   )",
             )
             .bind(&canonical_id)
             .fetch_one(&mut *tx)
@@ -842,10 +1165,23 @@ impl SqliteStore {
             }
         }
 
+        sqlx::query(
+            "DELETE FROM address_book_rules WHERE principal_type = 'user' AND principal_id = ?",
+        )
+        .bind(&canonical_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM device_group_acls WHERE principal_type = 'user' AND principal_id = ?",
+        )
+        .bind(&canonical_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM users WHERE id = ?")
             .bind(&canonical_id)
             .execute(&mut *tx)
             .await?;
+        crate::sqlite::bump_device_identity_version_tx(&mut tx, now_ms()).await?;
         if let Some(mut audit_input) = audit {
             audit_input.target_id = Some(&canonical_id);
             Self::insert_security_audit_tx(&mut tx, audit_input).await?;
@@ -875,6 +1211,43 @@ impl SqliteStore {
         let rows: Vec<(String, String, i64)> = sqlx::query_as(
             "SELECT peer_id, id, peer_id_binding_version FROM devices WHERE owner_user_id = ?",
         )
+        .bind(user_id)
+        .fetch_all(&self.read_pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(peer_id, device_id, binding_version)| {
+                (
+                    peer_id,
+                    PeerBinding {
+                        device_id,
+                        binding_version,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// Returns `(peer_id -> PeerBinding)` for every device accessible to `user_id`
+    /// (either owned directly OR reachable via `device_group_acls` for `user` / `user_group`).
+    pub async fn list_accessible_peer_bindings(
+        &self,
+        user_id: &str,
+    ) -> Result<HashMap<String, PeerBinding>, StoreError> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT d.peer_id, d.id, d.peer_id_binding_version
+             FROM devices d
+             WHERE d.owner_user_id = ?
+                OR d.device_group_id IN (
+                    SELECT a.device_group_id FROM device_group_acls a
+                    WHERE (a.principal_type = 'user' AND a.principal_id = ?)
+                       OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                           SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
+                       ))
+                )",
+        )
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .fetch_all(&self.read_pool)
         .await?;
@@ -927,10 +1300,19 @@ impl SqliteStore {
                 .await?
         } else {
             sqlx::query_as(
-                "SELECT status, COUNT(*) FROM devices
-                 WHERE owner_user_id = ?
-                 GROUP BY status",
+                "SELECT d.status, COUNT(*) FROM devices d
+                 WHERE d.owner_user_id = ?
+                    OR d.device_group_id IN (
+                        SELECT a.device_group_id FROM device_group_acls a
+                        WHERE (a.principal_type = 'user' AND a.principal_id = ?)
+                           OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                               SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
+                           ))
+                    )
+                 GROUP BY d.status",
             )
+            .bind(&principal.user_id)
+            .bind(&principal.user_id)
             .bind(&principal.user_id)
             .fetch_all(&self.read_pool)
             .await?
@@ -971,7 +1353,13 @@ impl SqliteStore {
         let owner_clause = if principal.is_operator_or_admin() {
             "1 = 1"
         } else {
-            "d.owner_user_id = ?"
+            "(d.owner_user_id = ? OR d.device_group_id IN (
+                SELECT a.device_group_id FROM device_group_acls a
+                WHERE (a.principal_type = 'user' AND a.principal_id = ?)
+                   OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                       SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
+                   ))
+            ))"
         };
         let status_clause = if status_filter.is_some() {
             "d.status = ?"
@@ -989,7 +1377,10 @@ impl SqliteStore {
         );
         let mut count_q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(count_sql));
         if !principal.is_operator_or_admin() {
-            count_q = count_q.bind(&principal.user_id);
+            count_q = count_q
+                .bind(&principal.user_id)
+                .bind(&principal.user_id)
+                .bind(&principal.user_id);
         }
         if let Some(st) = status_filter {
             count_q = count_q.bind(st);
@@ -1023,7 +1414,10 @@ impl SqliteStore {
         );
         let mut list_q = sqlx::query_as::<_, AdminDeviceRow>(sqlx::AssertSqlSafe(list_sql));
         if !principal.is_operator_or_admin() {
-            list_q = list_q.bind(&principal.user_id);
+            list_q = list_q
+                .bind(&principal.user_id)
+                .bind(&principal.user_id)
+                .bind(&principal.user_id);
         }
         if let Some(st) = status_filter {
             list_q = list_q.bind(st);
@@ -1051,8 +1445,47 @@ impl SqliteStore {
         input: UpdateDeviceAdminInput,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(Device, Option<String>), StoreError> {
+        let (device, prev_owner, _prev_group) = self
+            .update_device_with_principal(None, peer_id, input, audit)
+            .await?;
+        Ok((device, prev_owner))
+    }
+
+    /// Updates a device inside a `BEGIN IMMEDIATE` write transaction. When `principal` is a
+    /// regular `user`, re-evaluates effective device permission inside the locked transaction
+    /// and enforces strict field-level ACL rules before mutating any row.
+    pub async fn update_device_with_principal(
+        &self,
+        principal: Option<&Principal>,
+        peer_id: &str,
+        input: UpdateDeviceAdminInput,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<(Device, Option<String>, Option<String>), StoreError> {
         let now = now_ms();
         let mut tx = self.begin_write().await?;
+
+        // F06: Always re-verify the live DB actor (is_active, role, token_version) inside the
+        // write transaction rather than trusting the caller's pre-authenticated Principal role.
+        let actor_live_is_op_or_admin = if let Some(p) = principal {
+            let actor_row: Option<(i64, String, i64)> =
+                sqlx::query_as("SELECT is_active, role, token_version FROM users WHERE id = ?")
+                    .bind(&p.user_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some((is_active, live_role, live_tv)) = actor_row else {
+                tx.rollback().await?;
+                return Err(StoreError::Forbidden("account no longer exists".to_owned()));
+            };
+            if is_active == 0 || live_tv != p.token_version {
+                tx.rollback().await?;
+                return Err(StoreError::Forbidden(
+                    "account status or credentials changed; please sign in again".to_owned(),
+                ));
+            }
+            matches!(live_role.as_str(), "admin" | "operator")
+        } else {
+            true
+        };
 
         let existing: Option<AdminDeviceRow> = sqlx::query_as(
             "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
@@ -1074,6 +1507,23 @@ impl SqliteStore {
             return Err(StoreError::NotFound(format!("device {peer_id}")));
         };
         let cur: Device = cur_row.try_into()?;
+
+        if let Some(p) = principal
+            && !actor_live_is_op_or_admin
+        {
+            let perm = Self::effective_device_permission_tx(
+                &mut tx,
+                &p.user_id,
+                cur.owner_user_id.as_deref(),
+                cur.device_group_id.as_deref(),
+            )
+            .await?;
+            if let Err(err) = input.validate_regular_user_patch(perm, &cur.status) {
+                tx.rollback().await?;
+                return Err(err);
+            }
+        }
+
         if let Some(ref exp_id) = input.expected_device_id
             && &cur.id != exp_id
         {
@@ -1091,6 +1541,7 @@ impl SqliteStore {
             ));
         }
         let prev_owner = cur.owner_user_id.clone();
+        let prev_group = cur.device_group_id.clone();
 
         let next_alias = match input.alias {
             Some(opt) => opt
@@ -1116,6 +1567,31 @@ impl SqliteStore {
                 .map(ToOwned::to_owned),
             None => cur.device_group_id,
         };
+        if let Some(ref owner_id) = next_owner
+            && next_owner != prev_owner
+        {
+            let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM users WHERE id = ?")
+                .bind(owner_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if exists.is_none() {
+                tx.rollback().await?;
+                return Err(StoreError::NotFound(format!("user {owner_id}")));
+            }
+        }
+        if let Some(ref group_id) = next_group
+            && next_group != prev_group
+        {
+            let exists: Option<(String,)> =
+                sqlx::query_as("SELECT id FROM device_groups WHERE id = ?")
+                    .bind(group_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if exists.is_none() {
+                tx.rollback().await?;
+                return Err(StoreError::NotFound(format!("device group {group_id}")));
+            }
+        }
         let next_status = match input.status {
             Some(st) => {
                 if !matches!(st.as_str(), "approved" | "pending" | "blocked") {
@@ -1155,7 +1631,7 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
 
-        if next_owner != prev_owner {
+        if next_owner != prev_owner || next_group != prev_group {
             crate::sqlite::bump_device_identity_version_tx(&mut tx, now).await?;
         }
 
@@ -1179,8 +1655,21 @@ impl SqliteStore {
         .fetch_one(&mut *tx)
         .await?;
 
+        // D1a: Complete fallible model decoding & RFC 3339 wire validation BEFORE committing.
+        let device: Device = match updated_row.try_into() {
+            Ok(d) => d,
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err);
+            }
+        };
+        if let Err(err) = device.validate_rfc3339_timestamps() {
+            tx.rollback().await?;
+            return Err(err);
+        }
+
         tx.commit().await?;
-        Ok((updated_row.try_into()?, prev_owner))
+        Ok((device, prev_owner, prev_group))
     }
 
     pub async fn delete_device_admin(
@@ -1189,7 +1678,21 @@ impl SqliteStore {
         expected: ExpectedDeviceBinding,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(bool, Option<String>), StoreError> {
+        self.delete_device_admin_guarded(peer_id, expected, audit, None)
+            .await
+    }
+
+    pub async fn delete_device_admin_guarded(
+        &self,
+        peer_id: &str,
+        expected: ExpectedDeviceBinding,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<(bool, Option<String>), StoreError> {
         let mut tx = self.begin_write().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
         let existing: Option<(String, i64, Option<String>)> = sqlx::query_as(
             "SELECT id, peer_id_binding_version, owner_user_id FROM devices WHERE peer_id = ?",
         )

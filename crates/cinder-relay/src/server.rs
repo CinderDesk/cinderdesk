@@ -1,13 +1,17 @@
 use crate::error::RelayError;
 use crate::pump::pump_bidirectional;
 use bytes::BytesMut;
-use cinder_core::{AttemptId, RelayConfig, RuntimeHub, ServerKeys};
+use cinder_core::{
+    AdmissionDecision, AllowAllHook, AttemptId, RelayAdmissionGate, RelayConfig,
+    RevalidationRequest, RuntimeHub, ServerKeys,
+};
 use cinder_proto::FramedStream;
 use cinder_proto::pb::{RendezvousMessage, rendezvous_message};
 use dashmap::DashMap;
 use prost::Message as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -29,16 +33,28 @@ pub struct RelayState {
     config: RelayConfig,
     keys: ServerKeys,
     hub: Arc<RuntimeHub>,
+    admission: Arc<dyn RelayAdmissionGate>,
     pending_legs: DashMap<(String, AttemptId), oneshot::Sender<PairedLeg>>,
 }
 
 impl RelayState {
     #[must_use]
     pub fn new(config: RelayConfig, keys: ServerKeys, hub: Arc<RuntimeHub>) -> Self {
+        Self::with_admission(config, keys, hub, Arc::new(AllowAllHook))
+    }
+
+    #[must_use]
+    pub fn with_admission(
+        config: RelayConfig,
+        keys: ServerKeys,
+        hub: Arc<RuntimeHub>,
+        admission: Arc<dyn RelayAdmissionGate>,
+    ) -> Self {
         Self {
             config,
             keys,
             hub,
+            admission,
             pending_legs: DashMap::new(),
         }
     }
@@ -114,6 +130,10 @@ impl RelayState {
 
         // Atomic pairing scoped strictly to `(relay_uuid, attempt_id)` so distinct attempts
         // can never cross-pair waiting relay legs (F10).
+        if Instant::now() >= ticket.expires_at || ticket.cancel.is_cancelled() {
+            return Err(RelayError::UnauthorizedTicket(relay_uuid));
+        }
+
         if let Some((_, tx)) = self.pending_legs.remove(&pair_key) {
             debug!(
                 %remote_addr,
@@ -164,6 +184,16 @@ impl RelayState {
                 self.pending_legs.remove(&pair_key);
                 return Ok(());
             }
+            () = ticket.cancel.cancelled() => {
+                self.pending_legs.remove(&pair_key);
+                warn!(
+                    %remote_addr,
+                    %relay_uuid,
+                    attempt_id = %ticket.attempt_id,
+                    "cancelling waiting relay leg: ticket revoked before pairing"
+                );
+                return Err(RelayError::UnauthorizedTicket(relay_uuid));
+            }
             res = tokio::time::timeout(self.config.pair_timeout, rx) => {
                 match res {
                     Ok(Ok(leg)) => leg,
@@ -174,6 +204,38 @@ impl RelayState {
                 }
             }
         };
+
+        // Gate 3 (P2-3): Authoritative real-time DB revalidation at pairing time right before
+        // upgrading into an active relay session. Checks ticket TTL, targeted cancellation,
+        // live policy_mode, target device status & binding, token/user liveness, and strict_acl.
+        // Linearization point: any revocation committed before this DB read begins is rejected.
+        if Instant::now() >= ticket.expires_at || ticket.cancel.is_cancelled() {
+            let _ = self.hub.cancel_relay_ticket(&relay_uuid, ticket.attempt_id);
+            return Err(RelayError::UnauthorizedTicket(relay_uuid));
+        }
+        let reval = self
+            .admission
+            .revalidate_relay_ticket(&RevalidationRequest {
+                target_peer_id: ticket.target_peer_id.clone(),
+                target_binding: ticket.target_binding.clone(),
+                verified_caller: ticket.verified_caller.clone(),
+            })
+            .await;
+        if let AdmissionDecision::Deny { reason } = reval {
+            let _ = self.hub.cancel_relay_ticket(&relay_uuid, ticket.attempt_id);
+            warn!(
+                %relay_uuid,
+                attempt_id = %ticket.attempt_id,
+                target_peer_id = %ticket.target_peer_id,
+                %reason,
+                "rejecting relay pairing at real-time revalidation gate"
+            );
+            return Err(RelayError::UnauthorizedTicket(relay_uuid));
+        }
+        if Instant::now() >= ticket.expires_at || ticket.cancel.is_cancelled() {
+            let _ = self.hub.cancel_relay_ticket(&relay_uuid, ticket.attempt_id);
+            return Err(RelayError::UnauthorizedTicket(relay_uuid));
+        }
 
         let guard = self.hub.register_relay_session(&ticket, &shutdown);
         info!(
@@ -228,10 +290,19 @@ impl RelayServer {
         keys: ServerKeys,
         hub: Arc<RuntimeHub>,
     ) -> Result<Self, RelayError> {
+        Self::bind_with_admission(config, keys, hub, Arc::new(AllowAllHook)).await
+    }
+
+    pub async fn bind_with_admission(
+        config: RelayConfig,
+        keys: ServerKeys,
+        hub: Arc<RuntimeHub>,
+        admission: Arc<dyn RelayAdmissionGate>,
+    ) -> Result<Self, RelayError> {
         let listener = TcpListener::bind(config.bind_addr()).await?;
         let local_addr = listener.local_addr()?;
         info!(%local_addr, "cinder-relay listening on TCP");
-        let state = Arc::new(RelayState::new(config, keys, hub));
+        let state = Arc::new(RelayState::with_admission(config, keys, hub, admission));
         Ok(Self { state, listener })
     }
 
@@ -433,6 +504,10 @@ mod tests {
             source_peer_id: None,
             source_remote_addr: addr_a,
             target_peer_id: "200000001".to_owned(),
+            target_binding: None,
+            verified_caller: None,
+            checked_epoch: 1,
+            cancel: CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
         });

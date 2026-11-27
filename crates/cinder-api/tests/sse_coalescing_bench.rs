@@ -21,6 +21,7 @@ use tower::ServiceExt;
 struct SseQueryMetricsRecorder {
     identity_queries: AtomicU64,
     peer_record_queries: AtomicU64,
+    session_reval_queries: AtomicU64,
 }
 
 struct SseAtomicCounter(&'static AtomicU64);
@@ -68,6 +69,9 @@ impl metrics::Recorder for &'static SseQueryMetricsRecorder {
             "cinder_sse_db_peer_record_queries_total" => {
                 metrics::Counter::from_arc(Arc::new(SseAtomicCounter(&self.peer_record_queries)))
             }
+            "cinder_sse_db_session_reval_queries_total" => {
+                metrics::Counter::from_arc(Arc::new(SseAtomicCounter(&self.session_reval_queries)))
+            }
             _ => metrics::Counter::noop(),
         }
     }
@@ -92,6 +96,7 @@ fn sse_query_metrics() -> &'static SseQueryMetricsRecorder {
     let rec = REC.get_or_init(|| SseQueryMetricsRecorder {
         identity_queries: AtomicU64::new(0),
         peer_record_queries: AtomicU64::new(0),
+        session_reval_queries: AtomicU64::new(0),
     });
     let _ = metrics::set_global_recorder(rec);
     rec
@@ -282,6 +287,7 @@ async fn perf2_multi_subscriber_sse_1_5_10_benchmark_and_security() {
 
         let id_before = rec.identity_queries.load(Ordering::Relaxed);
         let pr_before = rec.peer_record_queries.load(Ordering::Relaxed);
+        let reval_before = rec.session_reval_queries.load(Ordering::Relaxed);
         let t_start = Instant::now();
 
         let mut handles = Vec::with_capacity(sub_count);
@@ -326,6 +332,8 @@ async fn perf2_multi_subscriber_sse_1_5_10_benchmark_and_security() {
         let elapsed = t_start.elapsed();
         let id_q = rec.identity_queries.load(Ordering::Relaxed) - id_before;
         let pr_q = rec.peer_record_queries.load(Ordering::Relaxed) - pr_before;
+        let reval_q = rec.session_reval_queries.load(Ordering::Relaxed) - reval_before;
+        let total_q = id_q + pr_q + reval_q;
 
         all_lat_us.sort_unstable();
         let p95_us = all_lat_us[(all_lat_us.len() * 95 / 100).min(all_lat_us.len() - 1)];
@@ -345,19 +353,17 @@ async fn perf2_multi_subscriber_sse_1_5_10_benchmark_and_security() {
         let rec_elapsed = t_rec.elapsed();
 
         println!(
-            "[SSE BENCH subs={sub_count}] events=200 id_ver_queries={id_q} peer_rec_queries={pr_q} total_db_queries={} elapsed={:.2}ms frame_gap_p95={}us reconnect={:.2}ms",
-            id_q + pr_q,
+            "[SSE BENCH subs={sub_count}] events=200 id_ver_queries={id_q} peer_rec_queries={pr_q} session_reval_queries={reval_q} total_db_queries={total_q} elapsed={:.2}ms frame_gap_p95={}us reconnect={:.2}ms",
             elapsed.as_secs_f64() * 1000.0,
             p95_us,
             rec_elapsed.as_secs_f64() * 1000.0,
         );
         if sub_count == 10 {
             // Strict in-flight-only singleflight (zero post-completion cache window):
-            // 10 concurrent subscribers must still achieve substantial DB query coalescing (< 4,000).
+            // 10 concurrent subscribers must still achieve substantial DB query coalescing (< 3,000 total).
             assert!(
-                id_q + pr_q < 3_000,
-                "Perf #2: 10-subscriber in-flight SSE coalescing expected <3000 DB queries vs 4000 baseline, got {}",
-                id_q + pr_q
+                total_q < 3_000,
+                "Perf #2: 10-subscriber in-flight SSE coalescing expected <3000 total DB queries vs 4000 baseline, got {total_q}"
             );
         }
     }

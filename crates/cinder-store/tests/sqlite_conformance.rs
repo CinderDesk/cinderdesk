@@ -1441,3 +1441,90 @@ async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
 
     store.close().await;
 }
+
+#[tokio::test]
+async fn conn_audit_with_mode_and_device_enrichment_roundtrip() {
+    use cinder_store::{AuditQueryFilter, Store};
+
+    let (_file, sqlite) = temp_store().await;
+    let store = Store::Sqlite(sqlite);
+
+    store
+        .update_sysinfo_telemetry(SysinfoTelemetry {
+            peer_id: "123117386".to_owned(),
+            hostname: Some("MacBookPro".to_owned()),
+            os_username: Some("nie".to_owned()),
+            platform: Some("Mac OS".to_owned()),
+            os: Some("macOS 15".to_owned()),
+            cpu: Some("Apple M3".to_owned()),
+            memory: Some("24GB".to_owned()),
+            client_version: Some("1.4.6".to_owned()),
+            mac_address: None,
+            http_last_ip: None,
+            info_json: None,
+        })
+        .await
+        .unwrap();
+    store
+        .update_sysinfo_telemetry(SysinfoTelemetry {
+            peer_id: "185669937".to_owned(),
+            hostname: Some("niedemac-mini".to_owned()),
+            os_username: Some("nie".to_owned()),
+            platform: Some("Mac OS".to_owned()),
+            os: Some("macOS 15".to_owned()),
+            cpu: Some("Apple M4".to_owned()),
+            memory: Some("16GB".to_owned()),
+            client_version: Some("1.4.6".to_owned()),
+            mac_address: None,
+            http_last_ip: None,
+            info_json: None,
+        })
+        .await
+        .unwrap();
+
+    // Assign alias on source to verify COALESCE(NULLIF(alias, ''), hostname)
+    if let Store::Sqlite(ref s) = store {
+        s.assign_device_admin_metadata("123117386", None, None, Some("Nie MBP"), "approved", None)
+            .await
+            .unwrap();
+    }
+
+    let inserted = store
+        .record_conn_audit_with_mode(
+            ConnAuditInput {
+                target_peer_id: "185669937".to_owned(),
+                target_hw_uuid: None,
+                conn_id: Some("77".to_owned()),
+                session_id: Some("998877".to_owned()),
+                client_nonce: Some("nonce-webrtc-1".to_owned()),
+                conn_type: Some(0),
+                action: None,
+                source_peer_id: Some("123117386".to_owned()),
+                source_name: Some("nie".to_owned()),
+                source_ip: Some("119.180.16.85".to_owned()),
+                info_json: None,
+            },
+            Some("webrtc"),
+        )
+        .await
+        .unwrap();
+    assert!(inserted);
+
+    let page = store
+        .query_conn_audits(&AuditQueryFilter {
+            peer_id: Some("185669937".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.data.len(), 1);
+    assert_eq!(page.data[0].relay_mode.as_deref(), Some("webrtc"));
+    assert_eq!(page.data[0].source_hostname.as_deref(), Some("Nie MBP"));
+    assert_eq!(
+        page.data[0].target_hostname.as_deref(),
+        Some("niedemac-mini")
+    );
+    assert_eq!(page.data[0].target_platform.as_deref(), Some("Mac OS"));
+}

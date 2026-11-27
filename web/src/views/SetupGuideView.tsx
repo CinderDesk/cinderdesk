@@ -116,7 +116,7 @@ export default function SetupGuideView() {
           <div className="cinder-border flex items-center justify-between border-b px-5 py-3">
             <div className="flex items-center gap-2 text-sm font-semibold">
               <Activity className="h-4 w-4 text-emerald-500" />
-              <span>Active Relay Sessions (Read-Only)</span>
+              <span>Active Relay Sessions</span>
             </div>
             <span className="cinder-muted text-xs">
               {sessionsQuery.data?.total ?? 0} active

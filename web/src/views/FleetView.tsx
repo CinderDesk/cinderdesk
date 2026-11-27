@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ChevronLeft,
@@ -16,8 +16,14 @@ import {
   RefreshCw,
   Search,
   Server,
+  Shield,
 } from "lucide-react";
-import { type AdminDevice, adminApi } from "../lib/api";
+import {
+  type AdminDevice,
+  type AdmissionPolicyMode,
+  type DefaultDeviceStatus,
+  adminApi,
+} from "../lib/api";
 import {
   canApplyFleetFocusRestore,
   doesListOwnActiveFocus,
@@ -659,6 +665,29 @@ export function FleetView({
   const totalPages = Math.max(1, Math.ceil(matchedTotal / FLEET_PAGE_SIZE));
   const activeSessions = overviewQuery.data?.active_sessions ?? 0;
 
+  const queryClient = useQueryClient();
+  const userRole = useAuthStore((s) => s.user?.role ?? null);
+  const isAdmin = userRole === "admin";
+  const [policySavedNotice, setPolicySavedNotice] = useState<string | null>(
+    null,
+  );
+  const admissionSettingsQuery = useQuery({
+    queryKey: ["settings", userId],
+    queryFn: () => adminApi.getSettings(),
+    enabled: isAdmin,
+  });
+  const admissionPatchMut = useMutation({
+    mutationFn: (patch: {
+      "admission.policy_mode"?: AdmissionPolicyMode;
+      "admission.default_device_status"?: DefaultDeviceStatus;
+    }) => adminApi.patchSettings(patch),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["settings", userId], updated);
+      setPolicySavedNotice("Admission policy updated");
+      window.setTimeout(() => setPolicySavedNotice(null), 2000);
+    },
+  });
+
   // M2-11: Clamp page back into valid range if deletions shrink the dataset below current page.
   useEffect(() => {
     if (
@@ -727,6 +756,64 @@ export function FleetView({
           </div>
         </div>
       </div>
+
+      {/* Admission Policy Controls (Admin only) */}
+      {isAdmin && admissionSettingsQuery.data && (
+        <div className="cinder-surface flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 font-medium">
+            <Shield className="h-4 w-4 text-amber-500" />
+            <span>Signaling & Relay Admission</span>
+            {policySavedNotice && (
+              <span className="text-[11px] font-medium text-emerald-500">
+                {policySavedNotice}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-1.5">
+              <span className="cinder-muted">Policy Mode</span>
+              <select
+                aria-label="Admission policy mode"
+                disabled={admissionPatchMut.isPending}
+                value={admissionSettingsQuery.data["admission.policy_mode"]}
+                onFocus={cancelReturnFocus}
+                onChange={(e) =>
+                  admissionPatchMut.mutate({
+                    "admission.policy_mode": e.target
+                      .value as AdmissionPolicyMode,
+                  })
+                }
+                className="cinder-elevated rounded-md px-2 py-1 text-xs outline-none focus:border-amber-500"
+              >
+                <option value="open">Open (Approved devices)</option>
+                <option value="authenticated_only">Authenticated Only</option>
+                <option value="strict_acl">Strict ACL</option>
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <span className="cinder-muted">New Devices</span>
+              <select
+                aria-label="Default status for new devices"
+                disabled={admissionPatchMut.isPending}
+                value={
+                  admissionSettingsQuery.data["admission.default_device_status"]
+                }
+                onFocus={cancelReturnFocus}
+                onChange={(e) =>
+                  admissionPatchMut.mutate({
+                    "admission.default_device_status": e.target
+                      .value as DefaultDeviceStatus,
+                  })
+                }
+                className="cinder-elevated rounded-md px-2 py-1 text-xs outline-none focus:border-amber-500"
+              >
+                <option value="approved">Auto-approve</option>
+                <option value="pending">Pending approval</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      )}
 
       {/* Filter Bar */}
       <div className="cinder-surface overflow-hidden rounded-xl">

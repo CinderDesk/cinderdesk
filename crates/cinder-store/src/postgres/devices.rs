@@ -251,10 +251,11 @@ impl PgStore {
 
         let mut tx = self.pool.begin().await?;
         lock_peer_id_tx(&mut tx, &record.peer_id).await?;
+        let default_status = Self::get_default_device_status_tx(&mut tx).await?;
         sqlx::query(
             "INSERT INTO devices (
-                id, peer_id, hw_uuid, pk, last_ip, last_seen_at, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                id, peer_id, hw_uuid, pk, last_ip, status, last_seen_at, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (peer_id) DO UPDATE SET
                 hw_uuid = COALESCE(EXCLUDED.hw_uuid, devices.hw_uuid),
                 pk = COALESCE(EXCLUDED.pk, devices.pk),
@@ -267,6 +268,7 @@ impl PgStore {
         .bind(&hw_uuid)
         .bind(&pk)
         .bind(&last_ip)
+        .bind(default_status.as_str())
         .bind(now)
         .bind(now)
         .bind(now)
@@ -342,10 +344,11 @@ impl PgStore {
             }
         }
 
+        let default_status = Self::get_default_device_status_tx(&mut tx).await?;
         let (device_id, binding_version): (Uuid, i64) = sqlx::query_as(
             "INSERT INTO devices (
-                id, peer_id, hw_uuid, pk, last_ip, last_seen_at, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                id, peer_id, hw_uuid, pk, last_ip, status, last_seen_at, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (peer_id) DO UPDATE SET
                 hw_uuid = COALESCE(EXCLUDED.hw_uuid, devices.hw_uuid),
                 pk = COALESCE(EXCLUDED.pk, devices.pk),
@@ -359,6 +362,7 @@ impl PgStore {
         .bind(&hw_uuid)
         .bind(&pk)
         .bind(&last_ip)
+        .bind(default_status.as_str())
         .bind(now)
         .bind(now)
         .bind(now)
@@ -402,11 +406,13 @@ impl PgStore {
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
 
+        let mut tx = self.pool.begin().await?;
+        let default_status = Self::get_default_device_status_tx(&mut tx).await?;
         sqlx::query(
             "INSERT INTO devices (
                 id, peer_id, hostname, os_username, platform, os, cpu, memory,
-                client_version, mac_address, http_last_ip, http_last_seen_at, info_json, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                client_version, mac_address, http_last_ip, http_last_seen_at, info_json, status, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
              ON CONFLICT (peer_id) DO UPDATE SET
                 hostname = COALESCE(EXCLUDED.hostname, devices.hostname),
                 os_username = COALESCE(EXCLUDED.os_username, devices.os_username),
@@ -434,10 +440,12 @@ impl PgStore {
         .bind(&t.http_last_ip)
         .bind(now)
         .bind(&info_val)
+        .bind(default_status.as_str())
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -448,10 +456,12 @@ impl PgStore {
     ) -> Result<(), StoreError> {
         let now = OffsetDateTime::now_utc();
         let new_id = Uuid::now_v7();
+        let mut tx = self.pool.begin().await?;
+        let default_status = Self::get_default_device_status_tx(&mut tx).await?;
         sqlx::query(
             "INSERT INTO devices (
-                id, peer_id, http_last_ip, http_last_seen_at, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6)
+                id, peer_id, http_last_ip, http_last_seen_at, status, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (peer_id) DO UPDATE SET
                 http_last_ip = COALESCE(EXCLUDED.http_last_ip, devices.http_last_ip),
                 http_last_seen_at = GREATEST(COALESCE(devices.http_last_seen_at, EXCLUDED.http_last_seen_at), EXCLUDED.http_last_seen_at),
@@ -461,10 +471,12 @@ impl PgStore {
         .bind(peer_id)
         .bind(http_last_ip)
         .bind(now)
+        .bind(default_status.as_str())
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -710,7 +722,7 @@ impl PgStore {
             Some(s) if !s.trim().is_empty() => Some(parse_uuid(s, "device_group_id")?),
             _ => None,
         };
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE devices
              SET owner_user_id = $1, device_group_id = $2, alias = $3, status = $4, note = $5,
                  updated_at = GREATEST(updated_at, $6)
@@ -725,6 +737,9 @@ impl PgStore {
         .bind(peer_id)
         .execute(&self.pool)
         .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("device {peer_id}")));
+        }
         Ok(())
     }
 

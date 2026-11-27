@@ -23,6 +23,12 @@ pub enum ApiError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
+
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
 
@@ -37,6 +43,7 @@ impl From<StoreError> for ApiError {
             StoreError::Forbidden(m) => Self::Forbidden(m),
             StoreError::Conflict(m) => Self::Conflict(m),
             StoreError::Validation(m) => Self::BadRequest(m),
+            StoreError::PayloadTooLarge(m) => Self::PayloadTooLarge(m),
             other => {
                 error!(error = %other, "storage error in API handler");
                 Self::Internal("internal server error".to_owned())
@@ -53,6 +60,8 @@ impl IntoResponse for ApiError {
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             Self::NotFound(m) => (StatusCode::NOT_FOUND, m),
             Self::Conflict(m) => (StatusCode::CONFLICT, m),
+            Self::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, m),
+            Self::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m),
             Self::ServiceUnavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
             Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };

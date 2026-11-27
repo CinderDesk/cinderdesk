@@ -1,0 +1,1016 @@
+//! Dual-engine (SQLite + PostgreSQL) regression suite for P2 Round 3 audit fixes:
+//! N01, N02 (PG barrier concurrency), N05, N06, N08, N10, N11, N13.
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use cinder_api::rate_limit::PasswordLoginRateLimiter;
+use cinder_api::{ApiState, build_router};
+use cinder_core::{
+    ApiConfig, MasterKey, Principal, Role, RuntimeHub, ServerSetupInfo, VerifiedIdTokenClaims,
+    hash_password, hash_token_sha256,
+};
+use cinder_store::{
+    AuditExportFormat, AuditKind, AuditQueryFilter, CreateAdminRefreshInput,
+    CreateOidcAuthSessionInput, CreateOidcProviderInput, CreateUserInput, SecurityAuditInput,
+    Store, StoreError, SysinfoTelemetry, UpdateDeviceAdminInput, UpdateUserAdminInput,
+};
+use serde_json::{Value, json};
+use sqlx::postgres::PgPoolOptions;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use time::{Duration as TimeDuration, OffsetDateTime};
+use tokio::sync::Barrier;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+async fn setup_sqlite_store() -> (TempDir, Store) {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("p2_round3.sqlite3");
+    let mk = MasterKey::generate();
+    let store = Store::connect_sqlite_file(&db_path, mk.db_envelope().unwrap())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.ensure_default_system_settings().await.unwrap();
+    (dir, store)
+}
+
+async fn setup_postgres_store() -> Option<(String, String, Store)> {
+    let base_url = match std::env::var("CINDER_TEST_POSTGRES_URL") {
+        Ok(u) if !u.trim().is_empty() => u,
+        _ => {
+            if std::env::var("CI").is_ok() {
+                panic!(
+                    "CI requires CINDER_TEST_POSTGRES_URL so postgres_p2_round3_fixes never skips"
+                );
+            }
+            return None;
+        }
+    };
+    let schema = format!("cinder_r3_{}", Uuid::now_v7().simple());
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&base_url)
+        .await
+        .expect("connect PG admin");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin_pool)
+        .await
+        .expect("create PG schema");
+    admin_pool.close().await;
+
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let pg_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+    let mk = MasterKey::generate();
+    let store = Store::connect_postgres(&pg_url, mk.db_envelope().unwrap())
+        .await
+        .expect("connect PG store");
+    store.migrate().await.expect("migrate PG store");
+    store.ensure_default_system_settings().await.unwrap();
+    Some((base_url, schema, store))
+}
+
+async fn cleanup_postgres_schema(base_url: &str, schema: &str, store: Store) {
+    store.close().await;
+    if let Ok(pool) = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(base_url)
+        .await
+    {
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
+        )))
+        .execute(&pool)
+        .await;
+        pool.close().await;
+    }
+}
+
+fn build_app(store: Store, allow_insecure_cookies: bool) -> axum::Router {
+    let mk = MasterKey::generate();
+    let hub = Arc::new(RuntimeHub::new());
+    let cfg = ApiConfig {
+        public_web_url: Some("https://rd.example.com".to_owned()),
+        allow_insecure_cookies,
+        ..ApiConfig::default()
+    };
+    let state = ApiState::new(
+        cfg,
+        store,
+        hub,
+        mk.admin_jwt_signer().unwrap(),
+        Duration::from_secs(90),
+        ServerSetupInfo {
+            public_host: Some("rd.example.com".to_owned()),
+            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+            nat_port: 21115,
+            rendezvous_port: 21116,
+            relay_port: 21117,
+            api_port: 21114,
+            relay_servers: vec!["rd.example.com:21117".to_owned()],
+            always_use_relay: false,
+        },
+        CancellationToken::new(),
+    )
+    .with_alarm_rate_limit(3, Duration::from_secs(60))
+    .with_login_rate_limiter(PasswordLoginRateLimiter::new(
+        3,
+        Duration::from_secs(60),
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+        10,
+        Duration::from_secs(60),
+    ));
+    build_router(state)
+}
+
+async fn send_req(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    bearer: Option<&str>,
+    host: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if let Some(h) = host {
+        builder = builder.header(header::HOST, h);
+    }
+    let req = if let Some(b) = body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+async fn run_dual_engine_round3_suite(store: &Store) {
+    let app = build_app(store.clone(), true);
+
+    let admin = store
+        .create_user(CreateUserInput {
+            username: "r3_admin".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("SuperStrongAdmin!2026").unwrap()),
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    // Login as admin
+    let (st_login, _, body_login) = send_req(
+        &app,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        None,
+        Some(json!({
+            "username": "r3_admin",
+            "password": "SuperStrongAdmin!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st_login, StatusCode::OK, "admin login: {body_login}");
+    let login_json: Value = serde_json::from_str(&body_login).unwrap();
+    let admin_jwt = login_json["access_token"].as_str().unwrap().to_owned();
+
+    // =========================================================================
+    // N01: Temporary password cannot bypass long-term password policy on all 3 paths
+    // =========================================================================
+    // Set strict 16-char, 4-class long-term policy
+    let (st_pol, _, body_pol) = send_req(
+        &app,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&admin_jwt),
+        None,
+        Some(json!({
+            "auth.password_policy": {
+                "min_length": 16,
+                "max_length": 128,
+                "min_char_classes": 4,
+                "forbid_username": true,
+                "reject_common_passwords": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_pol, StatusCode::OK, "patch policy: {body_pol}");
+
+    let victim = store
+        .create_user(CreateUserInput {
+            username: "r3_victim".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("ValidLongTerm#Pass2026!").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    // Path 1: reset-password with generate_temporary=true & must_change_password=false -> 400
+    let (st_bad_reset, _, body_bad_reset) = send_req(
+        &app,
+        Method::POST,
+        &format!("/admin/api/users/{}/reset-password", victim.id),
+        Some(&admin_jwt),
+        None,
+        Some(json!({
+            "generate_temporary": true,
+            "must_change_password": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_bad_reset,
+        StatusCode::BAD_REQUEST,
+        "N01 path 1 must reject generate_temporary + must_change_password=false: {body_bad_reset}"
+    );
+
+    // Legit temporary reset (must_change_password defaults to true) -> 200
+    let (st_ok_reset, _, body_ok_reset) = send_req(
+        &app,
+        Method::POST,
+        &format!("/admin/api/users/{}/reset-password", victim.id),
+        Some(&admin_jwt),
+        None,
+        Some(json!({ "generate_temporary": true })),
+    )
+    .await;
+    assert_eq!(st_ok_reset, StatusCode::OK, "temp reset: {body_ok_reset}");
+    assert!(
+        store
+            .get_user_by_id(&victim.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .must_change_password
+    );
+
+    // Path 2: PATCH /users/{id} with {"must_change_password": false} and NO new password -> 400
+    let (st_clear_flag, _, body_clear_flag) = send_req(
+        &app,
+        Method::PATCH,
+        &format!("/admin/api/users/{}", victim.id),
+        Some(&admin_jwt),
+        None,
+        Some(json!({ "must_change_password": false })),
+    )
+    .await;
+    assert_eq!(
+        st_clear_flag,
+        StatusCode::BAD_REQUEST,
+        "N01 path 2 must forbid clearing must_change_password without long-term password: {body_clear_flag}"
+    );
+    assert!(
+        store
+            .get_user_by_id(&victim.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .must_change_password,
+        "must_change_password must remain true after rejected PATCH"
+    );
+
+    // Positive control: PATCH with a compliant long-term password + must_change_password=false -> 200
+    let (st_valid_lt, _, body_valid_lt) = send_req(
+        &app,
+        Method::PATCH,
+        &format!("/admin/api/users/{}", victim.id),
+        Some(&admin_jwt),
+        None,
+        Some(json!({
+            "password": "AnotherStrong#LongTerm99!",
+            "must_change_password": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_valid_lt,
+        StatusCode::OK,
+        "valid long-term PATCH should succeed: {body_valid_lt}"
+    );
+    assert!(
+        !store
+            .get_user_by_id(&victim.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .must_change_password
+    );
+
+    // Path 3: Concurrent tier mismatch (caller validated against temporary tier `Some(true)` before
+    // user concurrently completed forced password change flipping row to `false`) -> Conflict!
+    let err_race = store
+        .update_user_admin(
+            &victim.id,
+            UpdateUserAdminInput {
+                password_hash: Some(hash_password("abcDEF23").unwrap()),
+                must_change_password: None,
+                password_validated_for_must_change: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("N01 path 3 must reject temporary-validated password when locked row has must_change=false");
+    assert!(
+        matches!(err_race, StoreError::Conflict(_)),
+        "expected Conflict, got {err_race:?}"
+    );
+
+    // =========================================================================
+    // N05: SQLite & PG parity for non-JSON audit info & >100-byte peer_id
+    // =========================================================================
+    let (st_conn_plain, _, body_conn_plain) = send_req(
+        &app,
+        Method::POST,
+        "/api/audit/conn",
+        None,
+        None,
+        Some(json!({
+            "id": "900111222",
+            "conn_id": "n05-conn-1",
+            "action": "new",
+            "info": "plain non-json text payload"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_conn_plain,
+        StatusCode::OK,
+        "conn audit plain info: {body_conn_plain}"
+    );
+    assert_eq!(body_conn_plain, "");
+
+    let (st_file_plain, _, body_file_plain) = send_req(
+        &app,
+        Method::POST,
+        "/api/audit/file",
+        None,
+        None,
+        Some(json!({
+            "id": "900111222",
+            "conn_id": "n05-file-1",
+            "path": "/tmp/report.txt",
+            "info": "plain non-json file info"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_file_plain,
+        StatusCode::OK,
+        "file audit plain info: {body_file_plain}"
+    );
+    assert_eq!(body_file_plain, "");
+
+    let long_peer = "p".repeat(101);
+    for (uri, payload) in [
+        (
+            "/api/login",
+            json!({ "username": "r3_admin", "password": "SuperStrongAdmin!2026", "id": long_peer }),
+        ),
+        (
+            "/api/oidc/auth",
+            json!({ "op": "oidc/nonexistent", "id": long_peer }),
+        ),
+        (
+            "/api/audit/conn",
+            json!({ "id": "900111222", "peer": [long_peer, "src"] }),
+        ),
+        (
+            "/api/audit/file",
+            json!({ "id": "900111222", "peer_id": long_peer, "path": "/a" }),
+        ),
+        ("/api/audit/alarm", json!({ "id": long_peer, "typ": 1 })),
+    ] {
+        let (st_long, _, body_long) =
+            send_req(&app, Method::POST, uri, None, None, Some(payload)).await;
+        assert_eq!(
+            st_long,
+            StatusCode::BAD_REQUEST,
+            "N05: >100-byte peer_id on {uri} must return 400 on both engines, got {st_long}: {body_long}"
+        );
+    }
+
+    // =========================================================================
+    // N06: Field size limits on audit endpoints & per-IP rate limit on /api/audit/alarm
+    // =========================================================================
+    let huge_info = "A".repeat(18 * 1024);
+    let huge_path = "/".repeat(5 * 1024);
+
+    let (st_conn_huge, _, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/audit/conn",
+        None,
+        None,
+        Some(json!({ "id": "900111222", "info": huge_info })),
+    )
+    .await;
+    assert_eq!(st_conn_huge, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let (st_file_huge, _, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/audit/file",
+        None,
+        None,
+        Some(json!({ "id": "900111222", "path": huge_path })),
+    )
+    .await;
+    assert_eq!(st_file_huge, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Use a fresh router for alarm size + rate limit test so the earlier 400 didn't consume quota
+    let alarm_app = build_app(store.clone(), true);
+    let alarms_before = store
+        .list_security_audits(Some("client.alarm"), 50)
+        .await
+        .unwrap()
+        .len();
+    let (st_alarm_huge, _, _) = send_req(
+        &alarm_app,
+        Method::POST,
+        "/api/audit/alarm",
+        None,
+        None,
+        Some(json!({ "id": "900111222", "typ": 1, "info": huge_info })),
+    )
+    .await;
+    assert_eq!(st_alarm_huge, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        store
+            .list_security_audits(Some("client.alarm"), 50)
+            .await
+            .unwrap()
+            .len(),
+        alarms_before,
+        "N06: oversized alarm must be rejected BEFORE DB insertion"
+    );
+
+    // Note: the oversized alarm consumed 1 rate-limit slot (limit=3), so 2 more succeed and the 4th returns 429
+    for _ in 0..2 {
+        let (st_ok, _, _) = send_req(
+            &alarm_app,
+            Method::POST,
+            "/api/audit/alarm",
+            None,
+            None,
+            Some(json!({ "id": "900111222", "typ": 1, "info": { "ok": true } })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+    }
+    let (st_rl, _, _) = send_req(
+        &alarm_app,
+        Method::POST,
+        "/api/audit/alarm",
+        None,
+        None,
+        Some(json!({ "id": "900111222", "typ": 1, "info": { "ok": true } })),
+    )
+    .await;
+    assert_eq!(
+        st_rl,
+        StatusCode::TOO_MANY_REQUESTS,
+        "N06: anonymous /api/audit/alarm must enforce per-IP rate limit"
+    );
+
+    // =========================================================================
+    // N08: Login rate-limiting & uniform error (no disabled-account enumeration)
+    // =========================================================================
+    let disabled_user = store
+        .create_user(CreateUserInput {
+            username: "r3_disabled".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("DisabledPass!2026").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    store
+        .update_user_admin(
+            &disabled_user.id,
+            UpdateUserAdminInput {
+                is_active: Some(false),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    for endpoint in ["/admin/api/auth/login", "/api/login"] {
+        let login_app = build_app(store.clone(), true);
+        let (st_dis, _, body_dis) = send_req(
+            &login_app,
+            Method::POST,
+            endpoint,
+            None,
+            None,
+            Some(json!({ "username": "r3_disabled", "password": "DisabledPass!2026" })),
+        )
+        .await;
+        assert_eq!(st_dis, StatusCode::UNAUTHORIZED);
+        let dis_err: Value = serde_json::from_str(&body_dis).unwrap();
+        assert_eq!(
+            dis_err["error"], "Invalid username or password",
+            "N08: disabled account on {endpoint} must not leak 'Account is disabled'"
+        );
+
+        let (st_no, _, body_no) = send_req(
+            &login_app,
+            Method::POST,
+            endpoint,
+            None,
+            None,
+            Some(json!({ "username": "r3_no_such_user", "password": "WrongPassword123!" })),
+        )
+        .await;
+        assert_eq!(st_no, StatusCode::UNAUTHORIZED);
+        let no_err: Value = serde_json::from_str(&body_no).unwrap();
+        assert_eq!(no_err["error"], dis_err["error"]);
+
+        // Trigger account lockout after 3 failed password attempts
+        for _ in 0..3 {
+            let (st_bad, _, _) = send_req(
+                &login_app,
+                Method::POST,
+                endpoint,
+                None,
+                None,
+                Some(json!({ "username": "r3_victim", "password": "WrongPassword!" })),
+            )
+            .await;
+            assert_eq!(st_bad, StatusCode::UNAUTHORIZED);
+        }
+        let (st_locked, _, _) = send_req(
+            &login_app,
+            Method::POST,
+            endpoint,
+            None,
+            None,
+            Some(json!({ "username": "r3_victim", "password": "AnotherStrong#LongTerm99!" })),
+        )
+        .await;
+        assert_eq!(
+            st_locked,
+            StatusCode::TOO_MANY_REQUESTS,
+            "N08: {endpoint} must throttle after repeated failed password attempts"
+        );
+    }
+
+    // =========================================================================
+    // N10: Regular user PATCH device gets 403 Forbidden before owner/group 404,
+    //      and assign_device_admin_metadata checks affected rows on both engines
+    // =========================================================================
+    store
+        .update_sysinfo_telemetry(SysinfoTelemetry {
+            peer_id: "900555666".to_owned(),
+            hostname: Some("n10-host".to_owned()),
+            os_username: None,
+            platform: Some("Linux".to_owned()),
+            os: None,
+            cpu: None,
+            memory: None,
+            client_version: None,
+            mac_address: None,
+            http_last_ip: None,
+            info_json: None,
+        })
+        .await
+        .unwrap();
+    let victim_live = store.get_user_by_id(&victim.id).await.unwrap().unwrap();
+    let regular_principal = Principal {
+        user_id: victim_live.id.clone(),
+        username: victim_live.username.clone(),
+        display_name: victim_live.display_name.clone(),
+        email: victim_live.email.clone(),
+        role: Role::User,
+        token_version: victim_live.token_version,
+    };
+    let bogus_uuid = Uuid::now_v7().to_string();
+    let err_owner_probe = store
+        .update_device_with_principal(
+            Some(&regular_principal),
+            "900555666",
+            UpdateDeviceAdminInput {
+                owner_user_id: Some(Some(bogus_uuid.clone())),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("N10: regular user probing nonexistent owner UUID must fail");
+    assert!(
+        matches!(err_owner_probe, StoreError::Forbidden(_)),
+        "N10: expected Forbidden (403) not NotFound (404), got {err_owner_probe:?}"
+    );
+    let err_group_probe = store
+        .update_device_with_principal(
+            Some(&regular_principal),
+            "900555666",
+            UpdateDeviceAdminInput {
+                device_group_id: Some(Some(bogus_uuid)),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("N10: regular user probing nonexistent group UUID must fail");
+    assert!(
+        matches!(err_group_probe, StoreError::Forbidden(_)),
+        "N10: expected Forbidden (403) not NotFound (404), got {err_group_probe:?}"
+    );
+
+    let err_assign_missing = store
+        .assign_device_admin_metadata("nonexistent-peer-n10", None, None, None, "approved", None)
+        .await
+        .expect_err("N10: assign_device_admin_metadata must fail on missing peer");
+    assert!(
+        matches!(err_assign_missing, StoreError::NotFound(_)),
+        "N10: expected NotFound, got {err_assign_missing:?}"
+    );
+
+    // =========================================================================
+    // N11: Security audit CSV export shows `<uuid> (deleted)` matching JSON & UI
+    // =========================================================================
+    let temp_actor = store
+        .create_user(CreateUserInput {
+            username: "n11_ephemeral".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("TempActor!2026").unwrap()),
+            role: "operator".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    store
+        .record_security_audit(SecurityAuditInput {
+            event_type: "n11.deleted_actor_check",
+            actor_user_id: Some(&temp_actor.id),
+            actor_username: Some(&temp_actor.username),
+            actor_ip: Some("203.0.113.11"),
+            target_type: Some("device"),
+            target_id: Some("900555666"),
+            metadata_json: Some("{\"check\":\"n11\"}"),
+        })
+        .await
+        .unwrap();
+    let deleted_id = store
+        .delete_user_admin(&temp_actor.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted_id, temp_actor.id);
+
+    let filter = AuditQueryFilter {
+        event_type: Some("n11.deleted_actor_check".to_owned()),
+        ..Default::default()
+    };
+    let csv_res = store
+        .export_audits_snapshot(
+            AuditKind::Security,
+            &filter,
+            AuditExportFormat::Csv,
+            1024 * 1024,
+            100,
+        )
+        .await
+        .unwrap();
+    let json_res = store
+        .export_audits_snapshot(
+            AuditKind::Security,
+            &filter,
+            AuditExportFormat::Json,
+            1024 * 1024,
+            100,
+        )
+        .await
+        .unwrap();
+    let expected_display = format!("{} (deleted)", temp_actor.id);
+    let csv_str = String::from_utf8(csv_res.body).unwrap();
+    let json_vals: Vec<Value> = serde_json::from_slice(&json_res.body).unwrap();
+    assert_eq!(json_vals[0]["actor_display"], expected_display);
+    assert!(
+        csv_str.contains(&expected_display),
+        "N11: CSV export must display '{expected_display}' for deleted user, got:\n{csv_str}"
+    );
+    assert!(
+        !csv_str.contains(",n11_ephemeral,"),
+        "N11: CSV export must not fall back to raw deleted username:\n{csv_str}"
+    );
+
+    // =========================================================================
+    // N13: IPv6 `[::1]:21114` Host cookie parsing + SPA security headers
+    // =========================================================================
+    let strict_cookie_app = build_app(store.clone(), false);
+    let (st_v6, hdr_v6, _) = send_req(
+        &strict_cookie_app,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        Some("[::1]:21114"),
+        Some(json!({
+            "username": "r3_admin",
+            "password": "SuperStrongAdmin!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st_v6, StatusCode::OK);
+    let cookie_v6 = hdr_v6
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        !cookie_v6.contains("Secure"),
+        "N13: Host [::1]:21114 loopback must not force Secure cookie, got: {cookie_v6}"
+    );
+
+    let (st_remote, hdr_remote, _) = send_req(
+        &strict_cookie_app,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        Some("console.example.com"),
+        Some(json!({
+            "username": "r3_admin",
+            "password": "SuperStrongAdmin!2026"
+        })),
+    )
+    .await;
+    assert_eq!(st_remote, StatusCode::OK);
+    let cookie_remote = hdr_remote
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cookie_remote.contains("Secure"),
+        "N13: Remote host must enforce Secure cookie, got: {cookie_remote}"
+    );
+
+    let (st_spa, hdr_spa, _) =
+        send_req(&strict_cookie_app, Method::GET, "/", None, None, None).await;
+    if st_spa == StatusCode::OK {
+        assert_eq!(
+            hdr_spa
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            hdr_spa
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            hdr_spa
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(hdr_spa.contains_key(header::CONTENT_SECURITY_POLICY));
+    }
+
+    let _ = admin;
+}
+
+#[tokio::test]
+async fn sqlite_p2_round3_fixes() {
+    let (_dir, store) = setup_sqlite_store().await;
+    run_dual_engine_round3_suite(&store).await;
+}
+
+#[tokio::test]
+async fn postgres_p2_round3_fixes_and_n02_concurrency() {
+    let Some((base_url, schema, store)) = setup_postgres_store().await else {
+        eprintln!(
+            "skipping postgres_p2_round3_fixes_and_n02_concurrency (CINDER_TEST_POSTGRES_URL not set)"
+        );
+        return;
+    };
+
+    run_dual_engine_round3_suite(&store).await;
+
+    // =========================================================================
+    // N02: PostgreSQL barrier concurrency test (25 rounds rotate vs create,
+    //      25 rounds rotate vs OIDC callback carrying the same prior refresh family)
+    // =========================================================================
+    let user = store
+        .create_user(CreateUserInput {
+            username: "n02_pg_race".to_owned(),
+            email: Some("n02@example.com".to_owned()),
+            display_name: None,
+            password_hash: Some(hash_password("RaceStrong!2026").unwrap()),
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let oidc_prov = store
+        .create_oidc_provider(
+            CreateOidcProviderInput {
+                name: "N02RaceIdP".to_owned(),
+                issuer_url: "https://idp-n02.example.com".to_owned(),
+                client_id: "n02-client".to_owned(),
+                client_secret: "n02-secret".to_owned(),
+                token_endpoint_auth_method: Some("client_secret_basic".to_owned()),
+                scopes: Some("openid email".to_owned()),
+                auto_register: true,
+                is_enabled: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    for round in 0..25u32 {
+        let old_hash = hash_token_sha256(&format!("n02-create-old-{round}"));
+        let rot_hash = hash_token_sha256(&format!("n02-create-rot-{round}"));
+        let new_hash = hash_token_sha256(&format!("n02-create-new-{round}"));
+        store
+            .create_admin_refresh_session(
+                CreateAdminRefreshInput {
+                    user_id: user.id.clone(),
+                    expected_token_version: user.token_version,
+                    token_hash: old_hash.clone(),
+                    family_id: None,
+                    auth_method: "password".to_owned(),
+                    oidc_identity_id: None,
+                    family_authenticated_at: now,
+                    created_ip: Some("127.0.0.1".to_owned()),
+                    expires_at: now + TimeDuration::days(1),
+                    prev_refresh_token_hash: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let s1 = store.clone();
+        let b1 = Arc::clone(&barrier);
+        let oh1 = old_hash.clone();
+        let t_rot = tokio::spawn(async move {
+            b1.wait().await;
+            s1.rotate_admin_refresh_session(&oh1, &rot_hash, None, now + TimeDuration::days(1))
+                .await
+        });
+
+        let s2 = store.clone();
+        let b2 = Arc::clone(&barrier);
+        let uid2 = user.id.clone();
+        let tv2 = user.token_version;
+        let t_create = tokio::spawn(async move {
+            b2.wait().await;
+            s2.create_admin_refresh_session(
+                CreateAdminRefreshInput {
+                    user_id: uid2,
+                    expected_token_version: tv2,
+                    token_hash: new_hash,
+                    family_id: None,
+                    auth_method: "password".to_owned(),
+                    oidc_identity_id: None,
+                    family_authenticated_at: now,
+                    created_ip: Some("127.0.0.1".to_owned()),
+                    expires_at: now + TimeDuration::days(1),
+                    prev_refresh_token_hash: Some(old_hash),
+                },
+                None,
+            )
+            .await
+        });
+
+        let (r_rot, r_create) = tokio::join!(t_rot, t_create);
+        let r_rot = r_rot.unwrap();
+        let r_create = r_create.unwrap();
+        if let Err(ref e) = r_rot {
+            assert!(
+                !matches!(e, StoreError::Sqlx(_)),
+                "N02 round {round}: rotate vs create hit SQL error / deadlock: {e:?}"
+            );
+        }
+        assert!(
+            r_create.is_ok(),
+            "N02 round {round}: create_admin_refresh_session must succeed without deadlock: {r_create:?}"
+        );
+    }
+
+    for round in 0..25u32 {
+        let old_hash = hash_token_sha256(&format!("n02-oidc-old-{round}"));
+        let rot_hash = hash_token_sha256(&format!("n02-oidc-rot-{round}"));
+        let new_hash = hash_token_sha256(&format!("n02-oidc-new-{round}"));
+        let code_hash = hash_token_sha256(&format!("n02-oidc-code-{round}"));
+        store
+            .create_admin_refresh_session(
+                CreateAdminRefreshInput {
+                    user_id: user.id.clone(),
+                    expected_token_version: user.token_version,
+                    token_hash: old_hash.clone(),
+                    family_id: None,
+                    auth_method: "password".to_owned(),
+                    oidc_identity_id: None,
+                    family_authenticated_at: now,
+                    created_ip: Some("127.0.0.1".to_owned()),
+                    expires_at: now + TimeDuration::days(1),
+                    prev_refresh_token_hash: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .create_oidc_auth_session(CreateOidcAuthSessionInput {
+                code_hash: code_hash.clone(),
+                provider_id: oidc_prov.id.clone(),
+                state: format!("n02-state-{round}"),
+                nonce: format!("n02-nonce-{round}"),
+                pkce_verifier_plain: format!("n02-pkce-verifier-secret-token-{round}-0123456789"),
+                flow_purpose: "web_login".to_owned(),
+                browser_nonce_hash: None,
+                peer_id: None,
+                device_uuid: None,
+                device_info_json: None,
+                link_user_id: None,
+                link_expected_token_version: None,
+                link_refresh_family_id: None,
+                expires_at: now + TimeDuration::minutes(10),
+            })
+            .await
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let s1 = store.clone();
+        let b1 = Arc::clone(&barrier);
+        let oh1 = old_hash.clone();
+        let t_rot = tokio::spawn(async move {
+            b1.wait().await;
+            s1.rotate_admin_refresh_session(&oh1, &rot_hash, None, now + TimeDuration::days(1))
+                .await
+        });
+
+        let s2 = store.clone();
+        let b2 = Arc::clone(&barrier);
+        let pid2 = oidc_prov.id.clone();
+        let t_oidc = tokio::spawn(async move {
+            b2.wait().await;
+            s2.complete_web_oidc_login(
+                &code_hash,
+                &pid2,
+                &VerifiedIdTokenClaims {
+                    iss: "https://idp-n02.example.com".to_owned(),
+                    sub: "n02-sub-user".to_owned(),
+                    email: Some("n02@example.com".to_owned()),
+                    email_verified: true,
+                    preferred_username: Some("n02_pg_race".to_owned()),
+                    name: None,
+                },
+                &new_hash,
+                now + TimeDuration::days(1),
+                Some("127.0.0.1"),
+                Some(&old_hash),
+            )
+            .await
+        });
+
+        let (r_rot, r_oidc) = tokio::join!(t_rot, t_oidc);
+        let r_rot = r_rot.unwrap();
+        let r_oidc = r_oidc.unwrap();
+        if let Err(ref e) = r_rot {
+            assert!(
+                !matches!(e, StoreError::Sqlx(_)),
+                "N02 round {round}: rotate vs oidc hit SQL error / deadlock: {e:?}"
+            );
+        }
+        assert!(
+            r_oidc.is_ok(),
+            "N02 round {round}: complete_web_oidc_login must succeed without deadlock: {r_oidc:?}"
+        );
+    }
+
+    cleanup_postgres_schema(&base_url, &schema, store).await;
+}

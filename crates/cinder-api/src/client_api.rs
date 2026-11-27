@@ -1,18 +1,24 @@
 use crate::error::ApiError;
 use crate::extract::{ClientAuth, LenientJson, MaybeConnectInfo, extract_client_ip};
-use crate::server::{ApiState, api_not_found};
+use crate::oidc_client::build_oidc_authorization_url;
+use crate::server::{ApiState, api_not_found, apply_no_store_headers};
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
-use cinder_core::{generate_opaque_token, hash_token_sha256, verify_password};
+use cinder_core::{
+    generate_opaque_token, generate_pkce_verifier, hash_token_sha256, pkce_s256_challenge,
+    verify_password,
+};
 use cinder_store::{
-    AddAbPeerInput, AddressBookPeer, AddressBookProfile, AddressBookTag, ConnAuditInput,
-    CreateTokenInput, Device, FileAuditInput, SecurityAuditInput, SysinfoTelemetry,
-    UpdateAbPeerInput, User,
+    AddAbPeerInput, AddressBookPeer, AddressBookProfile, AddressBookTag, AuthChallengePurpose,
+    ClientOidcQueryOutcome, ConnAuditInput, CreateAuthChallengeInput, CreateOidcAuthSessionInput,
+    CreateTokenInput, Device, FileAuditInput, MfaVerifyOutcome, SecurityAuditInput,
+    SysinfoTelemetry, UpdateAbPeerInput, User, VerifyMfaChallengeInput,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +26,8 @@ use time::{Duration, OffsetDateTime};
 use tracing::{debug, warn};
 
 const CLIENT_TOKEN_TTL_DAYS: i64 = 30;
+const CLIENT_TFA_CHALLENGE_TTL_SECS: i64 = 300;
+const CLIENT_OIDC_SESSION_TTL_SECS: i64 = 600;
 const DEFAULT_TAG_COLOR: i64 = 4_280_391_411;
 
 pub fn client_api_router() -> Router<ApiState> {
@@ -29,6 +37,10 @@ pub fn client_api_router() -> Router<ApiState> {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/currentUser", post(current_user))
+        // Native RustDesk OIDC SSO
+        .route("/oidc/auth", post(oidc_auth))
+        .route("/oidc/callback", get(oidc_callback))
+        .route("/oidc/auth-query", get(oidc_auth_query))
         // Unattended host telemetry
         .route("/heartbeat", post(heartbeat))
         .route("/sysinfo", post(sysinfo))
@@ -63,11 +75,18 @@ pub fn client_api_router() -> Router<ApiState> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
+struct UserPayloadInfo {
+    email: String,
+    note: String,
+}
+
+#[derive(Debug, Serialize)]
 struct UserPayload {
     name: String,
     display_name: String,
     email: String,
     note: String,
+    info: UserPayloadInfo,
     avatar: String,
     status: i32,
     is_admin: bool,
@@ -75,11 +94,17 @@ struct UserPayload {
 
 impl From<&User> for UserPayload {
     fn from(u: &User) -> Self {
+        let email = u.email.clone().unwrap_or_default();
+        let note = u.note.clone().unwrap_or_default();
         Self {
             name: u.username.clone(),
             display_name: u.display_name.clone().unwrap_or_default(),
-            email: u.email.clone().unwrap_or_default(),
-            note: u.note.clone().unwrap_or_default(),
+            info: UserPayloadInfo {
+                email: email.clone(),
+                note: note.clone(),
+            },
+            email,
+            note,
             avatar: String::new(),
             status: i32::from(u.is_active),
             is_admin: u.is_admin(),
@@ -89,8 +114,18 @@ impl From<&User> for UserPayload {
 
 #[derive(Debug, Deserialize)]
 struct LoginRequest {
-    username: String,
-    password: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default, rename = "type")]
+    login_type: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default, rename = "verificationCode")]
+    verification_code: Option<String>,
+    #[serde(default, rename = "tfaCode")]
+    tfa_code: Option<String>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -416,8 +451,448 @@ struct AlarmAuditRequest {
 // Authentication Handlers
 // ---------------------------------------------------------------------------
 
-async fn login_options() -> Json<Vec<String>> {
-    Json(Vec::new())
+#[derive(Debug, Deserialize)]
+struct ClientOidcAuthRequest {
+    op: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    uuid: Option<String>,
+    #[serde(default, rename = "deviceInfo")]
+    device_info: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClientOidcCallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClientOidcAuthQuery {
+    code: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    uuid: Option<String>,
+}
+
+async fn login_options(State(state): State<ApiState>) -> Result<Json<Vec<String>>, ApiError> {
+    if state
+        .config
+        .public_web_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        return Ok(Json(Vec::new()));
+    }
+    let providers = state.store.list_enabled_oidc_providers().await?;
+    let options = providers
+        .into_iter()
+        .map(|p| format!("oidc/{}", p.name))
+        .collect();
+    Ok(Json(options))
+}
+
+async fn oidc_auth(
+    State(state): State<ApiState>,
+    LenientJson(req): LenientJson<ClientOidcAuthRequest>,
+) -> Result<Response, ApiError> {
+    let public_web_url = state
+        .config
+        .public_web_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "CINDER_PUBLIC_WEB_URL must be configured to use OIDC SSO".to_owned(),
+            )
+        })?;
+
+    let peer_id = validate_optional_peer_id(req.id, "peer id")?;
+
+    let raw_op = req.op.trim();
+    let provider_name = raw_op.strip_prefix("oidc/").unwrap_or(raw_op).trim();
+    if provider_name.is_empty() {
+        return Err(ApiError::BadRequest(
+            "missing OIDC provider name in op".to_owned(),
+        ));
+    }
+
+    let pws = state
+        .store
+        .get_enabled_oidc_provider_by_name(provider_name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("OIDC provider '{provider_name}' not found")))?;
+
+    let discovery = state
+        .oidc_client
+        .get_discovery(&pws.provider.issuer_url)
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("OIDC discovery failed: {e}")))?;
+
+    let raw_code = generate_opaque_token();
+    let code_hash = hash_token_sha256(&raw_code);
+    let state_tok = generate_opaque_token();
+    let nonce = generate_opaque_token();
+    let pkce_verifier = generate_pkce_verifier();
+    let code_challenge = pkce_s256_challenge(&pkce_verifier);
+    let device_uuid = decode_optional_uuid(req.uuid.as_deref());
+    let device_info_json = req.device_info.as_ref().map(Value::to_string);
+    let expires_at = OffsetDateTime::now_utc() + Duration::seconds(CLIENT_OIDC_SESSION_TTL_SECS);
+
+    state
+        .store
+        .create_oidc_auth_session(CreateOidcAuthSessionInput {
+            code_hash,
+            provider_id: pws.provider.id.clone(),
+            state: state_tok.clone(),
+            nonce: nonce.clone(),
+            pkce_verifier_plain: pkce_verifier,
+            flow_purpose: "client_login".to_owned(),
+            browser_nonce_hash: None,
+            peer_id,
+            device_uuid,
+            device_info_json,
+            link_user_id: None,
+            link_expected_token_version: None,
+            link_refresh_family_id: None,
+            expires_at,
+        })
+        .await?;
+
+    let redirect_uri = format!("{}/api/oidc/callback", public_web_url.trim_end_matches('/'));
+    let scopes = pws
+        .provider
+        .scopes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("openid email profile");
+    let authorization_url = build_oidc_authorization_url(
+        &discovery.authorization_endpoint,
+        &pws.provider.client_id,
+        &redirect_uri,
+        scopes,
+        &state_tok,
+        &nonce,
+        &code_challenge,
+    )
+    .map_err(|e| ApiError::BadRequest(format!("invalid OIDC authorization endpoint: {e}")))?;
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({
+            "code": raw_code,
+            "url": authorization_url,
+        })),
+    )
+        .into_response();
+    apply_no_store_headers(&mut resp);
+    Ok(resp)
+}
+
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn render_client_oidc_html(status: StatusCode, title: &str, message: &str) -> Response {
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:480px;margin:4rem auto;padding:1.5rem;background:#0e1116;color:#e6edf3;border:1px solid #30363d;border-radius:12px;\"><h2 style=\"margin-top:0;\">{}</h2><p style=\"color:#9aa4b2;\">{}</p></body></html>",
+        escape_html(title),
+        escape_html(title),
+        escape_html(message),
+    );
+    let mut resp = (status, Html(body)).into_response();
+    apply_no_store_headers(&mut resp);
+    resp
+}
+
+async fn oidc_callback(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
+    Query(query): Query<ClientOidcCallbackQuery>,
+) -> Response {
+    let Some(raw_state) = query
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return render_client_oidc_html(
+            StatusCode::BAD_REQUEST,
+            "Sign-In Failed",
+            "Missing OIDC state parameter.",
+        );
+    };
+
+    let session = match state
+        .store
+        .get_pending_oidc_session_by_state(raw_state, &["client_login"])
+        .await
+    {
+        Ok(Some(s)) => s,
+        _ => {
+            return render_client_oidc_html(
+                StatusCode::BAD_REQUEST,
+                "Sign-In Failed",
+                "This OIDC sign-in session is invalid or has expired. Please start sign-in again from the RustDesk client.",
+            );
+        }
+    };
+
+    if let Some(idp_err) = query
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let reason = match query.error_description.as_deref() {
+            Some(desc) if !desc.trim().is_empty() => format!("{idp_err}: {}", desc.trim()),
+            _ => idp_err.to_owned(),
+        };
+        let _ = state
+            .store
+            .fail_oidc_session(&session.code_hash, &reason)
+            .await;
+        return render_client_oidc_html(
+            StatusCode::BAD_REQUEST,
+            "Sign-In Denied",
+            "The identity provider declined the sign-in request.",
+        );
+    }
+
+    let Some(auth_code) = query
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        let _ = state
+            .store
+            .fail_oidc_session(&session.code_hash, "missing authorization code")
+            .await;
+        return render_client_oidc_html(
+            StatusCode::BAD_REQUEST,
+            "Sign-In Failed",
+            "Missing authorization code from identity provider.",
+        );
+    };
+
+    let Some(public_web_url) = state
+        .config
+        .public_web_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        let _ = state
+            .store
+            .fail_oidc_session(&session.code_hash, "public_web_url not configured")
+            .await;
+        return render_client_oidc_html(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Sign-In Failed",
+            "Server OIDC callback URL is not configured.",
+        );
+    };
+
+    let pws = match state
+        .store
+        .get_oidc_provider_with_secret(&session.provider_id)
+        .await
+    {
+        Ok(Some(p)) if p.provider.is_enabled => p,
+        _ => {
+            let _ = state
+                .store
+                .fail_oidc_session(&session.code_hash, "OIDC provider disabled or removed")
+                .await;
+            return render_client_oidc_html(
+                StatusCode::BAD_REQUEST,
+                "Sign-In Failed",
+                "This OIDC provider is no longer enabled.",
+            );
+        }
+    };
+
+    let discovery = match state
+        .oidc_client
+        .get_discovery(&pws.provider.issuer_url)
+        .await
+    {
+        Ok(d) => d,
+        Err(err) => {
+            let _ = state
+                .store
+                .fail_oidc_session(&session.code_hash, &err.to_string())
+                .await;
+            return render_client_oidc_html(
+                StatusCode::BAD_GATEWAY,
+                "Sign-In Failed",
+                "Failed to contact the identity provider.",
+            );
+        }
+    };
+
+    let redirect_uri = format!("{}/api/oidc/callback", public_web_url.trim_end_matches('/'));
+    let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+    let secret_opt = if pws.client_secret.is_empty() {
+        None
+    } else {
+        Some(pws.client_secret.as_str())
+    };
+
+    let claims = match state
+        .oidc_client
+        .exchange_and_verify_id_token_with_auth_method(
+            &discovery,
+            &pws.provider.client_id,
+            secret_opt,
+            pws.provider.token_endpoint_auth_method.as_deref(),
+            &redirect_uri,
+            auth_code,
+            &session.pkce_verifier_plain,
+            &pws.provider.issuer_url,
+            &session.nonce,
+            now_unix,
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(error = %err, provider_id = %pws.provider.id, "client OIDC token verification failed");
+            let _ = state
+                .store
+                .fail_oidc_session(&session.code_hash, &err.to_string())
+                .await;
+            return render_client_oidc_html(
+                StatusCode::BAD_REQUEST,
+                "Sign-In Failed",
+                "Identity token verification failed.",
+            );
+        }
+    };
+
+    let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    match state
+        .store
+        .authorize_client_oidc_session(
+            &session.code_hash,
+            &pws.provider.id,
+            &claims,
+            client_ip.as_deref(),
+        )
+        .await
+    {
+        Ok(_) => render_client_oidc_html(
+            StatusCode::OK,
+            "Sign-In Complete",
+            "Authentication succeeded. You may close this window and return to the RustDesk client.",
+        ),
+        Err(err) => {
+            let _ = state
+                .store
+                .fail_oidc_session(&session.code_hash, &err.to_string())
+                .await;
+            render_client_oidc_html(
+                StatusCode::FORBIDDEN,
+                "Sign-In Not Permitted",
+                "Your identity could not be authorized for a CinderDesk account. Contact your administrator.",
+            )
+        }
+    }
+}
+
+async fn oidc_auth_query(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
+    Query(query): Query<ClientOidcAuthQuery>,
+) -> Result<Response, ApiError> {
+    let raw_code = query.code.trim();
+    if raw_code.is_empty() {
+        return Err(ApiError::BadRequest("missing code parameter".to_owned()));
+    }
+
+    let code_hash = hash_token_sha256(raw_code);
+    let peer_id_owned = validate_optional_peer_id(query.id, "peer id")?;
+    let peer_id = peer_id_owned.as_deref();
+    let device_uuid = decode_optional_uuid(query.uuid.as_deref());
+    let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+
+    let raw_token = generate_opaque_token();
+    let token_hash = hash_token_sha256(&raw_token);
+    let expires_at = OffsetDateTime::now_utc() + Duration::days(CLIENT_TOKEN_TTL_DAYS);
+
+    let outcome = state
+        .store
+        .query_client_oidc_session(
+            &code_hash,
+            peer_id,
+            device_uuid.as_deref(),
+            &token_hash,
+            expires_at,
+            client_ip.as_deref(),
+        )
+        .await?;
+
+    let mut resp = match outcome {
+        ClientOidcQueryOutcome::Pending => (
+            StatusCode::OK,
+            Json(json!({ "error": "No authed oidc is found" })),
+        )
+            .into_response(),
+        ClientOidcQueryOutcome::Authenticated(user) => (
+            StatusCode::OK,
+            Json(LoginResponse {
+                response_type: "access_token",
+                access_token: raw_token,
+                user: UserPayload::from(user.as_ref()),
+            }),
+        )
+            .into_response(),
+        ClientOidcQueryOutcome::Failed(reason) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response()
+        }
+        ClientOidcQueryOutcome::Expired => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "OIDC sign-in session expired" })),
+        )
+            .into_response(),
+        ClientOidcQueryOutcome::AlreadyConsumed => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "OIDC sign-in session already consumed" })),
+        )
+            .into_response(),
+    };
+    apply_no_store_headers(&mut resp);
+    Ok(resp)
+}
+
+fn forced_password_change_error(state: &ApiState) -> ApiError {
+    let msg = match state.config.public_web_url.as_deref() {
+        Some(base) => format!(
+            "Password change required before signing in. Please sign in at {base}/login to set a new password."
+        ),
+        None => "Password change required before signing in. Please sign in to the CinderDesk Web Console to set a new password.".to_owned(),
+    };
+    ApiError::Forbidden(msg)
 }
 
 async fn login(
@@ -425,47 +900,247 @@ async fn login(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     LenientJson(req): LenientJson<LoginRequest>,
-) -> Result<Json<LoginResponse>, ApiError> {
-    let username = req.username.trim();
-    if username.is_empty() || req.password.is_empty() {
+) -> Result<Response, ApiError> {
+    let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    let peer_id = validate_optional_peer_id(req.id, "peer id")?;
+    let device_uuid = decode_optional_uuid(req.uuid.as_deref());
+    let device_info_json = req.device_info.as_ref().map(Value::to_string);
+
+    // P2-5 Round 2: TOTP verification (`type: "email_code" | "tfa_code"` or non-empty `secret`).
+    let secret_opt = req
+        .secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_tfa_round2 = matches!(req.login_type.as_deref(), Some("email_code" | "tfa_code"))
+        || secret_opt.is_some();
+
+    if is_tfa_round2 {
+        let raw_secret = secret_opt.ok_or_else(|| {
+            ApiError::BadRequest("missing challenge secret for 2FA verification".to_owned())
+        })?;
+        let vc = req
+            .verification_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tc = req
+            .tfa_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let code = match (vc, tc) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(ApiError::BadRequest(
+                    "verificationCode and tfaCode must match when both are provided".to_owned(),
+                ));
+            }
+            (Some(a), _) | (None, Some(a)) => a.to_owned(),
+            (None, None) => {
+                return Err(ApiError::BadRequest(
+                    "verificationCode or tfaCode is required".to_owned(),
+                ));
+            }
+        };
+
+        let expected_username = req
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let challenge_hash = hash_token_sha256(raw_secret);
+        let outcome = match state
+            .store
+            .verify_mfa_challenge(VerifyMfaChallengeInput {
+                token_hash: challenge_hash,
+                expected_purpose: AuthChallengePurpose::ClientTfa,
+                code,
+                allow_recovery_code: false,
+                expected_username,
+                expected_peer_id: peer_id.clone(),
+                expected_device_uuid: device_uuid.clone(),
+                actor_ip: client_ip.clone(),
+            })
+            .await
+        {
+            Ok(o) => o,
+            Err(cinder_store::StoreError::NotFound(_))
+            | Err(cinder_store::StoreError::Forbidden(_)) => {
+                return Err(ApiError::Unauthorized(
+                    "Invalid or expired 2FA challenge".to_owned(),
+                ));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        };
+
+        let (user, challenge) = match outcome {
+            MfaVerifyOutcome::Verified {
+                user, challenge, ..
+            } => (*user, *challenge),
+            MfaVerifyOutcome::InvalidCode => {
+                return Err(ApiError::Unauthorized(
+                    "Invalid 2FA verification code".to_owned(),
+                ));
+            }
+            MfaVerifyOutcome::LockedOut { locked_until } => {
+                let secs = (locked_until - OffsetDateTime::now_utc())
+                    .whole_seconds()
+                    .max(1);
+                return Err(ApiError::TooManyRequests(format!(
+                    "Too many failed 2FA attempts; try again in {secs} seconds"
+                )));
+            }
+        };
+
+        // Post-TOTP forced password change gate: NEVER issue a client bearer token.
+        if user.must_change_password {
+            return Err(forced_password_change_error(&state));
+        }
+
+        let raw_token = generate_opaque_token();
+        let token_hash = hash_token_sha256(&raw_token);
+        let expires_at = OffsetDateTime::now_utc() + Duration::days(CLIENT_TOKEN_TTL_DAYS);
+
+        match state
+            .store
+            .create_access_token(CreateTokenInput {
+                user_id: user.id.clone(),
+                expected_token_version: user.token_version,
+                token_hash,
+                scope: "client".to_owned(),
+                peer_id: peer_id.or(challenge.peer_id),
+                device_uuid: device_uuid.or(challenge.device_uuid),
+                device_info_json: device_info_json.or(challenge.device_info_json),
+                created_ip: client_ip.clone(),
+                expires_at,
+            })
+            .await
+        {
+            Ok(_) => {}
+            Err(cinder_store::StoreError::Forbidden(_)) => {
+                return Err(ApiError::Unauthorized(
+                    "Account credentials or status changed during login".to_owned(),
+                ));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        }
+
+        let audit_meta = json!({ "mfa": "totp" }).to_string();
+        let _ = state
+            .store
+            .record_security_audit(SecurityAuditInput {
+                event_type: "auth.client_login",
+                actor_user_id: Some(&user.id),
+                actor_username: Some(&user.username),
+                actor_ip: client_ip.as_deref(),
+                target_type: Some("user"),
+                target_id: Some(&user.id),
+                metadata_json: Some(&audit_meta),
+            })
+            .await;
+
+        let mut resp = (
+            StatusCode::OK,
+            Json(LoginResponse {
+                response_type: "access_token",
+                access_token: raw_token,
+                user: UserPayload::from(&user),
+            }),
+        )
+            .into_response();
+        apply_no_store_headers(&mut resp);
+        return Ok(resp);
+    }
+
+    // Round 1: Username + Password authentication (N08: rate-limited + constant-time Argon2).
+    let username = req.username.as_deref().map(str::trim).unwrap_or("");
+    let password_plain = req.password.unwrap_or_default();
+    if username.is_empty() || password_plain.is_empty() {
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_owned(),
         ));
     }
 
-    let user = state
-        .store
-        .get_user_by_username(username)
-        .await?
-        .ok_or_else(|| ApiError::Unauthorized("Invalid username or password".to_owned()))?;
-
-    if !user.is_active {
-        return Err(ApiError::Unauthorized("Account is disabled".to_owned()));
+    let username_norm = username.to_ascii_lowercase();
+    if let Err(retry_secs) = state
+        .login_rate_limiter
+        .check(&username_norm, client_ip.as_deref())
+    {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many failed login attempts; try again in {retry_secs} seconds"
+        )));
     }
 
-    let Some(stored_hash) = user.password_hash.clone() else {
+    let user_opt = state.store.get_user_by_username(username).await?;
+    let (candidate_user, hash_to_verify, can_authenticate) = match user_opt {
+        Some(u) if u.is_active && u.password_hash.is_some() => {
+            let h = u.password_hash.clone().unwrap_or_default();
+            (Some(u), h, true)
+        }
+        _ => (
+            None,
+            crate::rate_limit::dummy_password_hash().to_owned(),
+            false,
+        ),
+    };
+
+    let verified =
+        tokio::task::spawn_blocking(move || verify_password(&password_plain, &hash_to_verify))
+            .await
+            .map_err(|e| ApiError::Internal(format!("password verification task failed: {e}")))?;
+
+    let Some(user) = candidate_user.filter(|_| can_authenticate && verified) else {
+        state
+            .login_rate_limiter
+            .record_failure(&username_norm, client_ip.as_deref());
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_owned(),
         ));
     };
+    state.login_rate_limiter.record_success(&username_norm);
 
-    let password_plain = req.password;
-    let verified =
-        tokio::task::spawn_blocking(move || verify_password(&password_plain, &stored_hash))
-            .await
-            .map_err(|e| ApiError::Internal(format!("password verification task failed: {e}")))?;
+    // P2-5 Round 1 -> Challenge for TOTP-enabled users (precedes must_change_password!).
+    if user.totp_enabled {
+        let raw_challenge = generate_opaque_token();
+        let challenge_hash = hash_token_sha256(&raw_challenge);
+        let challenge_exp =
+            OffsetDateTime::now_utc() + Duration::seconds(CLIENT_TFA_CHALLENGE_TTL_SECS);
+        state
+            .store
+            .create_auth_challenge(CreateAuthChallengeInput {
+                purpose: AuthChallengePurpose::ClientTfa,
+                token_hash: challenge_hash,
+                user_id: user.id.clone(),
+                expected_token_version: user.token_version,
+                peer_id,
+                device_uuid,
+                device_info_json,
+                expires_at: challenge_exp,
+            })
+            .await?;
 
-    if !verified {
-        return Err(ApiError::Unauthorized(
-            "Invalid username or password".to_owned(),
-        ));
+        let mut resp = (
+            StatusCode::OK,
+            Json(json!({
+                "type": "email_check",
+                "tfa_type": "tfa_check",
+                "secret": raw_challenge,
+            })),
+        )
+            .into_response();
+        apply_no_store_headers(&mut resp);
+        return Ok(resp);
+    }
+
+    // P2-2: Enforce forced first-login password change on RustDesk client login.
+    if user.must_change_password {
+        return Err(forced_password_change_error(&state));
     }
 
     let raw_token = generate_opaque_token();
     let token_hash = hash_token_sha256(&raw_token);
-    let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
-    let device_uuid = decode_optional_uuid(req.uuid.as_deref());
-    let device_info_json = req.device_info.as_ref().map(Value::to_string);
     let expires_at = OffsetDateTime::now_utc() + Duration::days(CLIENT_TOKEN_TTL_DAYS);
 
     match state
@@ -475,7 +1150,7 @@ async fn login(
             expected_token_version: user.token_version,
             token_hash,
             scope: "client".to_owned(),
-            peer_id: req.id.filter(|s| !s.trim().is_empty()),
+            peer_id,
             device_uuid,
             device_info_json,
             created_ip: client_ip.clone(),
@@ -505,11 +1180,17 @@ async fn login(
         })
         .await;
 
-    Ok(Json(LoginResponse {
-        response_type: "access_token",
-        access_token: raw_token,
-        user: UserPayload::from(&user),
-    }))
+    let mut resp = (
+        StatusCode::OK,
+        Json(LoginResponse {
+            response_type: "access_token",
+            access_token: raw_token,
+            user: UserPayload::from(&user),
+        }),
+    )
+        .into_response();
+    apply_no_store_headers(&mut resp);
+    Ok(resp)
 }
 
 async fn logout(
@@ -519,7 +1200,15 @@ async fn logout(
     auth: ClientAuth,
 ) -> Result<Json<Value>, ApiError> {
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
-    state.store.revoke_token_by_hash(&auth.token_hash).await?;
+    if let Some((token_id, user_id)) = state
+        .store
+        .revoke_token_by_hash_returning(&auth.token_hash)
+        .await?
+    {
+        state
+            .hub
+            .emit_authz(cinder_core::AuthzEvent::TokenRevoked { token_id, user_id });
+    }
     let _ = state
         .store
         .record_security_audit(SecurityAuditInput {
@@ -766,13 +1455,17 @@ async fn ab_peer_add(
     Path(guid): Path<String>,
     LenientJson(req): LenientJson<AbPeerWriteRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
+    let peer_id = req.id.trim().to_owned();
+    if peer_id.is_empty() || peer_id.len() > 100 {
+        return Err(ApiError::BadRequest("invalid peer id".to_owned()));
+    }
     state
         .store
         .add_ab_peer(
             &auth.auth.user,
             &guid,
             AddAbPeerInput {
-                peer_id: req.id,
+                peer_id,
                 alias: req.alias,
                 username: req.username,
                 hostname: req.hostname,
@@ -797,13 +1490,17 @@ async fn ab_peer_update(
     Path(guid): Path<String>,
     LenientJson(req): LenientJson<AbPeerWriteRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
+    let peer_id = req.id.trim().to_owned();
+    if peer_id.is_empty() || peer_id.len() > 100 {
+        return Err(ApiError::BadRequest("invalid peer id".to_owned()));
+    }
     state
         .store
         .update_ab_peer(
             &auth.auth.user,
             &guid,
             UpdateAbPeerInput {
-                peer_id: req.id,
+                peer_id,
                 alias: req.alias,
                 username: req.username,
                 hostname: req.hostname,
@@ -900,6 +1597,39 @@ async fn ab_tag_delete(
 // Host Audit Ingestion Handlers (/api/audit/*)
 // ---------------------------------------------------------------------------
 
+const MAX_AUDIT_INFO_BYTES: usize = 16 * 1024;
+const MAX_AUDIT_PATH_BYTES: usize = 4 * 1024;
+const MAX_AUDIT_SHORT_FIELD_BYTES: usize = 256;
+
+fn validate_optional_peer_id(raw: Option<String>, field: &str) -> Result<Option<String>, ApiError> {
+    match raw {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if trimmed.len() > 100 {
+                Err(ApiError::BadRequest(format!(
+                    "invalid {field}: exceeds maximum length of 100 bytes"
+                )))
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+fn check_field_max_bytes(val: Option<&str>, max_bytes: usize, field: &str) -> Result<(), ApiError> {
+    if let Some(s) = val
+        && s.len() > max_bytes
+    {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "audit field '{field}' exceeds maximum size of {max_bytes} bytes"
+        )));
+    }
+    Ok(())
+}
+
 async fn audit_conn(
     State(state): State<ApiState>,
     LenientJson(req): LenientJson<ConnAuditRequest>,
@@ -909,16 +1639,42 @@ async fn audit_conn(
         return Err(ApiError::BadRequest("invalid peer id".to_owned()));
     }
 
-    let (source_peer_id, source_name) = match req.peer {
+    let (source_peer_id_raw, source_name) = match req.peer {
         Some(items) => (
             items.first().cloned().filter(|s| !s.is_empty()),
             items.get(1).cloned().filter(|s| !s.is_empty()),
         ),
         None => (None, None),
     };
+    let source_peer_id = validate_optional_peer_id(source_peer_id_raw, "source peer id")?;
     // Strictly preserve the connecting peer IP reported by the host (never substitute
     // the reporting host's own HTTP egress address).
     let source_ip = clean_opt(req.ip);
+    let conn_id = value_to_opt_string(req.conn_id);
+    let session_id = value_to_opt_string(req.session_id);
+    let client_nonce = value_to_opt_string(req.nonce);
+    let action = clean_opt(req.action);
+    let info_json = value_to_opt_json_string(req.info);
+
+    check_field_max_bytes(conn_id.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "conn_id")?;
+    check_field_max_bytes(
+        session_id.as_deref(),
+        MAX_AUDIT_SHORT_FIELD_BYTES,
+        "session_id",
+    )?;
+    check_field_max_bytes(
+        client_nonce.as_deref(),
+        MAX_AUDIT_SHORT_FIELD_BYTES,
+        "nonce",
+    )?;
+    check_field_max_bytes(action.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "action")?;
+    check_field_max_bytes(
+        source_name.as_deref(),
+        MAX_AUDIT_SHORT_FIELD_BYTES,
+        "source_name",
+    )?;
+    check_field_max_bytes(source_ip.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "ip")?;
+    check_field_max_bytes(info_json.as_deref(), MAX_AUDIT_INFO_BYTES, "info")?;
 
     if let Some(ct) = req.conn_type
         && i16::try_from(ct).is_err()
@@ -928,21 +1684,28 @@ async fn audit_conn(
         )));
     }
 
+    let inferred_mode = state
+        .hub
+        .infer_recent_transport_mode(&target_peer_id, source_ip.as_deref());
+
     state
         .store
-        .record_conn_audit(ConnAuditInput {
-            target_peer_id,
-            target_hw_uuid: decode_optional_uuid(req.uuid.as_deref()),
-            conn_id: value_to_opt_string(req.conn_id),
-            session_id: value_to_opt_string(req.session_id),
-            client_nonce: value_to_opt_string(req.nonce),
-            conn_type: req.conn_type,
-            action: clean_opt(req.action),
-            source_peer_id,
-            source_name,
-            source_ip,
-            info_json: value_to_opt_json_string(req.info),
-        })
+        .record_conn_audit_with_mode(
+            ConnAuditInput {
+                target_peer_id,
+                target_hw_uuid: decode_optional_uuid(req.uuid.as_deref()),
+                conn_id,
+                session_id,
+                client_nonce,
+                conn_type: req.conn_type,
+                action,
+                source_peer_id,
+                source_name,
+                source_ip,
+                info_json,
+            },
+            inferred_mode,
+        )
         .await?;
 
     // Official `connection.rs:1702` treats any non-empty 2xx body as an error and retries.
@@ -957,23 +1720,38 @@ async fn audit_file(
     if target_peer_id.is_empty() || target_peer_id.len() > 100 {
         return Err(ApiError::BadRequest("invalid peer id".to_owned()));
     }
+    let source_peer_id = validate_optional_peer_id(req.peer_id, "source peer id")?;
     // F15: Official RustDesk `connection.rs:1598` embeds the connecting peer IP inside
     // `info` (JSON string or object) under `"ip"`. Never fall back to the reporting host's HTTP IP.
     let source_ip = clean_opt(req.ip).or_else(|| extract_ip_from_audit_info(req.info.as_ref()));
+    let conn_id = value_to_opt_string(req.conn_id);
+    let client_nonce = value_to_opt_string(req.nonce);
+    let path = req.path.unwrap_or_default();
+    let files_json = value_to_opt_json_string(req.info);
+
+    check_field_max_bytes(conn_id.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "conn_id")?;
+    check_field_max_bytes(
+        client_nonce.as_deref(),
+        MAX_AUDIT_SHORT_FIELD_BYTES,
+        "nonce",
+    )?;
+    check_field_max_bytes(source_ip.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "ip")?;
+    check_field_max_bytes(Some(path.as_str()), MAX_AUDIT_PATH_BYTES, "path")?;
+    check_field_max_bytes(files_json.as_deref(), MAX_AUDIT_INFO_BYTES, "info")?;
 
     state
         .store
         .record_file_audit(FileAuditInput {
             target_peer_id,
             target_hw_uuid: decode_optional_uuid(req.uuid.as_deref()),
-            conn_id: value_to_opt_string(req.conn_id),
-            client_nonce: value_to_opt_string(req.nonce),
-            source_peer_id: clean_opt(req.peer_id),
+            conn_id,
+            client_nonce,
+            source_peer_id,
             source_ip,
             direction: req.direction.unwrap_or(0),
             is_file: req.is_file.unwrap_or(true),
-            path: req.path.unwrap_or_default(),
-            files_json: value_to_opt_json_string(req.info),
+            path,
+            files_json,
         })
         .await?;
 
@@ -987,13 +1765,34 @@ async fn audit_alarm(
     LenientJson(req): LenientJson<AlarmAuditRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
-    let target_peer_id = clean_opt(req.id);
+    let rate_key = client_ip.as_deref().unwrap_or("unknown");
+    if let Err(retry_secs) = state.alarm_rate_limiter.check_and_record(rate_key) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many alarm audit requests; try again in {retry_secs} seconds"
+        )));
+    }
+
+    let target_peer_id = validate_optional_peer_id(req.id, "peer id")?;
+    let conn_id = value_to_opt_string(req.conn_id);
+    let nonce = value_to_opt_string(req.nonce);
+    let info_serialized = req.info.as_ref().map(Value::to_string);
+    check_field_max_bytes(conn_id.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "conn_id")?;
+    check_field_max_bytes(nonce.as_deref(), MAX_AUDIT_SHORT_FIELD_BYTES, "nonce")?;
+    check_field_max_bytes(info_serialized.as_deref(), MAX_AUDIT_INFO_BYTES, "info")?;
+
     let metadata = json!({
         "typ": req.typ,
-        "conn_id": value_to_opt_string(req.conn_id),
-        "nonce": value_to_opt_string(req.nonce),
+        "conn_id": conn_id,
+        "nonce": nonce,
         "info": req.info,
     });
+    let metadata_str = metadata.to_string();
+    if metadata_str.len() > MAX_AUDIT_INFO_BYTES + 1024 {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "alarm metadata exceeds maximum size of {} bytes",
+            MAX_AUDIT_INFO_BYTES + 1024
+        )));
+    }
     if let Err(err) = state
         .store
         .record_security_audit(SecurityAuditInput {
@@ -1003,7 +1802,7 @@ async fn audit_alarm(
             actor_ip: client_ip.as_deref(),
             target_type: Some("device"),
             target_id: target_peer_id.as_deref(),
-            metadata_json: Some(&metadata.to_string()),
+            metadata_json: Some(&metadata_str),
         })
         .await
     {

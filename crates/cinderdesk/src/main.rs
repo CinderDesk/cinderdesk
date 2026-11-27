@@ -4,14 +4,16 @@ mod doctor;
 
 use cinder_api::{ApiServer, ApiState, MetricsServer, install_prometheus_recorder};
 use cinder_core::{
-    AllowAllHook, ApiConfig, MasterKey, MetricsConfig, RelayConfig, RuntimeHub, ServerKeys,
-    ServerSetupInfo, SignalConfig, hash_password,
+    ApiConfig, MasterKey, MetricsConfig, RelayConfig, RuntimeHub, ServerKeys, ServerSetupInfo,
+    SignalConfig, hash_password, validate_long_term_password, validate_public_web_url,
+    validate_temporary_password,
 };
 use cinder_relay::RelayServer;
 use cinder_signal::SignalServer;
-use cinder_store::{CreateUserInput, PgLockMonitorOutcome, Store};
+use cinder_store::{CreateUserInput, PgLockMonitorOutcome, SecurityAuditInput, Store};
 use clap::{Args, Parser, Subcommand};
 use doctor::{DoctorConfig, run_doctor};
+use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 const PRESENCE_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+const PRUNER_STARTUP_GRACE: Duration = Duration::from_secs(15 * 60);
+const PRUNER_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -134,6 +138,14 @@ enum Command {
         #[arg(long, env = "CINDER_PUBLIC_HOST")]
         public_host: Option<String>,
 
+        /// Optional external Web Console base URL (e.g. https://rd.example.com) used for forced-password-change hints and OIDC callbacks
+        #[arg(long, env = "CINDER_PUBLIC_WEB_URL")]
+        public_web_url: Option<String>,
+
+        /// Comma-separated exact OIDC IdP hostnames permitted to resolve to private/loopback IPs (for internal corporate IdPs)
+        #[arg(long, env = "CINDER_OIDC_ALLOW_PRIVATE_HOSTS", value_delimiter = ',')]
+        oidc_allow_private_hosts: Vec<String>,
+
         /// Comma-separated relay servers advertised to clients (overrides --public-host)
         #[arg(long, env = "CINDER_RELAY_SERVERS", value_delimiter = ',')]
         relay_servers: Vec<String>,
@@ -242,8 +254,17 @@ enum UserCommand {
         #[arg(long)]
         username: String,
 
+        /// Password (prefer --password-stdin or interactive hidden prompt to avoid shell history)
         #[arg(long)]
-        password: String,
+        password: Option<String>,
+
+        /// Read password from stdin (first line, trailing CR/LF trimmed)
+        #[arg(long, default_value_t = false)]
+        password_stdin: bool,
+
+        /// Require user to change password on first login (uses temporary initial password rules)
+        #[arg(long, default_value_t = false)]
+        must_change_password: bool,
 
         /// User role: admin, operator, or user
         #[arg(long, default_value = "user")]
@@ -254,6 +275,37 @@ enum UserCommand {
 
         #[arg(long)]
         display_name: Option<String>,
+    },
+
+    /// Reset/set a local user's password (revokes all existing sessions and tokens)
+    SetPassword {
+        #[command(flatten)]
+        storage: StorageArgs,
+
+        #[arg(long)]
+        username: String,
+
+        /// New password (prefer --password-stdin or interactive hidden prompt)
+        #[arg(long)]
+        password: Option<String>,
+
+        /// Read password from stdin (first line, trailing CR/LF trimmed)
+        #[arg(long, default_value_t = false)]
+        password_stdin: bool,
+
+        /// Require user to change password on next login (uses temporary initial password rules)
+        #[arg(long, default_value_t = false)]
+        must_change_password: bool,
+    },
+
+    /// Reset (disable) a user's TOTP 2FA and revoke all active sessions and MFA challenges
+    #[command(name = "reset-2fa")]
+    Reset2fa {
+        #[command(flatten)]
+        storage: StorageArgs,
+
+        #[arg(long)]
+        username: String,
     },
 }
 
@@ -511,29 +563,139 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     storage,
                     username,
                     password,
+                    password_stdin,
+                    must_change_password,
                     role,
                     email,
                     display_name,
                 },
         } => {
-            if password.len() < 8 {
-                return Err("password must be at least 8 characters".into());
-            }
+            let plain_password = read_cli_password(password, password_stdin, "Password")?;
             let (store, _key) = open_and_migrate_store(&storage).await?;
-            let password_hash = hash_password(&password)?;
-            let user = store
-                .create_user(CreateUserInput {
+            if must_change_password {
+                validate_temporary_password(&plain_password, Some(&username))?;
+            } else {
+                let policy = store.get_password_policy().await?;
+                validate_long_term_password(&plain_password, Some(&username), &policy)?;
+            }
+            let password_hash = hash_password(&plain_password)?;
+            let meta = serde_json::json!({
+                "source": "cli",
+                "username": username,
+                "role": role,
+                "must_change_password": must_change_password,
+            })
+            .to_string();
+            let create_input = CreateUserInput {
+                username,
+                email,
+                display_name,
+                password_hash: Some(password_hash),
+                role,
+                note: None,
+            };
+            let audit = Some(SecurityAuditInput {
+                event_type: "user.created",
+                actor_user_id: None,
+                actor_username: Some("cli"),
+                actor_ip: None,
+                target_type: Some("user"),
+                target_id: None,
+                metadata_json: Some(&meta),
+            });
+            let user = if must_change_password {
+                store
+                    .create_user_with_options(create_input, true, None, audit)
+                    .await?
+            } else {
+                store.create_user_with_audit(create_input, audit).await?
+            };
+            println!(
+                "Created user '{}' (id={}, role={}, must_change_password={})",
+                user.username, user.id, user.role, user.must_change_password
+            );
+            store.close().await;
+            Ok(())
+        }
+
+        Command::User {
+            action:
+                UserCommand::SetPassword {
+                    storage,
                     username,
-                    email,
-                    display_name,
-                    password_hash: Some(password_hash),
-                    role,
-                    note: None,
-                })
+                    password,
+                    password_stdin,
+                    must_change_password,
+                },
+        } => {
+            let plain_password = read_cli_password(password, password_stdin, "New password")?;
+            let (store, _key) = open_and_migrate_store(&storage).await?;
+            let target = store
+                .get_user_by_username(&username)
+                .await?
+                .ok_or_else(|| format!("user '{username}' not found"))?;
+            if must_change_password {
+                validate_temporary_password(&plain_password, Some(&target.username))?;
+            } else {
+                let policy = store.get_password_policy().await?;
+                validate_long_term_password(&plain_password, Some(&target.username), &policy)?;
+            }
+            let new_hash = hash_password(&plain_password)?;
+            let meta = serde_json::json!({
+                "source": "cli",
+                "must_change_password": must_change_password,
+            })
+            .to_string();
+            let updated = store
+                .reset_user_password_admin(
+                    &target.id,
+                    &new_hash,
+                    must_change_password,
+                    Some(SecurityAuditInput {
+                        event_type: "user.password_reset",
+                        actor_user_id: None,
+                        actor_username: Some("cli"),
+                        actor_ip: None,
+                        target_type: Some("user"),
+                        target_id: Some(&target.id),
+                        metadata_json: Some(&meta),
+                    }),
+                )
                 .await?;
             println!(
-                "Created user '{}' (id={}, role={})",
-                user.username, user.id, user.role
+                "Updated password for '{}' (id={}, token_version={}, must_change_password={}); all prior sessions revoked",
+                updated.username, updated.id, updated.token_version, updated.must_change_password
+            );
+            store.close().await;
+            Ok(())
+        }
+
+        Command::User {
+            action: UserCommand::Reset2fa { storage, username },
+        } => {
+            let (store, _key) = open_and_migrate_store(&storage).await?;
+            let target = store
+                .get_user_by_username(&username)
+                .await?
+                .ok_or_else(|| format!("user '{username}' not found"))?;
+            let meta = serde_json::json!({ "source": "cli" }).to_string();
+            let updated = store
+                .reset_user_totp_admin(
+                    &target.id,
+                    Some(SecurityAuditInput {
+                        event_type: "user.2fa_reset",
+                        actor_user_id: None,
+                        actor_username: Some("cli"),
+                        actor_ip: None,
+                        target_type: Some("user"),
+                        target_id: Some(&target.id),
+                        metadata_json: Some(&meta),
+                    }),
+                )
+                .await?;
+            println!(
+                "Reset TOTP 2FA for '{}' (id={}, token_version={}); all prior sessions revoked",
+                updated.username, updated.id, updated.token_version
             );
             store.close().await;
             Ok(())
@@ -582,12 +744,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             rendezvous_port,
             relay_port,
             public_host,
+            public_web_url,
+            oidc_allow_private_hosts,
             relay_servers,
             always_use_relay,
             relay_arrival_grace_ms,
             bootstrap_admin_user,
             bootstrap_admin_password,
         } => {
+            let validated_public_web_url = match public_web_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(validate_public_web_url(raw)?),
+                None => None,
+            };
+
             // N11: Install Prometheus recorder BEFORE acquiring PG leader lock so initial
             // `cinder_pg_leader_lock_held=1` is captured immediately from startup.
             let prom_handle = if !disable_metrics {
@@ -623,6 +796,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let jwt_signer = master_key.admin_jwt_signer()?;
+
+            // P2-2: Idempotently initialize default system settings (e.g. `audit.retention_days = 90`
+            // on fresh/empty DBs) strictly AFTER migrations and BEFORE bootstrap/pruner.
+            store.ensure_default_system_settings().await?;
 
             if let (Some(user), Some(pass)) = (
                 bootstrap_admin_user
@@ -684,6 +861,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 api_port,
                 trusted_proxies,
                 allow_insecure_cookies,
+                public_web_url: validated_public_web_url,
+                oidc_allow_private_hosts,
             };
             let metrics_cfg = MetricsConfig {
                 enabled: !disable_metrics,
@@ -715,7 +894,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let hub = Arc::new(RuntimeHub::new());
             let peer_store = Arc::new(store.clone());
-            let admission = Arc::new(AllowAllHook);
+            let admission = Arc::new(cinder_store::PolicyAdmissionHook::new(store.clone()));
             let shutdown = CancellationToken::new();
             // N07: Separate planned lock-release token so graceful shutdown keeps the PG leader
             // lock until Phase A drain and Phase B final persistence flush complete.
@@ -742,10 +921,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 keys.clone(),
                 Arc::clone(&hub),
                 peer_store,
-                admission,
+                Arc::clone(&admission),
             )
             .await?;
-            let relay_server = RelayServer::bind(relay_cfg, keys, Arc::clone(&hub)).await?;
+            let relay_server =
+                RelayServer::bind_with_admission(relay_cfg, keys, Arc::clone(&hub), admission)
+                    .await?;
             let api_state = ApiState::new(
                 api_cfg,
                 store.clone(),
@@ -765,6 +946,48 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let flush_store = store.clone();
             let flush_shutdown = shutdown.clone();
             let audit_notify = hub.audit_notify();
+            let pruner_store = store.clone();
+            let pruner_shutdown = shutdown.clone();
+            let pruner_handle = tokio::spawn(async move {
+                tokio::select! {
+                    () = pruner_shutdown.cancelled() => return,
+                    () = tokio::time::sleep(PRUNER_STARTUP_GRACE) => {}
+                }
+                let mut prune_ticker = tokio::time::interval(PRUNER_INTERVAL);
+                prune_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        () = pruner_shutdown.cancelled() => break,
+                        _ = prune_ticker.tick() => {
+                            match pruner_store
+                                .run_prune_cycle_now(
+                                    cinder_store::AUDIT_PRUNE_BATCH_SIZE,
+                                    &pruner_shutdown,
+                                )
+                                .await
+                            {
+                                Ok(summary) => {
+                                    info!(
+                                        retention_days = summary.retention_days,
+                                        conn_deleted = summary.connection_audits_deleted,
+                                        file_deleted = summary.file_audits_deleted,
+                                        sec_deleted = summary.security_audits_deleted,
+                                        tokens_deleted = summary.access_tokens_deleted,
+                                        challenges_deleted = summary.auth_challenges_deleted,
+                                        oidc_sessions_deleted = summary.oidc_auth_sessions_deleted,
+                                        stopped_by_zero = summary.stopped_by_retention_zero,
+                                        "completed background retention and token prune cycle"
+                                    );
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "background prune cycle failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
             let flush_handle = tokio::spawn(async move {
                 let mut flush_ticker = tokio::time::interval(PRESENCE_FLUSH_INTERVAL);
                 flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -813,6 +1036,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     relay: rel_handle,
                     api: api_handle,
                     flush: flush_handle,
+                    pruner: pruner_handle,
                     metrics: metrics_handle,
                 },
                 ShutdownBudgets::PRODUCTION,
@@ -874,6 +1098,7 @@ struct ShutdownTasks<E1, E2, E3, E4> {
     relay: tokio::task::JoinHandle<Result<(), E2>>,
     api: tokio::task::JoinHandle<Result<(), E3>>,
     flush: tokio::task::JoinHandle<()>,
+    pruner: tokio::task::JoinHandle<()>,
     metrics: Option<tokio::task::JoinHandle<Result<(), E4>>>,
 }
 
@@ -952,6 +1177,7 @@ where
     let mut rel_slot = Some(tasks.relay);
     let mut api_slot = Some(tasks.api);
     let mut flush_slot = Some(tasks.flush);
+    let mut pruner_slot = Some(tasks.pruner);
     let mut metrics_slot = tasks.metrics;
 
     let mut phase_a_incomplete = false;
@@ -961,6 +1187,7 @@ where
             await_handle_once(&mut rel_slot),
             await_handle_once(&mut api_slot),
             await_handle_once(&mut flush_slot),
+            await_handle_once(&mut pruner_slot),
             await_handle_once(&mut metrics_slot),
         )
     })
@@ -968,7 +1195,7 @@ where
     {
         Err(_) => {
             phase_a_incomplete = true;
-            // F05/N07: Abort ONLY tasks still remaining in `Some(_)` — already-completed tasks
+            // F05/N07/F17: Abort ONLY tasks still remaining in `Some(_)` — already-completed tasks
             // were cleared to `None` inside `await_handle_once` and are NEVER polled again.
             if let Some(ref h) = sig_slot {
                 h.abort();
@@ -982,6 +1209,9 @@ where
             if let Some(ref h) = flush_slot {
                 h.abort();
             }
+            if let Some(ref h) = pruner_slot {
+                h.abort();
+            }
             if let Some(ref h) = metrics_slot {
                 h.abort();
             }
@@ -991,16 +1221,17 @@ where
                     await_handle_once(&mut rel_slot),
                     await_handle_once(&mut api_slot),
                     await_handle_once(&mut flush_slot),
+                    await_handle_once(&mut pruner_slot),
                     await_handle_once(&mut metrics_slot),
                 );
             })
             .await;
             warn!(
-                "Phase A shutdown exceeded {:?} budget; aborted remaining ingress/relay tasks",
+                "Phase A shutdown exceeded {:?} budget; aborted remaining ingress/relay/background tasks",
                 budgets.phase_a
             );
         }
-        Ok((sig, rel, api, fl, met)) => {
+        Ok((sig, rel, api, fl, pr, met)) => {
             if !matches!(sig, Some(Ok(Ok(())))) {
                 phase_a_incomplete = true;
                 warn!(result = ?sig, "cinder-signal exited abnormally during shutdown");
@@ -1016,6 +1247,10 @@ where
             if !matches!(fl, Some(Ok(()))) {
                 phase_a_incomplete = true;
                 warn!(result = ?fl, "background flush task panicked during shutdown");
+            }
+            if !matches!(pr, Some(Ok(()))) {
+                phase_a_incomplete = true;
+                warn!(result = ?pr, "background pruner task panicked during shutdown");
             }
             if let Some(m) = met
                 && !matches!(m, Ok(Ok(())))
@@ -1207,6 +1442,78 @@ where
             Ok(())
         }
     }
+}
+
+fn read_cli_password(
+    flag: Option<String>,
+    from_stdin: bool,
+    prompt_label: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if flag.is_some() && from_stdin {
+        return Err("cannot specify both --password and --password-stdin".into());
+    }
+    if let Some(pw) = flag {
+        return Ok(pw);
+    }
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        while line.ends_with('\n') || line.ends_with('\r') {
+            line.pop();
+        }
+        if line.is_empty() {
+            return Err("empty password read from stdin".into());
+        }
+        return Ok(line);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err("stdin is not a terminal; pass --password-stdin or --password".into());
+    }
+
+    let mut stderr = std::io::stderr();
+    write!(stderr, "{prompt_label}: ")?;
+    stderr.flush()?;
+
+    // Disable TTY echo using standard POSIX `stty` (zero `unsafe` code, zero extra crates),
+    // ensuring echo is restored via RAII Drop guard even on error.
+    #[cfg(unix)]
+    struct EchoRestoreGuard {
+        disabled: bool,
+    }
+    #[cfg(unix)]
+    impl Drop for EchoRestoreGuard {
+        fn drop(&mut self) {
+            if self.disabled {
+                let _ = std::process::Command::new("stty")
+                    .arg("echo")
+                    .stdin(std::process::Stdio::inherit())
+                    .status();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let _guard = {
+        let ok = std::process::Command::new("stty")
+            .arg("-echo")
+            .stdin(std::process::Stdio::inherit())
+            .status()
+            .is_ok_and(|s| s.success());
+        EchoRestoreGuard { disabled: ok }
+    };
+
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    #[cfg(unix)]
+    drop(_guard);
+    writeln!(stderr)?;
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    if line.is_empty() {
+        return Err("password must not be empty".into());
+    }
+    Ok(line)
 }
 
 fn verify_readable_file(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -1477,6 +1784,7 @@ mod tests {
                 }),
                 api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                 flush: tokio::spawn(async {}),
+                pruner: tokio::spawn(async {}),
                 metrics: Some(tokio::spawn(async { Ok::<(), &'static str>(()) })),
             },
             ShutdownBudgets {
@@ -1536,6 +1844,7 @@ mod tests {
                     relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     flush: tokio::spawn(async {}),
+                    pruner: tokio::spawn(async {}),
                     metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
                 },
                 ShutdownBudgets {
@@ -1586,6 +1895,7 @@ mod tests {
                     relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     flush: tokio::spawn(async {}),
+                    pruner: tokio::spawn(async {}),
                     metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
                 },
                 ShutdownBudgets {
@@ -1726,6 +2036,7 @@ mod tests {
                 }),
                 api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                 flush: tokio::spawn(async {}),
+                pruner: tokio::spawn(async {}),
                 metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
             },
             ShutdownBudgets {
@@ -1796,6 +2107,7 @@ mod tests {
                     relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     flush: tokio::spawn(async {}),
+                    pruner: tokio::spawn(async {}),
                     metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
                 },
                 ShutdownBudgets {
@@ -1840,6 +2152,7 @@ mod tests {
                     relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     flush: tokio::spawn(async {}),
+                    pruner: tokio::spawn(async {}),
                     metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
                 },
                 ShutdownBudgets {
@@ -1877,6 +2190,7 @@ mod tests {
                     relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     flush: tokio::spawn(async {}),
+                    pruner: tokio::spawn(async {}),
                     metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
                 },
                 ShutdownBudgets {
@@ -1929,6 +2243,7 @@ mod tests {
                     relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                     flush: tokio::spawn(async {}),
+                    pruner: tokio::spawn(async {}),
                     metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
                 },
                 ShutdownBudgets {
@@ -2008,6 +2323,7 @@ mod tests {
                 relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                 api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                 flush: tokio::spawn(async {}),
+                pruner: tokio::spawn(async {}),
                 metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
             },
             ShutdownBudgets {
@@ -2176,6 +2492,7 @@ mod tests {
                 relay: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                 api: tokio::spawn(async { Ok::<(), &'static str>(()) }),
                 flush: tokio::spawn(async {}),
+                pruner: tokio::spawn(async {}),
                 metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
             },
             ShutdownBudgets {

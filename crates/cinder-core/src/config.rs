@@ -94,6 +94,16 @@ pub struct ApiConfig {
     /// Allows setting non-`Secure` refresh cookies over plain HTTP for local/LAN dev.
     /// Remote production deployments MUST terminate TLS and keep this `false`.
     pub allow_insecure_cookies: bool,
+    /// Optional validated external Web Console origin/base URL (`CINDER_PUBLIC_WEB_URL`).
+    /// When omitted, the server boots normally; client forced-password-change responses omit
+    /// external links instead of guessing from request headers.
+    #[serde(default)]
+    pub public_web_url: Option<String>,
+    /// Explicit host allowlist for outbound OIDC discovery/token/JWKS calls to private or loopback
+    /// addresses (`CINDER_OIDC_ALLOW_PRIVATE_HOSTS`). Empty by default (all private/loopback/
+    /// link-local/metadata IPs blocked to prevent SSRF).
+    #[serde(default)]
+    pub oidc_allow_private_hosts: Vec<String>,
 }
 
 impl Default for ApiConfig {
@@ -106,8 +116,108 @@ impl Default for ApiConfig {
                 IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
             ],
             allow_insecure_cookies: false,
+            public_web_url: None,
+            oidc_allow_private_hosts: Vec::new(),
         }
     }
+}
+
+/// Validates and normalizes `CINDER_PUBLIC_WEB_URL` (strips trailing slashes).
+///
+/// Enforces `https://` for all non-loopback hosts; `http://` is permitted ONLY for loopback
+/// (`localhost`, `127.0.0.1`, `[::1]`) local development. Rejects embedded credentials, query
+/// strings, fragments, whitespace, and control characters.
+pub fn validate_public_web_url(raw: &str) -> Result<String, crate::CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(crate::CoreError::Validation(
+            "public_web_url must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(crate::CoreError::Validation(
+            "public_web_url must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(crate::CoreError::Validation(
+            "public_web_url must not contain query parameters or fragments".to_owned(),
+        ));
+    }
+
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(crate::CoreError::Validation(
+            "public_web_url must start with https:// (or http:// for loopback only)".to_owned(),
+        ));
+    };
+
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(crate::CoreError::Validation(
+            "public_web_url must contain a valid host without embedded credentials".to_owned(),
+        ));
+    }
+
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return Err(crate::CoreError::Validation(
+                "public_web_url has an unterminated IPv6 literal".to_owned(),
+            ));
+        };
+        let ip_str = &bracketed[..end];
+        let after = &bracketed[end + 1..];
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err(crate::CoreError::Validation(
+                    "public_web_url has invalid characters after IPv6 host".to_owned(),
+                ));
+            };
+            port_str.parse::<u16>().map_err(|_| {
+                crate::CoreError::Validation("public_web_url has an invalid port".to_owned())
+            })?;
+        }
+        format!("[{ip_str}]")
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, port_str)) => {
+                port_str.parse::<u16>().map_err(|_| {
+                    crate::CoreError::Validation("public_web_url has an invalid port".to_owned())
+                })?;
+                h.to_owned()
+            }
+            None => authority.to_owned(),
+        }
+    };
+
+    if host.is_empty() {
+        return Err(crate::CoreError::Validation(
+            "public_web_url host must not be empty".to_owned(),
+        ));
+    }
+
+    let host_lower = host.to_ascii_lowercase();
+    let is_loopback = host_lower == "localhost"
+        || host_lower == "127.0.0.1"
+        || host_lower == "[::1]"
+        || host_lower
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !is_https && !is_loopback {
+        return Err(crate::CoreError::Validation(
+            "public_web_url must use https:// for non-loopback hosts".to_owned(),
+        ));
+    }
+
+    let clean_path = path.trim_end_matches('/');
+    let scheme = if is_https { "https" } else { "http" };
+    Ok(format!("{scheme}://{authority}{clean_path}"))
 }
 
 /// Read-only public server setup metadata surfaced to the Admin SPA Setup Guide.

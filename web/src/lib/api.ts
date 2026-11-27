@@ -1,4 +1,5 @@
 import { type AdminUser, useAuthStore } from "../store/auth";
+import type { PasswordPolicy } from "./passwordPolicy";
 
 export class ApiError extends Error {
   status: number;
@@ -29,9 +30,91 @@ export type AdminLoginResult =
       user: AdminUser;
     }
   | {
+      kind: "password_change_required";
+      challenge_token: string;
+      expires_in: number;
+      username: string;
+      password_policy: PasswordPolicy;
+    }
+  | {
       kind: "mfa_required";
       challenge_token: string;
+      expires_in?: number;
+      username?: string;
     };
+
+export interface TotpSetupResponse {
+  setup_id: string;
+  secret: string;
+  otpauth_uri: string;
+  expires_in: number;
+}
+
+export interface TotpConfirmResponse {
+  access_token: string;
+  expires_in: number;
+  user: AdminUser;
+  recovery_codes: string[];
+}
+
+export interface PublicOidcProvider {
+  id: string;
+  name: string;
+}
+
+export type OidcTokenEndpointAuthMethod =
+  | "client_secret_basic"
+  | "client_secret_post"
+  | "none";
+
+export interface OidcProviderItem {
+  id: string;
+  name: string;
+  issuer_url: string;
+  client_id: string;
+  has_client_secret: boolean;
+  token_endpoint_auth_method: OidcTokenEndpointAuthMethod | null;
+  scopes: string | null;
+  auto_register: boolean;
+  is_enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserIdentityItem {
+  id: string;
+  user_id: string;
+  provider_id: string;
+  provider_name: string;
+  subject: string;
+  email: string | null;
+  created_at: string;
+}
+
+export type AdmissionPolicyMode =
+  | "open"
+  | "authenticated_only"
+  | "strict_acl";
+
+export type DefaultDeviceStatus = "approved" | "pending";
+
+export interface AdminSettingsResponse {
+  "auth.password_policy": PasswordPolicy;
+  "admission.policy_mode": AdmissionPolicyMode;
+  "admission.default_device_status": DefaultDeviceStatus;
+  "audit.retention_days": number | null;
+}
+
+export interface KickSessionResponse {
+  kicked: boolean;
+  audit_recorded: boolean;
+  session_id: string;
+}
+
+export interface ResetPasswordResponse {
+  user: AdminUser;
+  temporary_password: string | null;
+}
 
 export interface AdminDevice {
   id: string;
@@ -57,6 +140,70 @@ export interface AdminDevice {
   http_last_seen_at: string | null;
   created_at: string;
   updated_at: string;
+  effective_permission?: "ro" | "rw" | "full";
+}
+
+export interface UserGroupItem {
+  id: string;
+  name: string;
+  note: string | null;
+  member_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserGroupMemberItem {
+  user_id: string;
+  username: string;
+  display_name: string | null;
+  role: string;
+  is_active: boolean;
+}
+
+export interface DeviceGroupItem {
+  id: string;
+  name: string;
+  note: string | null;
+  device_count: number;
+  acl_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeviceGroupAclItem {
+  id: string;
+  device_group_id: string;
+  principal_type: "user" | "user_group";
+  principal_id: string;
+  principal_name: string | null;
+  permission: "ro" | "rw" | "full";
+}
+
+export interface SharedAbSummaryItem {
+  guid: string;
+  name: string;
+  owner_user_id: string | null;
+  owner_username: string | null;
+  note: string | null;
+  rule: number;
+  is_owner: boolean;
+  can_manage_rules: boolean;
+  peer_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SharedAbDetailResponse extends PersonalAbResponse {
+  book: SharedAbSummaryItem;
+}
+
+export interface SharedAbRuleItem {
+  id: string;
+  ab_id: string;
+  principal_type: "user" | "user_group" | "everyone";
+  principal_id: string | null;
+  principal_name: string | null;
+  rule: number;
 }
 
 export interface Paged<T> {
@@ -145,6 +292,17 @@ export interface ActiveSessionItem {
   can_kick: boolean;
 }
 
+export interface AuditCursor {
+  time_us: number;
+  id: string;
+}
+
+export interface AuditPageResponse<T> {
+  total: number;
+  data: T[];
+  next_cursor: AuditCursor | null;
+}
+
 export interface ConnectionAuditItem {
   id: string;
   conn_id: string | null;
@@ -153,10 +311,16 @@ export interface ConnectionAuditItem {
   conn_type: number | null;
   action: string | null;
   source_peer_id: string | null;
+  source_hostname?: string | null;
   source_name: string | null;
   source_ip: string | null;
   target_peer_id: string;
+  target_hostname?: string | null;
+  target_platform?: string | null;
+  actor_user_id?: string | null;
+  actor_display?: string | null;
   relay_mode: string | null;
+  observed_signaling?: string | null;
   bytes_tx: number | null;
   bytes_rx: number | null;
   opened_at: string;
@@ -164,14 +328,30 @@ export interface ConnectionAuditItem {
   duration_ms: number | null;
 }
 
+export interface FileAuditItem {
+  id: string;
+  conn_id: string | null;
+  source_peer_id: string | null;
+  source_ip: string | null;
+  target_peer_id: string;
+  actor_user_id?: string | null;
+  actor_display?: string | null;
+  direction: number;
+  is_file: boolean;
+  path: string;
+  created_at: string;
+}
+
 export interface SecurityAuditItem {
   id: string;
   event_type: string;
   actor_user_id: string | null;
   actor_username: string | null;
+  actor_display?: string | null;
   actor_ip: string | null;
   target_type: string | null;
   target_id: string | null;
+  metadata_json?: unknown;
   created_at: string;
 }
 
@@ -928,6 +1108,262 @@ export const adminApi = {
       }
       return res;
     }),
+  completePasswordChange: async (challengeToken: string, newPassword: string) =>
+    withAuthSessionLock(async (lockCtx) => {
+      lockCtx.assertLease();
+      const res = await apiFetch<AdminLoginResult>(
+        "/admin/api/auth/complete-password-change",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            challenge_token: challengeToken,
+            new_password: newPassword,
+          }),
+          signal: lockCtx.signal,
+        },
+        false,
+      );
+      lockCtx.assertLease();
+      if (res.kind === "authenticated") {
+        useAuthStore.getState().setSession(res.access_token, res.user);
+        broadcastSession(res.access_token, res.user);
+      }
+      return res;
+    }),
+  verifyMfa: async (challengeToken: string, code: string) =>
+    withAuthSessionLock(async (lockCtx) => {
+      lockCtx.assertLease();
+      const res = await apiFetch<AdminLoginResult>(
+        "/admin/api/auth/mfa/verify",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            challenge_token: challengeToken,
+            code,
+          }),
+          signal: lockCtx.signal,
+        },
+        false,
+      );
+      lockCtx.assertLease();
+      if (res.kind === "authenticated") {
+        useAuthStore.getState().setSession(res.access_token, res.user);
+        broadcastSession(res.access_token, res.user);
+      }
+      return res;
+    }),
+  setupTotp: () =>
+    apiFetch<TotpSetupResponse>("/admin/api/auth/totp/setup", {
+      method: "POST",
+    }),
+  confirmTotp: async (setupId: string, code: string) => {
+    const originUserId = useAuthStore.getState().user?.id ?? null;
+    const attemptLocked = () =>
+      withAuthSessionLock(async (lockCtx) => {
+        lockCtx.assertLease();
+        const res = await apiFetch<TotpConfirmResponse>(
+          "/admin/api/auth/totp/confirm",
+          {
+            method: "POST",
+            body: JSON.stringify({ setup_id: setupId, code }),
+            signal: lockCtx.signal,
+          },
+          false,
+        );
+        lockCtx.assertLease();
+        useAuthStore.getState().setSession(res.access_token, res.user);
+        broadcastSession(res.access_token, res.user);
+        return res;
+      });
+    try {
+      return await attemptLocked();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        const refreshed = await refreshSession();
+        if (refreshed) {
+          const nextUserId = useAuthStore.getState().user?.id ?? null;
+          if (originUserId !== null && nextUserId !== originUserId) {
+            throw new ApiError(401, "Session identity changed; 2FA enrollment aborted");
+          }
+          return await attemptLocked();
+        }
+      }
+      throw err;
+    }
+  },
+  disableTotp: async (currentPassword: string, code: string) => {
+    const originUserId = useAuthStore.getState().user?.id ?? null;
+    const attemptLocked = () =>
+      withAuthSessionLock(async (lockCtx) => {
+        lockCtx.assertLease();
+        const res = await apiFetch<AdminLoginResult>(
+          "/admin/api/auth/totp/disable",
+          {
+            method: "POST",
+            body: JSON.stringify({ current_password: currentPassword, code }),
+            signal: lockCtx.signal,
+          },
+          false,
+        );
+        lockCtx.assertLease();
+        if (res.kind === "authenticated") {
+          useAuthStore.getState().setSession(res.access_token, res.user);
+          broadcastSession(res.access_token, res.user);
+        }
+        return res;
+      });
+    try {
+      return await attemptLocked();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        const refreshed = await refreshSession();
+        if (refreshed) {
+          const nextUserId = useAuthStore.getState().user?.id ?? null;
+          if (originUserId !== null && nextUserId !== originUserId) {
+            throw new ApiError(401, "Session identity changed; 2FA disable aborted");
+          }
+          return await attemptLocked();
+        }
+      }
+      throw err;
+    }
+  },
+  resetUser2fa: (id: string) =>
+    apiFetch<{ user: AdminUser }>(
+      `/admin/api/users/${encodeURIComponent(id)}/reset-2fa`,
+      { method: "POST" },
+    ),
+  listPublicOidcProviders: () =>
+    apiFetch<{ providers: PublicOidcProvider[] }>(
+      "/admin/api/auth/oidc/providers",
+      {},
+      false,
+    ),
+  startOidcLogin: (providerId: string) =>
+    apiFetch<{ authorization_url: string }>(
+      "/admin/api/auth/oidc/start",
+      {
+        method: "POST",
+        body: JSON.stringify({ provider_id: providerId }),
+      },
+      false,
+    ),
+  listIdentities: () =>
+    apiFetch<{ identities: UserIdentityItem[] }>("/admin/api/auth/identities"),
+  startOidcLink: (providerId: string, currentPassword?: string) =>
+    apiFetch<{ authorization_url: string }>(
+      `/admin/api/auth/oidc/${encodeURIComponent(providerId)}/link`,
+      {
+        method: "POST",
+        body: JSON.stringify(
+          currentPassword !== undefined
+            ? { current_password: currentPassword }
+            : {},
+        ),
+      },
+    ),
+  unlinkIdentity: (identityId: string) =>
+    apiFetch<{ unlinked: boolean }>(
+      `/admin/api/auth/identities/${encodeURIComponent(identityId)}`,
+      { method: "DELETE" },
+    ),
+  listOidcProviders: () =>
+    apiFetch<{ providers: OidcProviderItem[] }>("/admin/api/oidc/providers"),
+  createOidcProvider: (payload: {
+    name: string;
+    issuer_url: string;
+    client_id: string;
+    client_secret?: string;
+    token_endpoint_auth_method?: OidcTokenEndpointAuthMethod | null;
+    scopes?: string;
+    auto_register?: boolean;
+    is_enabled?: boolean;
+  }) =>
+    apiFetch<{ provider: OidcProviderItem }>("/admin/api/oidc/providers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateOidcProvider: (
+    id: string,
+    payload: {
+      name?: string;
+      client_id?: string;
+      client_secret?: string;
+      token_endpoint_auth_method?: OidcTokenEndpointAuthMethod | null;
+      scopes?: string | null;
+      auto_register?: boolean;
+      is_enabled?: boolean;
+    },
+  ) =>
+    apiFetch<{ provider: OidcProviderItem }>(
+      `/admin/api/oidc/providers/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteOidcProvider: (id: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/admin/api/oidc/providers/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+  changePassword: async (currentPassword: string, newPassword: string) => {
+    const originUserId = useAuthStore.getState().user?.id ?? null;
+    const attemptLocked = () =>
+      withAuthSessionLock(async (lockCtx) => {
+        lockCtx.assertLease();
+        const res = await apiFetch<AdminLoginResult>(
+          "/admin/api/auth/change-password",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              current_password: currentPassword,
+              new_password: newPassword,
+            }),
+            signal: lockCtx.signal,
+          },
+          false,
+        );
+        lockCtx.assertLease();
+        if (res.kind === "authenticated") {
+          useAuthStore.getState().setSession(res.access_token, res.user);
+          broadcastSession(res.access_token, res.user);
+        }
+        return res;
+      });
+
+    try {
+      return await attemptLocked();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        const refreshed = await refreshSession();
+        if (refreshed) {
+          const nextUserId = useAuthStore.getState().user?.id ?? null;
+          if (originUserId !== null && nextUserId !== originUserId) {
+            throw new ApiError(
+              401,
+              "Session identity changed during refresh; password change aborted",
+            );
+          }
+          return await attemptLocked();
+        }
+      }
+      throw err;
+    }
+  },
+  getAuthPasswordPolicy: () =>
+    apiFetch<PasswordPolicy>("/admin/api/auth/password-policy"),
+  getSettings: () => apiFetch<AdminSettingsResponse>("/admin/api/settings"),
+  patchSettings: (patch: {
+    "auth.password_policy"?: PasswordPolicy;
+    "admission.policy_mode"?: AdmissionPolicyMode;
+    "admission.default_device_status"?: DefaultDeviceStatus;
+    "audit.retention_days"?: number;
+  }) =>
+    apiFetch<AdminSettingsResponse>("/admin/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
   logout: async () =>
     withAuthSessionLock(async (lockCtx) => {
       lockCtx.assertLease();
@@ -978,6 +1414,7 @@ export const adminApi = {
       status?: "approved" | "pending" | "blocked";
       note?: string | null;
       owner_user_id?: string | null;
+      device_group_id?: string | null;
       expected_device_id?: string;
       expected_binding_version?: number;
     },
@@ -1016,6 +1453,7 @@ export const adminApi = {
     display_name?: string;
     email?: string;
     note?: string;
+    must_change_password?: boolean;
   }) =>
     apiFetch<AdminUser>("/admin/api/users", {
       method: "POST",
@@ -1028,6 +1466,7 @@ export const adminApi = {
       email?: string | null;
       role?: "admin" | "operator" | "user";
       is_active?: boolean;
+      must_change_password?: boolean;
       password?: string;
       note?: string | null;
     },
@@ -1036,6 +1475,21 @@ export const adminApi = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  resetUserPassword: (
+    id: string,
+    payload: {
+      password?: string;
+      generate_temporary?: boolean;
+      must_change_password?: boolean;
+    },
+  ) =>
+    apiFetch<ResetPasswordResponse>(
+      `/admin/api/users/${encodeURIComponent(id)}/reset-password`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
   deleteUser: (id: string) =>
     apiFetch<{ deleted: boolean }>(
       `/admin/api/users/${encodeURIComponent(id)}`,
@@ -1089,21 +1543,348 @@ export const adminApi = {
       method: "POST",
       body: JSON.stringify({ name, color }),
     }),
+  updatePersonalAbTag: (
+    oldName: string,
+    payload: { name?: string; color?: number },
+  ) =>
+    apiFetch<{ ok: boolean; tag: AbTagItem }>(
+      `/admin/api/ab/personal/tags/${encodeURIComponent(oldName)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    ),
   deletePersonalAbTag: (name: string) =>
     apiFetch<{ deleted: boolean }>(
       `/admin/api/ab/personal/tags/${encodeURIComponent(name)}`,
       { method: "DELETE" },
     ),
+  // User Groups & Device Groups + ACLs (P2-4)
+  listUserGroups: () => apiFetch<Paged<UserGroupItem>>("/admin/api/user-groups"),
+  createUserGroup: (payload: { name: string; note?: string }) =>
+    apiFetch<UserGroupItem>("/admin/api/user-groups", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateUserGroup: (
+    id: string,
+    payload: { name?: string; note?: string | null },
+  ) =>
+    apiFetch<UserGroupItem>(`/admin/api/user-groups/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteUserGroup: (id: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/admin/api/user-groups/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+  listUserGroupMembers: (id: string) =>
+    apiFetch<Paged<UserGroupMemberItem>>(
+      `/admin/api/user-groups/${encodeURIComponent(id)}/members`,
+    ),
+  addUserGroupMember: (groupId: string, userId: string) =>
+    apiFetch<{ added: boolean }>(
+      `/admin/api/user-groups/${encodeURIComponent(groupId)}/members`,
+      {
+        method: "POST",
+        body: JSON.stringify({ user_id: userId }),
+      },
+    ),
+  removeUserGroupMember: (groupId: string, userId: string) =>
+    apiFetch<{ removed: boolean }>(
+      `/admin/api/user-groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    ),
+  listDeviceGroups: () =>
+    apiFetch<Paged<DeviceGroupItem>>("/admin/api/device-groups"),
+  createDeviceGroup: (payload: { name: string; note?: string }) =>
+    apiFetch<DeviceGroupItem>("/admin/api/device-groups", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateDeviceGroup: (
+    id: string,
+    payload: { name?: string; note?: string | null },
+  ) =>
+    apiFetch<DeviceGroupItem>(
+      `/admin/api/device-groups/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteDeviceGroup: (id: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/admin/api/device-groups/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+  listDeviceGroupAcls: (id: string) =>
+    apiFetch<Paged<DeviceGroupAclItem>>(
+      `/admin/api/device-groups/${encodeURIComponent(id)}/acls`,
+    ),
+  upsertDeviceGroupAcl: (
+    groupId: string,
+    payload: {
+      principal_type: "user" | "user_group";
+      principal_id: string;
+      permission: "ro" | "rw" | "full";
+    },
+  ) =>
+    apiFetch<DeviceGroupAclItem>(
+      `/admin/api/device-groups/${encodeURIComponent(groupId)}/acls`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteDeviceGroupAcl: (groupId: string, aclId: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/admin/api/device-groups/${encodeURIComponent(groupId)}/acls/${encodeURIComponent(aclId)}`,
+      { method: "DELETE" },
+    ),
+  // Shared Address Books (P2-4)
+  listSharedAbs: () =>
+    apiFetch<Paged<SharedAbSummaryItem>>("/admin/api/ab/shared"),
+  createSharedAb: (payload: { name: string; note?: string }) =>
+    apiFetch<SharedAbSummaryItem>("/admin/api/ab/shared", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getSharedAb: (guid: string, current = 1, pageSize = 200) => {
+    const qs = new URLSearchParams({
+      current: String(current),
+      pageSize: String(pageSize),
+    });
+    return apiFetch<SharedAbDetailResponse>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}?${qs.toString()}`,
+    );
+  },
+  updateSharedAb: (
+    guid: string,
+    payload: { name?: string; note?: string | null },
+  ) =>
+    apiFetch<SharedAbSummaryItem>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteSharedAb: (guid: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}`,
+      { method: "DELETE" },
+    ),
+  addSharedAbPeer: (
+    guid: string,
+    payload: {
+      peer_id: string;
+      alias?: string;
+      note?: string;
+      password?: string;
+      force_always_relay?: boolean;
+      tags?: string[];
+    },
+  ) =>
+    apiFetch<{ ok: boolean }>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}/peers`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  updateSharedAbPeer: (
+    guid: string,
+    peerId: string,
+    payload: {
+      alias?: string;
+      note?: string;
+      password?: string;
+      force_always_relay?: boolean;
+      tags?: string[];
+    },
+  ) =>
+    apiFetch<{ ok: boolean }>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}/peers/${encodeURIComponent(peerId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteSharedAbPeer: (guid: string, peerId: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}/peers/${encodeURIComponent(peerId)}`,
+      { method: "DELETE" },
+    ),
+  addSharedAbTag: (guid: string, name: string, color?: number) =>
+    apiFetch<{ ok: boolean }>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}/tags`,
+      {
+        method: "POST",
+        body: JSON.stringify({ name, color }),
+      },
+    ),
+  updateSharedAbTag: (
+    guid: string,
+    oldName: string,
+    payload: { name?: string; color?: number },
+  ) =>
+    apiFetch<{ ok: boolean; tag: AbTagItem }>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}/tags/${encodeURIComponent(oldName)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteSharedAbTag: (guid: string, name: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}/tags/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ),
+  listSharedAbRules: (guid: string) =>
+    apiFetch<Paged<SharedAbRuleItem>>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}/rules`,
+    ),
+  upsertSharedAbRule: (
+    guid: string,
+    payload: {
+      principal_type: "user" | "user_group" | "everyone";
+      principal_id?: string | null;
+      rule: number;
+    },
+  ) =>
+    apiFetch<SharedAbRuleItem>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}/rules`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteSharedAbRule: (guid: string, ruleId: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/admin/api/ab/shared/${encodeURIComponent(guid)}/rules/${encodeURIComponent(ruleId)}`,
+      { method: "DELETE" },
+    ),
   listSessions: () => apiFetch<Paged<ActiveSessionItem>>("/admin/api/sessions"),
+  kickSession: (sessionId: string) =>
+    apiFetch<KickSessionResponse>(
+      `/admin/api/sessions/${encodeURIComponent(sessionId)}/kick`,
+      { method: "POST" },
+    ),
   listConnAudits: (peerId?: string, limit = 50) => {
     const qs = new URLSearchParams({ limit: String(limit) });
     if (peerId) qs.set("peer_id", peerId);
-    return apiFetch<Paged<ConnectionAuditItem>>(
+    return apiFetch<AuditPageResponse<ConnectionAuditItem>>(
       `/admin/api/audits/connections?${qs.toString()}`,
     );
   },
+  queryConnAudits: (params: {
+    peer_id?: string;
+    from?: string;
+    to?: string;
+    pageSize?: number;
+    cursor?: AuditCursor | null;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.peer_id) qs.set("peer_id", params.peer_id);
+    if (params.from) qs.set("from", params.from);
+    if (params.to) qs.set("to", params.to);
+    if (params.pageSize) qs.set("pageSize", String(params.pageSize));
+    if (params.cursor) {
+      qs.set("cursor_time_us", String(params.cursor.time_us));
+      qs.set("cursor_id", params.cursor.id);
+    }
+    return apiFetch<AuditPageResponse<ConnectionAuditItem>>(
+      `/admin/api/audits/connections?${qs.toString()}`,
+    );
+  },
+  queryFileAudits: (params: {
+    peer_id?: string;
+    from?: string;
+    to?: string;
+    pageSize?: number;
+    cursor?: AuditCursor | null;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.peer_id) qs.set("peer_id", params.peer_id);
+    if (params.from) qs.set("from", params.from);
+    if (params.to) qs.set("to", params.to);
+    if (params.pageSize) qs.set("pageSize", String(params.pageSize));
+    if (params.cursor) {
+      qs.set("cursor_time_us", String(params.cursor.time_us));
+      qs.set("cursor_id", params.cursor.id);
+    }
+    return apiFetch<AuditPageResponse<FileAuditItem>>(
+      `/admin/api/audits/files?${qs.toString()}`,
+    );
+  },
+  querySecurityAudits: (params: {
+    event_type?: string;
+    from?: string;
+    to?: string;
+    pageSize?: number;
+    cursor?: AuditCursor | null;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.event_type) qs.set("event_type", params.event_type);
+    if (params.from) qs.set("from", params.from);
+    if (params.to) qs.set("to", params.to);
+    if (params.pageSize) qs.set("pageSize", String(params.pageSize));
+    if (params.cursor) {
+      qs.set("cursor_time_us", String(params.cursor.time_us));
+      qs.set("cursor_id", params.cursor.id);
+    }
+    return apiFetch<AuditPageResponse<SecurityAuditItem>>(
+      `/admin/api/audits/security?${qs.toString()}`,
+    );
+  },
+  downloadAuditExport: async (
+    kind: "connections" | "files" | "security",
+    format: "csv" | "json",
+    params: {
+      peer_id?: string;
+      event_type?: string;
+      from?: string;
+      to?: string;
+    },
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const qs = new URLSearchParams({ format });
+    if (params.peer_id) qs.set("peer_id", params.peer_id);
+    if (params.event_type) qs.set("event_type", params.event_type);
+    if (params.from) qs.set("from", params.from);
+    if (params.to) qs.set("to", params.to);
+    const url = `/admin/api/audits/${kind}/export?${qs.toString()}`;
+
+    const doFetch = async () => {
+      const token = useAuthStore.getState().accessToken;
+      const headers = new Headers();
+      if (token) headers.set("Authorization", `Bearer ${token}`);
+      return fetch(url, { method: "GET", headers, credentials: "include" });
+    };
+
+    let res = await doFetch();
+    if (res.status === 401) {
+      const ok = await refreshSession();
+      if (ok) {
+        res = await doFetch();
+      }
+    }
+    if (!res.ok) {
+      let message = res.statusText;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body.error) message = body.error;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(res.status, message);
+    }
+    const blob = await res.blob();
+    return { blob, filename: `cinderdesk-${kind}.${format}` };
+  },
   listSecurityAudits: (limit = 50) =>
-    apiFetch<Paged<SecurityAuditItem>>(
+    apiFetch<AuditPageResponse<SecurityAuditItem>>(
       `/admin/api/audits/security?limit=${limit}`,
     ),
 };

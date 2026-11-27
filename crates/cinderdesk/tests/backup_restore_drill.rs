@@ -14,14 +14,21 @@
 //!    connection & security audits, and historical AEAD-encrypted credentials (`password_enc`)
 //!    survive cleanly and decrypt to the exact pre-backup plaintext.
 
-use cinder_core::{MasterKey, PeerRecord, PeerStore, ServerKeys};
+use cinder_core::{
+    MasterKey, PeerRecord, PeerStore, ServerKeys, base32_decode, hash_password, hash_token_sha256,
+    totp_code_at_step,
+};
 use cinder_proto::{sign_id_pk, verify_id_pk};
 use cinder_store::{
-    AddAbPeerInput, CanaryCheckStatus, ConnAuditInput, CreateUserInput, SecurityAuditInput, Store,
+    AddAbPeerInput, AuthChallengePurpose, CanaryCheckStatus, ConfirmTotpSetupInput, ConnAuditInput,
+    CreateAuthChallengeInput, CreateOidcAuthSessionInput, CreateOidcProviderInput, CreateUserInput,
+    MfaVerifyOutcome, SecurityAuditInput, Store, VerifyMfaChallengeInput,
 };
+use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use std::process::Command;
 use tempfile::TempDir;
+use time::{Duration as TimeDuration, OffsetDateTime};
 use uuid::Uuid;
 
 const HISTORICAL_PEER_ID: &str = "880000777";
@@ -31,10 +38,17 @@ const HISTORICAL_TAG_NAME: &str = "prod-vault";
 const HISTORICAL_TAG_COLOR: i64 = 0xFF00_AA55;
 const HISTORICAL_CONN_ID: &str = "dr-conn-audit-001";
 const HISTORICAL_SEC_EVENT: &str = "dr_pre_backup_marker";
+const DR_TOTP_SECRET_BASE32: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+const DR_OIDC_CLIENT_SECRET: &str = "Dr-Oidc-Client-Secret-Confidential-2026!";
+const DR_PKCE_VERIFIER: &str = "Dr-Pkce-Verifier-Secret-0123456789abcdefABCDEF";
+const DR_OIDC_STATE: &str = "dr-pending-oidc-state-001";
 
 struct SeededDrFixture {
     personal_ab_guid: String,
     shared_ab_guid: String,
+    oidc_provider_id: String,
+    user_group_id: String,
+    device_group_id: String,
 }
 
 async fn seed_pre_backup_state(store: &Store) -> SeededDrFixture {
@@ -49,7 +63,7 @@ async fn seed_pre_backup_state(store: &Store) -> SeededDrFixture {
             username: "dr_operator".to_owned(),
             email: Some("dr@fixture.invalid".to_owned()),
             display_name: Some("DR Operator".to_owned()),
-            password_hash: None,
+            password_hash: Some(hash_password("DrOperator!Strong2026").unwrap()),
             role: "user".to_owned(),
             note: Some("Pre-backup historical user".to_owned()),
         })
@@ -208,9 +222,129 @@ async fn seed_pre_backup_state(store: &Store) -> SeededDrFixture {
         .await
         .expect("record historical security audit");
 
+    // N07: Seed P2 encrypted secrets (TOTP seed + recovery codes, OIDC client secret,
+    // PKCE verifier), user/device groups + ACLs, and system_settings.
+    store
+        .ensure_default_system_settings()
+        .await
+        .expect("ensure default system settings");
+    store
+        .update_system_settings_audited(
+            &[
+                ("admission.policy_mode".to_owned(), json!("strict_acl")),
+                ("audit.retention_days".to_owned(), json!(90)),
+                (
+                    "auth.password_policy".to_owned(),
+                    json!({
+                        "min_length": 14,
+                        "max_length": 128,
+                        "min_char_classes": 4,
+                        "forbid_username": true,
+                        "reject_common_passwords": true
+                    }),
+                ),
+            ],
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("update P2 system settings");
+
+    // Enroll TOTP on `operator` (writes encrypted `totp_secret_enc` & `totp_recovery_codes_enc`)
+    let totp_setup_id = Uuid::now_v7().to_string();
+    store
+        .begin_totp_setup(
+            &operator.id,
+            operator.token_version,
+            &totp_setup_id,
+            DR_TOTP_SECRET_BASE32,
+            OffsetDateTime::now_utc() + TimeDuration::minutes(10),
+        )
+        .await
+        .expect("begin TOTP setup");
+    let totp_raw = base32_decode(DR_TOTP_SECRET_BASE32).expect("decode DR TOTP base32");
+    let totp_code = totp_code_at_step(&totp_raw, OffsetDateTime::now_utc().unix_timestamp() / 30);
+    let (_totp_sess, recovery_codes) = store
+        .confirm_totp_setup(ConfirmTotpSetupInput {
+            user_id: operator.id.clone(),
+            expected_token_version: operator.token_version,
+            setup_id: totp_setup_id,
+            totp_code,
+            new_refresh_token_hash: hash_token_sha256("dr-totp-confirm-refresh"),
+            new_refresh_expires_at: OffsetDateTime::now_utc() + TimeDuration::days(7),
+            current_session_oid: None,
+            current_session_fid: None,
+            actor_ip: Some("203.0.113.55".to_owned()),
+        })
+        .await
+        .expect("confirm TOTP setup");
+    assert!(!recovery_codes.is_empty());
+
+    // Create OIDC provider (encrypted `client_secret_enc`) + pending session (encrypted `pkce_verifier_enc`)
+    let oidc_provider = store
+        .create_oidc_provider(
+            CreateOidcProviderInput {
+                name: "DR Corp SSO".to_owned(),
+                issuer_url: "https://idp.dr-drill.invalid".to_owned(),
+                client_id: "dr-client-id".to_owned(),
+                client_secret: DR_OIDC_CLIENT_SECRET.to_owned(),
+                token_endpoint_auth_method: Some("client_secret_basic".to_owned()),
+                scopes: Some("openid email profile".to_owned()),
+                auto_register: false,
+                is_enabled: true,
+            },
+            None,
+        )
+        .await
+        .expect("create DR OIDC provider");
+
+    store
+        .create_oidc_auth_session(CreateOidcAuthSessionInput {
+            code_hash: hash_token_sha256("dr-pending-oidc-code"),
+            provider_id: oidc_provider.id.clone(),
+            state: DR_OIDC_STATE.to_owned(),
+            nonce: "dr-pending-oidc-nonce".to_owned(),
+            pkce_verifier_plain: DR_PKCE_VERIFIER.to_owned(),
+            flow_purpose: "web_login".to_owned(),
+            browser_nonce_hash: Some(hash_token_sha256("dr-browser-nonce")),
+            peer_id: None,
+            device_uuid: None,
+            device_info_json: None,
+            link_user_id: None,
+            link_expected_token_version: None,
+            link_refresh_family_id: None,
+            expires_at: OffsetDateTime::now_utc() + TimeDuration::hours(1),
+        })
+        .await
+        .expect("create DR pending OIDC auth session");
+
+    // Seed P2 user group, membership, device group, and device group ACL
+    let user_group = store
+        .create_user_group("DR Ops Group", Some("P2 group backup drill"), None)
+        .await
+        .expect("create DR user group");
+    assert!(
+        store
+            .add_user_group_member(&user_group.id, &viewer.id, None)
+            .await
+            .expect("add viewer to DR user group")
+    );
+    let device_group = store
+        .create_device_group("DR Prod Fleet", Some("P2 device group backup drill"), None)
+        .await
+        .expect("create DR device group");
+    store
+        .upsert_device_group_acl(&device_group.id, "user_group", &user_group.id, "full", None)
+        .await
+        .expect("upsert DR device group ACL");
+
     SeededDrFixture {
         personal_ab_guid,
         shared_ab_guid,
+        oidc_provider_id: oidc_provider.id,
+        user_group_id: user_group.id,
+        device_group_id: device_group.id,
     }
 }
 
@@ -355,9 +489,116 @@ async fn verify_clean_restored_node(
     assert_eq!(sec_audits.len(), 1);
     assert_eq!(sec_audits[0].event_type, HISTORICAL_SEC_EVENT);
 
+    // 5. N07: Verify P2 ciphertexts (TOTP seed, OIDC client secret, PKCE verifier),
+    //    user/device groups, ACLs, and system_settings survived restore and decrypt cleanly.
+    assert!(
+        operator.totp_enabled,
+        "restored operator must retain totp_enabled = true"
+    );
+    let mfa_ch_hash = hash_token_sha256("dr-restored-totp-verify");
+    store
+        .create_auth_challenge(CreateAuthChallengeInput {
+            purpose: AuthChallengePurpose::WebMfa,
+            token_hash: mfa_ch_hash.clone(),
+            user_id: operator.id.clone(),
+            expected_token_version: operator.token_version,
+            peer_id: None,
+            device_uuid: None,
+            device_info_json: None,
+            expires_at: OffsetDateTime::now_utc() + TimeDuration::minutes(5),
+        })
+        .await
+        .expect("create restored MFA verify challenge");
+    let totp_raw = base32_decode(DR_TOTP_SECRET_BASE32).expect("decode DR TOTP base32");
+    let live_totp = totp_code_at_step(
+        &totp_raw,
+        OffsetDateTime::now_utc().unix_timestamp() / 30 + 1,
+    );
+    let mfa_out = store
+        .verify_mfa_challenge(VerifyMfaChallengeInput {
+            token_hash: mfa_ch_hash,
+            expected_purpose: AuthChallengePurpose::WebMfa,
+            code: live_totp,
+            allow_recovery_code: false,
+            expected_username: None,
+            expected_peer_id: None,
+            expected_device_uuid: None,
+            actor_ip: Some("203.0.113.55".to_owned()),
+        })
+        .await
+        .expect("verify restored TOTP seed decryption");
+    assert!(
+        matches!(mfa_out, MfaVerifyOutcome::Verified { .. }),
+        "restored encrypted TOTP seed must decrypt and validate live code, got {mfa_out:?}"
+    );
+
+    let restored_oidc = store
+        .get_oidc_provider_with_secret(&fixture.oidc_provider_id)
+        .await
+        .expect("query restored OIDC provider")
+        .expect("OIDC provider must survive restore");
+    assert_eq!(
+        restored_oidc.client_secret, DR_OIDC_CLIENT_SECRET,
+        "restored OIDC client_secret_enc must decrypt to exact pre-backup plaintext"
+    );
+
+    let restored_oidc_sess = store
+        .get_pending_oidc_session_by_state(DR_OIDC_STATE, &["web_login"])
+        .await
+        .expect("query restored pending OIDC session")
+        .expect("pending OIDC session must survive restore");
+    assert_eq!(
+        restored_oidc_sess.pkce_verifier_plain, DR_PKCE_VERIFIER,
+        "restored PKCE verifier must decrypt to exact pre-backup plaintext"
+    );
+
+    let members = store
+        .list_user_group_members(&fixture.user_group_id)
+        .await
+        .expect("list restored user group members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].user_id, viewer.id);
+
+    let acls = store
+        .list_device_group_acls(&fixture.device_group_id)
+        .await
+        .expect("list restored device group ACLs");
+    assert_eq!(acls.len(), 1);
+    assert_eq!(acls[0].principal_type, "user_group");
+    assert_eq!(acls[0].principal_id, fixture.user_group_id);
+    assert_eq!(acls[0].permission, "full");
+
+    let settings = store
+        .get_system_settings_whitelisted(&[
+            "admission.policy_mode",
+            "audit.retention_days",
+            "auth.password_policy",
+        ])
+        .await
+        .expect("read restored system_settings");
+    assert_eq!(
+        settings
+            .get("admission.policy_mode")
+            .and_then(|v| v.as_str()),
+        Some("strict_acl")
+    );
+    assert_eq!(
+        settings
+            .get("audit.retention_days")
+            .and_then(|v| v.as_i64()),
+        Some(90)
+    );
+    assert_eq!(
+        settings
+            .get("auth.password_policy")
+            .and_then(|v| v.get("min_length"))
+            .and_then(|v| v.as_u64()),
+        Some(14)
+    );
+
     store.close().await;
     eprintln!(
-        "[BACKUP-RESTORE DRILL] PASS engine={engine} method={method} migrations={migrations_before} pub_key={expected_pub_key_b64} canary=Verified acl=1 tags=1 conn_audits=1 sec_audits=1 historical_ciphertext_decrypted=true client_trust_preserved=true wrong_key_rejected=true"
+        "[BACKUP-RESTORE DRILL] PASS engine={engine} method={method} migrations={migrations_before} pub_key={expected_pub_key_b64} canary=Verified acl=1 tags=1 conn_audits=1 sec_audits=1 p2_secrets_decrypted=true p2_groups_acls_settings=true client_trust_preserved=true wrong_key_rejected=true"
     );
 }
 
@@ -552,6 +793,18 @@ async fn postgres_isolated_clean_node_backup_and_restore_drill() {
     assert!(
         !decoded_sql.contains(HISTORICAL_SECRET_PLAINTEXT),
         "pg_dump archive must NEVER contain plaintext historical password"
+    );
+    assert!(
+        !decoded_sql.contains(DR_TOTP_SECRET_BASE32),
+        "pg_dump archive must NEVER contain plaintext TOTP seed"
+    );
+    assert!(
+        !decoded_sql.contains(DR_OIDC_CLIENT_SECRET),
+        "pg_dump archive must NEVER contain plaintext OIDC client secret"
+    );
+    assert!(
+        !decoded_sql.contains(DR_PKCE_VERIFIER),
+        "pg_dump archive must NEVER contain plaintext PKCE verifier"
     );
 
     for fname in ["id_ed25519", "id_ed25519.pub", "master.key"] {

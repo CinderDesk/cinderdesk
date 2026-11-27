@@ -1,8 +1,13 @@
 use axum::body::Body;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
+};
 use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
+
+const SPA_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
 
 #[derive(RustEmbed)]
 #[folder = "../../web/dist"]
@@ -11,6 +16,11 @@ struct WebAssets;
 
 pub async fn serve_spa(uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
+
+    // Never expose Vite build metadata (e.g. `.vite/manifest.json`) or hidden dotfiles.
+    if raw_path.starts_with(".vite/") || raw_path == ".vite" {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
 
     // Try exact embedded asset first (e.g. `assets/index-abc123.js`, `favicon.svg`).
     if !raw_path.is_empty()
@@ -50,5 +60,15 @@ fn build_asset_response(path: &str, bytes: Vec<u8>) -> Response {
     }
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    resp.headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp.headers_mut()
+        .insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    resp.headers_mut()
+        .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if path == "index.html" || mime.essence_str() == "text/html" {
+        resp.headers_mut()
+            .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(SPA_CSP));
+    }
     resp
 }

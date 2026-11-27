@@ -1,0 +1,454 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CheckCircle2,
+  Clock,
+  RefreshCw,
+  Settings,
+  Shield,
+  SlidersHorizontal,
+} from "lucide-react";
+import OidcProvidersPanel from "../components/OidcProvidersPanel";
+import {
+  type AdmissionPolicyMode,
+  ApiError,
+  type DefaultDeviceStatus,
+  adminApi,
+} from "../lib/api";
+import {
+  buildDirtySettingsPatch,
+  mergeServerSettingsIntoDraft,
+  reconcileSavedSettings,
+  type SettingKey,
+  type SettingsDraft,
+  type SettingsPatchPayload,
+} from "../lib/settingsPatch";
+import { useAuthStore } from "../store/auth";
+
+function toDraft(data: {
+  "admission.policy_mode": AdmissionPolicyMode;
+  "admission.default_device_status": DefaultDeviceStatus;
+  "audit.retention_days": number | null;
+  "auth.password_policy": SettingsDraft["auth.password_policy"];
+}): SettingsDraft {
+  return {
+    "admission.policy_mode": data["admission.policy_mode"],
+    "admission.default_device_status": data["admission.default_device_status"],
+    "audit.retention_days": data["audit.retention_days"] ?? 0,
+    "auth.password_policy": data["auth.password_policy"],
+  };
+}
+
+export default function SettingsView() {
+  const queryClient = useQueryClient();
+  const user = useAuthStore((s) => s.user);
+  const userId = user?.id ?? "anon";
+
+  const settingsQuery = useQuery({
+    queryKey: ["settings", userId],
+    queryFn: () => adminApi.getSettings(),
+    enabled: user?.role === "admin",
+  });
+
+  // F07 + R07: Never hydrate form with hardcoded fallback defaults before server data arrives,
+  // track per-key dirty state so PATCH only sends modified keys, and reconcile in-flight edits
+  // against the exact submitted patch snapshot so edits during save are never lost.
+  const [draft, setDraft] = useState<SettingsDraft | null>(null);
+  const [dirtyKeys, setDirtyKeys] = useState<Set<SettingKey>>(() => new Set());
+  const draftRef = useRef<SettingsDraft | null>(null);
+  const dirtyKeysRef = useRef<Set<SettingKey>>(new Set());
+  const [message, setMessage] = useState<{
+    kind: "ok" | "err";
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    dirtyKeysRef.current = dirtyKeys;
+  }, [dirtyKeys]);
+
+  useEffect(() => {
+    const data = settingsQuery.data;
+    if (!data) return;
+    const serverDraft = toDraft(data);
+    setDraft((prev) => {
+      const next = mergeServerSettingsIntoDraft(serverDraft, prev, dirtyKeys);
+      draftRef.current = next;
+      return next;
+    });
+  }, [settingsQuery.data, dirtyKeys]);
+
+  const markDirty = <K extends SettingKey>(key: K, value: SettingsDraft[K]) => {
+    setMessage(null);
+    setDraft((prev) => {
+      const next = prev ? { ...prev, [key]: value } : prev;
+      draftRef.current = next;
+      return next;
+    });
+    setDirtyKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      dirtyKeysRef.current = next;
+      return next;
+    });
+  };
+
+  const saveMut = useMutation({
+    mutationFn: (submittedPatch: SettingsPatchPayload) => {
+      if (Object.keys(submittedPatch).length === 0) {
+        return Promise.reject(new Error("No modified settings to save."));
+      }
+      return adminApi.patchSettings(submittedPatch);
+    },
+    onSuccess: (updated, submittedPatch) => {
+      // N03: Synchronously seed the query cache with the saved response BEFORE clearing
+      // dirtyKeys so the merge effect never reverts visible inputs to pre-save cache data.
+      queryClient.setQueryData(["settings", userId], updated);
+      const reconciled = reconcileSavedSettings(
+        toDraft(updated),
+        draftRef.current,
+        dirtyKeysRef.current,
+        submittedPatch,
+      );
+      draftRef.current = reconciled.draft;
+      dirtyKeysRef.current = reconciled.dirtyKeys;
+      setDirtyKeys(reconciled.dirtyKeys);
+      setDraft(reconciled.draft);
+      setMessage({
+        kind: "ok",
+        text:
+          reconciled.dirtyKeys.size > 0
+            ? "Submitted settings saved. You have additional unsaved edits."
+            : "System settings saved and applied immediately.",
+      });
+      void queryClient.invalidateQueries({ queryKey: ["settings", userId] });
+      void queryClient.invalidateQueries({
+        queryKey: ["auth-password-policy"],
+      });
+    },
+    onError: (err) => {
+      setMessage({
+        kind: "err",
+        text:
+          err instanceof ApiError ? err.message : "Failed to save settings.",
+      });
+    },
+  });
+
+  if (user?.role !== "admin") {
+    return (
+      <div className="cinder-surface mx-auto max-w-3xl rounded-xl p-10 text-center text-sm text-rose-500">
+        Administrator privileges are required to manage system settings.
+      </div>
+    );
+  }
+
+  const retentionDays = draft?.["audit.retention_days"] ?? 0;
+  const retentionValid =
+    !dirtyKeys.has("audit.retention_days") ||
+    (Number.isInteger(retentionDays) &&
+      retentionDays >= 0 &&
+      retentionDays <= 3650);
+
+  const handleSave = (e: FormEvent) => {
+    e.preventDefault();
+    setMessage(null);
+    if (!draft || dirtyKeys.size === 0) return;
+    if (!retentionValid) {
+      setMessage({
+        kind: "err",
+        text: "Audit retention days must be an integer between 0 and 3650.",
+      });
+      return;
+    }
+    const patch = buildDirtySettingsPatch(draft, dirtyKeys);
+    saveMut.mutate(patch);
+  };
+
+  return (
+    <div className="mx-auto max-w-4xl space-y-5">
+      <div>
+        <h1 className="flex items-center gap-2 text-xl font-semibold tracking-tight">
+          <Settings className="h-5 w-5 text-amber-500" />
+          System Settings
+        </h1>
+        <p className="cinder-muted text-xs">
+          Centralized admission policy, audit retention, password rules, and
+          OIDC Single Sign-On configuration
+        </p>
+      </div>
+
+      {settingsQuery.isError ? (
+        <div
+          role="alert"
+          className="cinder-surface flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 p-5 text-xs text-rose-600 dark:text-rose-300"
+        >
+          <span>
+            Failed to load system settings:{" "}
+            {settingsQuery.error instanceof ApiError
+              ? settingsQuery.error.message
+              : "Network or server error."}
+          </span>
+          <button
+            type="button"
+            onClick={() => void settingsQuery.refetch()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 font-medium hover:bg-rose-500/20"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Retry
+          </button>
+        </div>
+      ) : !settingsQuery.isSuccess || !draft ? (
+        <div className="cinder-surface cinder-muted rounded-xl p-8 text-center text-xs">
+          Loading current system settings...
+        </div>
+      ) : (
+        <form onSubmit={handleSave} className="space-y-5">
+          {/* Admission Control */}
+          <div className="cinder-surface space-y-4 rounded-xl p-5">
+            <div className="flex items-center gap-2">
+              <Shield className="h-4 w-4 text-amber-500" />
+              <div>
+                <h2 className="text-sm font-semibold">
+                  Signaling & Relay Admission Policy
+                </h2>
+                <p className="cinder-muted text-[11px]">
+                  Controls who may initiate remote desktop connections and the
+                  default approval state for newly registered hosts
+                </p>
+              </div>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="settings-policy-mode"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  Policy Mode
+                </label>
+                <select
+                  id="settings-policy-mode"
+                  value={draft["admission.policy_mode"]}
+                  onChange={(e) =>
+                    markDirty(
+                      "admission.policy_mode",
+                      e.target.value as AdmissionPolicyMode,
+                    )
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none"
+                >
+                  <option value="open">Open (anonymous + authenticated)</option>
+                  <option value="authenticated_only">
+                    Authenticated Only (signed-in users)
+                  </option>
+                  <option value="strict_acl">
+                    Strict ACL (admin/operator/owner/device-group ACL)
+                  </option>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="settings-default-status"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  Default New Device Status
+                </label>
+                <select
+                  id="settings-default-status"
+                  value={draft["admission.default_device_status"]}
+                  onChange={(e) =>
+                    markDirty(
+                      "admission.default_device_status",
+                      e.target.value as DefaultDeviceStatus,
+                    )
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none"
+                >
+                  <option value="approved">Approved (immediate access)</option>
+                  <option value="pending">
+                    Pending (requires administrator approval)
+                  </option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Audit Retention */}
+          <div className="cinder-surface space-y-4 rounded-xl p-5">
+            <div className="flex items-center gap-2">
+              <Clock className="h-4 w-4 text-amber-500" />
+              <div>
+                <h2 className="text-sm font-semibold">Audit Log Retention</h2>
+                <p className="cinder-muted text-[11px]">
+                  Set to <code className="font-mono">0</code> to disable
+                  automatic audit pruning (range: 0–3650 days). Expired tokens
+                  and OIDC challenges are always cleaned up independently.
+                </p>
+              </div>
+            </div>
+
+            <div className="max-w-xs">
+              <label
+                htmlFor="settings-retention-days"
+                className="mb-1 block text-xs font-medium"
+              >
+                Retention Days (0 = disabled, max 3650)
+              </label>
+              <input
+                id="settings-retention-days"
+                type="number"
+                min={0}
+                max={3650}
+                step={1}
+                value={draft["audit.retention_days"]}
+                onChange={(e) =>
+                  markDirty("audit.retention_days", Number(e.target.value))
+                }
+                className="cinder-elevated w-full rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
+              />
+            </div>
+          </div>
+
+          {/* Password Policy */}
+          <div className="cinder-surface space-y-4 rounded-xl p-5">
+            <div className="flex items-center gap-2">
+              <SlidersHorizontal className="h-4 w-4 text-amber-500" />
+              <div>
+                <h2 className="text-sm font-semibold">
+                  Long-Term Password Policy
+                </h2>
+                <p className="cinder-muted text-[11px]">
+                  Applies to self-service password rotations, forced first-login
+                  changes, and non-temporary admin passwords
+                </p>
+              </div>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="settings-pw-min-length"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  Minimum Length (8–64)
+                </label>
+                <input
+                  id="settings-pw-min-length"
+                  type="number"
+                  min={8}
+                  max={64}
+                  value={draft["auth.password_policy"].min_length}
+                  onChange={(e) =>
+                    markDirty("auth.password_policy", {
+                      ...draft["auth.password_policy"],
+                      min_length: Number(e.target.value) || 8,
+                    })
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="settings-pw-min-classes"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  Minimum Character Classes (1–4)
+                </label>
+                <select
+                  id="settings-pw-min-classes"
+                  value={draft["auth.password_policy"].min_char_classes}
+                  onChange={(e) =>
+                    markDirty("auth.password_policy", {
+                      ...draft["auth.password_policy"],
+                      min_char_classes: Number(e.target.value),
+                    })
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none"
+                >
+                  <option value={1}>1 class</option>
+                  <option value={2}>2 classes (Recommended)</option>
+                  <option value={3}>3 classes</option>
+                  <option value={4}>
+                    4 classes (Lower, Upper, Digit, Symbol)
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-5 text-xs">
+              <label className="inline-flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={draft["auth.password_policy"].forbid_username}
+                  onChange={(e) =>
+                    markDirty("auth.password_policy", {
+                      ...draft["auth.password_policy"],
+                      forbid_username: e.target.checked,
+                    })
+                  }
+                  className="h-3.5 w-3.5 accent-amber-500"
+                />
+                <span>Forbid username substring</span>
+              </label>
+
+              <label className="inline-flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={
+                    draft["auth.password_policy"].reject_common_passwords
+                  }
+                  onChange={(e) =>
+                    markDirty("auth.password_policy", {
+                      ...draft["auth.password_policy"],
+                      reject_common_passwords: e.target.checked,
+                    })
+                  }
+                  className="h-3.5 w-3.5 accent-amber-500"
+                />
+                <span>Reject common weak passwords</span>
+              </label>
+            </div>
+          </div>
+
+          {message && (
+            <div
+              role={message.kind === "err" ? "alert" : "status"}
+              className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs ${
+                message.kind === "ok"
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300"
+              }`}
+            >
+              {message.kind === "ok" && (
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+              )}
+              <span>{message.text}</span>
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={
+                dirtyKeys.size === 0 || !retentionValid || saveMut.isPending
+              }
+              className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+            >
+              {saveMut.isPending ? "Saving..." : "Save System Settings"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* OIDC Providers Management */}
+      <OidcProvidersPanel />
+    </div>
+  );
+}

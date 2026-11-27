@@ -1,0 +1,719 @@
+import { useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Layers, Plus, Shield, Trash2, UserPlus, Users } from "lucide-react";
+import UserSearchSelect from "../components/UserSearchSelect";
+import {
+  adminApi,
+  type DeviceGroupItem,
+  type UserGroupItem,
+} from "../lib/api";
+import { useAuthStore } from "../store/auth";
+
+export default function GroupsView() {
+  const queryClient = useQueryClient();
+  const user = useAuthStore((s) => s.user);
+  const userId = user?.id ?? "anon";
+  const isAdmin = user?.role === "admin";
+  const canRead = isAdmin || user?.role === "operator";
+
+  const [tab, setTab] = useState<"user_groups" | "device_groups">(
+    "user_groups",
+  );
+  const [selectedUserGroupId, setSelectedUserGroupId] = useState<string | null>(
+    null,
+  );
+  const [selectedDeviceGroupId, setSelectedDeviceGroupId] = useState<
+    string | null
+  >(null);
+
+  const [newUgName, setNewUgName] = useState("");
+  const [newUgNote, setNewUgNote] = useState("");
+  const [addMemberUserId, setAddMemberUserId] = useState("");
+
+  const [newDgName, setNewDgName] = useState("");
+  const [newDgNote, setNewDgNote] = useState("");
+  const [aclPrincipalType, setAclPrincipalType] = useState<
+    "user" | "user_group"
+  >("user_group");
+  const [aclPrincipalId, setAclPrincipalId] = useState("");
+  const [aclPermission, setAclPermission] = useState<"ro" | "rw" | "full">(
+    "rw",
+  );
+
+  const userGroupsQuery = useQuery({
+    queryKey: ["user-groups", userId],
+    queryFn: () => adminApi.listUserGroups(),
+    enabled: canRead,
+  });
+
+  const deviceGroupsQuery = useQuery({
+    queryKey: ["device-groups", userId],
+    queryFn: () => adminApi.listDeviceGroups(),
+    enabled: canRead,
+  });
+
+  const activeUg: UserGroupItem | null =
+    userGroupsQuery.data?.data.find((g) => g.id === selectedUserGroupId) ??
+    userGroupsQuery.data?.data[0] ??
+    null;
+
+  const activeDg: DeviceGroupItem | null =
+    deviceGroupsQuery.data?.data.find((g) => g.id === selectedDeviceGroupId) ??
+    deviceGroupsQuery.data?.data[0] ??
+    null;
+
+  const membersQuery = useQuery({
+    queryKey: ["user-group-members", userId, activeUg?.id],
+    queryFn: () => adminApi.listUserGroupMembers(activeUg!.id),
+    enabled: canRead && tab === "user_groups" && Boolean(activeUg?.id),
+  });
+
+  const aclsQuery = useQuery({
+    queryKey: ["device-group-acls", userId, activeDg?.id],
+    queryFn: () => adminApi.listDeviceGroupAcls(activeDg!.id),
+    enabled: canRead && tab === "device_groups" && Boolean(activeDg?.id),
+  });
+
+  const createUgMut = useMutation({
+    mutationFn: () =>
+      adminApi.createUserGroup({
+        name: newUgName.trim(),
+        note: newUgNote.trim() || undefined,
+      }),
+    onSuccess: (created) => {
+      setNewUgName("");
+      setNewUgNote("");
+      setSelectedUserGroupId(created.id);
+      void queryClient.invalidateQueries({ queryKey: ["user-groups", userId] });
+    },
+  });
+
+  const deleteUgMut = useMutation({
+    mutationFn: (id: string) => adminApi.deleteUserGroup(id),
+    onSuccess: () => {
+      setSelectedUserGroupId(null);
+      void queryClient.invalidateQueries({ queryKey: ["user-groups", userId] });
+      void queryClient.invalidateQueries({
+        queryKey: ["device-group-acls", userId],
+      });
+    },
+  });
+
+  const addMemberMut = useMutation({
+    mutationFn: ({ groupId, uid }: { groupId: string; uid: string }) =>
+      adminApi.addUserGroupMember(groupId, uid),
+    onSuccess: () => {
+      setAddMemberUserId("");
+      void queryClient.invalidateQueries({
+        queryKey: ["user-group-members", userId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ["user-groups", userId] });
+    },
+  });
+
+  const removeMemberMut = useMutation({
+    mutationFn: ({ groupId, uid }: { groupId: string; uid: string }) =>
+      adminApi.removeUserGroupMember(groupId, uid),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["user-group-members", userId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ["user-groups", userId] });
+    },
+  });
+
+  const createDgMut = useMutation({
+    mutationFn: () =>
+      adminApi.createDeviceGroup({
+        name: newDgName.trim(),
+        note: newDgNote.trim() || undefined,
+      }),
+    onSuccess: (created) => {
+      setNewDgName("");
+      setNewDgNote("");
+      setSelectedDeviceGroupId(created.id);
+      void queryClient.invalidateQueries({
+        queryKey: ["device-groups", userId],
+      });
+    },
+  });
+
+  const deleteDgMut = useMutation({
+    mutationFn: (id: string) => adminApi.deleteDeviceGroup(id),
+    onSuccess: () => {
+      setSelectedDeviceGroupId(null);
+      void queryClient.invalidateQueries({
+        queryKey: ["device-groups", userId],
+      });
+    },
+  });
+
+  const upsertAclMut = useMutation({
+    mutationFn: (groupId: string) =>
+      adminApi.upsertDeviceGroupAcl(groupId, {
+        principal_type: aclPrincipalType,
+        principal_id: aclPrincipalId,
+        permission: aclPermission,
+      }),
+    onSuccess: () => {
+      setAclPrincipalId("");
+      void queryClient.invalidateQueries({
+        queryKey: ["device-group-acls", userId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["device-groups", userId],
+      });
+    },
+  });
+
+  const deleteAclMut = useMutation({
+    mutationFn: ({ groupId, aclId }: { groupId: string; aclId: string }) =>
+      adminApi.deleteDeviceGroupAcl(groupId, aclId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["device-group-acls", userId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["device-groups", userId],
+      });
+    },
+  });
+
+  if (!canRead) {
+    return (
+      <div className="cinder-surface mx-auto max-w-2xl rounded-xl p-8 text-center text-sm text-rose-500">
+        Administrator or operator privileges are required to view groups and
+        ACLs.
+      </div>
+    );
+  }
+
+  const handleCreateUg = (e: FormEvent) => {
+    e.preventDefault();
+    if (!newUgName.trim()) return;
+    createUgMut.mutate();
+  };
+
+  const handleCreateDg = (e: FormEvent) => {
+    e.preventDefault();
+    if (!newDgName.trim()) return;
+    createDgMut.mutate();
+  };
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">
+            Groups &amp; Device ACLs
+          </h1>
+          <p className="cinder-muted text-xs">
+            Organize users into groups and assign explicit ro / rw / full device
+            group permissions
+            {!isAdmin && " (Read-Only for Operators)"}
+          </p>
+        </div>
+
+        <div className="cinder-surface inline-flex rounded-lg p-1 text-xs">
+          <button
+            type="button"
+            onClick={() => setTab("user_groups")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
+              tab === "user_groups"
+                ? "bg-amber-500 text-slate-950"
+                : "cinder-muted hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Users className="h-3.5 w-3.5" />
+            User Groups ({userGroupsQuery.data?.total ?? 0})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("device_groups")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
+              tab === "device_groups"
+                ? "bg-amber-500 text-slate-950"
+                : "cinder-muted hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            Device Groups &amp; ACLs ({deviceGroupsQuery.data?.total ?? 0})
+          </button>
+        </div>
+      </div>
+
+      {tab === "user_groups" ? (
+        <div className="grid gap-5 lg:grid-cols-3">
+          {/* Left: User Group List + Create */}
+          <div className="space-y-4">
+            {isAdmin && (
+              <form
+                onSubmit={handleCreateUg}
+                className="cinder-surface space-y-2.5 rounded-xl p-4"
+              >
+                <h2 className="text-xs font-semibold">New User Group</h2>
+                <input
+                  type="text"
+                  required
+                  value={newUgName}
+                  onChange={(e) => setNewUgName(e.target.value)}
+                  placeholder="Group name (e.g. SRE On-Call)"
+                  className="cinder-elevated w-full rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
+                />
+                <input
+                  type="text"
+                  value={newUgNote}
+                  onChange={(e) => setNewUgNote(e.target.value)}
+                  placeholder="Optional note"
+                  className="cinder-elevated w-full rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
+                />
+                {createUgMut.isError && (
+                  <p className="text-xs text-rose-500">
+                    {(createUgMut.error as Error).message}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={createUgMut.isPending}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Create User Group
+                </button>
+              </form>
+            )}
+
+            <div className="cinder-surface overflow-hidden rounded-xl">
+              <div className="cinder-border border-b px-4 py-2.5 text-xs font-semibold">
+                User Groups
+              </div>
+              {userGroupsQuery.isLoading ? (
+                <div className="cinder-muted p-6 text-center text-xs">
+                  Loading...
+                </div>
+              ) : (userGroupsQuery.data?.data ?? []).length === 0 ? (
+                <div className="cinder-muted p-6 text-center text-xs">
+                  No user groups yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-[var(--border-hairline)]">
+                  {(userGroupsQuery.data?.data ?? []).map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => setSelectedUserGroupId(g.id)}
+                      className={`flex w-full items-center justify-between px-4 py-3 text-left text-xs transition-colors ${
+                        activeUg?.id === g.id
+                          ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                          : "hover:bg-black/5 dark:hover:bg-white/5"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold">{g.name}</div>
+                        {g.note && (
+                          <div className="cinder-muted truncate text-[11px]">
+                            {g.note}
+                          </div>
+                        )}
+                      </div>
+                      <span className="cinder-elevated ml-2 shrink-0 rounded-full px-2 py-0.5 text-[11px]">
+                        {g.member_count} members
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Selected User Group Members */}
+          <div className="lg:col-span-2">
+            {!activeUg ? (
+              <div className="cinder-surface cinder-muted rounded-xl p-10 text-center text-xs">
+                Select or create a user group to manage its members.
+              </div>
+            ) : (
+              <div className="cinder-surface space-y-4 rounded-xl p-5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-semibold">{activeUg.name}</h2>
+                    <p className="cinder-muted text-xs">
+                      {activeUg.note || "No description"}
+                    </p>
+                  </div>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      disabled={deleteUgMut.isPending}
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            `Delete user group "${activeUg.name}" and its polymorphic ACL/AB rules?`,
+                          )
+                        ) {
+                          deleteUgMut.mutate(activeUg.id);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Delete Group
+                    </button>
+                  )}
+                </div>
+
+                {isAdmin && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (addMemberUserId) {
+                        addMemberMut.mutate({
+                          groupId: activeUg.id,
+                          uid: addMemberUserId,
+                        });
+                      }
+                    }}
+                    className="flex flex-wrap items-end gap-2"
+                  >
+                    <UserSearchSelect
+                      value={addMemberUserId}
+                      onChange={setAddMemberUserId}
+                      emptyOptionLabel="Select a user to add..."
+                      showRole
+                      className="min-w-60 flex-1"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!addMemberUserId || addMemberMut.isPending}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      Add Member
+                    </button>
+                  </form>
+                )}
+
+                <div className="cinder-border overflow-hidden rounded-lg border">
+                  {membersQuery.isLoading ? (
+                    <div className="cinder-muted p-6 text-center text-xs">
+                      Loading members...
+                    </div>
+                  ) : (membersQuery.data?.data ?? []).length === 0 ? (
+                    <div className="cinder-muted p-6 text-center text-xs">
+                      No members in this user group yet.
+                    </div>
+                  ) : (
+                    <table className="w-full text-left text-xs">
+                      <thead className="cinder-elevated cinder-muted">
+                        <tr>
+                          <th className="px-4 py-2 font-medium">Username</th>
+                          <th className="px-4 py-2 font-medium">Role</th>
+                          <th className="px-4 py-2 font-medium">Status</th>
+                          {isAdmin && (
+                            <th className="px-4 py-2 text-right font-medium">
+                              Actions
+                            </th>
+                          )}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-hairline)]">
+                        {(membersQuery.data?.data ?? []).map((m) => (
+                          <tr key={m.user_id}>
+                            <td className="px-4 py-2.5 font-medium">
+                              @{m.username}
+                              {m.display_name && (
+                                <span className="cinder-muted ml-1.5 font-normal">
+                                  ({m.display_name})
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5 uppercase">{m.role}</td>
+                            <td className="px-4 py-2.5">
+                              {m.is_active ? "Active" : "Disabled"}
+                            </td>
+                            {isAdmin && (
+                              <td className="px-4 py-2.5 text-right">
+                                <button
+                                  type="button"
+                                  disabled={removeMemberMut.isPending}
+                                  onClick={() =>
+                                    removeMemberMut.mutate({
+                                      groupId: activeUg.id,
+                                      uid: m.user_id,
+                                    })
+                                  }
+                                  className="cinder-muted rounded px-2 py-1 hover:bg-rose-500/10 hover:text-rose-500"
+                                >
+                                  Remove
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="grid gap-5 lg:grid-cols-3">
+          {/* Left: Device Group List + Create */}
+          <div className="space-y-4">
+            {isAdmin && (
+              <form
+                onSubmit={handleCreateDg}
+                className="cinder-surface space-y-2.5 rounded-xl p-4"
+              >
+                <h2 className="text-xs font-semibold">New Device Group</h2>
+                <input
+                  type="text"
+                  required
+                  value={newDgName}
+                  onChange={(e) => setNewDgName(e.target.value)}
+                  placeholder="Group name (e.g. Production Linux)"
+                  className="cinder-elevated w-full rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
+                />
+                <input
+                  type="text"
+                  value={newDgNote}
+                  onChange={(e) => setNewDgNote(e.target.value)}
+                  placeholder="Optional note"
+                  className="cinder-elevated w-full rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
+                />
+                {createDgMut.isError && (
+                  <p className="text-xs text-rose-500">
+                    {(createDgMut.error as Error).message}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={createDgMut.isPending}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Create Device Group
+                </button>
+              </form>
+            )}
+
+            <div className="cinder-surface overflow-hidden rounded-xl">
+              <div className="cinder-border border-b px-4 py-2.5 text-xs font-semibold">
+                Device Groups
+              </div>
+              {deviceGroupsQuery.isLoading ? (
+                <div className="cinder-muted p-6 text-center text-xs">
+                  Loading...
+                </div>
+              ) : (deviceGroupsQuery.data?.data ?? []).length === 0 ? (
+                <div className="cinder-muted p-6 text-center text-xs">
+                  No device groups yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-[var(--border-hairline)]">
+                  {(deviceGroupsQuery.data?.data ?? []).map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => setSelectedDeviceGroupId(g.id)}
+                      className={`flex w-full items-center justify-between px-4 py-3 text-left text-xs transition-colors ${
+                        activeDg?.id === g.id
+                          ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                          : "hover:bg-black/5 dark:hover:bg-white/5"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold">{g.name}</div>
+                        <div className="cinder-muted text-[11px]">
+                          {g.device_count} devices · {g.acl_count} ACLs
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Device Group ACL Matrix */}
+          <div className="lg:col-span-2">
+            {!activeDg ? (
+              <div className="cinder-surface cinder-muted rounded-xl p-10 text-center text-xs">
+                Select or create a device group to configure ACL rules.
+              </div>
+            ) : (
+              <div className="cinder-surface space-y-4 rounded-xl p-5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-semibold">{activeDg.name}</h2>
+                    <p className="cinder-muted text-xs">
+                      {activeDg.note || "No description"} ·{" "}
+                      {activeDg.device_count} assigned devices
+                    </p>
+                  </div>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      disabled={deleteDgMut.isPending}
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            `Delete device group "${activeDg.name}"? Assigned devices will be ungrouped.`,
+                          )
+                        ) {
+                          deleteDgMut.mutate(activeDg.id);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Delete Group
+                    </button>
+                  )}
+                </div>
+
+                {isAdmin && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (aclPrincipalId) {
+                        upsertAclMut.mutate(activeDg.id);
+                      }
+                    }}
+                    className="grid items-end gap-2 sm:grid-cols-4"
+                  >
+                    <select
+                      value={aclPrincipalType}
+                      onChange={(e) => {
+                        setAclPrincipalType(
+                          e.target.value as "user" | "user_group",
+                        );
+                        setAclPrincipalId("");
+                      }}
+                      className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
+                    >
+                      <option value="user_group">User Group</option>
+                      <option value="user">Direct User</option>
+                    </select>
+                    {aclPrincipalType === "user" ? (
+                      <UserSearchSelect
+                        value={aclPrincipalId}
+                        onChange={setAclPrincipalId}
+                        emptyOptionLabel="Select user..."
+                      />
+                    ) : (
+                      <select
+                        value={aclPrincipalId}
+                        onChange={(e) => setAclPrincipalId(e.target.value)}
+                        className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
+                      >
+                        <option value="">Select user group...</option>
+                        {(userGroupsQuery.data?.data ?? []).map((ug) => (
+                          <option key={ug.id} value={ug.id}>
+                            {ug.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <select
+                      value={aclPermission}
+                      onChange={(e) =>
+                        setAclPermission(
+                          e.target.value as "ro" | "rw" | "full",
+                        )
+                      }
+                      className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
+                    >
+                      <option value="ro">ro (Read-Only)</option>
+                      <option value="rw">rw (Alias / Note)</option>
+                      <option value="full">full (Alias / Note / Approve)</option>
+                    </select>
+                    <button
+                      type="submit"
+                      disabled={!aclPrincipalId || upsertAclMut.isPending}
+                      className="inline-flex items-center justify-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                    >
+                      <Shield className="h-3.5 w-3.5" />
+                      Save ACL
+                    </button>
+                  </form>
+                )}
+
+                {upsertAclMut.isError && (
+                  <p className="text-xs text-rose-500">
+                    {(upsertAclMut.error as Error).message}
+                  </p>
+                )}
+
+                <div className="cinder-border overflow-hidden rounded-lg border">
+                  {aclsQuery.isLoading ? (
+                    <div className="cinder-muted p-6 text-center text-xs">
+                      Loading ACLs...
+                    </div>
+                  ) : (aclsQuery.data?.data ?? []).length === 0 ? (
+                    <div className="cinder-muted p-6 text-center text-xs">
+                      No ACL rules configured for this device group.
+                    </div>
+                  ) : (
+                    <table className="w-full text-left text-xs">
+                      <thead className="cinder-elevated cinder-muted">
+                        <tr>
+                          <th className="px-4 py-2 font-medium">Type</th>
+                          <th className="px-4 py-2 font-medium">Principal</th>
+                          <th className="px-4 py-2 font-medium">Permission</th>
+                          {isAdmin && (
+                            <th className="px-4 py-2 text-right font-medium">
+                              Actions
+                            </th>
+                          )}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-hairline)]">
+                        {(aclsQuery.data?.data ?? []).map((acl) => (
+                          <tr key={acl.id}>
+                            <td className="cinder-muted px-4 py-2.5">
+                              {acl.principal_type === "user"
+                                ? "User"
+                                : "User Group"}
+                            </td>
+                            <td className="px-4 py-2.5 font-medium">
+                              {acl.principal_name || acl.principal_id}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold uppercase text-amber-700 dark:text-amber-300">
+                                {acl.permission}
+                              </span>
+                            </td>
+                            {isAdmin && (
+                              <td className="px-4 py-2.5 text-right">
+                                <button
+                                  type="button"
+                                  disabled={deleteAclMut.isPending}
+                                  onClick={() =>
+                                    deleteAclMut.mutate({
+                                      groupId: activeDg.id,
+                                      aclId: acl.id,
+                                    })
+                                  }
+                                  className="cinder-muted rounded px-2 py-1 hover:bg-rose-500/10 hover:text-rose-500"
+                                >
+                                  Revoke
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -255,10 +255,11 @@ impl SqliteStore {
         };
 
         let mut tx = self.begin_write().await?;
+        let default_status = Self::get_default_device_status_tx(&mut tx).await?;
         sqlx::query(
             "INSERT INTO devices (
-                id, peer_id, hw_uuid, pk, last_ip, last_seen_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                id, peer_id, hw_uuid, pk, last_ip, status, last_seen_at, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(peer_id) DO UPDATE SET
                 hw_uuid = COALESCE(excluded.hw_uuid, devices.hw_uuid),
                 pk = COALESCE(excluded.pk, devices.pk),
@@ -271,6 +272,7 @@ impl SqliteStore {
         .bind(&hw_uuid)
         .bind(&pk)
         .bind(&last_ip)
+        .bind(default_status.as_str())
         .bind(now)
         .bind(now)
         .bind(now)
@@ -345,10 +347,11 @@ impl SqliteStore {
             }
         }
 
+        let default_status = Self::get_default_device_status_tx(&mut tx).await?;
         let (device_id, binding_version): (String, i64) = sqlx::query_as(
             "INSERT INTO devices (
-                id, peer_id, hw_uuid, pk, last_ip, last_seen_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                id, peer_id, hw_uuid, pk, last_ip, status, last_seen_at, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(peer_id) DO UPDATE SET
                 hw_uuid = COALESCE(excluded.hw_uuid, devices.hw_uuid),
                 pk = COALESCE(excluded.pk, devices.pk),
@@ -362,6 +365,7 @@ impl SqliteStore {
         .bind(&hw_uuid)
         .bind(&pk)
         .bind(&last_ip)
+        .bind(default_status.as_str())
         .bind(now)
         .bind(now)
         .bind(now)
@@ -408,11 +412,12 @@ impl SqliteStore {
         let new_id = Uuid::now_v7().to_string();
 
         let mut tx = self.begin_write().await?;
+        let default_status = Self::get_default_device_status_tx(&mut tx).await?;
         sqlx::query(
             "INSERT INTO devices (
                 id, peer_id, hostname, os_username, platform, os, cpu, memory,
-                client_version, mac_address, http_last_ip, http_last_seen_at, info_json, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                client_version, mac_address, http_last_ip, http_last_seen_at, info_json, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(peer_id) DO UPDATE SET
                 hostname = COALESCE(excluded.hostname, devices.hostname),
                 os_username = COALESCE(excluded.os_username, devices.os_username),
@@ -440,6 +445,7 @@ impl SqliteStore {
         .bind(&t.http_last_ip)
         .bind(now)
         .bind(&t.info_json)
+        .bind(default_status.as_str())
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
@@ -458,10 +464,11 @@ impl SqliteStore {
         let now = now_ms();
         let new_id = Uuid::now_v7().to_string();
         let mut tx = self.begin_write().await?;
+        let default_status = Self::get_default_device_status_tx(&mut tx).await?;
         sqlx::query(
             "INSERT INTO devices (
-                id, peer_id, http_last_ip, http_last_seen_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?)
+                id, peer_id, http_last_ip, http_last_seen_at, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(peer_id) DO UPDATE SET
                 http_last_ip = COALESCE(excluded.http_last_ip, devices.http_last_ip),
                 http_last_seen_at = MAX(COALESCE(devices.http_last_seen_at, 0), excluded.http_last_seen_at),
@@ -471,6 +478,7 @@ impl SqliteStore {
         .bind(peer_id)
         .bind(http_last_ip)
         .bind(now)
+        .bind(default_status.as_str())
         .bind(now)
         .bind(now)
         .execute(&mut *tx)

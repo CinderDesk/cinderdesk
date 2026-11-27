@@ -1,13 +1,21 @@
+use crate::audit_export::{
+    BoundedAuditWriter, CONN_CSV_HEADERS, FILE_CSV_HEADERS, SECURITY_CSV_HEADERS,
+};
 use crate::error::StoreError;
 use crate::models::{
+    AuditCursor, AuditExportFormat, AuditExportResult, AuditKind, AuditPage, AuditQueryFilter,
     ConnAuditInput, ConnectionAuditRecord, FileAuditInput, FileAuditRecord, SecurityAuditInput,
+    SecurityAuditRecord, dt_to_us, encode_conn_audit_info_sqlite, format_audit_actor_display,
+    sanitize_observed_signaling, split_conn_audit_relay_mode,
 };
+use crate::sqlite::admin::SecurityAuditRow;
 use crate::sqlite::{
     SqliteStore, dt_to_ms, is_unique_violation, now_ms, try_ms_to_dt, try_opt_ms_to_dt,
 };
 use cinder_core::CompletedSession;
+use futures_util::TryStreamExt;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{FromRow, Row};
+use sqlx::{FromRow, QueryBuilder, Row, Sqlite};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -21,11 +29,16 @@ struct ConnAuditRow {
     conn_type: Option<i64>,
     action: Option<String>,
     source_peer_id: Option<String>,
+    source_hostname: Option<String>,
     source_name: Option<String>,
     source_ip: Option<String>,
     target_peer_id: String,
+    target_hostname: Option<String>,
+    target_platform: Option<String>,
     actor_user_id: Option<String>,
+    resolved_actor_username: Option<String>,
     relay_mode: Option<String>,
+    observed_signaling: Option<String>,
     bytes_tx: Option<i64>,
     bytes_rx: Option<i64>,
     opened_at: i64,
@@ -45,11 +58,16 @@ impl<'r> FromRow<'r, SqliteRow> for ConnAuditRow {
             conn_type: row.try_get("conn_type")?,
             action: row.try_get("action")?,
             source_peer_id: row.try_get("source_peer_id")?,
+            source_hostname: row.try_get("source_hostname").ok().flatten(),
             source_name: row.try_get("source_name")?,
             source_ip: row.try_get("source_ip")?,
             target_peer_id: row.try_get("target_peer_id")?,
+            target_hostname: row.try_get("target_hostname").ok().flatten(),
+            target_platform: row.try_get("target_platform").ok().flatten(),
             actor_user_id: row.try_get("actor_user_id")?,
+            resolved_actor_username: row.try_get("resolved_actor_username").ok().flatten(),
             relay_mode: row.try_get("relay_mode")?,
+            observed_signaling: row.try_get("observed_signaling").ok().flatten(),
             bytes_tx: row.try_get("bytes_tx")?,
             bytes_rx: row.try_get("bytes_rx")?,
             opened_at: row.try_get("opened_at")?,
@@ -63,6 +81,11 @@ impl TryFrom<ConnAuditRow> for ConnectionAuditRecord {
     type Error = StoreError;
 
     fn try_from(r: ConnAuditRow) -> Result<Self, StoreError> {
+        let actor_display = format_audit_actor_display(
+            r.resolved_actor_username.as_deref(),
+            r.actor_user_id.as_deref(),
+            None,
+        );
         Ok(Self {
             id: r.id,
             conn_id: r.conn_id,
@@ -73,11 +96,16 @@ impl TryFrom<ConnAuditRow> for ConnectionAuditRecord {
             conn_type: r.conn_type.map(|v| v as i32),
             action: r.action,
             source_peer_id: r.source_peer_id,
+            source_hostname: r.source_hostname,
             source_name: r.source_name,
             source_ip: r.source_ip,
             target_peer_id: r.target_peer_id,
+            target_hostname: r.target_hostname,
+            target_platform: r.target_platform,
             actor_user_id: r.actor_user_id,
+            actor_display: Some(actor_display),
             relay_mode: r.relay_mode,
+            observed_signaling: sanitize_observed_signaling(r.observed_signaling),
             bytes_tx: r.bytes_tx,
             bytes_rx: r.bytes_rx,
             opened_at: try_ms_to_dt(r.opened_at, "connection_audits.opened_at")?,
@@ -95,6 +123,8 @@ struct FileAuditRow {
     source_peer_id: Option<String>,
     source_ip: Option<String>,
     target_peer_id: String,
+    actor_user_id: Option<String>,
+    resolved_actor_username: Option<String>,
     direction: i64,
     is_file: i64,
     path: String,
@@ -110,6 +140,8 @@ impl<'r> FromRow<'r, SqliteRow> for FileAuditRow {
             source_peer_id: row.try_get("source_peer_id")?,
             source_ip: row.try_get("source_ip")?,
             target_peer_id: row.try_get("target_peer_id")?,
+            actor_user_id: row.try_get("actor_user_id").ok().flatten(),
+            resolved_actor_username: row.try_get("resolved_actor_username").ok().flatten(),
             direction: row.try_get("direction")?,
             is_file: row.try_get("is_file")?,
             path: row.try_get("path")?,
@@ -122,6 +154,11 @@ impl TryFrom<FileAuditRow> for FileAuditRecord {
     type Error = StoreError;
 
     fn try_from(r: FileAuditRow) -> Result<Self, StoreError> {
+        let actor_display = format_audit_actor_display(
+            r.resolved_actor_username.as_deref(),
+            r.actor_user_id.as_deref(),
+            None,
+        );
         Ok(Self {
             id: r.id,
             conn_id: r.conn_id,
@@ -129,6 +166,8 @@ impl TryFrom<FileAuditRow> for FileAuditRecord {
             source_peer_id: r.source_peer_id,
             source_ip: r.source_ip,
             target_peer_id: r.target_peer_id,
+            actor_user_id: r.actor_user_id,
+            actor_display: Some(actor_display),
             direction: r.direction as i32,
             is_file: r.is_file != 0,
             path: r.path,
@@ -146,6 +185,17 @@ impl SqliteStore {
     ///   `(target_peer_id, conn_id)` to populate accurate `opened_at`, `closed_at`, and `duration_ms` (F13).
     /// - Returns `Ok(true)` if newly inserted, `Ok(false)` if deduplicated by `client_nonce`.
     pub async fn record_conn_audit(&self, input: ConnAuditInput) -> Result<bool, StoreError> {
+        self.record_conn_audit_with_mode(input, None).await
+    }
+
+    pub async fn record_conn_audit_with_mode(
+        &self,
+        input: ConnAuditInput,
+        relay_mode: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let (effective_relay_mode, observed_signaling) = split_conn_audit_relay_mode(relay_mode);
+        let stored_info_json =
+            encode_conn_audit_info_sqlite(input.info_json.as_deref(), observed_signaling);
         let id = Uuid::now_v7().to_string();
         let now = now_ms();
         let is_close = input.action.as_deref() == Some("close");
@@ -248,7 +298,7 @@ impl SqliteStore {
                 id, conn_id, session_id, client_nonce, source, conn_type, action,
                 source_peer_id, source_name, source_ip, target_peer_id, target_hw_uuid,
                 actor_user_id, relay_mode, bytes_tx, bytes_rx, opened_at, closed_at, duration_ms, info_json
-             ) VALUES (?, ?, ?, ?, 'client_report', ?, ?, ?, ?, ?, ?, ?, NULL, 'unknown', NULL, NULL, ?, ?, ?, ?)",
+             ) VALUES (?, ?, ?, ?, 'client_report', ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&input.conn_id)
@@ -261,10 +311,11 @@ impl SqliteStore {
         .bind(&input.source_ip)
         .bind(&input.target_peer_id)
         .bind(&input.target_hw_uuid)
+        .bind(effective_relay_mode)
         .bind(opened_at)
         .bind(closed_at)
         .bind(duration_ms)
-        .bind(&input.info_json)
+        .bind(&stored_info_json)
         .execute(&mut *tx)
         .await;
 
@@ -387,6 +438,7 @@ impl SqliteStore {
         let now = now_ms();
         let direction = if input.direction == 1 { 1i64 } else { 0i64 };
 
+        let files_json = crate::models::encode_audit_json_sqlite(input.files_json.as_deref());
         let mut tx = self.begin_write().await?;
         let res = sqlx::query(
             "INSERT INTO file_audits (
@@ -405,7 +457,7 @@ impl SqliteStore {
         .bind(direction)
         .bind(i64::from(input.is_file))
         .bind(&input.path)
-        .bind(&input.files_json)
+        .bind(&files_json)
         .bind(now)
         .execute(&mut *tx)
         .await;
@@ -470,8 +522,16 @@ impl SqliteStore {
                 sqlx::query_as(
                     "SELECT id, conn_id, session_id, relay_uuid, client_nonce, source,
                             conn_type, action, source_peer_id, source_name, source_ip,
-                            target_peer_id, actor_user_id, relay_mode, bytes_tx, bytes_rx,
-                            opened_at, closed_at, duration_ms
+                            target_peer_id, actor_user_id, relay_mode,
+                            CASE
+                                WHEN info_json IS NOT NULL
+                                     AND json_valid(info_json)
+                                     AND json_type(info_json) = 'object'
+                                     AND json_type(info_json, '$._cinder_observed_signaling') = 'text'
+                                THEN NULLIF(substr(json_extract(info_json, '$._cinder_observed_signaling'), 1, 32), '')
+                                ELSE NULL
+                            END AS observed_signaling,
+                            bytes_tx, bytes_rx, opened_at, closed_at, duration_ms
                      FROM connection_audits
                      WHERE target_peer_id = ?
                      ORDER BY opened_at DESC
@@ -486,8 +546,16 @@ impl SqliteStore {
                 sqlx::query_as(
                     "SELECT id, conn_id, session_id, relay_uuid, client_nonce, source,
                             conn_type, action, source_peer_id, source_name, source_ip,
-                            target_peer_id, actor_user_id, relay_mode, bytes_tx, bytes_rx,
-                            opened_at, closed_at, duration_ms
+                            target_peer_id, actor_user_id, relay_mode,
+                            CASE
+                                WHEN info_json IS NOT NULL
+                                     AND json_valid(info_json)
+                                     AND json_type(info_json) = 'object'
+                                     AND json_type(info_json, '$._cinder_observed_signaling') = 'text'
+                                THEN NULLIF(substr(json_extract(info_json, '$._cinder_observed_signaling'), 1, 32), '')
+                                ELSE NULL
+                            END AS observed_signaling,
+                            bytes_tx, bytes_rx, opened_at, closed_at, duration_ms
                      FROM connection_audits
                      ORDER BY opened_at DESC
                      LIMIT ?",
@@ -535,5 +603,679 @@ impl SqliteStore {
             }
         };
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    fn push_sqlite_audit_filters(
+        qb: &mut QueryBuilder<Sqlite>,
+        time_col: &'static str,
+        filter: &AuditQueryFilter,
+        peer_col: Option<&'static str>,
+        event_col: Option<&'static str>,
+        include_cursor: bool,
+    ) {
+        let mut has_where = false;
+        let mut push_cond = |qb: &mut QueryBuilder<Sqlite>| {
+            if !has_where {
+                qb.push(" WHERE ");
+                has_where = true;
+            } else {
+                qb.push(" AND ");
+            }
+        };
+
+        if let (Some(col), Some(pid)) = (
+            peer_col,
+            filter
+                .peer_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            push_cond(qb);
+            qb.push(col).push(" = ").push_bind(pid.to_owned());
+        }
+
+        if let (Some(col), Some(et)) = (
+            event_col,
+            filter
+                .event_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            push_cond(qb);
+            qb.push(col).push(" = ").push_bind(et.to_owned());
+        }
+
+        if let Some(from) = filter.from {
+            let from_ms = (dt_to_us(from) + 999).div_euclid(1_000);
+            push_cond(qb);
+            qb.push(time_col).push(" >= ").push_bind(from_ms);
+        }
+
+        if let Some(to) = filter.to {
+            let to_ms = dt_to_us(to).div_euclid(1_000);
+            push_cond(qb);
+            qb.push(time_col).push(" <= ").push_bind(to_ms);
+        }
+
+        if include_cursor && let Some(ref cursor) = filter.cursor {
+            push_cond(qb);
+            if cursor.time_us.rem_euclid(1_000) == 0 {
+                let cursor_ms = cursor.time_us.div_euclid(1_000);
+                qb.push("(")
+                    .push(time_col)
+                    .push(" < ")
+                    .push_bind(cursor_ms)
+                    .push(" OR (")
+                    .push(time_col)
+                    .push(" = ")
+                    .push_bind(cursor_ms)
+                    .push(" AND a.id < ")
+                    .push_bind(cursor.id.clone())
+                    .push("))");
+            } else {
+                let floor_ms = cursor.time_us.div_euclid(1_000);
+                qb.push(time_col).push(" <= ").push_bind(floor_ms);
+            }
+        }
+    }
+
+    fn validate_sqlite_cursor(filter: &AuditQueryFilter) -> Result<(), StoreError> {
+        if let Some(ref cursor) = filter.cursor {
+            crate::models::us_to_dt(cursor.time_us)?;
+            let id = cursor.id.trim();
+            if id.is_empty()
+                || id.len() > 128
+                || id.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(StoreError::Validation("invalid audit cursor id".to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn query_conn_audits(
+        &self,
+        filter: &AuditQueryFilter,
+    ) -> Result<AuditPage<ConnectionAuditRecord>, StoreError> {
+        Self::validate_sqlite_cursor(filter)?;
+        let limit = filter.limit.clamp(1, 500) as usize;
+        let mut tx = self.read_pool.begin().await?;
+
+        let mut count_qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM connection_audits a");
+        Self::push_sqlite_audit_filters(
+            &mut count_qb,
+            "a.opened_at",
+            filter,
+            Some("a.target_peer_id"),
+            None,
+            false,
+        );
+        let (total,): (i64,) = count_qb.build_query_as().fetch_one(&mut *tx).await?;
+
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT a.id, a.conn_id, a.session_id, a.relay_uuid, a.client_nonce, a.source,
+                    a.conn_type, a.action, a.source_peer_id,
+                    COALESCE(NULLIF(sd.alias, ''), sd.hostname) AS source_hostname,
+                    a.source_name, a.source_ip, a.target_peer_id,
+                    COALESCE(NULLIF(td.alias, ''), td.hostname) AS target_hostname,
+                    td.platform AS target_platform,
+                    a.actor_user_id, u.username AS resolved_actor_username,
+                    a.relay_mode,
+                    CASE
+                        WHEN a.info_json IS NOT NULL
+                             AND json_valid(a.info_json)
+                             AND json_type(a.info_json) = 'object'
+                             AND json_type(a.info_json, '$._cinder_observed_signaling') = 'text'
+                        THEN NULLIF(substr(json_extract(a.info_json, '$._cinder_observed_signaling'), 1, 32), '')
+                        ELSE NULL
+                    END AS observed_signaling,
+                    a.bytes_tx, a.bytes_rx, a.opened_at, a.closed_at, a.duration_ms
+             FROM connection_audits a
+             LEFT JOIN users u ON u.id = a.actor_user_id
+             LEFT JOIN devices sd ON sd.peer_id = a.source_peer_id
+             LEFT JOIN devices td ON td.peer_id = a.target_peer_id",
+        );
+        Self::push_sqlite_audit_filters(
+            &mut qb,
+            "a.opened_at",
+            filter,
+            Some("a.target_peer_id"),
+            None,
+            true,
+        );
+        qb.push(" ORDER BY a.opened_at DESC, a.id DESC LIMIT ")
+            .push_bind((limit + 1) as i64);
+        if filter.cursor.is_none() && filter.offset > 0 {
+            qb.push(" OFFSET ").push_bind(filter.offset as i64);
+        }
+
+        let rows: Vec<ConnAuditRow> = qb.build_query_as().fetch_all(&mut *tx).await?;
+        tx.rollback().await?;
+
+        let mut items: Vec<ConnectionAuditRecord> = rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            items.last().map(|r| AuditCursor {
+                time_us: dt_to_us(r.opened_at),
+                id: r.id.clone(),
+            })
+        } else {
+            None
+        };
+
+        Ok(AuditPage {
+            total: u64::try_from(total).unwrap_or(0),
+            data: items,
+            next_cursor,
+        })
+    }
+
+    pub async fn query_file_audits(
+        &self,
+        filter: &AuditQueryFilter,
+    ) -> Result<AuditPage<FileAuditRecord>, StoreError> {
+        Self::validate_sqlite_cursor(filter)?;
+        let limit = filter.limit.clamp(1, 500) as usize;
+        let mut tx = self.read_pool.begin().await?;
+
+        let mut count_qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM file_audits a");
+        Self::push_sqlite_audit_filters(
+            &mut count_qb,
+            "a.created_at",
+            filter,
+            Some("a.target_peer_id"),
+            None,
+            false,
+        );
+        let (total,): (i64,) = count_qb.build_query_as().fetch_one(&mut *tx).await?;
+
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT a.id, a.conn_id, a.client_nonce, a.source_peer_id, a.source_ip,
+                    a.target_peer_id, a.actor_user_id, u.username AS resolved_actor_username,
+                    a.direction, a.is_file, a.path, a.created_at
+             FROM file_audits a
+             LEFT JOIN users u ON u.id = a.actor_user_id",
+        );
+        Self::push_sqlite_audit_filters(
+            &mut qb,
+            "a.created_at",
+            filter,
+            Some("a.target_peer_id"),
+            None,
+            true,
+        );
+        qb.push(" ORDER BY a.created_at DESC, a.id DESC LIMIT ")
+            .push_bind((limit + 1) as i64);
+        if filter.cursor.is_none() && filter.offset > 0 {
+            qb.push(" OFFSET ").push_bind(filter.offset as i64);
+        }
+
+        let rows: Vec<FileAuditRow> = qb.build_query_as().fetch_all(&mut *tx).await?;
+        tx.rollback().await?;
+
+        let mut items: Vec<FileAuditRecord> = rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            items.last().map(|r| AuditCursor {
+                time_us: dt_to_us(r.created_at),
+                id: r.id.clone(),
+            })
+        } else {
+            None
+        };
+
+        Ok(AuditPage {
+            total: u64::try_from(total).unwrap_or(0),
+            data: items,
+            next_cursor,
+        })
+    }
+
+    pub async fn query_security_audits(
+        &self,
+        filter: &AuditQueryFilter,
+    ) -> Result<AuditPage<SecurityAuditRecord>, StoreError> {
+        Self::validate_sqlite_cursor(filter)?;
+        let limit = filter.limit.clamp(1, 500) as usize;
+        let mut tx = self.read_pool.begin().await?;
+
+        let mut count_qb =
+            QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM security_audit_logs a");
+        Self::push_sqlite_audit_filters(
+            &mut count_qb,
+            "a.created_at",
+            filter,
+            None,
+            Some("a.event_type"),
+            false,
+        );
+        let (total,): (i64,) = count_qb.build_query_as().fetch_one(&mut *tx).await?;
+
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT a.id, a.event_type, a.actor_user_id, a.actor_username,
+                    u.username AS resolved_actor_username, a.actor_ip,
+                    a.target_type, a.target_id, a.metadata_json, a.created_at
+             FROM security_audit_logs a
+             LEFT JOIN users u ON u.id = a.actor_user_id",
+        );
+        Self::push_sqlite_audit_filters(
+            &mut qb,
+            "a.created_at",
+            filter,
+            None,
+            Some("a.event_type"),
+            true,
+        );
+        qb.push(" ORDER BY a.created_at DESC, a.id DESC LIMIT ")
+            .push_bind((limit + 1) as i64);
+        if filter.cursor.is_none() && filter.offset > 0 {
+            qb.push(" OFFSET ").push_bind(filter.offset as i64);
+        }
+
+        let rows: Vec<SecurityAuditRow> = qb.build_query_as().fetch_all(&mut *tx).await?;
+        tx.rollback().await?;
+
+        let mut items: Vec<SecurityAuditRecord> = rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            items.last().map(|r| AuditCursor {
+                time_us: dt_to_us(r.created_at),
+                id: r.id.clone(),
+            })
+        } else {
+            None
+        };
+
+        Ok(AuditPage {
+            total: u64::try_from(total).unwrap_or(0),
+            data: items,
+            next_cursor,
+        })
+    }
+
+    pub async fn export_audits_snapshot(
+        &self,
+        kind: AuditKind,
+        filter: &AuditQueryFilter,
+        format: AuditExportFormat,
+        max_bytes: usize,
+        max_rows: usize,
+    ) -> Result<AuditExportResult, StoreError> {
+        let headers = match kind {
+            AuditKind::Connections => CONN_CSV_HEADERS,
+            AuditKind::Files => FILE_CSV_HEADERS,
+            AuditKind::Security => SECURITY_CSV_HEADERS,
+        };
+        let mut writer = BoundedAuditWriter::new(format, headers, max_bytes, max_rows)?;
+        let mut tx = self.read_pool.begin().await?;
+
+        let max_rows_probe = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
+        let max_bytes_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+
+        let res: Result<(), StoreError> = match kind {
+            AuditKind::Connections => {
+                // R09 / A05: Pre-check raw row byte lower-bounds inside SQL strictly for columns
+                // actually emitted in the requested format so unexported columns (e.g. `relay_uuid`
+                // and `client_nonce` in CSV) never trigger false 413s or allocate in Rust memory.
+                let mut pre_qb = match format {
+                    AuditExportFormat::Csv => QueryBuilder::<Sqlite>::new(
+                        "SELECT 1 FROM (
+                             SELECT (
+                                 length(CAST(COALESCE(a.source_name, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.source_ip, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.source_peer_id, '') AS BLOB))
+                                 + length(CAST(a.target_peer_id AS BLOB))
+                                 + length(CAST(COALESCE(a.conn_id, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.session_id, '') AS BLOB))
+                                 + length(CAST(a.source AS BLOB))
+                                 + length(CAST(COALESCE(a.action, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.relay_mode, '') AS BLOB))
+                             ) AS row_bytes
+                             FROM connection_audits a",
+                    ),
+                    AuditExportFormat::Json => QueryBuilder::<Sqlite>::new(
+                        "SELECT 1 FROM (
+                             SELECT (
+                                 length(CAST(COALESCE(a.source_name, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.source_ip, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.source_peer_id, '') AS BLOB))
+                                 + length(CAST(a.target_peer_id AS BLOB))
+                                 + length(CAST(COALESCE(a.conn_id, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.session_id, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.relay_uuid, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.client_nonce, '') AS BLOB))
+                                 + length(CAST(a.source AS BLOB))
+                                 + length(CAST(COALESCE(a.action, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.relay_mode, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.actor_user_id, '') AS BLOB))
+                             ) AS row_bytes
+                             FROM connection_audits a",
+                    ),
+                };
+                Self::push_sqlite_audit_filters(
+                    &mut pre_qb,
+                    "a.opened_at",
+                    filter,
+                    Some("a.target_peer_id"),
+                    None,
+                    false,
+                );
+                pre_qb.push(" ORDER BY a.opened_at DESC, a.id DESC LIMIT ");
+                pre_qb.push_bind(max_rows_probe);
+                pre_qb.push(") sub WHERE sub.row_bytes > ");
+                pre_qb.push_bind(max_bytes_i64);
+                pre_qb.push(" LIMIT 1");
+                if pre_qb
+                    .build_query_scalar::<i64>()
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .is_some()
+                {
+                    let _ = tx.rollback().await;
+                    return Err(StoreError::PayloadTooLarge(format!(
+                        "audit export exceeded maximum size limit ({max_bytes} bytes)"
+                    )));
+                }
+
+                let mut qb = match format {
+                    AuditExportFormat::Csv => QueryBuilder::<Sqlite>::new(
+                        "SELECT a.id, a.conn_id, a.session_id, NULL AS relay_uuid, NULL AS client_nonce,
+                                a.source, a.conn_type, a.action, a.source_peer_id, a.source_name,
+                                a.source_ip, a.target_peer_id,
+                                CASE WHEN NULLIF(u.username, '') IS NOT NULL THEN NULL ELSE substr(a.actor_user_id, 1, 64) END AS actor_user_id,
+                                u.username AS resolved_actor_username,
+                                a.relay_mode, NULL AS observed_signaling,
+                                a.bytes_tx, a.bytes_rx, a.opened_at, a.closed_at, a.duration_ms
+                         FROM connection_audits a
+                         LEFT JOIN users u ON u.id = a.actor_user_id",
+                    ),
+                    AuditExportFormat::Json => QueryBuilder::<Sqlite>::new(
+                        "SELECT a.id, a.conn_id, a.session_id, a.relay_uuid, a.client_nonce, a.source,
+                                a.conn_type, a.action, a.source_peer_id, a.source_name, a.source_ip,
+                                a.target_peer_id, a.actor_user_id, u.username AS resolved_actor_username,
+                                a.relay_mode,
+                                CASE
+                                    WHEN a.info_json IS NOT NULL
+                                         AND json_valid(a.info_json)
+                                         AND json_type(a.info_json) = 'object'
+                                         AND json_type(a.info_json, '$._cinder_observed_signaling') = 'text'
+                                    THEN NULLIF(substr(json_extract(a.info_json, '$._cinder_observed_signaling'), 1, 32), '')
+                                    ELSE NULL
+                                END AS observed_signaling,
+                                a.bytes_tx, a.bytes_rx, a.opened_at, a.closed_at, a.duration_ms
+                         FROM connection_audits a
+                         LEFT JOIN users u ON u.id = a.actor_user_id",
+                    ),
+                };
+                Self::push_sqlite_audit_filters(
+                    &mut qb,
+                    "a.opened_at",
+                    filter,
+                    Some("a.target_peer_id"),
+                    None,
+                    false,
+                );
+                qb.push(" ORDER BY a.opened_at DESC, a.id DESC");
+                let mut stream = qb.build_query_as::<ConnAuditRow>().fetch(&mut *tx);
+                let mut loop_res = Ok(());
+                while let Some(row) = stream.try_next().await? {
+                    let rec: ConnectionAuditRecord = row.try_into()?;
+                    if let Err(err) = writer.push_conn_row(&rec) {
+                        loop_res = Err(err);
+                        break;
+                    }
+                }
+                drop(stream);
+                loop_res
+            }
+            AuditKind::Files => {
+                // A05: `file_audits` CSV omits `client_nonce`, so CSV precheck & SELECT exclude it
+                // while JSON precheck & SELECT include every emitted field.
+                let mut pre_qb = match format {
+                    AuditExportFormat::Csv => QueryBuilder::<Sqlite>::new(
+                        "SELECT 1 FROM (
+                             SELECT (
+                                 length(CAST(a.path AS BLOB))
+                                 + length(CAST(COALESCE(a.conn_id, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.source_peer_id, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.source_ip, '') AS BLOB))
+                                 + length(CAST(a.target_peer_id AS BLOB))
+                             ) AS row_bytes
+                             FROM file_audits a",
+                    ),
+                    AuditExportFormat::Json => QueryBuilder::<Sqlite>::new(
+                        "SELECT 1 FROM (
+                             SELECT (
+                                 length(CAST(a.path AS BLOB))
+                                 + length(CAST(COALESCE(a.conn_id, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.client_nonce, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.source_peer_id, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.source_ip, '') AS BLOB))
+                                 + length(CAST(a.target_peer_id AS BLOB))
+                                 + length(CAST(COALESCE(a.actor_user_id, '') AS BLOB))
+                             ) AS row_bytes
+                             FROM file_audits a",
+                    ),
+                };
+                Self::push_sqlite_audit_filters(
+                    &mut pre_qb,
+                    "a.created_at",
+                    filter,
+                    Some("a.target_peer_id"),
+                    None,
+                    false,
+                );
+                pre_qb.push(" ORDER BY a.created_at DESC, a.id DESC LIMIT ");
+                pre_qb.push_bind(max_rows_probe);
+                pre_qb.push(") sub WHERE sub.row_bytes > ");
+                pre_qb.push_bind(max_bytes_i64);
+                pre_qb.push(" LIMIT 1");
+                if pre_qb
+                    .build_query_scalar::<i64>()
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .is_some()
+                {
+                    let _ = tx.rollback().await;
+                    return Err(StoreError::PayloadTooLarge(format!(
+                        "audit export exceeded maximum size limit ({max_bytes} bytes)"
+                    )));
+                }
+
+                let mut qb = match format {
+                    AuditExportFormat::Csv => QueryBuilder::<Sqlite>::new(
+                        "SELECT a.id, a.conn_id, NULL AS client_nonce, a.source_peer_id, a.source_ip,
+                                a.target_peer_id,
+                                CASE WHEN NULLIF(u.username, '') IS NOT NULL THEN NULL ELSE substr(a.actor_user_id, 1, 64) END AS actor_user_id,
+                                u.username AS resolved_actor_username,
+                                a.direction, a.is_file, a.path, a.created_at
+                         FROM file_audits a
+                         LEFT JOIN users u ON u.id = a.actor_user_id",
+                    ),
+                    AuditExportFormat::Json => QueryBuilder::<Sqlite>::new(
+                        "SELECT a.id, a.conn_id, a.client_nonce, a.source_peer_id, a.source_ip,
+                                a.target_peer_id, a.actor_user_id, u.username AS resolved_actor_username,
+                                a.direction, a.is_file, a.path, a.created_at
+                         FROM file_audits a
+                         LEFT JOIN users u ON u.id = a.actor_user_id",
+                    ),
+                };
+                Self::push_sqlite_audit_filters(
+                    &mut qb,
+                    "a.created_at",
+                    filter,
+                    Some("a.target_peer_id"),
+                    None,
+                    false,
+                );
+                qb.push(" ORDER BY a.created_at DESC, a.id DESC");
+                let mut stream = qb.build_query_as::<FileAuditRow>().fetch(&mut *tx);
+                let mut loop_res = Ok(());
+                while let Some(row) = stream.try_next().await? {
+                    let rec: FileAuditRecord = row.try_into()?;
+                    if let Err(err) = writer.push_file_row(&rec) {
+                        loop_res = Err(err);
+                        break;
+                    }
+                }
+                drop(stream);
+                loop_res
+            }
+            AuditKind::Security => {
+                // R09 / A05 / A06:
+                // - Compute exact minified JSON byte lengths in SQLite AND project `json(a.metadata_json)`
+                //   in the SELECT so multi-KB pretty-printed whitespace never enters driver memory.
+                // - Cover all exported text columns (`event_type`, `actor_ip`, `target_type`,
+                //   `target_id`, plus format-specific `actor_username`/`actor_user_id`) strictly
+                //   matching the requested output format.
+                let mut pre_qb = match format {
+                    AuditExportFormat::Csv => QueryBuilder::<Sqlite>::new(
+                        "SELECT 1 FROM (
+                             SELECT (
+                                 length(CAST(a.event_type AS BLOB))
+                                 + CASE
+                                     WHEN NULLIF(u.username, '') IS NULL AND NULLIF(a.actor_user_id, '') IS NULL
+                                     THEN length(CAST(COALESCE(a.actor_username, '') AS BLOB))
+                                     ELSE 0
+                                   END
+                                 + length(CAST(COALESCE(a.actor_ip, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.target_type, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.target_id, '') AS BLOB))
+                                 + CASE
+                                     WHEN a.metadata_json IS NULL THEN 0
+                                     WHEN json_valid(a.metadata_json) THEN length(CAST(json(a.metadata_json) AS BLOB))
+                                     ELSE 0
+                                   END
+                             ) AS row_bytes
+                             FROM security_audit_logs a
+                             LEFT JOIN users u ON u.id = a.actor_user_id",
+                    ),
+                    AuditExportFormat::Json => QueryBuilder::<Sqlite>::new(
+                        "SELECT 1 FROM (
+                             SELECT (
+                                 length(CAST(a.event_type AS BLOB))
+                                 + length(CAST(COALESCE(a.actor_user_id, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.actor_username, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.actor_ip, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.target_type, '') AS BLOB))
+                                 + length(CAST(COALESCE(a.target_id, '') AS BLOB))
+                                 + CASE
+                                     WHEN a.metadata_json IS NULL THEN 0
+                                     WHEN json_valid(a.metadata_json) THEN length(CAST(json(a.metadata_json) AS BLOB))
+                                     ELSE 0
+                                   END
+                             ) AS row_bytes
+                             FROM security_audit_logs a",
+                    ),
+                };
+                Self::push_sqlite_audit_filters(
+                    &mut pre_qb,
+                    "a.created_at",
+                    filter,
+                    None,
+                    Some("a.event_type"),
+                    false,
+                );
+                pre_qb.push(" ORDER BY a.created_at DESC, a.id DESC LIMIT ");
+                pre_qb.push_bind(max_rows_probe);
+                pre_qb.push(") sub WHERE sub.row_bytes > ");
+                pre_qb.push_bind(max_bytes_i64);
+                pre_qb.push(" LIMIT 1");
+                if pre_qb
+                    .build_query_scalar::<i64>()
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .is_some()
+                {
+                    let _ = tx.rollback().await;
+                    return Err(StoreError::PayloadTooLarge(format!(
+                        "audit export exceeded maximum size limit ({max_bytes} bytes)"
+                    )));
+                }
+
+                let mut qb = match format {
+                    AuditExportFormat::Csv => QueryBuilder::<Sqlite>::new(
+                        "SELECT a.id, a.event_type,
+                                CASE
+                                    WHEN NULLIF(u.username, '') IS NOT NULL
+                                    THEN NULL
+                                    ELSE substr(a.actor_user_id, 1, 64)
+                                END AS actor_user_id,
+                                CASE
+                                    WHEN NULLIF(u.username, '') IS NOT NULL OR NULLIF(a.actor_user_id, '') IS NOT NULL
+                                    THEN NULL
+                                    ELSE a.actor_username
+                                END AS actor_username,
+                                u.username AS resolved_actor_username, a.actor_ip,
+                                a.target_type, a.target_id,
+                                CASE
+                                    WHEN a.metadata_json IS NOT NULL AND json_valid(a.metadata_json)
+                                    THEN json(a.metadata_json)
+                                    ELSE NULL
+                                END AS metadata_json,
+                                a.created_at
+                         FROM security_audit_logs a
+                         LEFT JOIN users u ON u.id = a.actor_user_id",
+                    ),
+                    AuditExportFormat::Json => QueryBuilder::<Sqlite>::new(
+                        "SELECT a.id, a.event_type, a.actor_user_id, a.actor_username,
+                                u.username AS resolved_actor_username, a.actor_ip,
+                                a.target_type, a.target_id,
+                                CASE
+                                    WHEN a.metadata_json IS NOT NULL AND json_valid(a.metadata_json)
+                                    THEN json(a.metadata_json)
+                                    ELSE NULL
+                                END AS metadata_json,
+                                a.created_at
+                         FROM security_audit_logs a
+                         LEFT JOIN users u ON u.id = a.actor_user_id",
+                    ),
+                };
+                Self::push_sqlite_audit_filters(
+                    &mut qb,
+                    "a.created_at",
+                    filter,
+                    None,
+                    Some("a.event_type"),
+                    false,
+                );
+                qb.push(" ORDER BY a.created_at DESC, a.id DESC");
+                let mut stream = qb.build_query_as::<SecurityAuditRow>().fetch(&mut *tx);
+                let mut loop_res = Ok(());
+                while let Some(row) = stream.try_next().await? {
+                    let rec: SecurityAuditRecord = row.try_into()?;
+                    if let Err(err) = writer.push_security_row(&rec) {
+                        loop_res = Err(err);
+                        break;
+                    }
+                }
+                drop(stream);
+                loop_res
+            }
+        };
+
+        let _ = tx.rollback().await;
+        res?;
+        writer.finish()
     }
 }

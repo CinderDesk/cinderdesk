@@ -5,13 +5,17 @@ use crate::models::{
 use crate::sqlite::{
     SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms, try_ms_to_dt, try_opt_ms_to_dt,
 };
-use cinder_core::{hash_password, normalize_identifier, validate_username};
+use cinder_core::{
+    PasswordPolicy, hash_password, normalize_identifier, validate_long_term_password,
+    validate_username,
+};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{FromRow, Row};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug)]
-struct UserRow {
+pub(crate) struct UserRow {
     id: String,
     username: String,
     email: Option<String>,
@@ -20,6 +24,11 @@ struct UserRow {
     role: String,
     is_active: i64,
     totp_enabled: i64,
+    must_change_password: i64,
+    password_changed_at: Option<i64>,
+    totp_last_used_step: Option<i64>,
+    mfa_failed_attempts: i64,
+    mfa_locked_until: Option<i64>,
     token_version: i64,
     note: Option<String>,
     last_login_at: Option<i64>,
@@ -38,6 +47,11 @@ impl<'r> FromRow<'r, SqliteRow> for UserRow {
             role: row.try_get("role")?,
             is_active: row.try_get("is_active")?,
             totp_enabled: row.try_get("totp_enabled")?,
+            must_change_password: row.try_get("must_change_password")?,
+            password_changed_at: row.try_get("password_changed_at")?,
+            totp_last_used_step: row.try_get("totp_last_used_step")?,
+            mfa_failed_attempts: row.try_get("mfa_failed_attempts")?,
+            mfa_locked_until: row.try_get("mfa_locked_until")?,
             token_version: row.try_get("token_version")?,
             note: row.try_get("note")?,
             last_login_at: row.try_get("last_login_at")?,
@@ -60,6 +74,14 @@ impl TryFrom<UserRow> for User {
             role: r.role,
             is_active: r.is_active != 0,
             totp_enabled: r.totp_enabled != 0,
+            must_change_password: r.must_change_password != 0,
+            password_changed_at: try_opt_ms_to_dt(
+                r.password_changed_at,
+                "users.password_changed_at",
+            )?,
+            totp_last_used_step: r.totp_last_used_step,
+            mfa_failed_attempts: i32::try_from(r.mfa_failed_attempts).unwrap_or(i32::MAX),
+            mfa_locked_until: try_opt_ms_to_dt(r.mfa_locked_until, "users.mfa_locked_until")?,
             token_version: r.token_version,
             note: r.note,
             last_login_at: try_opt_ms_to_dt(r.last_login_at, "users.last_login_at")?,
@@ -81,6 +103,11 @@ struct AuthTokenJoinedRow {
     role: String,
     is_active: i64,
     totp_enabled: i64,
+    must_change_password: i64,
+    password_changed_at: Option<i64>,
+    totp_last_used_step: Option<i64>,
+    mfa_failed_attempts: i64,
+    mfa_locked_until: Option<i64>,
     token_version: i64,
     note: Option<String>,
     last_login_at: Option<i64>,
@@ -101,6 +128,11 @@ impl<'r> FromRow<'r, SqliteRow> for AuthTokenJoinedRow {
             role: row.try_get("role")?,
             is_active: row.try_get("is_active")?,
             totp_enabled: row.try_get("totp_enabled")?,
+            must_change_password: row.try_get("must_change_password")?,
+            password_changed_at: row.try_get("password_changed_at")?,
+            totp_last_used_step: row.try_get("totp_last_used_step")?,
+            mfa_failed_attempts: row.try_get("mfa_failed_attempts")?,
+            mfa_locked_until: row.try_get("mfa_locked_until")?,
             token_version: row.try_get("token_version")?,
             note: row.try_get("note")?,
             last_login_at: row.try_get("last_login_at")?,
@@ -119,6 +151,40 @@ impl SqliteStore {
         &self,
         input: CreateUserInput,
         audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<User, StoreError> {
+        let pw_changed_at = if input.password_hash.is_some() {
+            Some(OffsetDateTime::now_utc())
+        } else {
+            None
+        };
+        self.create_user_with_options(input, false, pw_changed_at, audit)
+            .await
+    }
+
+    pub async fn create_user_with_options(
+        &self,
+        input: CreateUserInput,
+        must_change_password: bool,
+        password_changed_at: Option<OffsetDateTime>,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<User, StoreError> {
+        self.create_user_with_options_guarded(
+            input,
+            must_change_password,
+            password_changed_at,
+            audit,
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_user_with_options_guarded(
+        &self,
+        input: CreateUserInput,
+        must_change_password: bool,
+        password_changed_at: Option<OffsetDateTime>,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
     ) -> Result<User, StoreError> {
         let username = validate_username(&input.username)?;
         let username_norm = normalize_identifier(&username);
@@ -139,14 +205,18 @@ impl SqliteStore {
 
         let id = Uuid::now_v7().to_string();
         let now = now_ms();
+        let pw_changed_ms = password_changed_at.map(dt_to_ms);
 
         let mut tx = self.begin_write().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
         let res = sqlx::query(
             "INSERT INTO users (
                 id, username, username_norm, email, email_norm, display_name,
-                password_hash, role, is_active, totp_enabled, token_version,
-                note, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 1, ?, ?, ?)",
+                password_hash, role, is_active, totp_enabled, must_change_password,
+                password_changed_at, token_version, note, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, 1, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&username)
@@ -156,6 +226,8 @@ impl SqliteStore {
         .bind(&input.display_name)
         .bind(&input.password_hash)
         .bind(&input.role)
+        .bind(i64::from(must_change_password))
+        .bind(pw_changed_ms)
         .bind(&input.note)
         .bind(now)
         .bind(now)
@@ -178,11 +250,11 @@ impl SqliteStore {
             Self::insert_security_audit_tx(&mut tx, audit_input).await?;
         }
 
-        let row: UserRow = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE id = ?",
-        )
+        let row: UserRow = sqlx::query_as(concat!(
+            "SELECT ",
+            sql_user_cols!(),
+            " FROM users WHERE id = ?"
+        ))
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
@@ -193,11 +265,11 @@ impl SqliteStore {
 
     pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError> {
         let norm = normalize_identifier(username);
-        let row: Option<UserRow> = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE username_norm = ?",
-        )
+        let row: Option<UserRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            sql_user_cols!(),
+            " FROM users WHERE username_norm = ?"
+        ))
         .bind(&norm)
         .fetch_optional(&self.read_pool)
         .await?;
@@ -205,11 +277,11 @@ impl SqliteStore {
     }
 
     pub async fn get_user_by_id(&self, user_id: &str) -> Result<Option<User>, StoreError> {
-        let row: Option<UserRow> = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE id = ?",
-        )
+        let row: Option<UserRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            sql_user_cols!(),
+            " FROM users WHERE id = ?"
+        ))
         .bind(user_id)
         .fetch_optional(&self.read_pool)
         .await?;
@@ -257,7 +329,12 @@ impl SqliteStore {
         let (pre_user_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
             .fetch_one(&self.read_pool)
             .await?;
+        let policy = self
+            .get_password_policy()
+            .await
+            .unwrap_or_else(|_| PasswordPolicy::default());
         let password_hash = if pre_user_count == 0 {
+            validate_long_term_password(password, Some(trimmed), &policy)?;
             Some(hash_password(password)?)
         } else {
             None
@@ -301,15 +378,18 @@ impl SqliteStore {
 
         let password_hash = match password_hash {
             Some(h) => h,
-            None => hash_password(password)?,
+            None => {
+                validate_long_term_password(password, Some(trimmed), &policy)?;
+                hash_password(password)?
+            }
         };
         let id = Uuid::now_v7().to_string();
         let inserted = sqlx::query(
             "INSERT INTO users (
                 id, username, username_norm, email, email_norm,
                 display_name, password_hash, role, is_active, totp_enabled,
-                token_version, note, created_at, updated_at
-             ) VALUES (?, ?, ?, NULL, NULL, ?, ?, 'admin', 1, 0, 1, ?, ?, ?)
+                must_change_password, password_changed_at, token_version, note, created_at, updated_at
+             ) VALUES (?, ?, ?, NULL, NULL, ?, ?, 'admin', 1, 0, 0, ?, 1, ?, ?, ?)
              ON CONFLICT DO NOTHING",
         )
         .bind(&id)
@@ -317,6 +397,7 @@ impl SqliteStore {
         .bind(&norm)
         .bind("Administrator")
         .bind(&password_hash)
+        .bind(now)
         .bind("Bootstrapped admin account")
         .bind(now)
         .bind(now)
@@ -339,11 +420,11 @@ impl SqliteStore {
             return Ok(None);
         }
 
-        let created: UserRow = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE id = ?",
-        )
+        let created: UserRow = sqlx::query_as(concat!(
+            "SELECT ",
+            sql_user_cols!(),
+            " FROM users WHERE id = ?"
+        ))
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
@@ -370,14 +451,11 @@ impl SqliteStore {
                     data: Vec::new(),
                 });
             };
-            let rows: Vec<UserRow> = sqlx::query_as(
-                "SELECT id, username, email, display_name, password_hash, role, is_active,
-                        totp_enabled, token_version, note, last_login_at, created_at, updated_at
-                 FROM users
-                 WHERE is_active = 1
-                 ORDER BY username_norm ASC
-                 LIMIT ? OFFSET ?",
-            )
+            let rows: Vec<UserRow> = sqlx::query_as(concat!(
+                "SELECT ",
+                sql_user_cols!(),
+                " FROM users WHERE is_active = 1 ORDER BY username_norm ASC LIMIT ? OFFSET ?"
+            ))
             .bind(pagination.limit)
             .bind(offset)
             .fetch_all(&self.read_pool)
@@ -463,8 +541,9 @@ impl SqliteStore {
         let row: Option<AuthTokenJoinedRow> = sqlx::query_as(
             "SELECT t.id AS token_id, t.peer_id AS token_peer_id,
                     u.id, u.username, u.email, u.display_name, u.password_hash, u.role,
-                    u.is_active, u.totp_enabled, u.token_version, u.note,
-                    u.last_login_at, u.created_at, u.updated_at
+                    u.is_active, u.totp_enabled, u.must_change_password, u.password_changed_at,
+                    u.totp_last_used_step, u.mfa_failed_attempts, u.mfa_locked_until,
+                    u.token_version, u.note, u.last_login_at, u.created_at, u.updated_at
              FROM access_tokens t
              INNER JOIN users u ON u.id = t.user_id
              WHERE t.token_hash = ?
@@ -494,6 +573,14 @@ impl SqliteStore {
                 role: r.role,
                 is_active: r.is_active != 0,
                 totp_enabled: r.totp_enabled != 0,
+                must_change_password: r.must_change_password != 0,
+                password_changed_at: try_opt_ms_to_dt(
+                    r.password_changed_at,
+                    "users.password_changed_at",
+                )?,
+                totp_last_used_step: r.totp_last_used_step,
+                mfa_failed_attempts: i32::try_from(r.mfa_failed_attempts).unwrap_or(i32::MAX),
+                mfa_locked_until: try_opt_ms_to_dt(r.mfa_locked_until, "users.mfa_locked_until")?,
                 token_version: r.token_version,
                 note: r.note,
                 last_login_at: try_opt_ms_to_dt(r.last_login_at, "users.last_login_at")?,

@@ -109,6 +109,9 @@ const USER_1 = {
   role: "user",
   is_active: true,
   totp_enabled: false,
+  must_change_password: false,
+  has_password: true,
+  password_changed_at: "2026-11-22T00:00:00Z",
   note: null,
   last_login_at: null,
   created_at: "2026-11-22T00:00:00Z",
@@ -122,6 +125,9 @@ const USER_2 = {
   role: "user",
   is_active: true,
   totp_enabled: false,
+  must_change_password: false,
+  has_password: true,
+  password_changed_at: "2026-11-22T00:00:00Z",
   note: null,
   last_login_at: null,
   created_at: "2026-11-22T00:00:00Z",
@@ -1095,4 +1101,96 @@ test("Fleet placeholderData: only retains previous rows on search-only updates, 
     ),
     undefined,
   );
+});
+
+test("P2-2: changePassword and completePasswordChange serialize via auth lock, update session, and broadcast sync marker", async () => {
+  const { backing } = makeFakeBrowserEnv();
+  const seenUrls = [];
+  let changeAttempt = 0;
+
+  globalThis.fetch = async (url) => {
+    seenUrls.push(String(url));
+    if (url === "/admin/api/auth/complete-password-change") {
+      return new Response(
+        JSON.stringify({
+          kind: "authenticated",
+          access_token: "tok-after-forced-change",
+          expires_in: 900,
+          user: { ...USER_1, must_change_password: false },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url === "/admin/api/auth/change-password") {
+      changeAttempt += 1;
+      if (changeAttempt === 1) {
+        // Simulate expired 15m JWT on first attempt -> should release lock, refresh, and retry cleanly without deadlocking!
+        return new Response(JSON.stringify({ error: "token expired" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          kind: "authenticated",
+          access_token: "tok-after-self-change",
+          expires_in: 900,
+          user: { ...USER_1, password_changed_at: "2026-11-25T12:00:00Z" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url === "/admin/api/auth/refresh") {
+      return new Response(
+        JSON.stringify({
+          kind: "authenticated",
+          access_token: "tok-refreshed-before-change",
+          expires_in: 900,
+          user: USER_1,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=p2-2-password-sync`);
+  mod.__setFallbackLockTimingsForTests({ leaseMs: 150, renewMs: 40, waitBudgetMs: 150 });
+
+  // 1. Lock held -> completePasswordChange fails closed without issuing cookie-mutating fetch
+  backing.set(
+    "cinderdesk_auth_session_lock",
+    JSON.stringify({ owner: "busy-other-tab", expiresAt: Date.now() + 5_000 }),
+  );
+  await assert.rejects(
+    () => mod.adminApi.completePasswordChange("challenge-1", "StrongKey!2026"),
+    (err) => err instanceof mod.AuthLockError && err.reason === "timeout",
+  );
+  assert.equal(seenUrls.length, 0);
+
+  // 2. Lock released -> completePasswordChange commits new token + broadcasts session marker
+  backing.delete("cinderdesk_auth_session_lock");
+  const forcedRes = await mod.adminApi.completePasswordChange(
+    "challenge-1",
+    "StrongKey!2026",
+  );
+  assert.equal(forcedRes.kind, "authenticated");
+  assert.equal(mod.useAuthStore.getState().accessToken, "tok-after-forced-change");
+  const marker1 = JSON.parse(backing.get("cinderdesk_auth_sync_marker"));
+  assert.equal(marker1.type, "session");
+  assert.equal(marker1.userId, USER_1.id);
+
+  // 3. changePassword hits 401 -> releases lock, refreshes, retries locked, updates store & broadcasts
+  const changedRes = await mod.adminApi.changePassword("StrongKey!2026", "NewerKey!2026");
+  assert.equal(changedRes.kind, "authenticated");
+  assert.equal(mod.useAuthStore.getState().accessToken, "tok-after-self-change");
+  assert.deepEqual(seenUrls, [
+    "/admin/api/auth/complete-password-change",
+    "/admin/api/auth/change-password",
+    "/admin/api/auth/refresh",
+    "/admin/api/auth/change-password",
+  ]);
+  const marker2 = JSON.parse(backing.get("cinderdesk_auth_sync_marker"));
+  assert.equal(marker2.type, "session");
+  assert.equal(marker2.userId, USER_1.id);
 });

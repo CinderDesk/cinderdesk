@@ -1,12 +1,17 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
+  Activity,
   BookUser,
   Command,
+  FileSearch,
   Flame,
+  KeyRound,
+  Layers,
   LogOut,
   Menu,
   Monitor,
   Moon,
+  Settings,
   Sun,
   Terminal,
   Users,
@@ -23,13 +28,19 @@ interface NavLink {
   label: string;
   icon: typeof Monitor;
   adminOnly?: boolean;
+  opOrAdminOnly?: boolean;
 }
 
 const NAV_LINKS: NavLink[] = [
   { path: "/devices", label: "Fleet", icon: Monitor },
+  { path: "/sessions", label: "Sessions", icon: Activity, opOrAdminOnly: true },
+  { path: "/audits", label: "Audit Logs", icon: FileSearch, opOrAdminOnly: true },
   { path: "/address-book", label: "Address Book", icon: BookUser },
+  { path: "/groups", label: "Groups & ACLs", icon: Layers, opOrAdminOnly: true },
   { path: "/users", label: "Users", icon: Users, adminOnly: true },
-  { path: "/setup", label: "Setup & Activity", icon: Terminal },
+  { path: "/settings", label: "Settings", icon: Settings, adminOnly: true },
+  { path: "/account", label: "Account", icon: KeyRound },
+  { path: "/setup", label: "Setup Guide", icon: Terminal },
 ];
 
 export function Layout({
@@ -87,9 +98,13 @@ export function Layout({
     }
   };
 
-  const visibleLinks = NAV_LINKS.filter(
-    (l) => !l.adminOnly || user?.role === "admin",
-  );
+  const visibleLinks = NAV_LINKS.filter((l) => {
+    if (l.adminOnly) return user?.role === "admin";
+    if (l.opOrAdminOnly) {
+      return user?.role === "admin" || user?.role === "operator";
+    }
+    return true;
+  });
 
   return (
     <div className="flex h-full min-h-screen flex-col md:flex-row">

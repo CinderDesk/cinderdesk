@@ -106,6 +106,7 @@ export const OBSERVER_SCRIPT_BODY = `
     focusCheckpoints: [],
     focusAfterTab: null,
     pendingDetailClick: null,
+    pendingTabKeydown: null,
     journeyTimeline: {
       enterDetail: null,
       injectDisconnect: null,
@@ -184,7 +185,7 @@ export const OBSERVER_SCRIPT_BODY = `
     return null;
   }
 
-  function listOrderedVisibleRows(limit = 8) {
+  function listOrderedVisibleRows(limit = 64) {
     const onlineSet = getLiveOnlineSet();
     const btns = Array.from(document.querySelectorAll("button[data-peer-id]"));
     const withTop = btns
@@ -334,7 +335,8 @@ export const OBSERVER_SCRIPT_BODY = `
   }
   requestAnimationFrame(tick);
 
-  // E1: Capture exact pre-detail filter, clicked peer_id, and visible row index at click time
+  // E1a: Capture exact pre-detail filter, clicked peer_id, and visible row index at click time
+  // Never fabricate rowIndex=0 if the clicked peer was not found in the ordered visible rows.
   document.addEventListener("click", (ev) => {
     if (!obs.samplingLoad) return;
     const target = ev.target && typeof ev.target.closest === "function"
@@ -343,28 +345,55 @@ export const OBSERVER_SCRIPT_BODY = `
     if (!target) return;
     const peerId = target.getAttribute("data-peer-id");
     const activeFilter = detectActiveConnectivityFilter();
-    const visibleRows = listOrderedVisibleRows(8);
+    const visibleRows = listOrderedVisibleRows(64);
     const rowIndex = visibleRows.findIndex((r) => r.peerId === peerId);
     obs.pendingDetailClick = {
       atPerfMs: Number((performance.now() - obs.loadWindowStartPerf).toFixed(2)),
       filter: activeFilter,
       peerId,
-      rowIndex: rowIndex >= 0 ? rowIndex : 0,
+      rowIndex,
       visibleRowsBeforeDetail: visibleRows,
     };
   }, true);
 
-  // Track Tab after return automatically and record whether focus actually moved
+  // E1a: Capture Tab/Shift+Tab start element + direction on keydown, and verify endpoint + route on keyup
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Tab" && obs.focusAfterReturn && !obs.focusAfterTab) {
+      obs.pendingTabKeydown = {
+        atPerfMs: Number((performance.now() - obs.loadWindowStartPerf).toFixed(2)),
+        pathname: window.location.pathname,
+        direction: ev.shiftKey ? "backward" : "forward",
+        from: captureActiveEl(),
+      };
+    }
+  }, true);
+
   window.addEventListener("keyup", (ev) => {
     if (ev.key === "Tab" && obs.focusAfterReturn && !obs.focusAfterTab) {
       const nextActive = captureActiveEl();
+      const kd = obs.pendingTabKeydown;
+      obs.pendingTabKeydown = null;
+      const fromEl = kd ? kd.from : obs.focusAfterReturn;
+      const sameTarget = Boolean(
+        nextActive &&
+        fromEl &&
+        nextActive.tag === fromEl.tag &&
+        nextActive.type === fromEl.type &&
+        nextActive.peerId === fromEl.peerId &&
+        nextActive.placeholder === fromEl.placeholder &&
+        nextActive.ariaLabel === fromEl.ariaLabel &&
+        nextActive.text === fromEl.text
+      );
       obs.focusAfterTab = nextActive;
       obs.journeyTimeline.tabAfterReturn = {
         atPerfMs: Number((performance.now() - obs.loadWindowStartPerf).toFixed(2)),
         pathname: window.location.pathname,
-        fromPeerId: obs.focusAfterReturn.peerId,
+        direction: kd ? kd.direction : "forward",
+        keydown: kd,
+        from: fromEl,
+        fromPeerId: fromEl ? fromEl.peerId : null,
         to: nextActive,
-        moved: Boolean(nextActive && nextActive.tag !== "BODY" && nextActive.peerId !== obs.focusAfterReturn.peerId),
+        moved: Boolean(nextActive && nextActive.tag !== "BODY" && nextActive.tag !== "HTML" && !sameTarget),
       };
     }
   }, true);
@@ -441,6 +470,7 @@ export const OBSERVER_SCRIPT_BODY = `
     obs.focusCheckpoints = [];
     obs.focusAfterTab = null;
     obs.pendingDetailClick = null;
+    obs.pendingTabKeydown = null;
     obs.journeyTimeline = {
       enterDetail: null,
       injectDisconnect: null,
@@ -557,6 +587,7 @@ export const OBSERVER_SCRIPT_BODY = `
     };
 
     const report = {
+      telemetrySchemaVersion: 2,
       userAgent: obs.userAgent,
       viewport: obs.viewport,
       estimatedRefreshHz,
@@ -635,12 +666,19 @@ export const OBSERVER_SCRIPT_BODY = `
 
     if (obs.samplingLoad && isDetail && detailPeer && !obs.journeyTimeline.enterDetail) {
       const clickInfo = obs.pendingDetailClick;
+      const clickMatched = Boolean(
+        clickInfo &&
+        clickInfo.peerId === detailPeer &&
+        typeof clickInfo.rowIndex === "number" &&
+        clickInfo.rowIndex >= 0
+      );
       obs.journeyTimeline.enterDetail = {
         atPerfMs: Number((performance.now() - obs.loadWindowStartPerf).toFixed(2)),
         pathname: window.location.pathname,
         filter: (clickInfo && clickInfo.filter) || obs.lastObservedFleetFilter,
         peerId: detailPeer,
-        rowIndex: clickInfo && clickInfo.peerId === detailPeer ? clickInfo.rowIndex : 0,
+        clickCaptured: clickMatched,
+        rowIndex: clickMatched ? clickInfo.rowIndex : -1,
         visibleRowsBeforeDetail: clickInfo ? clickInfo.visibleRowsBeforeDetail : [],
       };
       obs.filterBeforeDetail = obs.journeyTimeline.enterDetail.filter;
@@ -653,7 +691,7 @@ export const OBSERVER_SCRIPT_BODY = `
 
     if (obs.disconnectSeen && detailPeerAtDisconnect !== null && hasFilter && !obs.journeyTimeline.returnToFleet) {
       const returnAtPerfMs = Number((performance.now() - obs.loadWindowStartPerf).toFixed(2));
-      const priorRowIndex = obs.journeyTimeline.enterDetail ? obs.journeyTimeline.enterDetail.rowIndex : 0;
+      const priorRowIndex = obs.journeyTimeline.enterDetail ? obs.journeyTimeline.enterDetail.rowIndex : -1;
       obs.filterImmediatelyAfterReturn = activeFilter;
       obs.ssePresenceAtReturn = obs.ssePresenceCount;
       obs.journeyTimeline.returnToFleet = {
@@ -672,9 +710,9 @@ export const OBSERVER_SCRIPT_BODY = `
       }, 100);
       setTimeout(() => {
         const active = captureActiveEl();
-        const visibleRows = listOrderedVisibleRows(8);
-        const expectedIdx = visibleRows.length > 0
-          ? Math.min(Math.max(0, priorRowIndex), visibleRows.length - 1)
+        const visibleRows = listOrderedVisibleRows(64);
+        const expectedIdx = priorRowIndex >= 0 && visibleRows.length > 0
+          ? Math.min(priorRowIndex, visibleRows.length - 1)
           : -1;
         obs.focusAfterReturn = active;
         obs.journeyTimeline.returnToFleet.visibleRowsAtFocus = visibleRows;
@@ -811,6 +849,149 @@ export async function assertPortFree(port, protocol = "tcp") {
   });
 }
 
+/**
+ * B1a: Tracks all active interval & timeout handles so runtime child crashes or shutdown
+ * immediately cancel every scheduled packet/timer (including the 100ms A/B switch timeout).
+ */
+export function createTimerRegistry() {
+  const handles = new Map();
+  return {
+    setInterval(name, fn, ms) {
+      this.clear(name);
+      const id = setInterval(fn, ms);
+      handles.set(name, { kind: "interval", id });
+      return id;
+    },
+    setTimeout(name, fn, ms) {
+      this.clear(name);
+      const id = setTimeout(() => {
+        handles.delete(name);
+        fn();
+      }, ms);
+      handles.set(name, { kind: "timeout", id });
+      return id;
+    },
+    clear(name) {
+      const entry = handles.get(name);
+      if (!entry) return false;
+      if (entry.kind === "interval") clearInterval(entry.id);
+      else clearTimeout(entry.id);
+      handles.delete(name);
+      return true;
+    },
+    clearAll() {
+      for (const entry of handles.values()) {
+        if (entry.kind === "interval") clearInterval(entry.id);
+        else clearTimeout(entry.id);
+      }
+      handles.clear();
+    },
+    has(name) {
+      return handles.has(name);
+    },
+    size() {
+      return handles.size;
+    },
+  };
+}
+
+/**
+ * B1a: Watches a spawned child process after startup and fires `onUnexpectedExit` immediately
+ * if it terminates unexpectedly, unless disarmed by an intentional shutdown.
+ */
+export function attachChildExitGuard(child, onUnexpectedExit) {
+  let armed = true;
+  const handler = (code, signal) => {
+    if (!armed) return;
+    armed = false;
+    onUnexpectedExit({ code, signal });
+  };
+  child.once("exit", handler);
+  return {
+    disarm() {
+      armed = false;
+      child.off("exit", handler);
+    },
+  };
+}
+
+/**
+ * B1a: Gracefully stops a child process (`SIGTERM` -> bounded drain wait -> `SIGKILL` fallback)
+ * and removes ONLY a self-owned temporary `dataDir` AFTER the child has actually exited.
+ */
+export async function shutdownChildAndCleanup({
+  child = null,
+  ownsTempDir = false,
+  dataDir = null,
+  keepData = false,
+  drainTimeoutMs = 6000,
+  killTimeoutMs = 1500,
+} = {}) {
+  let escalatedToKill = false;
+  if (child && child.exitCode === null && child.signalCode === null) {
+    const waitForExit = (timeoutMs) =>
+      new Promise((resolveWait) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolveWait(true);
+          return;
+        }
+        let settled = false;
+        const finish = (exited) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          child.off("exit", onExit);
+          child.off("error", onExit);
+          resolveWait(exited);
+        };
+        const onExit = () => finish(true);
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        child.once("exit", onExit);
+        child.once("error", onExit);
+      });
+
+    try {
+      child.kill("SIGTERM");
+    } catch {}
+    const exitedCleanly = await waitForExit(drainTimeoutMs);
+    if (!exitedCleanly && child.exitCode === null && child.signalCode === null) {
+      escalatedToKill = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      await waitForExit(killTimeoutMs);
+    }
+  }
+
+  let dirRemoved = false;
+  if (ownsTempDir && dataDir && !keepData && existsSync(dataDir)) {
+    try {
+      rmSync(dataDir, { recursive: true, force: true });
+      dirRemoved = !existsSync(dataDir);
+    } catch {}
+  }
+
+  return {
+    childExited: !child || child.exitCode !== null || child.signalCode !== null,
+    exitCode: child?.exitCode ?? null,
+    signalCode: child?.signalCode ?? null,
+    escalatedToKill,
+    dirRemoved,
+  };
+}
+
+function sameFocusTarget(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.tag === b.tag &&
+    (a.type ?? null) === (b.type ?? null) &&
+    (a.peerId ?? null) === (b.peerId ?? null) &&
+    (a.placeholder ?? null) === (b.placeholder ?? null) &&
+    (a.ariaLabel ?? null) === (b.ariaLabel ?? null) &&
+    (a.text ?? null) === (b.text ?? null)
+  );
+}
+
 export function recomputeSetDiff(serverOnlinePeerIds, appOnlinePeerIds) {
   const serverSet = new Set(serverOnlinePeerIds);
   const appSet = new Set(appOnlinePeerIds);
@@ -873,7 +1054,9 @@ export function evaluateAcceptanceGates(fullReport) {
     }
   }
 
-  // 3. E1: Ordered M2 journey timeline (Online -> Device A -> Disconnect on A -> Return Online -> Tab)
+  // 3. E1a: Ordered M2 journey timeline (Online -> Device A click -> Disconnect on A -> Return Online -> Tab)
+  const schemaVersion = typeof ct.telemetrySchemaVersion === "number" ? ct.telemetrySchemaVersion : 1;
+  const isV2 = schemaVersion >= 2;
   const tl = ct.journeyTimeline;
   if (!tl || !tl.enterDetail || !tl.injectDisconnect || !tl.returnToFleet || !tl.tabAfterReturn) {
     failures.push("incomplete_journey_timeline");
@@ -884,8 +1067,38 @@ export function evaluateAcceptanceGates(fullReport) {
     if (tl.enterDetail.peerId !== DEVICE_A_PEER_ID || tl.enterDetail.pathname !== `/devices/${DEVICE_A_PEER_ID}`) {
       failures.push(`enter_detail_not_device_a:${tl.enterDetail.peerId ?? "null"}`);
     }
-    if (typeof tl.enterDetail.rowIndex !== "number" || tl.enterDetail.rowIndex < 0) {
+    if (
+      typeof tl.enterDetail.rowIndex !== "number" ||
+      !Number.isInteger(tl.enterDetail.rowIndex) ||
+      tl.enterDetail.rowIndex < 0
+    ) {
       failures.push(`enter_detail_missing_row_index:${tl.enterDetail.rowIndex ?? "null"}`);
+    }
+    const beforeRows = tl.enterDetail.visibleRowsBeforeDetail;
+    if (isV2) {
+      if (tl.enterDetail.clickCaptured !== true) {
+        failures.push(`enter_detail_click_not_captured:${tl.enterDetail.clickCaptured ?? "null"}`);
+      }
+      if (
+        !Array.isArray(beforeRows) ||
+        tl.enterDetail.rowIndex < 0 ||
+        tl.enterDetail.rowIndex >= beforeRows.length ||
+        beforeRows[tl.enterDetail.rowIndex]?.peerId !== DEVICE_A_PEER_ID
+      ) {
+        failures.push(
+          `enter_detail_click_row_mismatch:idx=${tl.enterDetail.rowIndex},rowPeer=${
+            Array.isArray(beforeRows) ? (beforeRows[tl.enterDetail.rowIndex]?.peerId ?? "null") : "no_rows"
+          }`,
+        );
+      }
+    } else if (Array.isArray(beforeRows) && beforeRows.length > 0) {
+      if (beforeRows[tl.enterDetail.rowIndex]?.peerId !== DEVICE_A_PEER_ID) {
+        failures.push(
+          `enter_detail_click_row_mismatch:idx=${tl.enterDetail.rowIndex},rowPeer=${
+            beforeRows[tl.enterDetail.rowIndex]?.peerId ?? "null"
+          }`,
+        );
+      }
     }
     if (
       tl.injectDisconnect.detailPeerId !== DEVICE_A_PEER_ID ||
@@ -897,10 +1110,11 @@ export function evaluateAcceptanceGates(fullReport) {
     }
     if (
       tl.returnToFleet.filter !== "online" ||
-      tl.returnToFleet.returnedFromDetailPeerId !== DEVICE_A_PEER_ID
+      tl.returnToFleet.returnedFromDetailPeerId !== DEVICE_A_PEER_ID ||
+      tl.returnToFleet.priorRowIndex !== tl.enterDetail.rowIndex
     ) {
       failures.push(
-        `return_timeline_invalid:filter=${tl.returnToFleet.filter ?? "null"},from=${tl.returnToFleet.returnedFromDetailPeerId ?? "null"}`,
+        `return_timeline_invalid:filter=${tl.returnToFleet.filter ?? "null"},from=${tl.returnToFleet.returnedFromDetailPeerId ?? "null"},priorIdx=${tl.returnToFleet.priorRowIndex ?? "null"}`,
       );
     }
     const tEnter = tl.enterDetail.atPerfMs;
@@ -955,43 +1169,110 @@ export function evaluateAcceptanceGates(fullReport) {
     );
   }
 
-  // 6. E1: Exact index-based fallback adjacency + verified next Tab movement
+  // 6. E1a: Independent fallback adjacency recomputation (multi-row, single-row, or empty-list) + Tab/Shift+Tab verification
   const f = ct.focusImmediatelyAfterReturn;
-  const expectedPeerId = tl?.returnToFleet?.expectedFallbackPeerId ?? null;
   const visibleRowsAtFocus = tl?.returnToFleet?.visibleRowsAtFocus;
-  const focusedExpectedOnlineAdjacent =
-    Boolean(f) &&
-    f.tag === "BUTTON" &&
-    Boolean(f.peerId) &&
-    f.peerId !== DEVICE_A_PEER_ID &&
-    f.isOnlineInStore === true &&
-    Array.isArray(visibleRowsAtFocus) &&
-    visibleRowsAtFocus.length >= 2 &&
-    expectedPeerId !== null &&
-    f.peerId === expectedPeerId;
-  const focusedAllowedSearchWhenEmpty =
-    Boolean(f) &&
-    f.tag === "INPUT" &&
-    f.type === "search" &&
-    Array.isArray(visibleRowsAtFocus) &&
-    visibleRowsAtFocus.length === 0;
-  if (!focusedExpectedOnlineAdjacent && !focusedAllowedSearchWhenEmpty) {
+  const priorIdx = tl?.enterDetail?.rowIndex;
+  let computedFallbackIdx = -1;
+  let computedFallbackPeerId = null;
+
+  if (!Array.isArray(visibleRowsAtFocus) || typeof priorIdx !== "number" || priorIdx < 0) {
     failures.push(
-      `return_focus_adjacency_invalid:actual=${f?.peerId ?? f?.tag ?? "null"},expected=${expectedPeerId ?? "null"},online=${f?.isOnlineInStore ?? "null"}`,
+      `return_focus_adjacency_invalid:actual=${f?.peerId ?? f?.tag ?? "null"},rows=${
+        Array.isArray(visibleRowsAtFocus) ? visibleRowsAtFocus.length : "null"
+      },priorIdx=${priorIdx ?? "null"}`,
     );
+  } else if (visibleRowsAtFocus.length > 0) {
+    computedFallbackIdx = Math.min(priorIdx, visibleRowsAtFocus.length - 1);
+    const computedRow = visibleRowsAtFocus[computedFallbackIdx];
+    computedFallbackPeerId = computedRow?.peerId ?? null;
+    const metadataConsistent =
+      tl.returnToFleet.expectedFallbackIndex === computedFallbackIdx &&
+      tl.returnToFleet.expectedFallbackPeerId === computedFallbackPeerId;
+    const focusedExpectedOnlineRow =
+      metadataConsistent &&
+      computedRow?.isOnlineInStore === true &&
+      computedFallbackPeerId !== null &&
+      computedFallbackPeerId !== DEVICE_A_PEER_ID &&
+      Boolean(f) &&
+      f.tag === "BUTTON" &&
+      f.peerId === computedFallbackPeerId &&
+      f.isOnlineInStore === true;
+    if (!focusedExpectedOnlineRow) {
+      failures.push(
+        `return_focus_adjacency_invalid:actual=${f?.peerId ?? f?.tag ?? "null"},computed=${computedFallbackPeerId ?? "null"},reported=${tl.returnToFleet.expectedFallbackPeerId ?? "null"},online=${f?.isOnlineInStore ?? "null"},rowCount=${visibleRowsAtFocus.length}`,
+      );
+    }
+  } else {
+    const metadataConsistent =
+      tl.returnToFleet.expectedFallbackIndex === -1 &&
+      (tl.returnToFleet.expectedFallbackPeerId ?? null) === null;
+    const focusedAllowedSearchWhenEmpty =
+      metadataConsistent &&
+      Boolean(f) &&
+      f.tag === "INPUT" &&
+      f.type === "search";
+    if (!focusedAllowedSearchWhenEmpty) {
+      failures.push(
+        `return_focus_adjacency_invalid:actual=${f?.peerId ?? f?.tag ?? "null"},expected=search_input_when_empty,rowCount=0`,
+      );
+    }
   }
 
   const fTab = ct.focusAfterTab;
-  const tabActuallyMoved =
+  const tab = tl?.tabAfterReturn;
+  const baseTabMoved =
     Boolean(fTab) &&
     Boolean(fTab.tag) &&
     fTab.tag !== "BODY" &&
     fTab.tag !== "HTML" &&
-    (!f?.peerId || fTab.peerId !== f.peerId) &&
-    tl?.tabAfterReturn?.moved === true;
-  if (!tabActuallyMoved) {
+    tab?.moved === true &&
+    tab?.pathname === "/devices" &&
+    sameFocusTarget(tab?.to, fTab) &&
+    !sameFocusTarget(f, fTab) &&
+    (!f?.peerId || fTab.peerId !== f.peerId);
+
+  let tabVerificationOk = baseTabMoved;
+  if (tabVerificationOk && (isV2 || tab?.keydown !== undefined)) {
+    const kd = tab?.keydown;
+    const direction = tab?.direction;
+    const dirValid = direction === "forward" || direction === "backward";
+    const kdTimingValid =
+      Boolean(kd) &&
+      typeof kd.atPerfMs === "number" &&
+      typeof tl?.returnToFleet?.atPerfMs === "number" &&
+      kd.atPerfMs >= tl.returnToFleet.atPerfMs &&
+      kd.atPerfMs <= tab.atPerfMs;
+    const kdRouteValid = kd?.pathname === "/devices";
+    const kdStartMatchesReturnFocus =
+      Boolean(kd?.from) &&
+      sameFocusTarget(kd.from, f) &&
+      (tab.fromPeerId ?? null) === (kd.from.peerId ?? null) &&
+      !sameFocusTarget(kd.from, fTab);
+
+    let rowDirectionConsistent = true;
+    if (Array.isArray(visibleRowsAtFocus) && f?.peerId && fTab?.peerId) {
+      const fromRowIdx = visibleRowsAtFocus.findIndex((r) => r.peerId === f.peerId);
+      const toRowIdx = visibleRowsAtFocus.findIndex((r) => r.peerId === fTab.peerId);
+      if (fromRowIdx >= 0 && toRowIdx >= 0) {
+        if (direction === "forward" && !(toRowIdx > fromRowIdx)) rowDirectionConsistent = false;
+        if (direction === "backward" && !(toRowIdx < fromRowIdx)) rowDirectionConsistent = false;
+      }
+    }
+    tabVerificationOk =
+      dirValid &&
+      kdTimingValid &&
+      kdRouteValid &&
+      kdStartMatchesReturnFocus &&
+      rowDirectionConsistent;
+  } else if (tabVerificationOk) {
+    // Legacy v1 archive check (no keydown recorded)
+    tabVerificationOk = (tab?.fromPeerId ?? null) === (f?.peerId ?? null);
+  }
+
+  if (!tabVerificationOk) {
     failures.push(
-      `focus_after_tab_did_not_move:from=${f?.peerId ?? "null"},to=${fTab?.peerId ?? fTab?.tag ?? "null"}`,
+      `focus_after_tab_invalid:dir=${tab?.direction ?? "legacy"},from=${f?.peerId ?? f?.tag ?? "null"},kdFrom=${tab?.keydown?.from?.peerId ?? tab?.keydown?.from?.tag ?? "n/a"},to=${fTab?.peerId ?? fTab?.tag ?? "null"},route=${tab?.pathname ?? "null"}`,
     );
   }
 
@@ -1028,6 +1309,7 @@ async function runSelfTest(opts) {
       postReturnRatePerSec: 72.8,
     },
     clientTelemetry: {
+      telemetrySchemaVersion: 2,
       frameSamples: 1400,
       droppedFramesOver25ms: 0,
       p95DeltaOverIdleMs: -0.1,
@@ -1041,7 +1323,12 @@ async function runSelfTest(opts) {
           pathname: `/devices/${DEVICE_A_PEER_ID}`,
           filter: "online",
           peerId: DEVICE_A_PEER_ID,
+          clickCaptured: true,
           rowIndex: 0,
+          visibleRowsBeforeDetail: [
+            { peerId: DEVICE_A_PEER_ID, isOnlineInStore: true },
+            { peerId: "900000003", isOnlineInStore: true },
+          ],
         },
         injectDisconnect: {
           atPerfMs: 2400,
@@ -1064,6 +1351,14 @@ async function runSelfTest(opts) {
         tabAfterReturn: {
           atPerfMs: 7200,
           pathname: "/devices",
+          direction: "forward",
+          keydown: {
+            atPerfMs: 7180,
+            pathname: "/devices",
+            direction: "forward",
+            from: { tag: "BUTTON", peerId: DEVICE_B_PEER_ID, isOnlineInStore: true },
+          },
+          from: { tag: "BUTTON", peerId: DEVICE_B_PEER_ID, isOnlineInStore: true },
           fromPeerId: DEVICE_B_PEER_ID,
           to: { tag: "BUTTON", peerId: "900000003", isOnlineInStore: true },
           moved: true,
@@ -1104,29 +1399,156 @@ async function runSelfTest(opts) {
 
   const passRes = evaluateAcceptanceGates(validSample);
   if (!passRes.passed) {
-    console.error("[self-test] FAIL: valid sample rejected:", passRes.failures);
+    console.error("[self-test] FAIL: valid v2 sample rejected:", passRes.failures);
     process.exit(1);
   }
 
-  // E1 + M2 negative gates: every regression MUST fail closed
+  // E1a positive cases: single-row list, empty list (search fallback), Shift+Tab backward
+  const singleRowSample = structuredClone(validSample);
+  singleRowSample.clientTelemetry.journeyTimeline.returnToFleet.visibleRowsAtFocus = [
+    { peerId: DEVICE_B_PEER_ID, isOnlineInStore: true },
+  ];
+  singleRowSample.clientTelemetry.focusAfterTab = {
+    tag: "BUTTON",
+    type: "button",
+    peerId: null,
+    text: "Next Control",
+  };
+  singleRowSample.clientTelemetry.journeyTimeline.tabAfterReturn.to = structuredClone(
+    singleRowSample.clientTelemetry.focusAfterTab,
+  );
+  const singleRowRes = evaluateAcceptanceGates(singleRowSample);
+  if (!singleRowRes.passed) {
+    console.error("[self-test] FAIL: valid single-row fallback sample rejected:", singleRowRes.failures);
+    process.exit(1);
+  }
+
+  const emptyListSample = structuredClone(validSample);
+  emptyListSample.clientTelemetry.journeyTimeline.returnToFleet.visibleRowsAtFocus = [];
+  emptyListSample.clientTelemetry.journeyTimeline.returnToFleet.expectedFallbackIndex = -1;
+  emptyListSample.clientTelemetry.journeyTimeline.returnToFleet.expectedFallbackPeerId = null;
+  emptyListSample.clientTelemetry.focusImmediatelyAfterReturn = {
+    tag: "INPUT",
+    type: "search",
+    peerId: null,
+    placeholder: "Filter...",
+  };
+  emptyListSample.clientTelemetry.focusAfterTab = {
+    tag: "BUTTON",
+    type: "button",
+    peerId: null,
+    text: "Online",
+  };
+  emptyListSample.clientTelemetry.journeyTimeline.tabAfterReturn.keydown.from = structuredClone(
+    emptyListSample.clientTelemetry.focusImmediatelyAfterReturn,
+  );
+  emptyListSample.clientTelemetry.journeyTimeline.tabAfterReturn.from = structuredClone(
+    emptyListSample.clientTelemetry.focusImmediatelyAfterReturn,
+  );
+  emptyListSample.clientTelemetry.journeyTimeline.tabAfterReturn.fromPeerId = null;
+  emptyListSample.clientTelemetry.journeyTimeline.tabAfterReturn.to = structuredClone(
+    emptyListSample.clientTelemetry.focusAfterTab,
+  );
+  const emptyListRes = evaluateAcceptanceGates(emptyListSample);
+  if (!emptyListRes.passed) {
+    console.error("[self-test] FAIL: valid empty-list search fallback sample rejected:", emptyListRes.failures);
+    process.exit(1);
+  }
+
+  const shiftTabSample = structuredClone(validSample);
+  shiftTabSample.clientTelemetry.journeyTimeline.enterDetail.rowIndex = 1;
+  shiftTabSample.clientTelemetry.journeyTimeline.enterDetail.visibleRowsBeforeDetail = [
+    { peerId: "900000003", isOnlineInStore: true },
+    { peerId: DEVICE_A_PEER_ID, isOnlineInStore: true },
+    { peerId: DEVICE_B_PEER_ID, isOnlineInStore: true },
+  ];
+  shiftTabSample.clientTelemetry.journeyTimeline.returnToFleet.priorRowIndex = 1;
+  shiftTabSample.clientTelemetry.journeyTimeline.returnToFleet.visibleRowsAtFocus = [
+    { peerId: "900000003", isOnlineInStore: true },
+    { peerId: DEVICE_B_PEER_ID, isOnlineInStore: true },
+  ];
+  shiftTabSample.clientTelemetry.journeyTimeline.returnToFleet.expectedFallbackIndex = 1;
+  shiftTabSample.clientTelemetry.journeyTimeline.returnToFleet.expectedFallbackPeerId = DEVICE_B_PEER_ID;
+  shiftTabSample.clientTelemetry.focusAfterTab = {
+    tag: "BUTTON",
+    peerId: "900000003",
+    isOnlineInStore: true,
+  };
+  shiftTabSample.clientTelemetry.journeyTimeline.tabAfterReturn.direction = "backward";
+  shiftTabSample.clientTelemetry.journeyTimeline.tabAfterReturn.keydown.direction = "backward";
+  shiftTabSample.clientTelemetry.journeyTimeline.tabAfterReturn.to = structuredClone(
+    shiftTabSample.clientTelemetry.focusAfterTab,
+  );
+  const shiftTabRes = evaluateAcceptanceGates(shiftTabSample);
+  if (!shiftTabRes.passed) {
+    console.error("[self-test] FAIL: valid Shift+Tab backward sample rejected:", shiftTabRes.failures);
+    process.exit(1);
+  }
+
+  // E1a + M2 negative gates: every regression MUST fail closed
   const badCases = [
     ["non-zero app diff", (s) => { s.clientTelemetry.appStateBidirectionalDiff.exactSetMatch = false; }],
     [">25ms frame", (s) => { s.clientTelemetry.droppedFramesOver25ms = 1; }],
     ["rate > 100", (s) => { s.achievedUdpEventsPerSec = 102.5; }],
     ["phase rate out of range", (s) => { s.loadCoverage.postReturnRatePerSec = 32.0; }],
     ["enter detail filter was All", (s) => { s.clientTelemetry.journeyTimeline.enterDetail.filter = "all"; }],
+    ["enter detail click not captured", (s) => { s.clientTelemetry.journeyTimeline.enterDetail.clickCaptured = false; }],
+    ["enter detail visibleRowsBeforeDetail mismatch", (s) => {
+      s.clientTelemetry.journeyTimeline.enterDetail.visibleRowsBeforeDetail = [
+        { peerId: "900000099", isOnlineInStore: true },
+      ];
+    }],
     ["switched to other detail before disconnect", (s) => {
       s.clientTelemetry.journeyTimeline.injectDisconnect.pathname = "/devices/900000999";
       s.clientTelemetry.journeyTimeline.injectDisconnect.detailPeerId = "900000999";
     }],
     ["timeline out of order", (s) => { s.clientTelemetry.journeyTimeline.returnToFleet.atPerfMs = 2000; }],
+    ["forged expectedFallbackPeerId inconsistent with visibleRowsAtFocus", (s) => {
+      s.clientTelemetry.journeyTimeline.returnToFleet.expectedFallbackPeerId = "900000003";
+      s.clientTelemetry.focusImmediatelyAfterReturn.peerId = "900000003";
+      s.clientTelemetry.journeyTimeline.tabAfterReturn.keydown.from.peerId = "900000003";
+      s.clientTelemetry.journeyTimeline.tabAfterReturn.fromPeerId = "900000003";
+      s.clientTelemetry.focusAfterTab.peerId = DEVICE_B_PEER_ID;
+      s.clientTelemetry.journeyTimeline.tabAfterReturn.to.peerId = DEVICE_B_PEER_ID;
+    }],
     ["wrong fallback row (not expected adjacent)", (s) => {
       s.clientTelemetry.focusImmediatelyAfterReturn.peerId = "900000003";
     }],
     ["focus landed on offline row", (s) => { s.clientTelemetry.focusImmediatelyAfterReturn.isOnlineInStore = false; }],
     ["Tab stayed on same row", (s) => {
       s.clientTelemetry.focusAfterTab.peerId = DEVICE_B_PEER_ID;
+      s.clientTelemetry.journeyTimeline.tabAfterReturn.to.peerId = DEVICE_B_PEER_ID;
       s.clientTelemetry.journeyTimeline.tabAfterReturn.moved = false;
+    }],
+    ["Tab keydown start element mismatch", (s) => {
+      s.clientTelemetry.journeyTimeline.tabAfterReturn.keydown.from = {
+        tag: "BUTTON",
+        peerId: "900000999",
+        isOnlineInStore: true,
+      };
+    }],
+    ["Tab keydown happened on wrong route", (s) => {
+      s.clientTelemetry.journeyTimeline.tabAfterReturn.keydown.pathname = `/devices/${DEVICE_A_PEER_ID}`;
+    }],
+    ["forward Tab jumped backward in row order", (s) => {
+      s.clientTelemetry.journeyTimeline.enterDetail.rowIndex = 1;
+      s.clientTelemetry.journeyTimeline.enterDetail.visibleRowsBeforeDetail = [
+        { peerId: "900000003", isOnlineInStore: true },
+        { peerId: DEVICE_A_PEER_ID, isOnlineInStore: true },
+      ];
+      s.clientTelemetry.journeyTimeline.returnToFleet.priorRowIndex = 1;
+      s.clientTelemetry.journeyTimeline.returnToFleet.visibleRowsAtFocus = [
+        { peerId: "900000003", isOnlineInStore: true },
+        { peerId: DEVICE_B_PEER_ID, isOnlineInStore: true },
+      ];
+      s.clientTelemetry.journeyTimeline.returnToFleet.expectedFallbackIndex = 1;
+      s.clientTelemetry.journeyTimeline.returnToFleet.expectedFallbackPeerId = DEVICE_B_PEER_ID;
+      s.clientTelemetry.journeyTimeline.tabAfterReturn.direction = "forward";
+      s.clientTelemetry.journeyTimeline.tabAfterReturn.keydown.direction = "forward";
+    }],
+    ["backward Shift+Tab jumped forward in row order", (s) => {
+      s.clientTelemetry.journeyTimeline.tabAfterReturn.direction = "backward";
+      s.clientTelemetry.journeyTimeline.tabAfterReturn.keydown.direction = "backward";
     }],
     ["empty search value", (s) => { s.clientTelemetry.searchValueAtReport = ""; }],
     ["Device A visible in DOM", (s) => { s.clientTelemetry.deviceACountInDom = 1; }],
@@ -1320,12 +1742,109 @@ async function runSelfTest(opts) {
       }
       cliIsolationVerified = true;
     }
+    // 5. B1a: Runtime child-exit guard immediately clears all timers (incl. 100ms abSwitch) and
+    //    shutdownChildAndCleanup waits for child exit BEFORE deleting owned temp dir (never touching non-owned dir).
+    const crashDir = mkdtempSync(join(sandboxRoot, "b1a-crash-"));
+    const crashChild = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(42), 120)"], {
+      stdio: "ignore",
+    });
+    const testTimers = createTimerRegistry();
+    let ticksAfterExit = 0;
+    let abSwitchFired = false;
+    let unexpectedExitInfo = null;
+    testTimers.setInterval("load", () => {
+      if (unexpectedExitInfo) ticksAfterExit += 1;
+    }, 20);
+    testTimers.setTimeout("abSwitch", () => {
+      abSwitchFired = true;
+    }, 250);
+    await new Promise((resolveExit) => {
+      attachChildExitGuard(crashChild, (info) => {
+        unexpectedExitInfo = info;
+        testTimers.clearAll();
+        resolveExit();
+      });
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    if (unexpectedExitInfo?.code !== 42 || testTimers.size() !== 0 || ticksAfterExit !== 0 || abSwitchFired) {
+      console.error("[self-test] FAIL: B1a unexpected child exit did not immediately clear timers:", {
+        unexpectedExitInfo,
+        remainingTimers: testTimers.size(),
+        ticksAfterExit,
+        abSwitchFired,
+      });
+      process.exit(1);
+    }
+    const crashClean = await shutdownChildAndCleanup({
+      child: crashChild,
+      ownsTempDir: true,
+      dataDir: crashDir,
+      keepData: false,
+    });
+    if (!crashClean.childExited || !crashClean.dirRemoved || existsSync(crashDir)) {
+      console.error("[self-test] FAIL: B1a post-crash temp dir cleanup failed:", crashClean);
+      process.exit(1);
+    }
+
+    // 6. B1a: Graceful SIGTERM drain waits for child to finish writing & exit before deleting owned temp dir
+    const drainDir = mkdtempSync(join(sandboxRoot, "b1a-drain-"));
+    const drainMarker = join(drainDir, "drained.txt");
+    const drainScript = `
+      const fs = require("node:fs");
+      process.on("SIGTERM", () => {
+        setTimeout(() => {
+          fs.writeFileSync(${JSON.stringify(drainMarker)}, "DRAINED");
+          process.exit(0);
+        }, 180);
+      });
+      setInterval(() => {}, 1000);
+      process.stdout.write("READY\\n");
+    `;
+    const drainChild = spawn(process.execPath, ["-e", drainScript], { stdio: ["ignore", "pipe", "ignore"] });
+    await new Promise((resolveReady, rejectReady) => {
+      drainChild.stdout.once("data", () => resolveReady());
+      drainChild.once("exit", (c) => rejectReady(new Error(`drain child exited early: ${c}`)));
+    });
+    const drainGuard = attachChildExitGuard(drainChild, () => {
+      console.error("[self-test] FAIL: disarmed child exit guard fired during intentional shutdown");
+      process.exit(1);
+    });
+    drainGuard.disarm();
+    const drainRes = await shutdownChildAndCleanup({
+      child: drainChild,
+      ownsTempDir: true,
+      dataDir: drainDir,
+      keepData: false,
+      drainTimeoutMs: 3000,
+    });
+    if (
+      !drainRes.childExited ||
+      drainRes.exitCode !== 0 ||
+      drainRes.escalatedToKill ||
+      !drainRes.dirRemoved ||
+      existsSync(drainDir)
+    ) {
+      console.error("[self-test] FAIL: B1a graceful drain-before-rm failed:", drainRes);
+      process.exit(1);
+    }
+
+    // Verify non-owned directory is NEVER deleted by shutdownChildAndCleanup
+    const nonOwnedClean = await shutdownChildAndCleanup({
+      child: null,
+      ownsTempDir: false,
+      dataDir: sentinelDir,
+      keepData: false,
+    });
+    if (nonOwnedClean.dirRemoved || !existsSync(sentinelFile)) {
+      console.error("[self-test] FAIL: B1a deleted non-owned directory!");
+      process.exit(1);
+    }
   } finally {
     rmSync(sandboxRoot, { recursive: true, force: true });
   }
 
   console.log(
-    `[self-test] PASS: E1 ordered timeline/adjacency/Tab/search gates, B2 evaluated observer compile, B1 port-conflict check (${occupiedPortChecked}), and P1 data/env/CLI-3-subcommand isolation (cliVerified=${cliIsolationVerified}) passed.`,
+    `[self-test] PASS: E1a click/adjacency/Tab+Shift+Tab/single+empty gates, B2 evaluated observer compile, B1/B1a port-conflict (${occupiedPortChecked}) & child-exit/drain lifecycle, and P1 data/env/CLI-3-subcommand isolation (cliVerified=${cliIsolationVerified}) passed.`,
   );
   process.exit(0);
 }
@@ -1467,11 +1986,12 @@ const CHILD_ENV = buildCleanChildEnv(process.env);
 let DATA_DIR = null;
 let OWNS_TEMP_DIR = false;
 let srv = null;
+let childExitGuard = null;
+let childExited = false;
 let udpSock = null;
+let udpSockClosed = false;
 let deviceASocket = null;
-let deviceAHeartbeatTimer = null;
-let baselineKeepaliveTimer = null;
-let loadTimer = null;
+const timers = createTimerRegistry();
 let proxy = null;
 let shuttingDown = false;
 const benchState = {
@@ -1482,37 +2002,43 @@ const benchState = {
   acceptanceGates: null,
 };
 
-function cleanupAndExit(exitCode, reason) {
+async function cleanupAndExit(exitCode, reason) {
   if (shuttingDown) return;
   shuttingDown = true;
   if (reason) console.error(`[bench] Exiting (${exitCode}): ${reason}`);
-  if (baselineKeepaliveTimer) clearInterval(baselineKeepaliveTimer);
-  if (deviceAHeartbeatTimer) clearInterval(deviceAHeartbeatTimer);
-  if (loadTimer) clearInterval(loadTimer);
+  if (childExitGuard) {
+    childExitGuard.disarm();
+    childExitGuard = null;
+  }
+  timers.clearAll();
   if (deviceASocket) {
     try { deviceASocket.destroy(); } catch {}
+    deviceASocket = null;
   }
-  if (udpSock) {
+  if (udpSock && !udpSockClosed) {
+    udpSockClosed = true;
     try { udpSock.close(); } catch {}
   }
   if (proxy) {
     try { proxy.close(); } catch {}
   }
-  if (srv && srv.exitCode === null && !srv.killed) {
-    try { srv.kill("SIGTERM"); } catch {}
-  }
-  setTimeout(() => {
-    if (OWNS_TEMP_DIR && DATA_DIR && !OPTS.keepData) {
-      try {
-        rmSync(DATA_DIR, { recursive: true, force: true });
-      } catch {}
-    }
-    process.exit(exitCode);
-  }, 350);
+  await shutdownChildAndCleanup({
+    child: srv,
+    ownsTempDir: OWNS_TEMP_DIR,
+    dataDir: DATA_DIR,
+    keepData: OPTS.keepData,
+    drainTimeoutMs: 6000,
+    killTimeoutMs: 1500,
+  });
+  process.exit(exitCode);
 }
 
-process.on("SIGTERM", () => cleanupAndExit(benchState.acceptanceGates?.passed === true ? 0 : 1));
-process.on("SIGINT", () => cleanupAndExit(benchState.acceptanceGates?.passed === true ? 0 : 1));
+process.on("SIGTERM", () => {
+  void cleanupAndExit(benchState.acceptanceGates?.passed === true ? 0 : 1);
+});
+process.on("SIGINT", () => {
+  void cleanupAndExit(benchState.acceptanceGates?.passed === true ? 0 : 1);
+});
 
 // --- Protobuf wire encoders (matches crates/cinder-proto/protos/rendezvous.proto) ---
 function encodeVarint(n) {
@@ -1683,6 +2209,9 @@ try {
   );
   srv.stdout.on("data", (d) => process.stdout.write(`[cinderdesk] ${d}`));
   srv.stderr.on("data", (d) => process.stderr.write(`[cinderdesk] ${d}`));
+  srv.once("exit", () => {
+    childExited = true;
+  });
 
   // B1: Verify child liveness AND cryptographically confirm `/admin/api/setup` public_key matches our DATA_DIR!
   let readyOk = false;
@@ -1730,6 +2259,14 @@ try {
   }
   console.log(`[bench] cinderdesk serve verified READY & owned (pub_key=${expectedPubKey}) on ${API_PORT}`);
 
+  // B1a: Immediately halt all UDP/TCP traffic & timers and exit non-zero if child crashes at runtime.
+  childExitGuard = attachChildExitGuard(srv, ({ code, signal }) => {
+    void cleanupAndExit(
+      1,
+      `cinderdesk child exited unexpectedly at runtime (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+    );
+  });
+
   // --- 3. Bind benchmark HTTP proxy BEFORE sending any device traffic (B1) ---
   const activeSseResponses = new Set();
   const phaseLog = {
@@ -1753,35 +2290,50 @@ try {
   let nextLoadIndex = 100;
 
   udpSock = dgram.createSocket("udp4");
+  udpSock.on("close", () => {
+    udpSockClosed = true;
+  });
   const registeredUdpPeers = new Set();
+  function canSendTraffic() {
+    return !shuttingDown && !childExited && !udpSockClosed && Boolean(udpSock);
+  }
   function sendUdpRegisterPkForIndex(i) {
+    if (!canSendTraffic()) return;
     const peerId = String(900000000 + i);
     const hwUuid = Buffer.from(`bench-hw-${peerId}`);
     const pk = Buffer.alloc(32, (i % 250) + 1);
-    udpSock.send(encodeRegisterPk(peerId, hwUuid, pk), SIGNAL_PORT, "127.0.0.1");
-    registeredUdpPeers.add(i);
+    try {
+      udpSock.send(encodeRegisterPk(peerId, hwUuid, pk), SIGNAL_PORT, "127.0.0.1");
+      registeredUdpPeers.add(i);
+    } catch {}
   }
   function sendUdpHeartbeatForIndex(i) {
+    if (!canSendTraffic()) return;
     if (!registeredUdpPeers.has(i)) {
       sendUdpRegisterPkForIndex(i);
       return;
     }
-    udpSock.send(encodeRegisterPeer(String(900000000 + i)), SIGNAL_PORT, "127.0.0.1");
+    try {
+      udpSock.send(encodeRegisterPeer(String(900000000 + i)), SIGNAL_PORT, "127.0.0.1");
+    } catch {}
   }
 
   function startSustainedLoad(targetRatePerSec = OPTS.rate, maxDurationMs = OPTS.maxLoadSecs * 1000) {
-    if (loadTimer) clearInterval(loadTimer);
+    timers.clear("load");
     loadSent = 0;
     loadStartEpochMs = Date.now();
     loadEndEpochMs = 0;
     phaseLog.loadStartEpochMs = loadStartEpochMs;
     const batchSize = 3;
     const intervalMs = Math.round((1000 * batchSize) / targetRatePerSec);
-    loadTimer = setInterval(() => {
+    timers.setInterval("load", () => {
+      if (!canSendTraffic()) {
+        timers.clear("load");
+        return;
+      }
       const elapsed = Date.now() - loadStartEpochMs;
       if (elapsed >= maxDurationMs || nextLoadIndex > 5000) {
-        clearInterval(loadTimer);
-        loadTimer = null;
+        timers.clear("load");
         loadEndEpochMs = Date.now();
         phaseLog.loadEndEpochMs = loadEndEpochMs;
         console.log(
@@ -1813,9 +2365,7 @@ try {
     }
 
     if (req.method === "POST" && url === "/__bench/stop-load") {
-      if (loadTimer) {
-        clearInterval(loadTimer);
-        loadTimer = null;
+      if (timers.clear("load")) {
         loadEndEpochMs = Date.now();
         phaseLog.loadEndEpochMs = loadEndEpochMs;
       }
@@ -1827,7 +2377,7 @@ try {
     if (req.method === "POST" && url === "/__bench/mark-return") {
       phaseLog.returnedToFleetEpochMs = Date.now();
       phaseLog.udpSentAtReturn = loadSent;
-      phaseLog.loadActiveAtReturn = Boolean(loadTimer);
+      phaseLog.loadActiveAtReturn = timers.has("load");
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, loadActiveAtReturn: phaseLog.loadActiveAtReturn, loadSent }));
       return;
@@ -1836,19 +2386,17 @@ try {
     if (req.method === "POST" && url === "/__bench/inject-disconnect") {
       phaseLog.disconnectEpochMs = Date.now();
       phaseLog.udpSentAtDisconnect = loadSent;
-      phaseLog.loadActiveAtDisconnect = Boolean(loadTimer);
+      phaseLog.loadActiveAtDisconnect = timers.has("load");
 
       for (const sseRes of activeSseResponses) {
         try { sseRes.destroy(); } catch {}
       }
       activeSseResponses.clear();
 
-      setTimeout(() => {
-        phaseLog.loadActiveAtABSwitch = Boolean(loadTimer);
-        if (deviceAHeartbeatTimer) {
-          clearInterval(deviceAHeartbeatTimer);
-          deviceAHeartbeatTimer = null;
-        }
+      timers.setTimeout("abSwitch", () => {
+        if (!canSendTraffic()) return;
+        phaseLog.loadActiveAtABSwitch = timers.has("load");
+        timers.clear("deviceAHeartbeat");
         if (deviceASocket) {
           deviceASocket.destroy();
           deviceASocket = null;
@@ -1990,7 +2538,11 @@ try {
         );
         sock.write(encodeRustDeskTcpFrame(regPk));
         deviceASocket = sock;
-        deviceAHeartbeatTimer = setInterval(() => {
+        timers.setInterval("deviceAHeartbeat", () => {
+          if (shuttingDown || childExited) {
+            timers.clear("deviceAHeartbeat");
+            return;
+          }
           if (deviceASocket && !deviceASocket.destroyed) {
             deviceASocket.write(Buffer.from([0x00]));
           }
@@ -2002,17 +2554,18 @@ try {
   }
 
   function heartbeatBaselinePeers() {
+    if (!canSendTraffic()) return;
     for (let i = 3; i <= 27; i += 1) {
       sendUdpHeartbeatForIndex(i);
     }
   }
   heartbeatBaselinePeers();
-  baselineKeepaliveTimer = setInterval(heartbeatBaselinePeers, 25_000);
+  timers.setInterval("baselineKeepalive", heartbeatBaselinePeers, 25_000);
   await new Promise((r) => setTimeout(r, 200));
   await connectDeviceATcp();
   await new Promise((r) => setTimeout(r, 200));
   console.log("[bench] Device A (900000001 TCP, top row) + 25 baseline peers online; Device B offline");
   console.log(`[bench] M2 acceptance proxy READY at http://127.0.0.1:${PROXY_PORT}`);
 } catch (err) {
-  cleanupAndExit(1, err instanceof Error ? err.message : String(err));
+  await cleanupAndExit(1, err instanceof Error ? err.message : String(err));
 }

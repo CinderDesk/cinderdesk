@@ -1,6 +1,10 @@
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { adminApi } from "../lib/api";
+import {
+  type ActiveSessionItem,
+  type Paged,
+  adminApi,
+} from "../lib/api";
 import { createPresenceBatchQueue } from "../lib/presenceQueue";
 import { useAuthStore } from "../store/auth";
 import {
@@ -22,6 +26,13 @@ export function useEventStream(): void {
   const queryClient = useQueryClient();
 
   useEffect(() => {
+    if (
+      import.meta.env.DEV &&
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("demo") === "1"
+    ) {
+      return;
+    }
     if (!userId) {
       usePresenceStore.getState().reset();
       return;
@@ -174,6 +185,7 @@ export function useEventStream(): void {
             void queryClient.invalidateQueries({ queryKey: ["devices", userId] });
             void queryClient.invalidateQueries({ queryKey: ["device", userId] });
             void queryClient.invalidateQueries({ queryKey: ["device-audits", userId] });
+            void queryClient.invalidateQueries({ queryKey: ["sessions", userId] });
             void queryClient.invalidateQueries({ queryKey: ["overview", userId] });
           }
           void hydrateSnapshot(myConnEpoch, isReconnect);
@@ -195,8 +207,64 @@ export function useEventStream(): void {
           }
         });
 
-        es.addEventListener("session", () => {
+        es.addEventListener("session", (msg) => {
           if (myConnEpoch !== connEpoch) return;
+          try {
+            const payload = JSON.parse(
+              (msg as MessageEvent<string>).data,
+            ) as {
+              type?: string;
+              session_id?: string;
+              attempt_id?: string;
+              relay_uuid?: string;
+              source_peer_id?: string | null;
+              source_ip?: string;
+              target_peer_id?: string;
+              can_kick?: boolean;
+              started_at?: string;
+            };
+            if (
+              payload.type === "session.opened" &&
+              payload.session_id &&
+              payload.target_peer_id
+            ) {
+              const opened: ActiveSessionItem = {
+                session_id: payload.session_id,
+                attempt_id: payload.attempt_id ?? "",
+                relay_uuid: payload.relay_uuid ?? "",
+                source_peer_id: payload.source_peer_id ?? null,
+                source_ip: payload.source_ip ?? "",
+                target_peer_id: payload.target_peer_id,
+                started_at: payload.started_at ?? new Date().toISOString(),
+                bytes_tx: 0,
+                bytes_rx: 0,
+                can_kick: payload.can_kick === true,
+              };
+              queryClient.setQueryData<Paged<ActiveSessionItem>>(
+                ["sessions", userId],
+                (prev) => {
+                  if (!prev) return prev;
+                  if (prev.data.some((s) => s.session_id === opened.session_id)) {
+                    return prev;
+                  }
+                  const next = [opened, ...prev.data];
+                  return { total: next.length, data: next };
+                },
+              );
+            } else if (payload.type === "session.closed" && payload.session_id) {
+              const closedId = payload.session_id;
+              queryClient.setQueryData<Paged<ActiveSessionItem>>(
+                ["sessions", userId],
+                (prev) => {
+                  if (!prev) return prev;
+                  const next = prev.data.filter((s) => s.session_id !== closedId);
+                  return { total: next.length, data: next };
+                },
+              );
+            }
+          } catch {
+            // Fall back to authoritative snapshot refetch below
+          }
           void queryClient.invalidateQueries({ queryKey: ["sessions", userId] });
           void queryClient.invalidateQueries({ queryKey: ["overview", userId] });
         });
@@ -216,6 +284,7 @@ export function useEventStream(): void {
             void queryClient.invalidateQueries({ queryKey: ["devices", userId] });
             void queryClient.invalidateQueries({ queryKey: ["device", userId] });
             void queryClient.invalidateQueries({ queryKey: ["device-audits", userId] });
+            void queryClient.invalidateQueries({ queryKey: ["sessions", userId] });
             void queryClient.invalidateQueries({ queryKey: ["overview", userId] });
           }
           presenceQueue.reset();

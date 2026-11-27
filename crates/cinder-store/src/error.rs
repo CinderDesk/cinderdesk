@@ -23,6 +23,9 @@ pub enum StoreError {
     #[error("validation error: {0}")]
     Validation(String),
 
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
+
     #[error("crypto error: {0}")]
     Crypto(String),
 

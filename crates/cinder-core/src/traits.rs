@@ -1,4 +1,4 @@
-use crate::{AttemptId, CoreError, PeerBinding, UserId};
+use crate::{AttemptId, CoreError, PeerBinding, Role, UserId};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -179,6 +179,85 @@ impl CallerIdentity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionPolicyMode {
+    #[default]
+    Open,
+    AuthenticatedOnly,
+    StrictAcl,
+}
+
+impl AdmissionPolicyMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::AuthenticatedOnly => "authenticated_only",
+            Self::StrictAcl => "strict_acl",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "open" => Some(Self::Open),
+            "authenticated_only" => Some(Self::AuthenticatedOnly),
+            "strict_acl" => Some(Self::StrictAcl),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultDeviceStatus {
+    #[default]
+    Approved,
+    Pending,
+}
+
+impl DefaultDeviceStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Pending => "pending",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "approved" => Some(Self::Approved),
+            "pending" => Some(Self::Pending),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AdmissionPolicyConfig {
+    pub policy_mode: AdmissionPolicyMode,
+    pub default_device_status: DefaultDeviceStatus,
+}
+
+/// Cryptographically verified caller principal carried from initial signaling admission
+/// into `PendingConnectionIntent`, `RelayTicket`, and real-time revalidation gates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedUserToken {
+    pub user_id: String,
+    pub token_id: String,
+    pub token_version: i64,
+    pub role: Role,
+    pub oidc_identity_id: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub token_expires_at: Option<OffsetDateTime>,
+    /// Self-reported client peer_id recorded on the token at login time (informational only;
+    /// never used as an authorization bypass).
+    pub reported_peer_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionRequestContext {
     pub attempt_id: AttemptId,
@@ -190,10 +269,32 @@ pub struct ConnectionRequestContext {
     pub token: Option<String>,
 }
 
+/// Real-time authoritative revalidation context evaluated at ticket minting, Path 2 fallback,
+/// direct signaling forwarding, and relay pairing gates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevalidationRequest {
+    pub target_peer_id: String,
+    pub target_binding: Option<PeerBinding>,
+    pub verified_caller: Option<VerifiedUserToken>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmissionDecision {
-    Allow,
-    Deny { reason: String },
+    Allow {
+        verified_caller: Option<VerifiedUserToken>,
+    },
+    Deny {
+        reason: String,
+    },
+}
+
+impl AdmissionDecision {
+    #[must_use]
+    pub const fn allow_anonymous() -> Self {
+        Self::Allow {
+            verified_caller: None,
+        }
+    }
 }
 
 /// Pluggable connection admission policy seam (`AllowAllHook` in M0/M1;
@@ -203,6 +304,38 @@ pub trait AdmissionHook: Send + Sync + 'static {
         &self,
         ctx: &ConnectionRequestContext,
     ) -> impl Future<Output = AdmissionDecision> + Send;
+
+    /// Real-time authoritative revalidation against current DB state at ticket minting,
+    /// direct-connect last controllable signaling frames, and relay leg pairing.
+    fn revalidate_principal(
+        &self,
+        req: &RevalidationRequest,
+    ) -> impl Future<Output = AdmissionDecision> + Send {
+        let caller = req.verified_caller.clone();
+        async move {
+            AdmissionDecision::Allow {
+                verified_caller: caller,
+            }
+        }
+    }
+}
+
+/// Object-safe async revalidation handle for `cinder-relay` so `RelayState` can stay non-generic
+/// while executing the exact same real-time authoritative DB revalidation gate.
+pub trait RelayAdmissionGate: Send + Sync + 'static {
+    fn revalidate_relay_ticket<'a>(
+        &'a self,
+        req: &'a RevalidationRequest,
+    ) -> std::pin::Pin<Box<dyn Future<Output = AdmissionDecision> + Send + 'a>>;
+}
+
+impl<T: AdmissionHook> RelayAdmissionGate for T {
+    fn revalidate_relay_ticket<'a>(
+        &'a self,
+        req: &'a RevalidationRequest,
+    ) -> std::pin::Pin<Box<dyn Future<Output = AdmissionDecision> + Send + 'a>> {
+        Box::pin(self.revalidate_principal(req))
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -210,6 +343,6 @@ pub struct AllowAllHook;
 
 impl AdmissionHook for AllowAllHook {
     async fn admit(&self, _ctx: &ConnectionRequestContext) -> AdmissionDecision {
-        AdmissionDecision::Allow
+        AdmissionDecision::allow_anonymous()
     }
 }

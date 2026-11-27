@@ -1,0 +1,180 @@
+import type { AdmissionPolicyMode, DefaultDeviceStatus } from "./api";
+import type { PasswordPolicy } from "./passwordPolicy";
+
+export type SettingKey =
+  | "admission.policy_mode"
+  | "admission.default_device_status"
+  | "audit.retention_days"
+  | "auth.password_policy";
+
+export interface SettingsDraft {
+  "admission.policy_mode": AdmissionPolicyMode;
+  "admission.default_device_status": DefaultDeviceStatus;
+  "audit.retention_days": number;
+  "auth.password_policy": PasswordPolicy;
+}
+
+export type SettingsPatchPayload = Partial<SettingsDraft>;
+
+/**
+ * Builds a minimal PATCH payload containing ONLY keys explicitly modified by the admin (F07),
+ * preventing concurrent overwrites of unrelated settings or stale default resets.
+ */
+export function buildDirtySettingsPatch(
+  draft: SettingsDraft,
+  dirtyKeys: ReadonlySet<SettingKey>,
+): SettingsPatchPayload {
+  const patch: SettingsPatchPayload = {};
+  if (dirtyKeys.has("admission.policy_mode")) {
+    patch["admission.policy_mode"] = draft["admission.policy_mode"];
+  }
+  if (dirtyKeys.has("admission.default_device_status")) {
+    patch["admission.default_device_status"] =
+      draft["admission.default_device_status"];
+  }
+  if (dirtyKeys.has("audit.retention_days")) {
+    patch["audit.retention_days"] = draft["audit.retention_days"];
+  }
+  if (dirtyKeys.has("auth.password_policy")) {
+    patch["auth.password_policy"] = draft["auth.password_policy"];
+  }
+  return patch;
+}
+
+/**
+ * Merges fresh server settings into local form draft while preserving any locally dirty keys.
+ */
+export function mergeServerSettingsIntoDraft(
+  server: SettingsDraft,
+  current: SettingsDraft | null,
+  dirtyKeys: ReadonlySet<SettingKey>,
+): SettingsDraft {
+  if (!current || dirtyKeys.size === 0) {
+    return {
+      "admission.policy_mode": server["admission.policy_mode"],
+      "admission.default_device_status":
+        server["admission.default_device_status"],
+      "audit.retention_days": server["audit.retention_days"],
+      "auth.password_policy": { ...server["auth.password_policy"] },
+    };
+  }
+  return {
+    "admission.policy_mode": dirtyKeys.has("admission.policy_mode")
+      ? current["admission.policy_mode"]
+      : server["admission.policy_mode"],
+    "admission.default_device_status": dirtyKeys.has(
+      "admission.default_device_status",
+    )
+      ? current["admission.default_device_status"]
+      : server["admission.default_device_status"],
+    "audit.retention_days": dirtyKeys.has("audit.retention_days")
+      ? current["audit.retention_days"]
+      : server["audit.retention_days"],
+    "auth.password_policy": dirtyKeys.has("auth.password_policy")
+      ? current["auth.password_policy"]
+      : { ...server["auth.password_policy"] },
+  };
+}
+
+function settingValuesEqual<K extends SettingKey>(
+  key: K,
+  a: SettingsDraft[K],
+  b: SettingsDraft[K],
+): boolean {
+  if (key === "auth.password_policy") {
+    const pa = a as PasswordPolicy;
+    const pb = b as PasswordPolicy;
+    return (
+      pa.min_length === pb.min_length &&
+      pa.max_length === pb.max_length &&
+      pa.min_char_classes === pb.min_char_classes &&
+      pa.forbid_username === pb.forbid_username &&
+      pa.reject_common_passwords === pb.reject_common_passwords
+    );
+  }
+  return a === b;
+}
+
+/**
+ * Reconciles a PATCH response against live form state (R07):
+ * - Keys NOT included in `submittedPatch` (edited while the save was in flight) stay dirty.
+ * - Keys included in `submittedPatch` whose live draft value changed again during the save stay dirty.
+ * - Only keys submitted AND still unchanged are cleared and refreshed from the server response.
+ */
+export function reconcileSavedSettings(
+  server: SettingsDraft,
+  current: SettingsDraft | null,
+  dirtyKeys: ReadonlySet<SettingKey>,
+  submittedPatch: SettingsPatchPayload,
+): { draft: SettingsDraft; dirtyKeys: Set<SettingKey> } {
+  const remainingDirty = new Set<SettingKey>();
+  if (current) {
+    for (const key of dirtyKeys) {
+      if (!(key in submittedPatch)) {
+        remainingDirty.add(key);
+        continue;
+      }
+      const submittedVal = submittedPatch[key];
+      if (
+        submittedVal === undefined ||
+        !settingValuesEqual(
+          key,
+          current[key],
+          submittedVal as SettingsDraft[typeof key],
+        )
+      ) {
+        remainingDirty.add(key);
+      }
+    }
+  }
+  const nextDraft = mergeServerSettingsIntoDraft(
+    server,
+    current,
+    remainingDirty,
+  );
+  return { draft: nextDraft, dirtyKeys: remainingDirty };
+}
+
+/**
+ * Reconciles a saved `auth.password_policy` PATCH response against live form state (A02):
+ * - Preserves any policy field modified while the PATCH was in flight (`current[k] !== submitted[k]`).
+ * - Clears `dirty` ONLY when every field in `current` still matches `submitted`.
+ */
+export function reconcileSavedPasswordPolicy(
+  server: PasswordPolicy,
+  current: PasswordPolicy | null,
+  submitted: PasswordPolicy,
+): { draft: PasswordPolicy; dirty: boolean } {
+  if (!current) {
+    return { draft: { ...server }, dirty: false };
+  }
+  const merged: PasswordPolicy = {
+    min_length:
+      current.min_length !== submitted.min_length
+        ? current.min_length
+        : server.min_length,
+    max_length:
+      current.max_length !== submitted.max_length
+        ? current.max_length
+        : server.max_length,
+    min_char_classes:
+      current.min_char_classes !== submitted.min_char_classes
+        ? current.min_char_classes
+        : server.min_char_classes,
+    forbid_username:
+      current.forbid_username !== submitted.forbid_username
+        ? current.forbid_username
+        : server.forbid_username,
+    reject_common_passwords:
+      current.reject_common_passwords !== submitted.reject_common_passwords
+        ? current.reject_common_passwords
+        : server.reject_common_passwords,
+  };
+  const dirty =
+    current.min_length !== submitted.min_length ||
+    current.max_length !== submitted.max_length ||
+    current.min_char_classes !== submitted.min_char_classes ||
+    current.forbid_username !== submitted.forbid_username ||
+    current.reject_common_passwords !== submitted.reject_common_passwords;
+  return { draft: merged, dirty };
+}

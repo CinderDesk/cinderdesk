@@ -1,16 +1,27 @@
 use crate::error::StoreError;
 use crate::models::{
-    AddAbPeerInput, AddressBookPeer, AddressBookProfile, AddressBookTag, Page, UpdateAbPeerInput,
-    User,
+    AddAbPeerInput, AddressBookPeer, AddressBookProfile, AddressBookTag, Page, SecurityAuditInput,
+    SharedAbRuleRecord, SharedAbSummary, UpdateAbPeerInput, User,
 };
 use crate::postgres::{PgStore, is_pg_unique_violation, parse_uuid};
+use cinder_core::disambiguate_shared_ab_names;
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 const DEFAULT_TAG_COLOR: i64 = 4_280_391_411;
+
+fn validate_ab_name(name: &str) -> Result<String, StoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(StoreError::Validation(
+            "address book name must be 1..=128 characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
 
 #[derive(Debug)]
 struct PgAbProfileRow {
@@ -28,6 +39,82 @@ impl<'r> FromRow<'r, PgRow> for PgAbProfileRow {
             name: row.try_get("name")?,
             owner: row.try_get("owner")?,
             note: row.try_get("note")?,
+            rule: row.try_get("rule")?,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct PgSharedAbSummaryRow {
+    guid: Uuid,
+    name: String,
+    owner_user_id: Option<Uuid>,
+    owner_username: Option<String>,
+    note: Option<String>,
+    rule: i16,
+    peer_count: i64,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+impl<'r> FromRow<'r, PgRow> for PgSharedAbSummaryRow {
+    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            guid: row.try_get("guid")?,
+            name: row.try_get("name")?,
+            owner_user_id: row.try_get("owner_user_id")?,
+            owner_username: row.try_get("owner_username")?,
+            note: row.try_get("note")?,
+            rule: row.try_get("rule")?,
+            peer_count: row.try_get("peer_count")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+}
+
+impl PgSharedAbSummaryRow {
+    fn into_summary(self, user: &User) -> SharedAbSummary {
+        self.into_summary_with_admin(user, user.is_admin())
+    }
+
+    fn into_summary_with_admin(self, user: &User, live_is_admin: bool) -> SharedAbSummary {
+        let owner_str = self.owner_user_id.map(|u| u.to_string());
+        let is_owner = owner_str.as_deref() == Some(user.id.as_str());
+        SharedAbSummary {
+            guid: self.guid.to_string(),
+            name: self.name,
+            owner_user_id: owner_str,
+            owner_username: self.owner_username,
+            note: self.note,
+            rule: i32::from(self.rule),
+            is_owner,
+            can_manage_rules: is_owner || live_is_admin,
+            peer_count: self.peer_count.max(0) as u64,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PgSharedAbRuleRow {
+    id: Uuid,
+    ab_id: Uuid,
+    principal_type: String,
+    principal_id: Option<Uuid>,
+    principal_name: Option<String>,
+    rule: i16,
+}
+
+impl<'r> FromRow<'r, PgRow> for PgSharedAbRuleRow {
+    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            ab_id: row.try_get("ab_id")?,
+            principal_type: row.try_get("principal_type")?,
+            principal_id: row.try_get("principal_id")?,
+            principal_name: row.try_get("principal_name")?,
             rule: row.try_get("rule")?,
         })
     }
@@ -149,73 +236,155 @@ impl PgStore {
     ) -> Result<Page<AddressBookProfile>, StoreError> {
         let uid = parse_uuid(&user.id, "user.id")?;
         let pagination = crate::resolve_pagination(current, page_size, 200);
+        let is_admin = user.is_admin();
 
-        let (total,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(DISTINCT ab.id)
-             FROM address_books ab
-             INNER JOIN address_book_rules r ON r.ab_id = ab.id
-             WHERE ab.kind = 'shared'
-               AND (
-                   r.principal_type = 'everyone'
-                   OR (r.principal_type = 'user' AND r.principal_id = $1)
-                   OR (r.principal_type = 'user_group' AND r.principal_id IN (
-                       SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $2
-                   ))
-               )",
+        let all_rows: Vec<PgAbProfileRow> = sqlx::query_as(
+            "SELECT guid, name, owner, note, rule FROM (
+                 SELECT ab.id AS guid, ab.name, COALESCE(u.username, '') AS owner, ab.note,
+                        (CASE
+                            WHEN ab.owner_user_id = $1 OR $2 THEN 3
+                            ELSE COALESCE(
+                                MAX(CASE WHEN r.principal_type = 'user' AND r.principal_id = $1 THEN r.rule END),
+                                MAX(CASE WHEN r.principal_type = 'user_group' AND r.principal_id IN (
+                                    SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $1
+                                ) THEN r.rule END),
+                                MAX(CASE WHEN r.principal_type = 'everyone' THEN r.rule END),
+                                0
+                            )
+                        END)::smallint AS rule
+                 FROM address_books ab
+                 LEFT JOIN address_book_rules r ON r.ab_id = ab.id
+                 LEFT JOIN users u ON u.id = ab.owner_user_id
+                 WHERE ab.kind = 'shared'
+                 GROUP BY ab.id, ab.name, ab.owner_user_id, u.username, ab.note
+             ) t
+             WHERE t.rule >= 1
+             ORDER BY t.name ASC, t.guid::text ASC",
         )
         .bind(uid)
-        .bind(uid)
-        .fetch_one(&self.pool)
+        .bind(is_admin)
+        .fetch_all(&self.pool)
         .await?;
+
+        let total = all_rows.len() as u64;
         let Some(offset) = pagination.offset else {
             return Ok(Page {
-                total: total.max(0) as u64,
+                total,
                 data: Vec::new(),
             });
         };
 
-        let rows: Vec<PgAbProfileRow> = sqlx::query_as(
-            "SELECT ab.id AS guid, ab.name, COALESCE(u.username, '') AS owner, ab.note,
-                    COALESCE(
-                        MAX(CASE WHEN r.principal_type = 'user' THEN r.rule END),
-                        MAX(CASE WHEN r.principal_type = 'user_group' THEN r.rule END),
-                        MAX(CASE WHEN r.principal_type = 'everyone' THEN r.rule END)
-                    )::smallint AS rule
-             FROM address_books ab
-             INNER JOIN address_book_rules r ON r.ab_id = ab.id
-             LEFT JOIN users u ON u.id = ab.owner_user_id
-             WHERE ab.kind = 'shared'
-               AND (
-                   r.principal_type = 'everyone'
-                   OR (r.principal_type = 'user' AND r.principal_id = $1)
-                   OR (r.principal_type = 'user_group' AND r.principal_id IN (
-                       SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $2
-                   ))
-               )
-             GROUP BY ab.id, ab.name, u.username, ab.note
-             ORDER BY ab.name ASC, ab.id ASC
-             LIMIT $3 OFFSET $4",
-        )
-        .bind(uid)
-        .bind(uid)
-        .bind(pagination.limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?;
+        let raw_pairs: Vec<(String, String)> = all_rows
+            .iter()
+            .map(|r| (r.guid.to_string(), r.name.clone()))
+            .collect();
+        let disambiguated: HashMap<String, String> = disambiguate_shared_ab_names(&raw_pairs)
+            .into_iter()
+            .collect();
 
-        Ok(Page {
-            total: total.max(0) as u64,
-            data: rows
-                .into_iter()
-                .map(|r| AddressBookProfile {
-                    guid: r.guid.to_string(),
-                    name: r.name,
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let limit = usize::try_from(pagination.limit).unwrap_or(0);
+        let data = all_rows
+            .into_iter()
+            .skip(start)
+            .take(limit)
+            .map(|r| {
+                let guid_str = r.guid.to_string();
+                let display_name = disambiguated.get(&guid_str).cloned().unwrap_or(r.name);
+                AddressBookProfile {
+                    guid: guid_str,
+                    name: display_name,
                     owner: r.owner,
                     note: r.note,
                     rule: i32::from(r.rule),
-                })
-                .collect(),
-        })
+                }
+            })
+            .collect();
+
+        Ok(Page { total, data })
+    }
+
+    /// Locks `L2 users (id = uid) FOR KEY SHARE`, verifies live `(is_active, token_version)`
+    /// against the caller's session, and returns whether the live DB role is `admin` (F06).
+    async fn verify_live_ab_actor_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        uid: Uuid,
+        expected_token_version: i64,
+    ) -> Result<bool, StoreError> {
+        let row: Option<(bool, String, i64)> = sqlx::query_as(
+            "SELECT is_active, role, token_version FROM users WHERE id = $1 FOR KEY SHARE",
+        )
+        .bind(uid)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((is_active, role, token_version)) = row else {
+            return Err(StoreError::Forbidden("account no longer exists".to_owned()));
+        };
+        if !is_active || token_version != expected_token_version {
+            return Err(StoreError::Forbidden(
+                "account status or credentials changed; please sign in again".to_owned(),
+            ));
+        }
+        Ok(role == "admin")
+    }
+
+    /// Locks `L2 users (FOR KEY SHARE) -> L4 address_books (id = ab_id) FOR UPDATE` inside an
+    /// active transaction and evaluates `user`'s authoritative effective permission (`1=ro, 2=rw, 3=full`).
+    /// Serializes cleanly with `remove_user_group_member` (`L2->L3->L4->L5`),
+    /// `delete_user_group` (`L3->L4->L5`), `delete_user_admin` (`L0->L2->L4->L5`), and
+    /// `upsert_shared_ab_rule` (`L2->L3->L4`).
+    pub(crate) async fn authorize_ab_access_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user: &User,
+        ab_id: Uuid,
+    ) -> Result<(String, Option<Uuid>, i32, bool), StoreError> {
+        let uid = parse_uuid(&user.id, "user.id")?;
+        let live_is_admin = Self::verify_live_ab_actor_tx(tx, uid, user.token_version).await?;
+        let ab: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT kind, owner_user_id FROM address_books WHERE id = $1 FOR UPDATE",
+        )
+        .bind(ab_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((kind, owner_user_id)) = ab else {
+            return Err(StoreError::NotFound(format!("address book {ab_id}")));
+        };
+
+        if kind == "personal" {
+            if owner_user_id == Some(uid) {
+                return Ok((kind, owner_user_id, 3, live_is_admin));
+            }
+            return Err(StoreError::Forbidden(
+                "cannot access another user's personal address book".to_owned(),
+            ));
+        }
+
+        if owner_user_id == Some(uid) || live_is_admin {
+            return Ok((kind, owner_user_id, 3, live_is_admin));
+        }
+
+        let rule: Option<(Option<i16>,)> = sqlx::query_as(
+            "SELECT COALESCE(
+                 MAX(CASE WHEN principal_type = 'user' AND principal_id = $2 THEN rule END),
+                 MAX(CASE WHEN principal_type = 'user_group' AND principal_id IN (
+                     SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $2
+                 ) THEN rule END),
+                 MAX(CASE WHEN principal_type = 'everyone' THEN rule END)
+             )::smallint
+             FROM address_book_rules
+             WHERE ab_id = $1",
+        )
+        .bind(ab_id)
+        .bind(uid)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        match rule.and_then(|(r,)| r) {
+            Some(r) if r >= 1 => Ok((kind, owner_user_id, i32::from(r), live_is_admin)),
+            _ => Err(StoreError::Forbidden(
+                "no permission to access address book".to_owned(),
+            )),
+        }
     }
 
     pub async fn authorize_ab_access(&self, user: &User, ab_guid: &str) -> Result<i32, StoreError> {
@@ -248,22 +417,16 @@ impl PgStore {
 
         let rule: Option<(Option<i16>,)> = sqlx::query_as(
             "SELECT COALESCE(
-                 MAX(CASE WHEN principal_type = 'user' THEN rule END),
-                 MAX(CASE WHEN principal_type = 'user_group' THEN rule END),
+                 MAX(CASE WHEN principal_type = 'user' AND principal_id = $2 THEN rule END),
+                 MAX(CASE WHEN principal_type = 'user_group' AND principal_id IN (
+                     SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $2
+                 ) THEN rule END),
                  MAX(CASE WHEN principal_type = 'everyone' THEN rule END)
              )::smallint
              FROM address_book_rules
-             WHERE ab_id = $1
-               AND (
-                   principal_type = 'everyone'
-                   OR (principal_type = 'user' AND principal_id = $2)
-                   OR (principal_type = 'user_group' AND principal_id IN (
-                       SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $3
-                   ))
-               )",
+             WHERE ab_id = $1",
         )
         .bind(ab_id)
-        .bind(uid)
         .bind(uid)
         .fetch_optional(&self.pool)
         .await?;
@@ -275,6 +438,604 @@ impl PgStore {
             )),
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Shared Address Book Admin CRUD & Rules (P2-4)
+    // -----------------------------------------------------------------------
+
+    pub async fn list_shared_abs_admin(
+        &self,
+        user: &User,
+    ) -> Result<Vec<SharedAbSummary>, StoreError> {
+        let uid = parse_uuid(&user.id, "user.id")?;
+        let is_admin = user.is_admin();
+
+        let rows: Vec<PgSharedAbSummaryRow> = sqlx::query_as(
+            "SELECT guid, name, owner_user_id, owner_username, note, rule, peer_count, created_at, updated_at
+             FROM (
+                 SELECT ab.id AS guid, ab.name, ab.owner_user_id, u.username AS owner_username,
+                        ab.note,
+                        (CASE
+                            WHEN ab.owner_user_id = $1 OR $2 THEN 3
+                            ELSE COALESCE(
+                                MAX(CASE WHEN r.principal_type = 'user' AND r.principal_id = $1 THEN r.rule END),
+                                MAX(CASE WHEN r.principal_type = 'user_group' AND r.principal_id IN (
+                                    SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $1
+                                ) THEN r.rule END),
+                                MAX(CASE WHEN r.principal_type = 'everyone' THEN r.rule END),
+                                0
+                            )
+                        END)::smallint AS rule,
+                        (SELECT COUNT(*) FROM address_book_peers p WHERE p.ab_id = ab.id) AS peer_count,
+                        ab.created_at, ab.updated_at
+                 FROM address_books ab
+                 LEFT JOIN address_book_rules r ON r.ab_id = ab.id
+                 LEFT JOIN users u ON u.id = ab.owner_user_id
+                 WHERE ab.kind = 'shared'
+                 GROUP BY ab.id, ab.name, ab.owner_user_id, u.username, ab.note, ab.created_at, ab.updated_at
+             ) t
+             WHERE t.rule >= 1
+             ORDER BY t.name ASC, t.guid::text ASC",
+        )
+        .bind(uid)
+        .bind(is_admin)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(|r| r.into_summary(user)).collect())
+    }
+
+    pub async fn get_shared_ab_summary(
+        &self,
+        user: &User,
+        ab_guid: &str,
+    ) -> Result<SharedAbSummary, StoreError> {
+        let perm = self.authorize_ab_access(user, ab_guid).await?;
+        let ab_id = parse_uuid(ab_guid, "ab_guid")?;
+        let row: Option<PgSharedAbSummaryRow> = sqlx::query_as(
+            "SELECT ab.id AS guid, ab.name, ab.owner_user_id, u.username AS owner_username,
+                    ab.note, $1::smallint AS rule,
+                    (SELECT COUNT(*) FROM address_book_peers p WHERE p.ab_id = ab.id) AS peer_count,
+                    ab.created_at, ab.updated_at
+             FROM address_books ab
+             LEFT JOIN users u ON u.id = ab.owner_user_id
+             WHERE ab.id = $2 AND ab.kind = 'shared'",
+        )
+        .bind(perm as i16)
+        .bind(ab_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(r) = row else {
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        };
+        Ok(r.into_summary(user))
+    }
+
+    pub async fn create_shared_ab(
+        &self,
+        user: &User,
+        name: &str,
+        note: Option<&str>,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<SharedAbSummary, StoreError> {
+        let uid = parse_uuid(&user.id, "user.id")?;
+        let clean_name = validate_ab_name(name)?;
+        let clean_note = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let guid = Uuid::now_v7();
+        let guid_str = guid.to_string();
+        let now = OffsetDateTime::now_utc();
+
+        let mut tx = self.pool.begin().await?;
+        // L2 -> L4 lock order (F06: verify live actor active & token_version)
+        let _live_is_admin =
+            Self::verify_live_ab_actor_tx(&mut tx, uid, user.token_version).await?;
+        sqlx::query(
+            "INSERT INTO address_books (id, kind, owner_user_id, name, note, created_at, updated_at)
+             VALUES ($1, 'shared', $2, $3, $4, $5, $6)",
+        )
+        .bind(guid)
+        .bind(uid)
+        .bind(&clean_name)
+        .bind(&clean_note)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(mut audit_input) = audit {
+            if audit_input.target_id.is_none() {
+                audit_input.target_id = Some(&guid_str);
+            }
+            Self::insert_security_audit_tx(&mut tx, audit_input).await?;
+        }
+        tx.commit().await?;
+
+        Ok(SharedAbSummary {
+            guid: guid_str,
+            name: clean_name,
+            owner_user_id: Some(user.id.clone()),
+            owner_username: Some(user.username.clone()),
+            note: clean_note,
+            rule: 3,
+            is_owner: true,
+            can_manage_rules: true,
+            peer_count: 0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub async fn update_shared_ab_meta(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        name: Option<&str>,
+        note: Option<Option<&str>>,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<SharedAbSummary, StoreError> {
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        };
+        let now = OffsetDateTime::now_utc();
+        let mut tx = self.pool.begin().await?;
+        let (kind, _owner, perm, live_is_admin) =
+            Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
+        if kind != "shared" {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        }
+        if perm < 3 {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "full permission required to update shared address book metadata".to_owned(),
+            ));
+        }
+
+        let cur: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT name, note FROM address_books WHERE id = $1")
+                .bind(ab_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((cur_name, cur_note)) = cur else {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        };
+
+        let next_name = match name {
+            Some(n) => validate_ab_name(n)?,
+            None => cur_name,
+        };
+        let next_note = match note {
+            Some(opt) => opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            None => cur_note,
+        };
+
+        sqlx::query("UPDATE address_books SET name = $1, note = $2, updated_at = $3 WHERE id = $4")
+            .bind(&next_name)
+            .bind(&next_note)
+            .bind(now)
+            .bind(ab_id)
+            .execute(&mut *tx)
+            .await?;
+
+        if let Some(audit_input) = audit {
+            Self::insert_security_audit_tx(&mut tx, audit_input).await?;
+        }
+
+        let updated: PgSharedAbSummaryRow = sqlx::query_as(
+            "SELECT ab.id AS guid, ab.name, ab.owner_user_id, u.username AS owner_username,
+                    ab.note, $1::smallint AS rule,
+                    (SELECT COUNT(*) FROM address_book_peers p WHERE p.ab_id = ab.id) AS peer_count,
+                    ab.created_at, ab.updated_at
+             FROM address_books ab
+             LEFT JOIN users u ON u.id = ab.owner_user_id
+             WHERE ab.id = $2",
+        )
+        .bind(perm as i16)
+        .bind(ab_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(updated.into_summary_with_admin(user, live_is_admin))
+    }
+
+    /// Deletes a shared address book. Strictly restricted to `owner` or `admin` ONLY.
+    pub async fn delete_shared_ab(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<bool, StoreError> {
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Ok(false);
+        };
+        let uid = parse_uuid(&user.id, "user.id")?;
+        let mut tx = self.pool.begin().await?;
+        // L2 -> L4 lock order: verify live actor first, then lock address_books FOR UPDATE
+        let live_is_admin = Self::verify_live_ab_actor_tx(&mut tx, uid, user.token_version).await?;
+        let existing: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT kind, owner_user_id FROM address_books WHERE id = $1 FOR UPDATE",
+        )
+        .bind(ab_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((kind, owner_user_id)) = existing else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        if kind != "shared" {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "cannot delete personal address book".to_owned(),
+            ));
+        }
+        if owner_user_id != Some(uid) && !live_is_admin {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "only the shared address book owner or an administrator may delete it".to_owned(),
+            ));
+        }
+
+        sqlx::query("DELETE FROM address_books WHERE id = $1")
+            .bind(ab_id)
+            .execute(&mut *tx)
+            .await?;
+
+        if let Some(audit_input) = audit {
+            Self::insert_security_audit_tx(&mut tx, audit_input).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn list_shared_ab_rules(
+        &self,
+        user: &User,
+        ab_guid: &str,
+    ) -> Result<Vec<SharedAbRuleRecord>, StoreError> {
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        };
+        let uid = parse_uuid(&user.id, "user.id")?;
+        let existing: Option<(String, Option<Uuid>)> =
+            sqlx::query_as("SELECT kind, owner_user_id FROM address_books WHERE id = $1")
+                .bind(ab_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((kind, owner_user_id)) = existing else {
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        };
+        if kind != "shared" {
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        }
+        if owner_user_id != Some(uid) && !user.is_admin() {
+            return Err(StoreError::Forbidden(
+                "only the shared address book owner or an administrator may manage rules"
+                    .to_owned(),
+            ));
+        }
+
+        let rows: Vec<PgSharedAbRuleRow> = sqlx::query_as(
+            "SELECT r.id, r.ab_id, r.principal_type, r.principal_id,
+                    CASE r.principal_type
+                        WHEN 'user' THEN (SELECT u.username FROM users u WHERE u.id = r.principal_id)
+                        WHEN 'user_group' THEN (SELECT ug.name FROM user_groups ug WHERE ug.id = r.principal_id)
+                        ELSE NULL
+                    END AS principal_name,
+                    r.rule
+             FROM address_book_rules r
+             WHERE r.ab_id = $1
+             ORDER BY r.principal_type ASC, principal_name ASC NULLS LAST, r.id ASC",
+        )
+        .bind(ab_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| SharedAbRuleRecord {
+                id: r.id.to_string(),
+                ab_id: r.ab_id.to_string(),
+                principal_type: r.principal_type,
+                principal_id: r.principal_id.map(|u| u.to_string()),
+                principal_name: r.principal_name,
+                rule: i32::from(r.rule),
+            })
+            .collect())
+    }
+
+    /// Strict 7-level lock order:
+    /// - `user`: `L2 users (FOR KEY SHARE) -> L4 address_books (FOR UPDATE)`
+    /// - `user_group`: `L3 user_groups (FOR KEY SHARE) -> L4 address_books (FOR UPDATE)`
+    /// - `everyone`: `L4 address_books (FOR UPDATE)`
+    pub async fn upsert_shared_ab_rule(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        principal_type: &str,
+        principal_id: Option<&str>,
+        rule: i32,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<SharedAbRuleRecord, StoreError> {
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        };
+        let uid = parse_uuid(&user.id, "user.id")?;
+        if !matches!(principal_type, "user" | "user_group" | "everyone") {
+            return Err(StoreError::Validation(format!(
+                "invalid principal_type '{principal_type}' (expected user|user_group|everyone)"
+            )));
+        }
+        if !(1..=3).contains(&rule) {
+            return Err(StoreError::Validation(format!(
+                "invalid rule '{rule}' (expected 1=ro, 2=rw, 3=full)"
+            )));
+        }
+        let clean_pid = principal_id.map(str::trim).filter(|s| !s.is_empty());
+        if principal_type == "everyone" && clean_pid.is_some() {
+            return Err(StoreError::Validation(
+                "principal_id must be omitted when principal_type is 'everyone'".to_owned(),
+            ));
+        }
+        let target_pid: Option<Uuid> = match (principal_type, clean_pid) {
+            ("everyone", None) => None,
+            ("user", Some(s)) => {
+                let Ok(id) = Uuid::parse_str(s) else {
+                    return Err(StoreError::NotFound(format!("user {s}")));
+                };
+                Some(id)
+            }
+            ("user_group", Some(s)) => {
+                let Ok(id) = Uuid::parse_str(s) else {
+                    return Err(StoreError::NotFound(format!("user group {s}")));
+                };
+                Some(id)
+            }
+            _ => {
+                return Err(StoreError::Validation(
+                    "principal_id is required for user and user_group rules".to_owned(),
+                ));
+            }
+        };
+
+        let mut tx = self.pool.begin().await?;
+
+        // F06 + strict 7-level lock order: lock L2 users (actor + optional target user in
+        // sorted id ASC order) -> L3 user_groups (if user_group) -> L4 address_books (FOR UPDATE).
+        let (live_is_admin, principal_name): (bool, Option<String>) =
+            match (principal_type, target_pid) {
+                ("user", Some(pid)) => {
+                    let mut user_ids = BTreeSet::new();
+                    user_ids.insert(uid);
+                    user_ids.insert(pid);
+                    let ids: Vec<Uuid> = user_ids.into_iter().collect();
+                    let rows: Vec<(Uuid, String, bool, String, i64)> = sqlx::query_as(
+                        "SELECT id, username, is_active, role, token_version
+                     FROM users WHERE id = ANY($1) ORDER BY id ASC FOR KEY SHARE",
+                    )
+                    .bind(&ids)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    let by_id: HashMap<Uuid, (String, bool, String, i64)> = rows
+                        .into_iter()
+                        .map(|(id, uname, active, role, tv)| (id, (uname, active, role, tv)))
+                        .collect();
+                    let Some((_, actor_active, actor_role, actor_tv)) = by_id.get(&uid) else {
+                        tx.rollback().await?;
+                        return Err(StoreError::Forbidden("account no longer exists".to_owned()));
+                    };
+                    if !*actor_active || *actor_tv != user.token_version {
+                        tx.rollback().await?;
+                        return Err(StoreError::Forbidden(
+                            "account status or credentials changed; please sign in again"
+                                .to_owned(),
+                        ));
+                    }
+                    let Some((uname, _, _, _)) = by_id.get(&pid) else {
+                        tx.rollback().await?;
+                        return Err(StoreError::NotFound(format!("user {pid}")));
+                    };
+                    (actor_role == "admin", Some(uname.clone()))
+                }
+                ("user_group", Some(pid)) => {
+                    let is_admin =
+                        Self::verify_live_ab_actor_tx(&mut tx, uid, user.token_version).await?;
+                    let row: Option<(String,)> =
+                        sqlx::query_as("SELECT name FROM user_groups WHERE id = $1 FOR KEY SHARE")
+                            .bind(pid)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    let Some((gname,)) = row else {
+                        tx.rollback().await?;
+                        return Err(StoreError::NotFound(format!("user group {pid}")));
+                    };
+                    (is_admin, Some(gname))
+                }
+                ("everyone", None) => {
+                    let is_admin =
+                        Self::verify_live_ab_actor_tx(&mut tx, uid, user.token_version).await?;
+                    (is_admin, None)
+                }
+                _ => unreachable!(),
+            };
+
+        // L4: lock address_books FOR UPDATE
+        let ab_row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT kind, owner_user_id FROM address_books WHERE id = $1 FOR UPDATE",
+        )
+        .bind(ab_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((kind, owner_user_id)) = ab_row else {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        };
+        if kind != "shared" {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        }
+        if owner_user_id != Some(uid) && !live_is_admin {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "only the shared address book owner or an administrator may manage rules"
+                    .to_owned(),
+            ));
+        }
+
+        let existing_id: Option<(Uuid,)> = if principal_type == "everyone" {
+            sqlx::query_as(
+                "SELECT id FROM address_book_rules WHERE ab_id = $1 AND principal_type = 'everyone'",
+            )
+            .bind(ab_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT id FROM address_book_rules
+                 WHERE ab_id = $1 AND principal_type = $2 AND principal_id = $3",
+            )
+            .bind(ab_id)
+            .bind(principal_type)
+            .bind(target_pid)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
+
+        let rule_uuid = match existing_id {
+            Some((id,)) => {
+                sqlx::query("UPDATE address_book_rules SET rule = $1 WHERE id = $2")
+                    .bind(rule as i16)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                id
+            }
+            None => {
+                let new_id = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO address_book_rules (id, ab_id, principal_type, principal_id, rule)
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(new_id)
+                .bind(ab_id)
+                .bind(principal_type)
+                .bind(target_pid)
+                .bind(rule as i16)
+                .execute(&mut *tx)
+                .await?;
+                new_id
+            }
+        };
+
+        let rule_id_str = rule_uuid.to_string();
+        if let Some(mut audit_input) = audit {
+            if audit_input.target_id.is_none() {
+                audit_input.target_id = Some(&rule_id_str);
+            }
+            Self::insert_security_audit_tx(&mut tx, audit_input).await?;
+        }
+        tx.commit().await?;
+
+        Ok(SharedAbRuleRecord {
+            id: rule_id_str,
+            ab_id: ab_id.to_string(),
+            principal_type: principal_type.to_owned(),
+            principal_id: target_pid.map(|u| u.to_string()),
+            principal_name,
+            rule,
+        })
+    }
+
+    pub async fn delete_shared_ab_rule(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        rule_id: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<bool, StoreError> {
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        };
+        let Ok(rid) = Uuid::parse_str(rule_id.trim()) else {
+            return Ok(false);
+        };
+        let uid = parse_uuid(&user.id, "user.id")?;
+        let mut tx = self.pool.begin().await?;
+        // L2 -> L4 lock order: verify live actor first, then lock address_books FOR UPDATE
+        let live_is_admin = Self::verify_live_ab_actor_tx(&mut tx, uid, user.token_version).await?;
+        let ab_row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT kind, owner_user_id FROM address_books WHERE id = $1 FOR UPDATE",
+        )
+        .bind(ab_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((kind, owner_user_id)) = ab_row else {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        };
+        if kind != "shared" {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound(format!(
+                "shared address book {ab_guid}"
+            )));
+        }
+        if owner_user_id != Some(uid) && !live_is_admin {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "only the shared address book owner or an administrator may manage rules"
+                    .to_owned(),
+            ));
+        }
+
+        let res = sqlx::query("DELETE FROM address_book_rules WHERE id = $1 AND ab_id = $2")
+            .bind(rid)
+            .bind(ab_id)
+            .execute(&mut *tx)
+            .await?;
+
+        if res.rows_affected() > 0
+            && let Some(audit_input) = audit
+        {
+            Self::insert_security_audit_tx(&mut tx, audit_input).await?;
+        }
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Address Book Peers & Tags (with In-Tx L4 Lock & Authorization Recheck)
+    // -----------------------------------------------------------------------
 
     pub async fn list_ab_peers(
         &self,
@@ -398,13 +1159,9 @@ impl PgStore {
         ab_guid: &str,
         input: AddAbPeerInput,
     ) -> Result<(), StoreError> {
-        let perm = self.authorize_ab_access(user, ab_guid).await?;
-        if perm < 2 {
-            return Err(StoreError::Forbidden(
-                "read-only permission on address book".to_owned(),
-            ));
-        }
-        let ab_id = parse_uuid(ab_guid, "ab_guid")?;
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!("address book {ab_guid}")));
+        };
         let peer_id = input.peer_id.trim();
         if peer_id.is_empty() || peer_id.len() > 100 {
             return Err(StoreError::Validation("invalid peer id".to_owned()));
@@ -424,6 +1181,14 @@ impl PgStore {
         };
 
         let mut tx = self.pool.begin().await?;
+        let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
+        if perm < 2 {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "read-only permission on address book".to_owned(),
+            ));
+        }
+
         let inserted: Option<(Uuid,)> = sqlx::query_as(
             "INSERT INTO address_book_peers (
                 id, ab_id, peer_id, alias, username, hostname, platform,
@@ -478,16 +1243,20 @@ impl PgStore {
         ab_guid: &str,
         input: UpdateAbPeerInput,
     ) -> Result<(), StoreError> {
-        let perm = self.authorize_ab_access(user, ab_guid).await?;
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!("address book {ab_guid}")));
+        };
+        let now = OffsetDateTime::now_utc();
+
+        let mut tx = self.pool.begin().await?;
+        let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
+            tx.rollback().await?;
             return Err(StoreError::Forbidden(
                 "read-only permission on address book".to_owned(),
             ));
         }
-        let ab_id = parse_uuid(ab_guid, "ab_guid")?;
-        let now = OffsetDateTime::now_utc();
 
-        let mut tx = self.pool.begin().await?;
         let existing: Option<(Uuid,)> = sqlx::query_as(
             "SELECT id FROM address_book_peers WHERE ab_id = $1 AND peer_id = $2 FOR UPDATE",
         )
@@ -496,6 +1265,7 @@ impl PgStore {
         .fetch_optional(&mut *tx)
         .await?;
         let Some((row_id,)) = existing else {
+            tx.rollback().await?;
             return Err(StoreError::NotFound(format!(
                 "peer {} in address book {ab_guid}",
                 input.peer_id
@@ -623,14 +1393,18 @@ impl PgStore {
         ab_guid: &str,
         peer_ids: &[String],
     ) -> Result<(), StoreError> {
-        let perm = self.authorize_ab_access(user, ab_guid).await?;
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!("address book {ab_guid}")));
+        };
+        let mut tx = self.pool.begin().await?;
+        let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
+            tx.rollback().await?;
             return Err(StoreError::Forbidden(
                 "read-only permission on address book".to_owned(),
             ));
         }
-        let ab_id = parse_uuid(ab_guid, "ab_guid")?;
-        let mut tx = self.pool.begin().await?;
+
         for pid in peer_ids {
             sqlx::query("DELETE FROM address_book_peers WHERE ab_id = $1 AND peer_id = $2")
                 .bind(ab_id)
@@ -671,13 +1445,9 @@ impl PgStore {
         name: &str,
         color: i64,
     ) -> Result<(), StoreError> {
-        let perm = self.authorize_ab_access(user, ab_guid).await?;
-        if perm < 2 {
-            return Err(StoreError::Forbidden(
-                "read-only permission on address book".to_owned(),
-            ));
-        }
-        let ab_id = parse_uuid(ab_guid, "ab_guid")?;
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!("address book {ab_guid}")));
+        };
         let name = name.trim();
         if name.is_empty() {
             return Err(StoreError::Validation(
@@ -687,6 +1457,15 @@ impl PgStore {
 
         let tag_id = Uuid::now_v7();
         let now = OffsetDateTime::now_utc();
+        let mut tx = self.pool.begin().await?;
+        let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
+        if perm < 2 {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "read-only permission on address book".to_owned(),
+            ));
+        }
+
         sqlx::query(
             "INSERT INTO address_book_tags (id, ab_id, name, color, created_at)
              VALUES ($1, $2, $3, $4, $5)
@@ -697,8 +1476,9 @@ impl PgStore {
         .bind(name)
         .bind(color)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -709,17 +1489,22 @@ impl PgStore {
         old_name: &str,
         new_name: &str,
     ) -> Result<(), StoreError> {
-        let perm = self.authorize_ab_access(user, ab_guid).await?;
-        if perm < 2 {
-            return Err(StoreError::Forbidden(
-                "read-only permission on address book".to_owned(),
-            ));
-        }
-        let ab_id = parse_uuid(ab_guid, "ab_guid")?;
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!("address book {ab_guid}")));
+        };
         let new_name = new_name.trim();
         if new_name.is_empty() {
             return Err(StoreError::Validation(
                 "tag name cannot be empty".to_owned(),
+            ));
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
+        if perm < 2 {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "read-only permission on address book".to_owned(),
             ));
         }
 
@@ -728,13 +1513,19 @@ impl PgStore {
                 .bind(new_name)
                 .bind(ab_id)
                 .bind(old_name)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await;
         match res {
-            Ok(_) => Ok(()),
-            Err(err) if is_pg_unique_violation(&err) => Err(StoreError::Conflict(format!(
-                "tag '{new_name}' already exists"
-            ))),
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) if is_pg_unique_violation(&err) => {
+                tx.rollback().await?;
+                Err(StoreError::Conflict(format!(
+                    "tag '{new_name}' already exists"
+                )))
+            }
             Err(err) => Err(StoreError::Sqlx(err)),
         }
     }
@@ -746,20 +1537,102 @@ impl PgStore {
         name: &str,
         color: i64,
     ) -> Result<(), StoreError> {
-        let perm = self.authorize_ab_access(user, ab_guid).await?;
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!("address book {ab_guid}")));
+        };
+        let mut tx = self.pool.begin().await?;
+        let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
+            tx.rollback().await?;
             return Err(StoreError::Forbidden(
                 "read-only permission on address book".to_owned(),
             ));
         }
-        let ab_id = parse_uuid(ab_guid, "ab_guid")?;
+
         sqlx::query("UPDATE address_book_tags SET color = $1 WHERE ab_id = $2 AND name = $3")
             .bind(color)
             .bind(ab_id)
             .bind(name)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Atomically renames and/or updates the color of an existing tag in a personal or shared
+    /// address book with L4 lock & in-transaction authorization verification.
+    pub async fn update_ab_tag(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        old_name: &str,
+        new_name: Option<&str>,
+        color: Option<i64>,
+    ) -> Result<AddressBookTag, StoreError> {
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!("address book {ab_guid}")));
+        };
+        let mut tx = self.pool.begin().await?;
+        let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
+        if perm < 2 {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "read-only permission on address book".to_owned(),
+            ));
+        }
+
+        let existing: Option<PgAbTagRow> = sqlx::query_as(
+            "SELECT name, color FROM address_book_tags WHERE ab_id = $1 AND name = $2",
+        )
+        .bind(ab_id)
+        .bind(old_name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(cur) = existing else {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound(format!("tag '{old_name}'")));
+        };
+
+        let next_name = match new_name {
+            Some(n) => {
+                let t = n.trim();
+                if t.is_empty() {
+                    tx.rollback().await?;
+                    return Err(StoreError::Validation(
+                        "tag name cannot be empty".to_owned(),
+                    ));
+                }
+                t.to_owned()
+            }
+            None => cur.name,
+        };
+        let next_color = color.unwrap_or(cur.color);
+
+        let res = sqlx::query(
+            "UPDATE address_book_tags SET name = $1, color = $2 WHERE ab_id = $3 AND name = $4",
+        )
+        .bind(&next_name)
+        .bind(next_color)
+        .bind(ab_id)
+        .bind(old_name)
+        .execute(&mut *tx)
+        .await;
+        match res {
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(AddressBookTag {
+                    name: next_name,
+                    color: next_color,
+                })
+            }
+            Err(err) if is_pg_unique_violation(&err) => {
+                tx.rollback().await?;
+                Err(StoreError::Conflict(format!(
+                    "tag '{next_name}' already exists"
+                )))
+            }
+            Err(err) => Err(StoreError::Sqlx(err)),
+        }
     }
 
     pub async fn delete_ab_tags(
@@ -768,14 +1641,18 @@ impl PgStore {
         ab_guid: &str,
         names: &[String],
     ) -> Result<(), StoreError> {
-        let perm = self.authorize_ab_access(user, ab_guid).await?;
+        let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
+            return Err(StoreError::NotFound(format!("address book {ab_guid}")));
+        };
+        let mut tx = self.pool.begin().await?;
+        let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
+            tx.rollback().await?;
             return Err(StoreError::Forbidden(
                 "read-only permission on address book".to_owned(),
             ));
         }
-        let ab_id = parse_uuid(ab_guid, "ab_guid")?;
-        let mut tx = self.pool.begin().await?;
+
         for name in names {
             sqlx::query("DELETE FROM address_book_tags WHERE ab_id = $1 AND name = $2")
                 .bind(ab_id)

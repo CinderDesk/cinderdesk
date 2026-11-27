@@ -11,6 +11,9 @@ export interface AdminUser {
   role: "admin" | "operator" | "user";
   is_active: boolean;
   totp_enabled: boolean;
+  must_change_password: boolean;
+  has_password: boolean;
+  password_changed_at: string | null;
   note: string | null;
   last_login_at: string | null;
   created_at: string;

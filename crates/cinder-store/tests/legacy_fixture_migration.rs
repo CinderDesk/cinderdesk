@@ -200,7 +200,7 @@ async fn assert_upgraded_fixture_contracts(store: &Store, start_ver: i64, migrat
 }
 
 #[tokio::test]
-async fn sqlite_legacy_v1_fixture_migrates_to_v4_and_matches_contracts() {
+async fn sqlite_legacy_v1_fixture_migrates_to_v5_and_matches_contracts() {
     let file = NamedTempFile::new().unwrap();
 
     // Step 1: Seed authentic SQLite schema version 1 + legacy fixture rows
@@ -252,8 +252,20 @@ async fn sqlite_legacy_v1_fixture_migrates_to_v4_and_matches_contracts() {
             .await
             .unwrap();
     assert_eq!(
-        migrated_ver, 4,
-        "SQLite store must upgrade fixture to schema v4"
+        migrated_ver, 6,
+        "SQLite store must upgrade fixture to schema v6"
+    );
+    // Upgraded legacy DB with existing users/devices MUST preserve `audit.retention_days == 0`
+    // even after running first-start default seeding twice.
+    store.ensure_default_system_settings().await.unwrap();
+    store.ensure_default_system_settings().await.unwrap();
+    assert_eq!(
+        store
+            .get_system_setting(cinder_store::SETTING_AUDIT_RETENTION_DAYS)
+            .await
+            .unwrap(),
+        Some(serde_json::json!(0)),
+        "legacy populated DB must stay at retention_days = 0 after upgrade and startup defaults"
     );
 
     assert_upgraded_fixture_contracts(&store, start_ver, migrated_ver).await;
@@ -261,15 +273,264 @@ async fn sqlite_legacy_v1_fixture_migrates_to_v4_and_matches_contracts() {
 }
 
 #[tokio::test]
-async fn postgres_legacy_v1_fixture_migrates_to_v2_and_matches_contracts() {
+async fn sqlite_0005_migration_all_retention_and_oidc_duplicate_state_scenarios() {
+    use cinder_store::SETTING_AUDIT_RETENTION_DAYS;
+    use serde_json::json;
+
+    let v4_migrator = || Migrator {
+        migrations: Cow::Owned(vec![
+            Migration::new(
+                1,
+                Cow::Borrowed("initial_schema"),
+                MigrationType::Simple,
+                include_str!("../../../migrations/sqlite/0001_initial_schema.sql").into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                2,
+                Cow::Borrowed("m1_audit_hardening"),
+                MigrationType::Simple,
+                include_str!("../../../migrations/sqlite/0002_m1_audit_hardening.sql")
+                    .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                3,
+                Cow::Borrowed("m2_audit_hardening"),
+                MigrationType::Simple,
+                include_str!("../../../migrations/sqlite/0003_m2_audit_hardening.sql")
+                    .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                4,
+                Cow::Borrowed("m3_binding_version"),
+                MigrationType::Simple,
+                include_str!("../../../migrations/sqlite/0004_m3_binding_version.sql")
+                    .into_sql_str(),
+                false,
+            ),
+        ]),
+        ..Migrator::DEFAULT
+    };
+
+    let seed_v4 = |path: &std::path::Path| {
+        let p = path.to_path_buf();
+        let mig = v4_migrator();
+        async move {
+            let opts = SqliteConnectOptions::new()
+                .filename(&p)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            mig.run(&pool).await.unwrap();
+            pool
+        }
+    };
+
+    // Scenario 1: Fresh empty DB -> migrate() leaves retention absent; startup default sets 90
+    {
+        let f = NamedTempFile::new().unwrap();
+        let store =
+            Store::connect_sqlite_file(f.path(), MasterKey::generate().db_envelope().unwrap())
+                .await
+                .unwrap();
+        store.migrate().await.unwrap();
+        assert_eq!(
+            store
+                .get_system_setting(SETTING_AUDIT_RETENTION_DAYS)
+                .await
+                .unwrap(),
+            None
+        );
+        store.ensure_default_system_settings().await.unwrap();
+        store.ensure_default_system_settings().await.unwrap();
+        assert_eq!(
+            store
+                .get_system_setting(SETTING_AUDIT_RETENTION_DAYS)
+                .await
+                .unwrap(),
+            Some(json!(90))
+        );
+        store.close().await;
+    }
+
+    // Scenario 2: v4 empty DB with ONLY master_key_canary -> upgrade leaves absent; startup default sets 90
+    {
+        let f = NamedTempFile::new().unwrap();
+        let pool = seed_v4(f.path()).await;
+        sqlx::query(
+            "INSERT INTO system_settings (key, value_json, updated_at)
+             VALUES ('security.master_key_canary', '\"v1:dummy\"', 1700000000000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store =
+            Store::connect_sqlite_file(f.path(), MasterKey::generate().db_envelope().unwrap())
+                .await
+                .unwrap();
+        store.migrate().await.unwrap();
+        assert_eq!(
+            store
+                .get_system_setting(SETTING_AUDIT_RETENTION_DAYS)
+                .await
+                .unwrap(),
+            None
+        );
+        store.ensure_default_system_settings().await.unwrap();
+        assert_eq!(
+            store
+                .get_system_setting(SETTING_AUDIT_RETENTION_DAYS)
+                .await
+                .unwrap(),
+            Some(json!(90))
+        );
+        store.close().await;
+    }
+
+    // Scenario 3: Devices-only v4 DB -> migration sets 0; startup default preserves 0
+    {
+        let f = NamedTempFile::new().unwrap();
+        let pool = seed_v4(f.path()).await;
+        sqlx::query(
+            "INSERT INTO devices (id, peer_id, peer_id_binding_version, status, created_at, updated_at)
+             VALUES ('d1', '900000101', 1, 'approved', 1700000000000, 1700000000000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store =
+            Store::connect_sqlite_file(f.path(), MasterKey::generate().db_envelope().unwrap())
+                .await
+                .unwrap();
+        store.migrate().await.unwrap();
+        store.ensure_default_system_settings().await.unwrap();
+        assert_eq!(
+            store
+                .get_system_setting(SETTING_AUDIT_RETENTION_DAYS)
+                .await
+                .unwrap(),
+            Some(json!(0))
+        );
+        store.close().await;
+    }
+
+    // Scenario 4: Security-audit-only v4 DB -> migration sets 0; explicit 17 stays 17
+    {
+        let f = NamedTempFile::new().unwrap();
+        let pool = seed_v4(f.path()).await;
+        sqlx::query(
+            "INSERT INTO security_audit_logs (id, event_type, created_at)
+             VALUES ('a1', 'auth.login', 1700000000000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO system_settings (key, value_json, updated_at)
+             VALUES ('audit.retention_days', '17', 1700000000000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store =
+            Store::connect_sqlite_file(f.path(), MasterKey::generate().db_envelope().unwrap())
+                .await
+                .unwrap();
+        store.migrate().await.unwrap();
+        store.ensure_default_system_settings().await.unwrap();
+        assert_eq!(
+            store
+                .get_system_setting(SETTING_AUDIT_RETENTION_DAYS)
+                .await
+                .unwrap(),
+            Some(json!(17))
+        );
+        store.close().await;
+    }
+
+    // Scenario 5: Two historical OIDC sessions sharing identical `state` survive migration as `failed`,
+    // and partial unique index enforces at most ONE new `pending` session per `state`
+    {
+        let f = NamedTempFile::new().unwrap();
+        let pool = seed_v4(f.path()).await;
+        sqlx::query(
+            "INSERT INTO oidc_providers (id, name, issuer_url, client_id, client_secret_enc, scopes, is_enabled, created_at, updated_at)
+             VALUES ('p1', 'idp', 'https://idp.example', 'cid', 'v1:sec', 'openid', 1, 1700000000000, 1700000000000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for ch in ["hash-1", "hash-2"] {
+            sqlx::query(
+                "INSERT INTO oidc_auth_sessions (code_hash, provider_id, state, nonce, pkce_verifier_enc, expires_at, created_at)
+                 VALUES (?, 'p1', 'dup-state', 'n', 'v1:x', 1800000000000, 1700000000000)",
+            )
+            .bind(ch)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        let store =
+            Store::connect_sqlite_file(f.path(), MasterKey::generate().db_envelope().unwrap())
+                .await
+                .unwrap();
+        store.migrate().await.unwrap();
+        let wp = store.as_sqlite().unwrap().write_pool();
+        let (failed_cnt,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM oidc_auth_sessions WHERE state = 'dup-state' AND status = 'failed'",
+        )
+        .fetch_one(wp)
+        .await
+        .unwrap();
+        assert_eq!(failed_cnt, 2);
+
+        // One new pending session with same state succeeds
+        sqlx::query(
+            "INSERT INTO oidc_auth_sessions (code_hash, provider_id, state, nonce, pkce_verifier_enc, expires_at, created_at, status)
+             VALUES ('hash-3', 'p1', 'dup-state', 'n', 'v1:x', 1800000000000, 1700000000000, 'pending')",
+        )
+        .execute(wp)
+        .await
+        .unwrap();
+        // Second simultaneous pending session with same state MUST hit unique index violation
+        let dup_err = sqlx::query(
+            "INSERT INTO oidc_auth_sessions (code_hash, provider_id, state, nonce, pkce_verifier_enc, expires_at, created_at, status)
+             VALUES ('hash-4', 'p1', 'dup-state', 'n', 'v1:x', 1800000000000, 1700000000000, 'pending')",
+        )
+        .execute(wp)
+        .await;
+        assert!(
+            dup_err.is_err(),
+            "partial unique index must reject second pending state"
+        );
+        store.close().await;
+    }
+}
+
+#[tokio::test]
+async fn postgres_legacy_v1_fixture_migrates_to_v3_and_matches_contracts() {
     let Ok(base_pg_url) = std::env::var("CINDER_TEST_POSTGRES_URL") else {
         if std::env::var("CI").is_ok() {
             panic!(
-                "CI requires CINDER_TEST_POSTGRES_URL so postgres_legacy_v1_fixture_migrates_to_v2_and_matches_contracts never skips"
+                "CI requires CINDER_TEST_POSTGRES_URL so postgres_legacy_v1_fixture_migrates_to_v3_and_matches_contracts never skips"
             );
         }
         eprintln!(
-            "skipping postgres_legacy_v1_fixture_migrates_to_v2_and_matches_contracts: CINDER_TEST_POSTGRES_URL not set"
+            "skipping postgres_legacy_v1_fixture_migrates_to_v3_and_matches_contracts: CINDER_TEST_POSTGRES_URL not set"
         );
         return;
     };
@@ -330,8 +591,8 @@ async fn postgres_legacy_v1_fixture_migrates_to_v2_and_matches_contracts() {
             .await
             .unwrap();
     assert_eq!(
-        migrated_ver, 2,
-        "PG store must upgrade fixture to schema v2"
+        migrated_ver, 4,
+        "PG store must upgrade fixture to schema v4"
     );
 
     assert_upgraded_fixture_contracts(&store, start_ver, migrated_ver).await;

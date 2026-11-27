@@ -6,7 +6,8 @@ use bytes::Bytes;
 use cinder_core::{
     AdmissionDecision, AdmissionHook, AttemptId, CallerIdentity, ConnectionRequestContext,
     IntentUpsertRequest, PeerBinding, PeerRecord, PeerStore, PendingConnectionIntent, RelayTicket,
-    ReverseReplyAction, ReverseReplyKind, RuntimeHub, ServerKeys, SignalConfig,
+    RevalidationRequest, ReverseReplyAction, ReverseReplyKind, RuntimeHub, ServerKeys,
+    SignalConfig, TransportHintKind, VerifiedUserToken,
 };
 use cinder_proto::pb::{
     ConfigUpdate, FetchLocalAddr, IceCandidate, LocalAddr, NatType, PunchHole, PunchHoleRequest,
@@ -731,6 +732,39 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         true
     }
 
+    /// Real-time authoritative DB revalidation of an active negotiation intent (P2-3).
+    /// Linearization point: any revocation committed before this read begins is rejected.
+    async fn revalidate_intent_live(
+        &self,
+        intent: &PendingConnectionIntent,
+    ) -> Result<Option<VerifiedUserToken>, String> {
+        let req = RevalidationRequest {
+            target_peer_id: intent.target_peer_id.clone(),
+            target_binding: intent.target_binding.clone(),
+            verified_caller: intent.verified_caller.clone(),
+        };
+        match self.admission.revalidate_principal(&req).await {
+            AdmissionDecision::Allow { verified_caller } => {
+                self.hub.refresh_intent_revalidation(
+                    intent.controller_addr,
+                    intent.controller_conn_id,
+                    intent.intent_gen,
+                    self.hub.policy_epoch(),
+                    verified_caller.clone(),
+                );
+                Ok(verified_caller)
+            }
+            AdmissionDecision::Deny { reason } => {
+                self.hub.terminate_intent_by_gen(
+                    intent.controller_addr,
+                    intent.controller_conn_id,
+                    intent.intent_gen,
+                );
+                Err(reason)
+            }
+        }
+    }
+
     /// Shared negotiation identity-pinning and intent lifecycle decision used by both
     /// `PunchHoleRequest` and `RequestRelay` (audit item A).
     ///
@@ -749,6 +783,8 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         source_peer_id: Option<String>,
         target_peer_id: &str,
         peer_record: &PeerRecord,
+        verified_caller: Option<VerifiedUserToken>,
+        checked_epoch: u64,
         now: Instant,
     ) -> Option<PendingConnectionIntent> {
         let expires_at = now + self.config.intent_ttl;
@@ -775,6 +811,8 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     target_peer_id: target_peer_id.to_owned(),
                     target_binding: pin.target_binding.clone(),
                     target_pk: pin.target_pk.clone(),
+                    verified_caller,
+                    checked_epoch,
                     now,
                     expires_at,
                 }) else {
@@ -796,6 +834,8 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 target_peer_id: target_peer_id.to_owned(),
                 target_binding: fresh_binding.clone(),
                 target_pk: fresh_pk.clone(),
+                verified_caller,
+                checked_epoch,
                 now,
                 expires_at,
             })?;
@@ -817,6 +857,8 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             target_peer_id: target_peer_id.to_owned(),
             target_binding: peer_record.binding.clone(),
             target_pk: peer_record.pk.clone(),
+            verified_caller,
+            checked_epoch,
             now,
             expires_at,
         })
@@ -880,16 +922,20 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 Some(ph.token.clone())
             },
         };
-        if let AdmissionDecision::Deny { reason } = self.admission.admit(&ctx).await {
-            return Some(RendezvousMessage {
-                union: Some(rendezvous_message::Union::PunchHoleResponse(
-                    PunchHoleResponse {
-                        other_failure: reason,
-                        ..Default::default()
-                    },
-                )),
-            });
-        }
+        let checked_epoch = self.hub.policy_epoch();
+        let verified_caller = match self.admission.admit(&ctx).await {
+            AdmissionDecision::Allow { verified_caller } => verified_caller,
+            AdmissionDecision::Deny { reason } => {
+                return Some(RendezvousMessage {
+                    union: Some(rendezvous_message::Union::PunchHoleResponse(
+                        PunchHoleResponse {
+                            other_failure: reason,
+                            ..Default::default()
+                        },
+                    )),
+                });
+            }
+        };
 
         if !self.check_early_tcp_target_pin(
             pinned_target
@@ -950,13 +996,19 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         }
 
         let now = Instant::now();
+        let source_peer_id = verified_caller
+            .as_ref()
+            .and_then(|vc| vc.reported_peer_id.clone())
+            .or_else(|| caller.verified_peer_id().map(ToOwned::to_owned));
         let Some(active_intent) = self.bind_or_verify_negotiation_target(
             pinned_target,
             norm_caller,
             attempt_id,
-            caller.verified_peer_id().map(ToOwned::to_owned),
+            source_peer_id,
             &ph.id,
             &peer_record,
+            verified_caller,
+            checked_epoch,
             now,
         ) else {
             warn!(
@@ -995,6 +1047,12 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         };
         let has_webrtc_offer = !outbound_webrtc_offer.is_empty();
 
+        let outbound_webrtc_offer_for_hub = if same_intranet && !force_relay && !has_webrtc_offer {
+            String::new()
+        } else {
+            outbound_webrtc_offer.clone()
+        };
+
         let msg_to_peer = if same_intranet && !force_relay && !has_webrtc_offer {
             debug!(
                 attempt_id = %attempt_id,
@@ -1018,6 +1076,8 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 %norm_caller,
                 has_offer = has_webrtc_offer,
                 force_relay,
+                udp_port = ph.udp_port,
+                nat_type,
                 "forwarding PunchHole"
             );
             RendezvousMessage {
@@ -1036,11 +1096,12 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             }
         };
 
-        let Some(punch_token) = self.hub.record_outbound_punch_hole(
+        let Some(punch_token) = self.hub.record_outbound_punch_hole_with_offer(
             norm_caller,
             active_intent.controller_conn_id,
             active_intent.intent_gen,
             has_webrtc_offer,
+            &outbound_webrtc_offer_for_hub,
         ) else {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::PunchHoleResponse(
@@ -1052,21 +1113,22 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             });
         };
 
-        if !self
+        let sent = self
             .send_to_peer_bound(
                 &ph.id,
                 locked_binding.as_ref(),
                 Some(locked_pk.as_slice()),
                 msg_to_peer,
             )
-            .await
-        {
-            self.hub.rollback_outbound_punch_hole(
-                norm_caller,
-                active_intent.controller_conn_id,
-                active_intent.intent_gen,
-                punch_token,
-            );
+            .await;
+        self.hub.settle_outbound_punch_hole(
+            norm_caller,
+            active_intent.controller_conn_id,
+            active_intent.intent_gen,
+            punch_token,
+            sent,
+        );
+        if !sent {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::PunchHoleResponse(
                     PunchHoleResponse {
@@ -1132,14 +1194,18 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 Some(rf.token.clone())
             },
         };
-        if let AdmissionDecision::Deny { reason } = self.admission.admit(&ctx).await {
-            return Some(RendezvousMessage {
-                union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
-                    refuse_reason: reason,
-                    ..Default::default()
-                })),
-            });
-        }
+        let checked_epoch = self.hub.policy_epoch();
+        let verified_caller = match self.admission.admit(&ctx).await {
+            AdmissionDecision::Allow { verified_caller } => verified_caller,
+            AdmissionDecision::Deny { reason } => {
+                return Some(RendezvousMessage {
+                    union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
+                        refuse_reason: reason,
+                        ..Default::default()
+                    })),
+                });
+            }
+        };
 
         if !self.check_early_tcp_target_pin(
             pinned_target
@@ -1191,13 +1257,19 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         }
 
         let now = Instant::now();
+        let source_peer_id = verified_caller
+            .as_ref()
+            .and_then(|vc| vc.reported_peer_id.clone())
+            .or_else(|| caller.verified_peer_id().map(ToOwned::to_owned));
         let Some(active_intent) = self.bind_or_verify_negotiation_target(
             pinned_target,
             norm_caller,
             attempt_id,
-            caller.verified_peer_id().map(ToOwned::to_owned),
+            source_peer_id.clone(),
             &rf.id,
             &peer_record,
+            verified_caller,
+            checked_epoch,
             now,
         ) else {
             warn!(
@@ -1212,8 +1284,23 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 })),
             });
         };
-        let locked_binding = active_intent.target_binding;
-        let locked_pk = active_intent.target_pk;
+        let locked_binding = active_intent.target_binding.clone();
+        let locked_pk = active_intent.target_pk.clone();
+
+        // Gate 1 (P2-3): Authoritative real-time DB revalidation immediately before minting
+        // the Path-1 RelayTicket (linearization point: any revocation committed before this
+        // read begins prevents ticket minting).
+        let ticket_caller = match self.revalidate_intent_live(&active_intent).await {
+            Ok(vc) => vc,
+            Err(reason) => {
+                return Some(RendezvousMessage {
+                    union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
+                        refuse_reason: reason,
+                        ..Default::default()
+                    })),
+                });
+            }
+        };
 
         // Verify ownership & record relay correlation BEFORE minting any relay ticket.
         // S2: Also fails closed if correlation capacity (`MAX_INTENT_CORRELATION_ITEMS`) is exhausted.
@@ -1233,20 +1320,26 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
 
         // Path 1 (Controller-initiated relay): mint RelayTicket immediately before forwarding.
         // Reject duplicate active relay_uuid reuse from distinct attempts (F10).
-        if !self.hub.mint_relay_ticket(RelayTicket {
+        if self.hub.mint_relay_ticket_checked(RelayTicket {
             relay_uuid: rf.uuid.clone(),
             attempt_id,
-            source_peer_id: caller.verified_peer_id().map(ToOwned::to_owned),
+            source_peer_id,
             source_remote_addr: norm_caller,
             target_peer_id: rf.id.clone(),
+            target_binding: locked_binding.clone(),
+            verified_caller: ticket_caller,
+            checked_epoch: self.hub.policy_epoch(),
+            cancel: CancellationToken::new(),
             created_at: now,
             expires_at: now + self.config.intent_ttl,
-        }) {
-            self.hub.rollback_outbound_relay_request(
+        }) == cinder_core::MintTicketOutcome::RejectedConflict
+        {
+            self.hub.settle_outbound_relay_request(
                 norm_caller,
                 active_intent.controller_conn_id,
                 active_intent.intent_gen,
                 relay_token,
+                false,
             );
             warn!(
                 attempt_id = %attempt_id,
@@ -1289,24 +1382,25 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             union: Some(rendezvous_message::Union::RequestRelay(outbound_rf)),
         };
 
-        if !self
+        let sent = self
             .send_to_peer_bound(
                 &target_id,
                 locked_binding.as_ref(),
                 Some(locked_pk.as_slice()),
                 msg_to_peer,
             )
-            .await
-        {
-            self.hub.rollback_outbound_relay_request(
-                norm_caller,
-                active_intent.controller_conn_id,
-                active_intent.intent_gen,
-                relay_token,
-            );
-            let _ = self
-                .hub
-                .revoke_relay_ticket_if_unclaimed(&relay_uuid, attempt_id);
+            .await;
+        self.hub.settle_outbound_relay_request(
+            norm_caller,
+            active_intent.controller_conn_id,
+            active_intent.intent_gen,
+            relay_token,
+            sent,
+        );
+        let _ = self
+            .hub
+            .settle_relay_ticket_delivery(&relay_uuid, attempt_id, sent);
+        if !sent {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
                     refuse_reason: "Remote desktop is offline".to_owned(),
@@ -1352,21 +1446,43 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             return;
         };
 
+        // Gate 2 (P2-3): Real-time authoritative DB revalidation before minting Path-2 fallback
+        // ticket or forwarding RelayResponse to controller.
+        let refreshed_caller = match self.revalidate_intent_live(&intent).await {
+            Ok(vc) => vc,
+            Err(reason) => {
+                warn!(
+                    %host_addr,
+                    %controller_addr,
+                    relay_uuid = %rr.uuid,
+                    target_peer_id = %intent.target_peer_id,
+                    %reason,
+                    "dropping RelayResponse: real-time admission revalidation denied"
+                );
+                return;
+            }
+        };
+
         // Path 2 (Host-initiated relay fallback): host supplies a fresh `rr.uuid` not already
         // registered by a controller-initiated Path-1 `RequestRelay`.
-        // Mint ONLY after intent validity and live controller delivery have been confirmed.
+        // Mint ONLY after intent validity, real-time revalidation, and live controller delivery have been confirmed.
         let is_path1_echo = !rr.uuid.is_empty() && intent.relay_uuids.iter().any(|u| u == &rr.uuid);
         let minted_uuid = if !rr.uuid.is_empty() && !is_path1_echo {
             let now = Instant::now();
-            if !self.hub.mint_relay_ticket(RelayTicket {
+            if self.hub.mint_relay_ticket_checked(RelayTicket {
                 relay_uuid: rr.uuid.clone(),
                 attempt_id: intent.attempt_id,
                 source_peer_id: intent.source_peer_id.clone(),
                 source_remote_addr: intent.controller_addr,
                 target_peer_id: intent.target_peer_id.clone(),
+                target_binding: intent.target_binding.clone(),
+                verified_caller: refreshed_caller,
+                checked_epoch: self.hub.policy_epoch(),
+                cancel: CancellationToken::new(),
                 created_at: now,
                 expires_at: now + self.config.intent_ttl,
-            }) {
+            }) == cinder_core::MintTicketOutcome::RejectedConflict
+            {
                 warn!(
                     %host_addr,
                     %controller_addr,
@@ -1389,14 +1505,13 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         let msg_out = RendezvousMessage {
             union: Some(rendezvous_message::Union::RelayResponse(rr)),
         };
-        if !self
+        let delivered = self
             .deliver_to_controller_for_intent(&intent, delivery, msg_out)
-            .await
-            && let Some(uuid) = minted_uuid
-        {
+            .await;
+        if let Some(uuid) = minted_uuid {
             let _ = self
                 .hub
-                .revoke_relay_ticket_if_unclaimed(&uuid, intent.attempt_id);
+                .settle_relay_ticket_delivery(&uuid, intent.attempt_id, delivered);
         }
     }
 
@@ -1426,6 +1541,28 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             );
             return;
         };
+        if let Err(reason) = self.revalidate_intent_live(&intent).await {
+            debug!(
+                %host_addr,
+                %controller_addr,
+                target_peer_id = %intent.target_peer_id,
+                %reason,
+                "dropping PunchHoleSent: real-time admission revalidation denied"
+            );
+            return;
+        }
+        let hint_kind = if !phs.webrtc_sdp_answer.is_empty() {
+            TransportHintKind::WebRtc
+        } else if from_udp {
+            TransportHintKind::UdpDirect
+        } else {
+            TransportHintKind::TcpDirect
+        };
+        self.hub.record_transport_hint(
+            &intent.target_peer_id,
+            Some(controller_addr.ip()),
+            hint_kind,
+        );
         let pk = self.sign_bound_pk(&phs.version, &intent.target_peer_id, &intent.target_pk);
         let msg_out = RendezvousMessage {
             union: Some(rendezvous_message::Union::PunchHoleResponse(
@@ -1469,6 +1606,20 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             );
             return;
         };
+        if let Err(reason) = self.revalidate_intent_live(&intent).await {
+            debug!(
+                %controller_addr,
+                target_peer_id = %intent.target_peer_id,
+                %reason,
+                "dropping LocalAddr: real-time admission revalidation denied"
+            );
+            return;
+        }
+        self.hub.record_transport_hint(
+            &intent.target_peer_id,
+            Some(controller_addr.ip()),
+            TransportHintKind::LanDirect,
+        );
         let pk = self.sign_bound_pk(&la.version, &intent.target_peer_id, &intent.target_pk);
         let msg_out = RendezvousMessage {
             union: Some(rendezvous_message::Union::PunchHoleResponse(
@@ -1568,6 +1719,16 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 );
                 return;
             }
+            if let Err(reason) = self.revalidate_intent_live(&intent).await {
+                debug!(
+                    %norm_sender,
+                    target_peer_id = %target_id,
+                    session_key = %ice.session_key,
+                    %reason,
+                    "dropping IceCandidate controller -> host: real-time admission revalidation denied"
+                );
+                return;
+            }
             let Some(ice_token) = self.hub.record_outbound_ice_session_key(
                 norm_sender,
                 intent.controller_conn_id,
@@ -1582,6 +1743,11 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 );
                 return;
             };
+            self.hub.record_transport_hint(
+                &target_id,
+                Some(norm_sender.ip()),
+                TransportHintKind::WebRtc,
+            );
             debug!(
                 target_peer_id = %target_id,
                 session_key = %ice.session_key,
@@ -1590,22 +1756,21 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             let msg = RendezvousMessage {
                 union: Some(rendezvous_message::Union::IceCandidate(ice)),
             };
-            if !self
+            let sent = self
                 .send_to_peer_bound(
                     &target_id,
                     intent.target_binding.as_ref(),
                     Some(intent.target_pk.as_slice()),
                     msg,
                 )
-                .await
-            {
-                self.hub.rollback_outbound_ice_session_key(
-                    norm_sender,
-                    intent.controller_conn_id,
-                    intent.intent_gen,
-                    ice_token,
-                );
-            }
+                .await;
+            self.hub.settle_outbound_ice_session_key(
+                norm_sender,
+                intent.controller_conn_id,
+                intent.intent_gen,
+                ice_token,
+                sent,
+            );
         } else if !ice.socket_addr.is_empty() {
             // Host -> Controller (#1-A): Require active non-terminated intent whose DB binding
             // & public key still match negotiation start, passes ICE session_key handover
@@ -1628,6 +1793,21 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 );
                 return;
             };
+            if let Err(reason) = self.revalidate_intent_live(&intent).await {
+                debug!(
+                    %controller_addr,
+                    target_peer_id = %intent.target_peer_id,
+                    session_key = %ice.session_key,
+                    %reason,
+                    "dropping IceCandidate host -> controller: real-time admission revalidation denied"
+                );
+                return;
+            }
+            self.hub.record_transport_hint(
+                &intent.target_peer_id,
+                Some(controller_addr.ip()),
+                TransportHintKind::WebRtc,
+            );
             debug!(
                 %controller_addr,
                 session_key = %ice.session_key,

@@ -3,7 +3,10 @@ use crate::models::{
     AuthenticatedClient, CreateTokenInput, CreateUserInput, Page, SecurityAuditInput, User,
 };
 use crate::postgres::{PgStore, is_pg_unique_violation, parse_uuid};
-use cinder_core::{hash_password, normalize_identifier, validate_username};
+use cinder_core::{
+    PasswordPolicy, hash_password, normalize_identifier, validate_long_term_password,
+    validate_username,
+};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
@@ -11,7 +14,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug)]
-struct PgUserRow {
+pub(crate) struct PgUserRow {
     id: Uuid,
     username: String,
     email: Option<String>,
@@ -20,6 +23,11 @@ struct PgUserRow {
     role: String,
     is_active: bool,
     totp_enabled: bool,
+    must_change_password: bool,
+    password_changed_at: Option<OffsetDateTime>,
+    totp_last_used_step: Option<i64>,
+    mfa_failed_attempts: i32,
+    mfa_locked_until: Option<OffsetDateTime>,
     token_version: i64,
     note: Option<String>,
     last_login_at: Option<OffsetDateTime>,
@@ -38,6 +46,11 @@ impl<'r> FromRow<'r, PgRow> for PgUserRow {
             role: row.try_get("role")?,
             is_active: row.try_get("is_active")?,
             totp_enabled: row.try_get("totp_enabled")?,
+            must_change_password: row.try_get("must_change_password")?,
+            password_changed_at: row.try_get("password_changed_at")?,
+            totp_last_used_step: row.try_get("totp_last_used_step")?,
+            mfa_failed_attempts: row.try_get("mfa_failed_attempts")?,
+            mfa_locked_until: row.try_get("mfa_locked_until")?,
             token_version: row.try_get("token_version")?,
             note: row.try_get("note")?,
             last_login_at: row.try_get("last_login_at")?,
@@ -58,6 +71,11 @@ impl From<PgUserRow> for User {
             role: r.role,
             is_active: r.is_active,
             totp_enabled: r.totp_enabled,
+            must_change_password: r.must_change_password,
+            password_changed_at: r.password_changed_at,
+            totp_last_used_step: r.totp_last_used_step,
+            mfa_failed_attempts: r.mfa_failed_attempts,
+            mfa_locked_until: r.mfa_locked_until,
             token_version: r.token_version,
             note: r.note,
             last_login_at: r.last_login_at,
@@ -79,6 +97,11 @@ struct PgAuthTokenJoinedRow {
     role: String,
     is_active: bool,
     totp_enabled: bool,
+    must_change_password: bool,
+    password_changed_at: Option<OffsetDateTime>,
+    totp_last_used_step: Option<i64>,
+    mfa_failed_attempts: i32,
+    mfa_locked_until: Option<OffsetDateTime>,
     token_version: i64,
     note: Option<String>,
     last_login_at: Option<OffsetDateTime>,
@@ -99,6 +122,11 @@ impl<'r> FromRow<'r, PgRow> for PgAuthTokenJoinedRow {
             role: row.try_get("role")?,
             is_active: row.try_get("is_active")?,
             totp_enabled: row.try_get("totp_enabled")?,
+            must_change_password: row.try_get("must_change_password")?,
+            password_changed_at: row.try_get("password_changed_at")?,
+            totp_last_used_step: row.try_get("totp_last_used_step")?,
+            mfa_failed_attempts: row.try_get("mfa_failed_attempts")?,
+            mfa_locked_until: row.try_get("mfa_locked_until")?,
             token_version: row.try_get("token_version")?,
             note: row.try_get("note")?,
             last_login_at: row.try_get("last_login_at")?,
@@ -117,6 +145,40 @@ impl PgStore {
         &self,
         input: CreateUserInput,
         audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<User, StoreError> {
+        let pw_changed_at = if input.password_hash.is_some() {
+            Some(OffsetDateTime::now_utc())
+        } else {
+            None
+        };
+        self.create_user_with_options(input, false, pw_changed_at, audit)
+            .await
+    }
+
+    pub async fn create_user_with_options(
+        &self,
+        input: CreateUserInput,
+        must_change_password: bool,
+        password_changed_at: Option<OffsetDateTime>,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<User, StoreError> {
+        self.create_user_with_options_guarded(
+            input,
+            must_change_password,
+            password_changed_at,
+            audit,
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_user_with_options_guarded(
+        &self,
+        input: CreateUserInput,
+        must_change_password: bool,
+        password_changed_at: Option<OffsetDateTime>,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
     ) -> Result<User, StoreError> {
         let username = validate_username(&input.username)?;
         let username_norm = normalize_identifier(&username);
@@ -140,12 +202,20 @@ impl PgStore {
         let now = OffsetDateTime::now_utc();
 
         let mut tx = self.pool.begin().await?;
+        if let Some(guard) = actor_guard {
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))",
+            )
+            .execute(&mut *tx)
+            .await?;
+            Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
+        }
         let res = sqlx::query(
             "INSERT INTO users (
                 id, username, username_norm, email, email_norm, display_name,
-                password_hash, role, is_active, totp_enabled, token_version,
-                note, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, FALSE, 1, $9, $10, $11)",
+                password_hash, role, is_active, totp_enabled, must_change_password,
+                password_changed_at, token_version, note, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, FALSE, $9, $10, 1, $11, $12, $13)",
         )
         .bind(id)
         .bind(&username)
@@ -155,6 +225,8 @@ impl PgStore {
         .bind(&input.display_name)
         .bind(&input.password_hash)
         .bind(&input.role)
+        .bind(must_change_password)
+        .bind(password_changed_at)
         .bind(&input.note)
         .bind(now)
         .bind(now)
@@ -177,11 +249,11 @@ impl PgStore {
             Self::insert_security_audit_tx(&mut tx, audit_input).await?;
         }
 
-        let row: PgUserRow = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE id = $1",
-        )
+        let row: PgUserRow = sqlx::query_as(concat!(
+            "SELECT ",
+            sql_user_cols!(),
+            " FROM users WHERE id = $1"
+        ))
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
@@ -192,11 +264,11 @@ impl PgStore {
 
     pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError> {
         let norm = normalize_identifier(username);
-        let row: Option<PgUserRow> = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE username_norm = $1",
-        )
+        let row: Option<PgUserRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            sql_user_cols!(),
+            " FROM users WHERE username_norm = $1"
+        ))
         .bind(&norm)
         .fetch_optional(&self.pool)
         .await?;
@@ -207,11 +279,11 @@ impl PgStore {
         let Ok(uid) = Uuid::parse_str(user_id.trim()) else {
             return Ok(None);
         };
-        let row: Option<PgUserRow> = sqlx::query_as(
-            "SELECT id, username, email, display_name, password_hash, role, is_active,
-                    totp_enabled, token_version, note, last_login_at, created_at, updated_at
-             FROM users WHERE id = $1",
-        )
+        let row: Option<PgUserRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            sql_user_cols!(),
+            " FROM users WHERE id = $1"
+        ))
         .bind(uid)
         .fetch_optional(&self.pool)
         .await?;
@@ -260,7 +332,12 @@ impl PgStore {
         let (pre_user_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
             .fetch_one(&self.pool)
             .await?;
+        let policy = self
+            .get_password_policy()
+            .await
+            .unwrap_or_else(|_| PasswordPolicy::default());
         let password_hash = if pre_user_count == 0 {
+            validate_long_term_password(password, Some(trimmed), &policy)?;
             Some(hash_password(password)?)
         } else {
             None
@@ -307,26 +384,30 @@ impl PgStore {
 
         let password_hash = match password_hash {
             Some(h) => h,
-            None => hash_password(password)?,
+            None => {
+                validate_long_term_password(password, Some(trimmed), &policy)?;
+                hash_password(password)?
+            }
         };
         let id = Uuid::now_v7();
         // S3-B: Use ON CONFLICT DO NOTHING RETURNING so a concurrent user creation (e.g. CLI)
         // never aborts the PostgreSQL transaction before writing `auth.bootstrap_admin_completed`.
-        let created: Option<PgUserRow> = sqlx::query_as(
+        let created: Option<PgUserRow> = sqlx::query_as(concat!(
             "INSERT INTO users (
                 id, username, username_norm, email, email_norm,
                 display_name, password_hash, role, is_active, totp_enabled,
-                token_version, note, created_at, updated_at
-             ) VALUES ($1, $2, $3, NULL, NULL, $4, $5, 'admin', TRUE, FALSE, 1, $6, $7, $8)
+                must_change_password, password_changed_at, token_version, note, created_at, updated_at
+             ) VALUES ($1, $2, $3, NULL, NULL, $4, $5, 'admin', TRUE, FALSE, FALSE, $6, 1, $7, $8, $9)
              ON CONFLICT DO NOTHING
-             RETURNING id, username, email, display_name, password_hash, role, is_active,
-                       totp_enabled, token_version, note, last_login_at, created_at, updated_at",
-        )
+             RETURNING ",
+            sql_user_cols!()
+        ))
         .bind(id)
         .bind(trimmed)
         .bind(&norm)
         .bind("Administrator")
         .bind(&password_hash)
+        .bind(now)
         .bind("Bootstrapped admin account")
         .bind(now)
         .bind(now)
@@ -367,14 +448,11 @@ impl PgStore {
                     data: Vec::new(),
                 });
             };
-            let rows: Vec<PgUserRow> = sqlx::query_as(
-                "SELECT id, username, email, display_name, password_hash, role, is_active,
-                        totp_enabled, token_version, note, last_login_at, created_at, updated_at
-                 FROM users
-                 WHERE is_active = TRUE
-                 ORDER BY username_norm ASC
-                 LIMIT $1 OFFSET $2",
-            )
+            let rows: Vec<PgUserRow> = sqlx::query_as(concat!(
+                "SELECT ",
+                sql_user_cols!(),
+                " FROM users WHERE is_active = TRUE ORDER BY username_norm ASC LIMIT $1 OFFSET $2"
+            ))
             .bind(pagination.limit)
             .bind(offset)
             .fetch_all(&self.pool)
@@ -462,8 +540,9 @@ impl PgStore {
         let row: Option<PgAuthTokenJoinedRow> = sqlx::query_as(
             "SELECT t.id AS token_id, t.peer_id AS token_peer_id,
                     u.id, u.username, u.email, u.display_name, u.password_hash, u.role,
-                    u.is_active, u.totp_enabled, u.token_version, u.note,
-                    u.last_login_at, u.created_at, u.updated_at
+                    u.is_active, u.totp_enabled, u.must_change_password, u.password_changed_at,
+                    u.totp_last_used_step, u.mfa_failed_attempts, u.mfa_locked_until,
+                    u.token_version, u.note, u.last_login_at, u.created_at, u.updated_at
              FROM access_tokens t
              INNER JOIN users u ON u.id = t.user_id
              WHERE t.token_hash = $1
@@ -493,6 +572,11 @@ impl PgStore {
                 role: r.role,
                 is_active: r.is_active,
                 totp_enabled: r.totp_enabled,
+                must_change_password: r.must_change_password,
+                password_changed_at: r.password_changed_at,
+                totp_last_used_step: r.totp_last_used_step,
+                mfa_failed_attempts: r.mfa_failed_attempts,
+                mfa_locked_until: r.mfa_locked_until,
                 token_version: r.token_version,
                 note: r.note,
                 last_login_at: r.last_login_at,

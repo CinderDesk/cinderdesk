@@ -288,6 +288,10 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
         source_peer_id: Some("600999000".to_owned()),
         source_remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000),
         target_peer_id: "600111222".to_owned(),
+        target_binding: None,
+        verified_caller: None,
+        checked_epoch: 1,
+        cancel: CancellationToken::new(),
         created_at: Instant::now(),
         expires_at: Instant::now() + Duration::from_secs(30),
     }));

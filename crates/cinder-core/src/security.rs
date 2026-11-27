@@ -152,6 +152,12 @@ pub struct AdminJwtClaims {
     pub tv: i64,
     pub iat: i64,
     pub exp: i64,
+    /// OIDC identity ID when authenticated via OIDC (`None` for local password sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oid: Option<String>,
+    /// Refresh token family ID for OIDC family-liveness verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fid: Option<String>,
 }
 
 #[derive(Clone)]
