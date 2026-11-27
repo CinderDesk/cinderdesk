@@ -983,22 +983,22 @@ async fn p2_6_postgres_microsecond_cursor_export_and_pruner() {
             tok_dead_1,
             Some("pg-fam-dead"),
             Some(tok_dead_2.to_string()),
-            now - 10 * day,
-            Some(now - 10 * day),
+            now - 40 * day,
+            Some(now - 40 * day),
         ),
         (
             tok_dead_2,
             Some("pg-fam-dead"),
             None,
-            now - 10 * day,
-            Some(now - 10 * day),
+            now - 35 * day,
+            Some(now - 35 * day),
         ),
         (
             tok_live_old,
             Some("pg-fam-live"),
             Some(tok_live_cur.to_string()),
-            now - 10 * day,
-            Some(now - 10 * day),
+            now - 40 * day,
+            Some(now - 40 * day),
         ),
         (
             tok_live_cur,
@@ -1019,7 +1019,7 @@ async fn p2_6_postgres_microsecond_cursor_export_and_pruner() {
         .bind(replaced_by)
         .bind(exp)
         .bind(rev)
-        .bind(now - 15 * day)
+        .bind(now - 45 * day)
         .execute(&pool)
         .await
         .unwrap();

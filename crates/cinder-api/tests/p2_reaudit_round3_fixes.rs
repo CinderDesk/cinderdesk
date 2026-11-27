@@ -920,6 +920,50 @@ async fn postgres_p2_round3_fixes_and_n02_concurrency() {
         );
     }
 
+    // Provision and link an OIDC user once upfront so every barrier round contends on the EXACT
+    // same `users` row (`FOR SHARE` vs `FOR UPDATE`), same OIDC provider (`L1`), and same refresh family!
+    let init_code_hash = hash_token_sha256("n02-oidc-init-code");
+    store
+        .create_oidc_auth_session(CreateOidcAuthSessionInput {
+            code_hash: init_code_hash.clone(),
+            provider_id: oidc_prov.id.clone(),
+            state: "n02-init-state".to_owned(),
+            nonce: "n02-init-nonce".to_owned(),
+            pkce_verifier_plain: "n02-pkce-init-secret-token-0123456789abcdef".to_owned(),
+            flow_purpose: "web_login".to_owned(),
+            browser_nonce_hash: None,
+            peer_id: None,
+            device_uuid: None,
+            device_info_json: None,
+            link_user_id: None,
+            link_expected_token_version: None,
+            link_refresh_family_id: None,
+            expires_at: now + TimeDuration::minutes(10),
+        })
+        .await
+        .unwrap();
+    let oidc_init = store
+        .complete_web_oidc_login(
+            &init_code_hash,
+            &oidc_prov.id,
+            &VerifiedIdTokenClaims {
+                iss: "https://idp-n02.example.com".to_owned(),
+                sub: "n02-sub-user".to_owned(),
+                email: Some("n02-oidc@example.com".to_owned()),
+                email_verified: true,
+                preferred_username: Some("n02_oidc_race".to_owned()),
+                name: None,
+            },
+            &hash_token_sha256("n02-oidc-init-refresh"),
+            now + TimeDuration::days(1),
+            Some("127.0.0.1"),
+            None,
+        )
+        .await
+        .unwrap();
+    let oidc_user = oidc_init.user;
+    let oidc_identity_id = oidc_init.oidc_identity_id;
+
     for round in 0..25u32 {
         let old_hash = hash_token_sha256(&format!("n02-oidc-old-{round}"));
         let rot_hash = hash_token_sha256(&format!("n02-oidc-rot-{round}"));
@@ -928,12 +972,12 @@ async fn postgres_p2_round3_fixes_and_n02_concurrency() {
         store
             .create_admin_refresh_session(
                 CreateAdminRefreshInput {
-                    user_id: user.id.clone(),
-                    expected_token_version: user.token_version,
+                    user_id: oidc_user.id.clone(),
+                    expected_token_version: oidc_user.token_version,
                     token_hash: old_hash.clone(),
                     family_id: None,
-                    auth_method: "password".to_owned(),
-                    oidc_identity_id: None,
+                    auth_method: "oidc".to_owned(),
+                    oidc_identity_id: oidc_identity_id.clone(),
                     family_authenticated_at: now,
                     created_ip: Some("127.0.0.1".to_owned()),
                     expires_at: now + TimeDuration::days(1),
@@ -984,9 +1028,9 @@ async fn postgres_p2_round3_fixes_and_n02_concurrency() {
                 &VerifiedIdTokenClaims {
                     iss: "https://idp-n02.example.com".to_owned(),
                     sub: "n02-sub-user".to_owned(),
-                    email: Some("n02@example.com".to_owned()),
+                    email: Some("n02-oidc@example.com".to_owned()),
                     email_verified: true,
-                    preferred_username: Some("n02_pg_race".to_owned()),
+                    preferred_username: Some("n02_oidc_race".to_owned()),
                     name: None,
                 },
                 &new_hash,
