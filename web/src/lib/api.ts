@@ -922,6 +922,7 @@ async function executeRefreshLocked(
     const resp = await fetch("/admin/api/auth/refresh", {
       method: "POST",
       credentials: "include",
+      headers: { "X-Cinder-Csrf": "1" },
       signal: lockCtx.signal,
     });
     // #4: Re-verify lease ownership synchronously right after fetch resolves (even if the
@@ -1369,7 +1370,11 @@ export const adminApi = {
       lockCtx.assertLease();
       const res = await apiFetch<{ ok: boolean }>(
         "/admin/api/auth/logout",
-        { method: "POST", signal: lockCtx.signal },
+        {
+          method: "POST",
+          headers: { "X-Cinder-Csrf": "1" },
+          signal: lockCtx.signal,
+        },
         false,
       );
       lockCtx.assertLease();

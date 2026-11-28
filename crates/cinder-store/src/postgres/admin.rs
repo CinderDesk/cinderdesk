@@ -1300,6 +1300,12 @@ impl PgStore {
         .bind(row_uid)
         .execute(&mut *tx)
         .await?;
+        // N14: Remove the user's personal address book (already locked at L4 above; cascades
+        // encrypted peers & tags) while keeping shared address books intact.
+        sqlx::query("DELETE FROM address_books WHERE kind = 'personal' AND owner_user_id = $1")
+            .bind(row_uid)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "DELETE FROM device_group_acls WHERE principal_type = 'user' AND principal_id = $1",
         )

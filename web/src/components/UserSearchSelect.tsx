@@ -73,6 +73,18 @@ export default function UserSearchSelect({
   const items = usersQuery.data?.data ?? [];
   const total = usersQuery.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / PICKER_PAGE_SIZE));
+  const displayPage = Math.min(page, totalPages);
+
+  useEffect(() => {
+    if (
+      usersQuery.isSuccess &&
+      !usersQuery.isPlaceholderData &&
+      page > totalPages
+    ) {
+      setPage(totalPages);
+    }
+  }, [usersQuery.isSuccess, usersQuery.isPlaceholderData, page, totalPages]);
+
   const selectedInPage = items.some((u) => u.id === value);
   const fallbackSelectedLabel =
     value && !selectedInPage
@@ -95,19 +107,19 @@ export default function UserSearchSelect({
           <div className="inline-flex shrink-0 items-center gap-1 text-[11px]">
             <button
               type="button"
-              disabled={page <= 1 || usersQuery.isFetching}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={displayPage <= 1 || usersQuery.isFetching}
+              onClick={() => setPage((p) => Math.max(1, Math.min(p, totalPages) - 1))}
               className="cinder-elevated rounded px-1.5 py-1 disabled:opacity-40"
               aria-label="Previous user page"
             >
               Prev
             </button>
             <span className="cinder-muted font-mono">
-              {page}/{totalPages}
+              {displayPage}/{totalPages}
             </span>
             <button
               type="button"
-              disabled={page >= totalPages || usersQuery.isFetching}
+              disabled={displayPage >= totalPages || usersQuery.isFetching}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
               className="cinder-elevated rounded px-1.5 py-1 disabled:opacity-40"
               aria-label="Next user page"

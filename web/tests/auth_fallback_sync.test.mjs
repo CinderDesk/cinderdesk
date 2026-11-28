@@ -17,7 +17,7 @@ async function createBundledHarness() {
   const entryFile = join(dir, "entry.ts");
   writeFileSync(
     entryFile,
-    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/fleetFocus.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/fleetQuery.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/presenceQueue.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/store/presence.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
+    `export * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/api.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/route.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/fleetFocus.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/fleetQuery.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/lib/presenceQueue.ts"))};\nexport * from ${JSON.stringify(resolve(WEB_ROOT, "src/store/presence.ts"))};\nexport { useAuthStore } from ${JSON.stringify(resolve(WEB_ROOT, "src/store/auth.ts"))};\n`,
   );
   await build({
     root: WEB_ROOT,
@@ -1193,4 +1193,49 @@ test("P2-2: changePassword and completePasswordChange serialize via auth lock, u
   const marker2 = JSON.parse(backing.get("cinderdesk_auth_sync_marker"));
   assert.equal(marker2.type, "session");
   assert.equal(marker2.userId, USER_1.id);
+});
+
+test("N13/N15: refresh and logout send X-Cinder-Csrf header and safeDecodeUriComponent handles malformed URI", async () => {
+  makeFakeBrowserEnv();
+  const capturedHeaders = [];
+
+  globalThis.fetch = async (url, init = {}) => {
+    const hdrs = new Headers(init.headers);
+    capturedHeaders.push({
+      url: String(url),
+      csrf: hdrs.get("x-cinder-csrf"),
+    });
+    if (url === "/admin/api/auth/refresh") {
+      return new Response(
+        JSON.stringify({
+          kind: "authenticated",
+          access_token: "tok-csrf-ok",
+          expires_in: 900,
+          user: USER_1,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url === "/admin/api/auth/logout") {
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const mod = await import(`${pathToFileURL(harness.outFile).href}?case=n13-n15-csrf-uri`);
+
+  const tok = await mod.refreshSession();
+  assert.equal(tok, "tok-csrf-ok");
+  await mod.adminApi.logout();
+
+  assert.deepEqual(capturedHeaders, [
+    { url: "/admin/api/auth/refresh", csrf: "1" },
+    { url: "/admin/api/auth/logout", csrf: "1" },
+  ]);
+
+  assert.equal(mod.safeDecodeUriComponent("peer%20123"), "peer 123");
+  assert.equal(mod.safeDecodeUriComponent("%E0%A4%A"), "%E0%A4%A");
 });

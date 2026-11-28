@@ -1567,12 +1567,32 @@ async fn get_auth_password_policy(
     Ok(Json(policy))
 }
 
+const ADMIN_CSRF_HEADER: &str = "x-cinder-csrf";
+
+/// N13: Cookie-authenticated admin session lifecycle endpoints (`/admin/api/auth/refresh` and
+/// `/admin/api/auth/logout`) require a non-empty custom `X-Cinder-Csrf` header so cross-origin
+/// HTML forms or `no-cors` fetches cannot trigger session rotation or logout without a CORS preflight.
+fn ensure_admin_csrf_header(headers: &HeaderMap) -> Result<(), ApiError> {
+    let valid = headers
+        .get(ADMIN_CSRF_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty());
+    if !valid {
+        return Err(ApiError::Forbidden(
+            "missing required X-Cinder-Csrf header".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 async fn auth_refresh(
     State(state): State<ApiState>,
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
 ) -> Result<Response, ApiError> {
     ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
+    ensure_admin_csrf_header(&headers)?;
 
     let raw_old = extract_cookie(&headers, REFRESH_COOKIE_NAME)
         .ok_or_else(|| ApiError::Unauthorized("missing refresh cookie".to_owned()))?;
@@ -1629,6 +1649,7 @@ async fn auth_logout(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
 ) -> Result<Response, ApiError> {
+    ensure_admin_csrf_header(&headers)?;
     if let Some(raw) = extract_cookie(&headers, REFRESH_COOKIE_NAME) {
         let hash = hash_token_sha256(&raw);
         // M2-13: Never silently report logout success if DB revocation failed.

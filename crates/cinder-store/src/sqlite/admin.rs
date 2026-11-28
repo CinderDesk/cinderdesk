@@ -1171,6 +1171,12 @@ impl SqliteStore {
         .bind(&canonical_id)
         .execute(&mut *tx)
         .await?;
+        // N14: Remove the user's personal address book (cascading its encrypted peers & tags)
+        // while keeping shared address books intact (`owner_user_id` becomes NULL on user delete).
+        sqlx::query("DELETE FROM address_books WHERE kind = 'personal' AND owner_user_id = ?")
+            .bind(&canonical_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "DELETE FROM device_group_acls WHERE principal_type = 'user' AND principal_id = ?",
         )

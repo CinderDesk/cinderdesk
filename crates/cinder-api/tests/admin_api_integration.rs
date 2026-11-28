@@ -140,7 +140,11 @@ async fn admin_auth_rotating_refresh_replay_detection_and_token_version_revocati
         Method::POST,
         "/admin/api/auth/refresh",
         None,
-        &[("host", "cudev.ztoy.me"), ("cookie", &cookie1)],
+        &[
+            ("host", "cudev.ztoy.me"),
+            ("cookie", &cookie1),
+            ("x-cinder-csrf", "1"),
+        ],
         String::new(),
     )
     .await;
@@ -158,7 +162,11 @@ async fn admin_auth_rotating_refresh_replay_detection_and_token_version_revocati
         Method::POST,
         "/admin/api/auth/refresh",
         None,
-        &[("host", "cudev.ztoy.me"), ("cookie", &cookie1)],
+        &[
+            ("host", "cudev.ztoy.me"),
+            ("cookie", &cookie1),
+            ("x-cinder-csrf", "1"),
+        ],
         String::new(),
     )
     .await;
@@ -170,7 +178,11 @@ async fn admin_auth_rotating_refresh_replay_detection_and_token_version_revocati
         Method::POST,
         "/admin/api/auth/refresh",
         None,
-        &[("host", "cudev.ztoy.me"), ("cookie", &cookie2)],
+        &[
+            ("host", "cudev.ztoy.me"),
+            ("cookie", &cookie2),
+            ("x-cinder-csrf", "1"),
+        ],
         String::new(),
     )
     .await;
@@ -1369,7 +1381,11 @@ async fn direct_login_revokes_prior_refresh_family_and_ab_page_size_matches_stor
         Method::POST,
         "/admin/api/auth/refresh",
         None,
-        &[("host", "localhost"), ("cookie", &cookie_a)],
+        &[
+            ("host", "localhost"),
+            ("cookie", &cookie_a),
+            ("x-cinder-csrf", "1"),
+        ],
         String::new(),
     )
     .await;
@@ -1385,7 +1401,11 @@ async fn direct_login_revokes_prior_refresh_family_and_ab_page_size_matches_stor
         Method::POST,
         "/admin/api/auth/refresh",
         None,
-        &[("host", "localhost"), ("cookie", &cookie_b)],
+        &[
+            ("host", "localhost"),
+            ("cookie", &cookie_b),
+            ("x-cinder-csrf", "1"),
+        ],
         String::new(),
     )
     .await;
@@ -2952,7 +2972,7 @@ async fn verify_d1_anomalous_historical_timestamps(
         Method::POST,
         "/admin/api/auth/refresh",
         None,
-        &[("cookie", &admin_refresh_cookie)],
+        &[("cookie", &admin_refresh_cookie), ("x-cinder-csrf", "1")],
         String::new(),
     )
     .await;
@@ -2968,7 +2988,7 @@ async fn verify_d1_anomalous_historical_timestamps(
         Method::POST,
         "/admin/api/auth/refresh",
         None,
-        &[("cookie", &op_refresh_cookie)],
+        &[("cookie", &op_refresh_cookie), ("x-cinder-csrf", "1")],
         String::new(),
     )
     .await;
@@ -3030,7 +3050,7 @@ async fn verify_d1_anomalous_historical_timestamps(
             Method::POST,
             "/admin/api/auth/refresh",
             None,
-            &[("cookie", &op_refresh_cookie)],
+            &[("cookie", &op_refresh_cookie), ("x-cinder-csrf", "1")],
             String::new(),
         )
         .await;
@@ -3116,7 +3136,7 @@ async fn verify_d1_anomalous_historical_timestamps(
         Method::POST,
         "/admin/api/auth/refresh",
         None,
-        &[("cookie", &op_refresh_cookie)],
+        &[("cookie", &op_refresh_cookie), ("x-cinder-csrf", "1")],
         String::new(),
     )
     .await;
@@ -3607,7 +3627,7 @@ async fn verify_p2_2_settings_password_rotation_and_sse_revalidation(
         Method::POST,
         "/admin/api/auth/refresh",
         None,
-        &[("cookie", &user_cookie)],
+        &[("cookie", &user_cookie), ("x-cinder-csrf", "1")],
         String::new(),
     )
     .await;
@@ -3870,7 +3890,7 @@ async fn verify_p2_2_settings_password_rotation_and_sse_revalidation(
         Method::POST,
         "/admin/api/auth/refresh",
         None,
-        &[("cookie", &newbie_cookie)],
+        &[("cookie", &newbie_cookie), ("x-cinder-csrf", "1")],
         String::new(),
     )
     .await;

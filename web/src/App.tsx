@@ -2,6 +2,7 @@ import { Suspense, lazy, startTransition, useCallback, useEffect, useState } fro
 import { Layout } from "./components/Layout";
 import { useEventStream } from "./hooks/useEventStream";
 import { refreshSession } from "./lib/api";
+import { safeDecodeUriComponent } from "./lib/route";
 import { useAuthStore } from "./store/auth";
 import { usePresenceStore } from "./store/presence";
 import { FleetView } from "./views/FleetView";
@@ -121,7 +122,7 @@ export function App() {
       <Suspense fallback={<RouteSpinner />}>
         {deviceMatch && deviceMatch[1] ? (
           <DeviceDetailView
-            peerId={decodeURIComponent(deviceMatch[1])}
+            peerId={safeDecodeUriComponent(deviceMatch[1])}
             onBack={() => navigate("/devices")}
           />
         ) : path === "/address-book" ? (

@@ -11,7 +11,7 @@ use cinder_core::{
     hash_password, hash_token_sha256,
 };
 use cinder_store::{
-    AuditExportFormat, AuditKind, AuditQueryFilter, CreateAdminRefreshInput,
+    AddAbPeerInput, AuditExportFormat, AuditKind, AuditQueryFilter, CreateAdminRefreshInput,
     CreateOidcAuthSessionInput, CreateOidcProviderInput, CreateUserInput, SecurityAuditInput,
     Store, StoreError, SysinfoTelemetry, UpdateDeviceAdminInput, UpdateUserAdminInput,
 };
@@ -1006,6 +1006,200 @@ async fn run_dual_engine_round3_suite(store: &Store) {
         );
         assert!(hdr_spa.contains_key(header::CONTENT_SECURITY_POLICY));
     }
+
+    // =========================================================================
+    // N13 (admin CSRF): /admin/api/auth/refresh & /admin/api/auth/logout require
+    //                   non-empty custom `X-Cinder-Csrf` header; missing/blank
+    //                   must return 403 WITHOUT rotating or revoking the cookie.
+    // =========================================================================
+    let csrf_cookie_pair = cookie_remote
+        .split(';')
+        .next()
+        .expect("refresh cookie pair")
+        .trim()
+        .to_owned();
+
+    // Missing header on refresh -> 403 Forbidden
+    let req_ref_no_csrf = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/api/auth/refresh")
+        .header(header::HOST, "console.example.com")
+        .header(header::COOKIE, &csrf_cookie_pair)
+        .body(Body::empty())
+        .unwrap();
+    let resp_ref_no_csrf = strict_cookie_app
+        .clone()
+        .oneshot(req_ref_no_csrf)
+        .await
+        .unwrap();
+    assert_eq!(resp_ref_no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // Blank header on refresh -> 403 Forbidden
+    let req_ref_blank_csrf = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/api/auth/refresh")
+        .header(header::HOST, "console.example.com")
+        .header(header::COOKIE, &csrf_cookie_pair)
+        .header("x-cinder-csrf", "   ")
+        .body(Body::empty())
+        .unwrap();
+    let resp_ref_blank_csrf = strict_cookie_app
+        .clone()
+        .oneshot(req_ref_blank_csrf)
+        .await
+        .unwrap();
+    assert_eq!(resp_ref_blank_csrf.status(), StatusCode::FORBIDDEN);
+
+    // Missing header on logout -> 403 Forbidden (must NOT revoke the refresh cookie!)
+    let req_logout_no_csrf = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/api/auth/logout")
+        .header(header::HOST, "console.example.com")
+        .header(header::COOKIE, &csrf_cookie_pair)
+        .body(Body::empty())
+        .unwrap();
+    let resp_logout_no_csrf = strict_cookie_app
+        .clone()
+        .oneshot(req_logout_no_csrf)
+        .await
+        .unwrap();
+    assert_eq!(resp_logout_no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // Valid X-Cinder-Csrf on refresh -> 200 OK (proves failed CSRF attempts did not consume/revoke cookie)
+    let req_ref_ok = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/api/auth/refresh")
+        .header(header::HOST, "console.example.com")
+        .header(header::COOKIE, &csrf_cookie_pair)
+        .header("x-cinder-csrf", "1")
+        .body(Body::empty())
+        .unwrap();
+    let resp_ref_ok = strict_cookie_app.clone().oneshot(req_ref_ok).await.unwrap();
+    assert_eq!(resp_ref_ok.status(), StatusCode::OK);
+    let rotated_cookie_pair = resp_ref_ok
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .expect("rotated cookie")
+        .trim()
+        .to_owned();
+
+    // Valid X-Cinder-Csrf on logout -> 200 OK and revokes rotated family
+    let req_logout_ok = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/api/auth/logout")
+        .header(header::HOST, "console.example.com")
+        .header(header::COOKIE, &rotated_cookie_pair)
+        .header("x-cinder-csrf", "1")
+        .body(Body::empty())
+        .unwrap();
+    let resp_logout_ok = strict_cookie_app
+        .clone()
+        .oneshot(req_logout_ok)
+        .await
+        .unwrap();
+    assert_eq!(resp_logout_ok.status(), StatusCode::OK);
+
+    let req_ref_after_logout = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/api/auth/refresh")
+        .header(header::HOST, "console.example.com")
+        .header(header::COOKIE, &rotated_cookie_pair)
+        .header("x-cinder-csrf", "1")
+        .body(Body::empty())
+        .unwrap();
+    let resp_ref_after_logout = strict_cookie_app
+        .clone()
+        .oneshot(req_ref_after_logout)
+        .await
+        .unwrap();
+    assert_eq!(resp_ref_after_logout.status(), StatusCode::UNAUTHORIZED);
+
+    // =========================================================================
+    // N14: Deleting a user deletes their `personal` address book (and its peers)
+    //      while keeping `shared` address books they created intact.
+    // =========================================================================
+    let n14_user = store
+        .create_user(CreateUserInput {
+            username: "n14_ab_owner".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("StrongAbOwner!2026").unwrap()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let personal_guid = store.get_or_create_personal_ab(&n14_user).await.unwrap();
+    store
+        .add_ab_peer(
+            &n14_user,
+            &personal_guid,
+            AddAbPeerInput {
+                peer_id: "914000001".to_owned(),
+                alias: Some("Personal Secret Box".to_owned()),
+                username: None,
+                hostname: None,
+                platform: None,
+                password_hash: None,
+                password_plain: Some("top-secret-peer-pw".to_owned()),
+                force_always_relay: false,
+                rdp_port: None,
+                rdp_username: None,
+                note: None,
+                tags: vec!["private".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+
+    let shared_ab = store
+        .create_shared_ab(&n14_user, "N14 Team Shared Book", None, None)
+        .await
+        .unwrap();
+    store
+        .add_ab_peer(
+            &n14_user,
+            &shared_ab.guid,
+            AddAbPeerInput {
+                peer_id: "914000002".to_owned(),
+                alias: Some("Team Server".to_owned()),
+                username: None,
+                hostname: None,
+                platform: None,
+                password_hash: None,
+                password_plain: None,
+                force_always_relay: false,
+                rdp_port: None,
+                rdp_username: None,
+                note: None,
+                tags: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    store
+        .delete_user_admin_guarded(&n14_user.id, None, None, None)
+        .await
+        .unwrap();
+
+    // Personal address book & its peers MUST be gone (admin inspecting by GUID gets NotFound).
+    let personal_after = store.list_ab_peers(&admin, &personal_guid, 1, 50).await;
+    assert!(
+        matches!(personal_after, Err(StoreError::NotFound(_))),
+        "N14: deleted user's personal address book must be removed, got: {personal_after:?}"
+    );
+
+    // Shared address book & its peer MUST survive intact!
+    let shared_peers_after = store
+        .list_ab_peers(&admin, &shared_ab.guid, 1, 50)
+        .await
+        .expect("N14: shared address book created by deleted user must survive");
+    assert_eq!(shared_peers_after.total, 1);
+    assert_eq!(shared_peers_after.data[0].peer_id, "914000002");
 
     let _ = admin;
 }

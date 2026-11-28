@@ -1187,7 +1187,11 @@ export default function AuditsView() {
                 setPeerId(e.target.value);
                 resetPagination();
               }}
-              placeholder="Search device, Peer ID, IP, or actor..."
+              placeholder={
+                demoMode
+                  ? "Search device, Peer ID, IP, or actor..."
+                  : "Filter by exact target Peer ID..."
+              }
               className="cinder-elevated w-full rounded-lg py-2 pr-3 pl-8 font-mono text-xs outline-none focus:border-amber-500"
             />
           </div>

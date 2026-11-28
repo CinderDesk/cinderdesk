@@ -305,6 +305,9 @@ async fn json_req(
     if let Some(c) = cookie {
         builder = builder.header(header::COOKIE, c);
     }
+    if matches!(uri, "/admin/api/auth/refresh" | "/admin/api/auth/logout") {
+        builder = builder.header("x-cinder-csrf", "1");
+    }
     let req = if let Some(b) = body {
         builder
             .header(header::CONTENT_TYPE, "application/json")

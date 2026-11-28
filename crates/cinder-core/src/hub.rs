@@ -15,6 +15,14 @@ use uuid::Uuid;
 const DEFAULT_EVENT_BUS_CAPACITY: usize = 4096;
 const DEFAULT_AUTHZ_BUS_CAPACITY: usize = 512;
 const MAX_RECENT_COMPLETED_SESSIONS: usize = 1024;
+/// Maximum number of unpersisted relay session audits buffered in memory before oldest
+/// entries are dropped to prevent unbounded RAM growth during extended DB outages (N16).
+pub const MAX_PENDING_AUDITS: usize = 10_000;
+/// Offline peers idle longer than this retention window (and with no pending DB presence
+/// flush) are evicted from `LinearizedState::peers` to bound long-running hub memory (N16).
+pub const DEFAULT_OFFLINE_PEER_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+/// Hard cap on cached offline peer entries in `LinearizedState::peers` (N16).
+pub const MAX_OFFLINE_PEERS: usize = 50_000;
 const TRANSPORT_HINT_TTL: Duration = Duration::from_secs(45);
 const MAX_TRANSPORT_HINTS: usize = 4096;
 
@@ -1174,9 +1182,92 @@ impl RuntimeHub {
     /// Advances the presence state machine for any peers whose heartbeat TTL has elapsed:
     /// atomically flips `online = false`, increments monotonic `seq`, and emits `PeerOffline`
     /// under the same write lock so live SSE subscribers and `presence_snapshot()` agree (M2-04).
+    /// Also evicts long-offline peers past [`DEFAULT_OFFLINE_PEER_RETENTION`] or
+    /// [`MAX_OFFLINE_PEERS`] that have no pending DB presence flush (N16).
     pub fn expire_stale_peers(&self, ttl: Duration) -> usize {
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        self.expire_stale_peers_locked(&mut guard, ttl)
+        let expired = self.expire_stale_peers_locked(&mut guard, ttl);
+        let _ = Self::evict_stale_offline_peers_locked(
+            &mut guard,
+            Instant::now(),
+            DEFAULT_OFFLINE_PEER_RETENTION,
+            MAX_OFFLINE_PEERS,
+        );
+        expired
+    }
+
+    /// Evicts offline peers whose `last_seen_mono` has exceeded `offline_retention` or that
+    /// exceed `max_offline` (oldest-first), skipping online peers and any peer with an
+    /// unflushed entry in `dirty_peers` (N16).
+    pub fn evict_stale_offline_peers(
+        &self,
+        offline_retention: Duration,
+        max_offline: usize,
+    ) -> usize {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        Self::evict_stale_offline_peers_locked(
+            &mut guard,
+            Instant::now(),
+            offline_retention,
+            max_offline,
+        )
+    }
+
+    fn evict_stale_offline_peers_locked(
+        guard: &mut LinearizedState,
+        now_mono: Instant,
+        offline_retention: Duration,
+        max_offline: usize,
+    ) -> usize {
+        let mut offline_count: usize = 0;
+        let mut has_aged_offline = false;
+        for entry in guard.peers.values() {
+            if !entry.online {
+                offline_count = offline_count.saturating_add(1);
+                if now_mono.saturating_duration_since(entry.last_seen_mono) >= offline_retention {
+                    has_aged_offline = true;
+                }
+            }
+        }
+        if !has_aged_offline && offline_count <= max_offline {
+            return 0;
+        }
+
+        let dirty_peer_ids: std::collections::HashSet<String> = guard
+            .dirty_peers
+            .keys()
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect();
+
+        let before = guard.peers.len();
+        if has_aged_offline {
+            guard.peers.retain(|peer_id, entry| {
+                entry.online
+                    || now_mono.saturating_duration_since(entry.last_seen_mono) < offline_retention
+                    || dirty_peer_ids.contains(peer_id)
+            });
+        }
+
+        let remaining_offline = guard.peers.values().filter(|entry| !entry.online).count();
+        if remaining_offline > max_offline {
+            let excess = remaining_offline - max_offline;
+            let mut candidates: Vec<(String, Instant)> = guard
+                .peers
+                .iter()
+                .filter(|(peer_id, entry)| !entry.online && !dirty_peer_ids.contains(*peer_id))
+                .map(|(peer_id, entry)| (peer_id.clone(), entry.last_seen_mono))
+                .collect();
+            candidates.sort_by_key(|(_, last_seen)| *last_seen);
+            for (peer_id, _) in candidates.into_iter().take(excess) {
+                guard.peers.remove(&peer_id);
+            }
+        }
+
+        let evicted = before.saturating_sub(guard.peers.len());
+        if evicted > 0 {
+            metrics::counter!("cinder_hub_offline_peers_evicted_total").increment(evicted as u64);
+        }
+        evicted
     }
 
     fn expire_stale_peers_locked(&self, guard: &mut LinearizedState, ttl: Duration) -> usize {
@@ -2696,12 +2787,14 @@ impl RuntimeHub {
             .pending_audits
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().position(|s| s.session_id == session_id) {
+        let removed = if let Some(pos) = guard.iter().position(|s| s.session_id == session_id) {
             guard.remove(pos);
             true
         } else {
             false
-        }
+        };
+        metrics::gauge!("cinder_hub_pending_audits").set(guard.len() as f64);
+        removed
     }
 
     /// Drains completed relay sessions for audit persistence (test/legacy convenience).
@@ -2711,7 +2804,9 @@ impl RuntimeHub {
             .pending_audits
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        guard.drain(..).collect()
+        let drained = guard.drain(..).collect();
+        metrics::gauge!("cinder_hub_pending_audits").set(0.0);
+        drained
     }
 
     fn emit_event(&self, event: RuntimeEvent) -> u64 {
@@ -2744,7 +2839,16 @@ impl RuntimeHub {
                 .pending_audits
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
+            let mut dropped: u64 = 0;
+            while pending.len() >= MAX_PENDING_AUDITS {
+                pending.pop_front();
+                dropped = dropped.saturating_add(1);
+            }
             pending.push_back(completed.clone());
+            if dropped > 0 {
+                metrics::counter!("cinder_hub_pending_audits_dropped_total").increment(dropped);
+            }
+            metrics::gauge!("cinder_hub_pending_audits").set(pending.len() as f64);
         }
         {
             let mut guard = self
@@ -3275,6 +3379,107 @@ mod tests {
         assert_eq!(
             hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
             Some("observed_udp")
+        );
+    }
+
+    #[test]
+    fn n16_pending_audits_queue_is_bounded_and_drops_oldest() {
+        let hub = Arc::new(RuntimeHub::new());
+        let parent = CancellationToken::new();
+        let caller_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let now = Instant::now();
+
+        let total = MAX_PENDING_AUDITS + 25;
+        for i in 0..total {
+            let ticket = RelayTicket {
+                relay_uuid: format!("n16-relay-{i}"),
+                attempt_id: AttemptId::new(),
+                source_peer_id: None,
+                source_remote_addr: SocketAddr::new(caller_ip, 40000),
+                target_peer_id: "100000001".to_owned(),
+                target_binding: None,
+                verified_caller: None,
+                checked_epoch: 1,
+                cancel: CancellationToken::new(),
+                created_at: now,
+                expires_at: now + Duration::from_secs(30),
+            };
+            let guard = hub.register_relay_session(&ticket, &parent);
+            drop(guard);
+        }
+
+        let pending = hub.pending_completed_sessions();
+        assert_eq!(pending.len(), MAX_PENDING_AUDITS);
+        assert_eq!(pending.first().unwrap().relay_uuid, "n16-relay-25");
+        assert_eq!(
+            pending.last().unwrap().relay_uuid,
+            format!("n16-relay-{}", total - 1)
+        );
+    }
+
+    #[test]
+    fn n16_evict_stale_offline_peers_preserves_online_and_dirty_peers() {
+        let hub = RuntimeHub::new();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 21116);
+
+        // Register 5 peers: p0 stays online; p1..p4 go offline; p2 retains dirty presence.
+        for i in 0..5u32 {
+            hub.record_peer_seen(&format!("peer-{i}"), addr, false);
+        }
+        // Drain dirty presence for all peers, then mark p1..p4 offline.
+        let _ = hub.drain_dirty_presence();
+        for i in 1..5u32 {
+            hub.mark_peer_offline(&format!("peer-{i}"));
+        }
+        // Keep p2 dirty by re-queuing a DirtyPresence entry for it after draining.
+        let _ = hub.drain_dirty_presence();
+        hub.requeue_dirty_presence(&[DirtyPresence {
+            peer_id: "peer-2".to_owned(),
+            binding: None,
+            last_ip: "10.0.0.1".to_owned(),
+            last_seen_utc: OffsetDateTime::now_utc(),
+        }]);
+
+        // Backdate p0 (online), p1 (offline, clean), p2 (offline, dirty) past retention;
+        // keep p3 older than p4 within retention to test max_offline cap.
+        {
+            let mut guard = hub.state.write().unwrap();
+            let now = Instant::now();
+            let old = now.checked_sub(Duration::from_secs(7200)).unwrap_or(now);
+            let mid = now.checked_sub(Duration::from_secs(600)).unwrap_or(now);
+            let recent = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+            guard.peers.get_mut("peer-0").unwrap().last_seen_mono = old;
+            guard.peers.get_mut("peer-1").unwrap().last_seen_mono = old;
+            guard.peers.get_mut("peer-2").unwrap().last_seen_mono = old;
+            guard.peers.get_mut("peer-3").unwrap().last_seen_mono = mid;
+            guard.peers.get_mut("peer-4").unwrap().last_seen_mono = recent;
+        }
+
+        // Retention = 1h, max_offline = 2:
+        // - p0 is online -> kept
+        // - p1 is offline + >1h + clean -> evicted by age
+        // - p2 is offline + >1h + dirty -> preserved!
+        // - remaining offline are p2, p3, p4 (3 > max_offline 2) -> oldest clean offline (p3) evicted!
+        let evicted = hub.evict_stale_offline_peers(Duration::from_secs(3600), 2);
+        assert_eq!(evicted, 2);
+        assert_eq!(hub.online_count(), 1);
+        let guard = hub.state.read().unwrap();
+        assert!(guard.peers.contains_key("peer-0"), "online peer kept");
+        assert!(
+            !guard.peers.contains_key("peer-1"),
+            "aged offline peer evicted"
+        );
+        assert!(
+            guard.peers.contains_key("peer-2"),
+            "dirty offline peer preserved"
+        );
+        assert!(
+            !guard.peers.contains_key("peer-3"),
+            "excess oldest offline peer evicted"
+        );
+        assert!(
+            guard.peers.contains_key("peer-4"),
+            "freshest offline peer kept"
         );
     }
 }
