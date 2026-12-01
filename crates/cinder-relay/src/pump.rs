@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
-const PUMP_BUF_SIZE: usize = 32 * 1024;
+const PUMP_BUF_SIZE: usize = 64 * 1024;
+const HALF_CLOSE_DRAIN_GRACE: Duration = Duration::from_secs(5);
+const MIN_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PumpOutcome {
@@ -16,18 +19,45 @@ pub enum PumpOutcome {
     IoError,
 }
 
+#[derive(Clone)]
+struct CancelPair {
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+}
+
+impl CancelPair {
+    fn from_guard(guard: &SessionGuard) -> Self {
+        Self {
+            cancel: guard.cancel_token().clone(),
+            shutdown: guard.shutdown_token().clone(),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled() || self.shutdown.is_cancelled()
+    }
+
+    async fn cancelled(&self) {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {}
+            () = self.shutdown.cancelled() => {}
+        }
+    }
+}
+
 /// Custom counted, cancellable bidirectional byte pump over generic
 /// `AsyncRead + AsyncWrite + Unpin + Send` streams.
 ///
 /// - Drains any already-buffered unread bytes (`leftover_a`, `leftover_b`) left behind
 ///   when transitioning from `FramedStream` to raw mode so pipelined traffic is never lost.
 /// - Tracks exact observed byte counts in `SessionGuard`'s `AtomicU64` counters.
-/// - Cancels promptly on `SessionGuard::cancel_token()` (kick or graceful shutdown) or
-///   shared directional idle timeout.
+/// - Cancels promptly on `SessionGuard::cancel_token()` (kick or ticket revocation),
+///   `SessionGuard::shutdown_token()` (graceful shutdown), or shared directional idle timeout.
 pub async fn pump_bidirectional<A, B>(
-    mut stream_a: A,
+    stream_a: A,
     leftover_a: BytesMut,
-    mut stream_b: B,
+    stream_b: B,
     leftover_b: BytesMut,
     guard: &SessionGuard,
     idle_timeout: Duration,
@@ -36,28 +66,16 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send,
     B: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let cancel = guard.cancel_token().clone();
+    let cancel = CancelPair::from_guard(guard);
     if cancel.is_cancelled() {
         return PumpOutcome::Cancelled;
     }
 
     let tx_counter = guard.bytes_tx_counter();
     let rx_counter = guard.bytes_rx_counter();
-
-    // Drain pipelined unread bytes before starting steady-state pumping, accounting each
-    // accepted partial write immediately so mid-write cancel/error never drops bytes (S4).
-    if !leftover_a.is_empty()
-        && let Err(outcome) =
-            write_all_counted(&mut stream_b, &leftover_a, &tx_counter, None, &cancel).await
-    {
-        return outcome;
-    }
-    if !leftover_b.is_empty()
-        && let Err(outcome) =
-            write_all_counted(&mut stream_a, &leftover_b, &rx_counter, None, &cancel).await
-    {
-        return outcome;
-    }
+    let write_timeout = idle_timeout
+        .max(MIN_WRITE_STALL_TIMEOUT)
+        .min(MAX_WRITE_STALL_TIMEOUT);
 
     let (mut read_a, mut write_a) = tokio::io::split(stream_a);
     let (mut read_b, mut write_b) = tokio::io::split(stream_b);
@@ -66,19 +84,23 @@ where
     let last_activity_ms = Arc::new(AtomicU64::new(0));
 
     let a_to_b = copy_one_way(
+        leftover_a,
         &mut read_a,
         &mut write_b,
         Arc::clone(&tx_counter),
         Arc::clone(&last_activity_ms),
         origin,
+        write_timeout,
         cancel.clone(),
     );
     let b_to_a = copy_one_way(
+        leftover_b,
         &mut read_b,
         &mut write_a,
         Arc::clone(&rx_counter),
         Arc::clone(&last_activity_ms),
         origin,
+        write_timeout,
         cancel.clone(),
     );
     let watchdog = idle_watchdog(
@@ -87,11 +109,40 @@ where
         idle_timeout,
         cancel.clone(),
     );
+    tokio::pin!(a_to_b);
+    tokio::pin!(b_to_a);
+    tokio::pin!(watchdog);
 
+    // P1-10: When one side reaches clean EOF and half-closes, grant the reverse direction a
+    // bounded drain grace window (`HALF_CLOSE_DRAIN_GRACE`) so trailing response/error frames
+    // are never truncated before closing the relay session.
+    let drain_grace = HALF_CLOSE_DRAIN_GRACE.min(idle_timeout.max(Duration::from_millis(50)));
     tokio::select! {
-        res = a_to_b => res,
-        res = b_to_a => res,
-        res = watchdog => res,
+        res = &mut a_to_b => {
+            if res == PumpOutcome::Eof {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => PumpOutcome::Cancelled,
+                    other = &mut b_to_a => other,
+                    _ = tokio::time::sleep(drain_grace) => PumpOutcome::Eof,
+                }
+            } else {
+                res
+            }
+        }
+        res = &mut b_to_a => {
+            if res == PumpOutcome::Eof {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => PumpOutcome::Cancelled,
+                    other = &mut a_to_b => other,
+                    _ = tokio::time::sleep(drain_grace) => PumpOutcome::Eof,
+                }
+            } else {
+                res
+            }
+        }
+        res = &mut watchdog => res,
     }
 }
 
@@ -100,42 +151,73 @@ async fn write_all_counted<W: AsyncWrite + Unpin>(
     data: &[u8],
     counter: &AtomicU64,
     activity: Option<(&AtomicU64, Instant)>,
-    cancel: &CancellationToken,
+    write_timeout: Duration,
+    cancel: &CancelPair,
 ) -> Result<(), PumpOutcome> {
     let mut written = 0usize;
     while written < data.len() {
         let write_res = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(PumpOutcome::Cancelled),
-            res = writer.write(&data[written..]) => res,
+            res = tokio::time::timeout(write_timeout, writer.write(&data[written..])) => res,
         };
         match write_res {
-            Ok(0) => return Err(PumpOutcome::IoError),
-            Ok(n) => {
+            Err(_) => return Err(PumpOutcome::IdleTimeout),
+            Ok(Ok(0)) => return Err(PumpOutcome::IoError),
+            Ok(Ok(n)) => {
                 written += n;
                 counter.fetch_add(n as u64, Ordering::Relaxed);
                 if let Some((last_activity_ms, origin)) = activity {
                     last_activity_ms.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
                 }
             }
-            Err(_) => return Err(PumpOutcome::IoError),
+            Ok(Err(_)) => return Err(PumpOutcome::IoError),
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn copy_one_way<R, W>(
+    leftover: BytesMut,
     reader: &mut R,
     writer: &mut W,
     counter: Arc<AtomicU64>,
     last_activity_ms: Arc<AtomicU64>,
     origin: Instant,
-    cancel: CancellationToken,
+    write_timeout: Duration,
+    cancel: CancelPair,
 ) -> PumpOutcome
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    // P1-10: Drain pipelined unread bytes inside the direction coroutine under `write_timeout`.
+    if !leftover.is_empty() {
+        if let Err(outcome) = write_all_counted(
+            writer,
+            &leftover,
+            &counter,
+            Some((&last_activity_ms, origin)),
+            write_timeout,
+            &cancel,
+        )
+        .await
+        {
+            return outcome;
+        }
+        let flush_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return PumpOutcome::Cancelled,
+            res = tokio::time::timeout(write_timeout, writer.flush()) => res,
+        };
+        match flush_res {
+            Err(_) => return PumpOutcome::IdleTimeout,
+            Ok(Err(_)) => return PumpOutcome::IoError,
+            Ok(Ok(())) => {}
+        }
+    }
+
     let mut buf = vec![0u8; PUMP_BUF_SIZE];
     loop {
         let read_res = tokio::select! {
@@ -146,7 +228,7 @@ where
 
         let n = match read_res {
             Ok(0) => {
-                let _ = writer.shutdown().await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), writer.shutdown()).await;
                 return PumpOutcome::Eof;
             }
             Ok(n) => n,
@@ -158,11 +240,25 @@ where
             &buf[..n],
             &counter,
             Some((&last_activity_ms, origin)),
+            write_timeout,
             &cancel,
         )
         .await
         {
             return outcome;
+        }
+
+        // Audit #06: Cancellable flush after each chunk guarantees buffered adapters
+        // (such as `WsFramedBridgeStream`) never strand a final frame before an idle period.
+        let flush_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return PumpOutcome::Cancelled,
+            res = tokio::time::timeout(write_timeout, writer.flush()) => res,
+        };
+        match flush_res {
+            Err(_) => return PumpOutcome::IdleTimeout,
+            Ok(Err(_)) => return PumpOutcome::IoError,
+            Ok(Ok(())) => {}
         }
     }
 }
@@ -171,7 +267,7 @@ async fn idle_watchdog(
     last_activity_ms: Arc<AtomicU64>,
     origin: Instant,
     idle_timeout: Duration,
-    cancel: CancellationToken,
+    cancel: CancelPair,
 ) -> PumpOutcome {
     let check_every = (idle_timeout / 3)
         .max(Duration::from_millis(25))
@@ -215,6 +311,12 @@ mod tests {
             cancel: CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
+            leg_mode: cinder_core::RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            actor_user_id: None,
+            session_family_id: None,
+            oidc_identity_id: None,
+            oidc_provider_id: None,
         }
     }
 

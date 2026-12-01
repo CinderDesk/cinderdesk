@@ -67,10 +67,70 @@ pub(crate) async fn bump_device_identity_version_tx(
     Ok(())
 }
 
-/// Deterministic 64-bit PostgreSQL session advisory lock key (`"CINDER\0\x01"`).
+/// Deterministic 64-bit PostgreSQL session advisory lock key (`"CINDER\0\x01"`),
+/// split into `(class_id: i32, obj_id: i32)` for PostgreSQL's kernel-segregated two-argument
+/// advisory lock keyspace (`objsubid = 2`), physically isolated from all single-argument
+/// `bigint` transaction advisory locks (`objsubid = 1`) (P0-03).
 pub const PG_LEADER_LOCK_KEY: i64 = 0x4349_4E44_4552_0001;
 const PG_LEADER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const PG_LEADER_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Splits a 64-bit leader lock key into `(class_id, obj_id)` for PostgreSQL two-argument
+/// advisory lock functions (`pg_try_advisory_lock(int4, int4)` / `objsubid = 2`).
+#[inline]
+pub(crate) const fn split_leader_lock_key(lock_key: i64) -> (i32, i32) {
+    ((lock_key >> 32) as i32, (lock_key & 0xFFFF_FFFF) as i32)
+}
+
+/// Explicit high-byte namespaces for PostgreSQL transaction advisory locks (`objsubid = 1`).
+///
+/// Computing keys in Rust via `SHA-256(namespace || payload)` with the high byte fixed to the
+/// layer discriminant eliminates both cross-layer collisions and algebraic inversion attacks
+/// against PostgreSQL's non-cryptographic `hashtextextended` (P0-03).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PgXactLockNamespace {
+    AdminGuard = 0x01,
+    RefreshFamily = 0x02,
+    MasterKeyCanary = 0x03,
+    AuditSessionless = 0x04,
+    PeerId = 0x06,
+}
+
+/// Computes a non-invertible, namespace-segregated 64-bit PostgreSQL transaction advisory lock key.
+pub(crate) fn pg_xact_lock_key(ns: PgXactLockNamespace, payload: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update([ns as u8]);
+    hasher.update(payload.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes[0] = ns as u8;
+    bytes[1..8].copy_from_slice(&digest[..7]);
+    i64::from_be_bytes(bytes)
+}
+
+/// Acquires a namespace-segregated PostgreSQL transaction advisory lock (`objsubid = 1`).
+pub(crate) async fn pg_xact_lock_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ns: PgXactLockNamespace,
+    payload: &str,
+) -> Result<(), StoreError> {
+    let lock_key = pg_xact_lock_key(ns, payload);
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Acquires the L0 `admin_guard` transaction advisory lock (`PgXactLockNamespace::AdminGuard`).
+pub(crate) async fn lock_admin_guard_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), StoreError> {
+    pg_xact_lock_tx(tx, PgXactLockNamespace::AdminGuard, "admin_guard").await
+}
 
 fn pg_migrator() -> Migrator {
     use sqlx::SqlSafeStr;
@@ -105,6 +165,24 @@ fn pg_migrator() -> Migrator {
                 Cow::Borrowed("oidc_token_auth_method"),
                 MigrationType::Simple,
                 include_str!("../../../../migrations/postgres/0004_oidc_token_auth_method.sql")
+                    .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                5,
+                Cow::Borrowed("p3_recovery_hashes_and_webclient_tokens"),
+                MigrationType::Simple,
+                include_str!(
+                    "../../../../migrations/postgres/0005_p3_recovery_hashes_and_webclient_tokens.sql"
+                )
+                .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                6,
+                Cow::Borrowed("v1_performance_indexes"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/postgres/0006_v1_performance_indexes.sql")
                     .into_sql_str(),
                 false,
             ),
@@ -144,16 +222,19 @@ impl std::fmt::Debug for PgLeaderLock {
 
 impl PgLeaderLock {
     /// Opens a dedicated non-pooled PostgreSQL connection and atomically attempts
-    /// `pg_try_advisory_lock(lock_key)`. Fails immediately if another active node holds it.
+    /// `pg_try_advisory_lock(class_id, obj_id)` (`objsubid = 2`). Fails immediately if another
+    /// active node holds it.
     pub async fn acquire(database_url: &str) -> Result<Self, StoreError> {
         Self::acquire_with_key(database_url, PG_LEADER_LOCK_KEY).await
     }
 
     pub async fn acquire_with_key(database_url: &str, lock_key: i64) -> Result<Self, StoreError> {
+        let (class_id, obj_id) = split_leader_lock_key(lock_key);
         let opts = PgConnectOptions::from_str(database_url)?;
         let mut conn = PgConnection::connect_with(&opts).await?;
-        let (acquired,): (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
-            .bind(lock_key)
+        let (acquired,): (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1, $2)")
+            .bind(class_id)
+            .bind(obj_id)
             .fetch_one(&mut conn)
             .await?;
         if !acquired {
@@ -164,7 +245,10 @@ impl PgLeaderLock {
             ));
         }
         metrics::gauge!("cinder_pg_leader_lock_held").set(1.0);
-        info!(lock_key, "acquired PostgreSQL leader advisory lock");
+        info!(
+            lock_key,
+            class_id, obj_id, "acquired PostgreSQL leader advisory lock"
+        );
         Ok(Self { conn, lock_key })
     }
 
@@ -177,29 +261,56 @@ impl PgLeaderLock {
         Ok(pid)
     }
 
-    /// Probes whether the leader lock is currently available (acquires & immediately releases).
+    /// Strictly read-only probe checking whether the leader lock is currently available in
+    /// `pg_locks` (`objsubid = 2`) without ever acquiring or contending for the lock (P0-04).
     pub async fn probe(database_url: &str) -> Result<bool, StoreError> {
+        Self::probe_with_key(database_url, PG_LEADER_LOCK_KEY).await
+    }
+
+    pub async fn probe_with_key(database_url: &str, lock_key: i64) -> Result<bool, StoreError> {
+        let (class_id, obj_id) = split_leader_lock_key(lock_key);
         let opts = PgConnectOptions::from_str(database_url)?;
-        let mut conn = PgConnection::connect_with(&opts).await?;
-        let (acquired,): (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
-            .bind(PG_LEADER_LOCK_KEY)
-            .fetch_one(&mut conn)
-            .await?;
-        if acquired {
-            let _: (bool,) = sqlx::query_as("SELECT pg_advisory_unlock($1)")
-                .bind(PG_LEADER_LOCK_KEY)
-                .fetch_one(&mut conn)
-                .await?;
-        }
+        let mut conn =
+            tokio::time::timeout(PG_LEADER_QUERY_TIMEOUT, PgConnection::connect_with(&opts))
+                .await
+                .map_err(|_| {
+                    StoreError::Conflict(
+                        "PostgreSQL leader lock probe connection timed out".to_owned(),
+                    )
+                })??;
+        let check = tokio::time::timeout(
+            PG_LEADER_QUERY_TIMEOUT,
+            sqlx::query_as::<_, (bool,)>(
+                "SELECT NOT EXISTS(
+                     SELECT 1
+                     FROM pg_locks
+                     WHERE locktype = 'advisory'
+                       AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                       AND granted = TRUE
+                       AND classid = ($1::int4)::oid
+                       AND objid = ($2::int4)::oid
+                       AND objsubid = 2
+                 )",
+            )
+            .bind(class_id)
+            .bind(obj_id)
+            .fetch_one(&mut conn),
+        )
+        .await;
         let _ = conn.close().await;
-        Ok(acquired)
+        match check {
+            Ok(Ok((available,))) => Ok(available),
+            Ok(Err(err)) => Err(StoreError::Sqlx(err)),
+            Err(_) => Err(StoreError::Conflict(
+                "PostgreSQL leader lock probe query timed out".to_owned(),
+            )),
+        }
     }
 
     /// Synchronously verifies that this dedicated connection still holds the advisory lock
     /// in `pg_locks` before serving traffic (N07 startup observation window protection).
     pub async fn verify_held(&mut self) -> Result<(), StoreError> {
-        let class_id = (self.lock_key >> 32) as i32;
-        let obj_id = (self.lock_key & 0xFFFF_FFFF) as i32;
+        let (class_id, obj_id) = split_leader_lock_key(self.lock_key);
         let check = tokio::time::timeout(
             PG_LEADER_QUERY_TIMEOUT,
             sqlx::query_as::<_, (bool,)>(
@@ -207,10 +318,12 @@ impl PgLeaderLock {
                      SELECT 1
                      FROM pg_locks
                      WHERE locktype = 'advisory'
+                       AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
                        AND pid = pg_backend_pid()
                        AND granted = TRUE
                        AND classid = ($1::int4)::oid
                        AND objid = ($2::int4)::oid
+                       AND objsubid = 2
                  )",
             )
             .bind(class_id)
@@ -246,8 +359,10 @@ impl PgLeaderLock {
 
     /// Explicitly unlocks and closes the dedicated connection cleanly.
     pub async fn release(mut self) -> Result<(), StoreError> {
-        let res: Result<(bool,), sqlx::Error> = sqlx::query_as("SELECT pg_advisory_unlock($1)")
-            .bind(self.lock_key)
+        let (class_id, obj_id) = split_leader_lock_key(self.lock_key);
+        let res: Result<(bool,), sqlx::Error> = sqlx::query_as("SELECT pg_advisory_unlock($1, $2)")
+            .bind(class_id)
+            .bind(obj_id)
             .fetch_one(&mut self.conn)
             .await;
         metrics::gauge!("cinder_pg_leader_lock_held").set(0.0);
@@ -278,8 +393,7 @@ impl PgLeaderLock {
         interval: Duration,
     ) -> JoinHandle<PgLockMonitorOutcome> {
         tokio::spawn(async move {
-            let class_id = (self.lock_key >> 32) as i32;
-            let obj_id = (self.lock_key & 0xFFFF_FFFF) as i32;
+            let (class_id, obj_id) = split_leader_lock_key(self.lock_key);
             metrics::gauge!("cinder_pg_leader_lock_held").set(1.0);
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -291,8 +405,9 @@ impl PgLeaderLock {
                         info!("releasing PostgreSQL leader advisory lock after Phase B completion");
                         let unlock_res = tokio::time::timeout(
                             Duration::from_secs(2),
-                            sqlx::query_as::<_, (bool,)>("SELECT pg_advisory_unlock($1)")
-                                .bind(self.lock_key)
+                            sqlx::query_as::<_, (bool,)>("SELECT pg_advisory_unlock($1, $2)")
+                                .bind(class_id)
+                                .bind(obj_id)
                                 .fetch_one(&mut self.conn),
                         )
                         .await;
@@ -332,10 +447,12 @@ impl PgLeaderLock {
                                      SELECT 1
                                      FROM pg_locks
                                      WHERE locktype = 'advisory'
+                                       AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
                                        AND pid = pg_backend_pid()
                                        AND granted = TRUE
                                        AND classid = ($1::int4)::oid
                                        AND objid = ($2::int4)::oid
+                                       AND objsubid = 2
                                  )",
                             )
                             .bind(class_id)
@@ -409,6 +526,14 @@ impl PgStore {
         let pool = PgPoolOptions::new()
             .max_connections(16)
             .acquire_timeout(Duration::from_secs(5))
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query("SET lock_timeout = '5000ms'")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            })
             .connect_with(opts)
             .await?;
 
@@ -444,8 +569,24 @@ impl PgStore {
         &self.envelope
     }
 
+    /// Returns the deterministic 64-bit PostgreSQL `RefreshFamily` advisory lock key (`objsubid = 1`)
+    /// matching `PgStore::lock_refresh_family_tx` (R2-P0-02).
+    #[must_use]
+    pub fn refresh_family_lock_key(family_id: &str) -> i64 {
+        pg_xact_lock_key(PgXactLockNamespace::RefreshFamily, family_id)
+    }
+
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        pg_migrator().run(&self.pool).await?;
+        // R2-P1-07: Run DDL migrations on a dedicated connection with `lock_timeout = '0'` and
+        // close it afterward so large-table index builds never fail under the 5000ms runtime
+        // pool lock_timeout and the modified session is never returned to the pool.
+        let mut conn = self.pool.acquire().await?.detach();
+        sqlx::query("SET lock_timeout = '0'")
+            .execute(&mut conn)
+            .await?;
+        let res = pg_migrator().run(&mut conn).await;
+        let _ = conn.close().await;
+        res?;
         info!("PostgreSQL migrations up to date");
         Ok(())
     }
@@ -497,10 +638,11 @@ impl PgStore {
     /// rejects corrupt/NULL canary rows and always verifies the persisted canary on conflict.
     pub async fn verify_or_init_master_key_canary(&self) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:master_key_canary', 0))",
+        pg_xact_lock_tx(
+            &mut tx,
+            PgXactLockNamespace::MasterKeyCanary,
+            "master_key_canary",
         )
-        .execute(&mut *tx)
         .await?;
 
         let existing: Option<(Option<serde_json::Value>,)> =
@@ -709,5 +851,48 @@ impl PeerStore for PgStore {
         self.register_peer_pk_atomic_bound(record)
             .await
             .map_err(|e| CoreError::Store(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p0_03_xact_lock_namespaces_are_mathematically_disjoint_from_each_other_and_leader_lock() {
+        let admin = pg_xact_lock_key(PgXactLockNamespace::AdminGuard, "same");
+        let refresh = pg_xact_lock_key(PgXactLockNamespace::RefreshFamily, "same");
+        let canary = pg_xact_lock_key(PgXactLockNamespace::MasterKeyCanary, "same");
+        let audit = pg_xact_lock_key(PgXactLockNamespace::AuditSessionless, "same");
+        let peer = pg_xact_lock_key(PgXactLockNamespace::PeerId, "same");
+
+        assert_eq!(
+            (admin.to_be_bytes())[0],
+            PgXactLockNamespace::AdminGuard as u8
+        );
+        assert_eq!(
+            (refresh.to_be_bytes())[0],
+            PgXactLockNamespace::RefreshFamily as u8
+        );
+        assert_eq!(
+            (canary.to_be_bytes())[0],
+            PgXactLockNamespace::MasterKeyCanary as u8
+        );
+        assert_eq!(
+            (audit.to_be_bytes())[0],
+            PgXactLockNamespace::AuditSessionless as u8
+        );
+        assert_eq!((peer.to_be_bytes())[0], PgXactLockNamespace::PeerId as u8);
+
+        // Even the high byte cannot match PG_LEADER_LOCK_KEY's high byte (0x43),
+        // AND PgLeaderLock additionally uses PostgreSQL's kernel-segregated two-arg keyspace (objsubid=2).
+        let leader_hi = PG_LEADER_LOCK_KEY.to_be_bytes()[0];
+        for key in [admin, refresh, canary, audit, peer] {
+            assert_ne!(key.to_be_bytes()[0], leader_hi);
+        }
+
+        let (class_id, obj_id) = split_leader_lock_key(PG_LEADER_LOCK_KEY);
+        assert_eq!(class_id, 0x4349_4E44_u32 as i32);
+        assert_eq!(obj_id, 0x4552_0001_u32 as i32);
     }
 }

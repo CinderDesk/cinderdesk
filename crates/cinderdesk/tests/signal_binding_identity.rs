@@ -701,7 +701,7 @@ async fn run_signal_binding_identity_suite(store: &Store) {
             )
             .await;
         signal
-            .handle_local_addr(
+            .handle_local_addr_from(
                 LocalAddr {
                     socket_addr: Bytes::from(AddrMangle::encode(addr_ctl_1)),
                     local_addr: Bytes::from(AddrMangle::encode(addr_a_tcp)),
@@ -710,6 +710,7 @@ async fn run_signal_binding_identity_suite(store: &Store) {
                     version: "1.5.0".to_owned(),
                     ..Default::default()
                 },
+                Some(addr_a_tcp),
                 false,
             )
             .await;
@@ -3927,8 +3928,9 @@ async fn tcp_backpressure_reserve_await_handover_drops_stale_frame_and_revokes_t
             .await;
     }
 
-    // Frame 3 (Path-2 RelayResponse): MUST pass verify_reverse_intent, mint ticket, and BLOCK
-    // inside `tx.reserve().await` because the mpsc(1) channel is full!
+    // Frame 3 (Path-2 RelayResponse): with P0-02 non-blocking `try_reserve()`, hitting a full
+    // TCP channel MUST NOT block; it immediately drops the frame, revokes the unclaimed relay
+    // ticket, and cancels/evicts the stalled TCP controller session.
     let blocked_uuid = "bp-reserve-await-revoked-uuid";
     let sig_blocked = Arc::clone(&signal);
     let blocked_task = tokio::spawn(async move {
@@ -3946,61 +3948,38 @@ async fn tcp_backpressure_reserve_await_handover_drops_stale_frame_and_revokes_t
             .await;
     });
 
-    // Give `blocked_task` time to enter `tx.reserve().await` and verify it is genuinely blocked
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        !blocked_task.is_finished(),
-        "blocked_task MUST be suspended inside tx.reserve().await while TCP channel is full"
-    );
-    assert!(
-        hub.has_active_relay_ticket(blocked_uuid),
-        "ticket was minted right before entering tx.reserve().await"
-    );
-
-    // Perform same-address TCP handover WHILE `blocked_task` is waiting inside `tx.reserve().await`!
-    let (mut ctl_new, task_ctl_new) =
-        spawn_tcp_peer_stream(Arc::clone(&signal), ctl_addr, shutdown.clone());
-    let _ = ctl_new.recv_frame_timeout(Duration::from_secs(1)).await;
-
-    // Now restore writability on `ctl_old` by draining the 2 pre-handover filler frames
-    let f1 = recv_non_kx_msg(&mut ctl_old, Duration::from_secs(1))
+    tokio::time::timeout(Duration::from_secs(1), blocked_task)
         .await
-        .expect("filler 1 drained");
-    let f2 = recv_non_kx_msg(&mut ctl_old, Duration::from_secs(1))
-        .await
-        .expect("filler 2 drained");
-    assert!(matches!(
-        f1.union,
-        Some(rendezvous_message::Union::PunchHoleResponse(_))
-    ));
-    assert!(matches!(
-        f2.union,
-        Some(rendezvous_message::Union::PunchHoleResponse(_))
-    ));
-
-    // `blocked_task` wakes from `tx.reserve().await`, re-checks `is_intent_current`, drops the
-    // permit WITHOUT sending Frame 3, and revokes the unclaimed relay ticket!
-    tokio::time::timeout(Duration::from_secs(2), blocked_task)
-        .await
-        .expect("blocked_task finishes once channel frees")
+        .expect("P0-02: reverse delivery MUST NOT block on full TCP channel")
         .expect("blocked_task does not panic");
 
     assert!(
-        recv_non_kx_msg(&mut ctl_old, Duration::from_millis(80))
-            .await
-            .is_none(),
-        "stale RelayResponse blocked in tx.reserve().await MUST NOT be written after handover"
-    );
-    assert!(
         !hub.has_active_relay_ticket(blocked_uuid),
-        "stale RelayResponse dropped after tx.reserve().await MUST revoke its unclaimed relay ticket"
+        "dropped RelayResponse on full TCP channel MUST revoke its unclaimed relay ticket"
     );
 
-    drop((ctl_old, ctl_new, host_tcp));
-    shutdown.cancel();
-    for t in [task_ctl_old, task_ctl_new, task_host] {
-        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    // Stalled `ctl_old` task MUST be cancelled and exit promptly once evicted.
+    tokio::time::timeout(Duration::from_secs(1), task_ctl_old)
+        .await
+        .expect("stalled ctl_old task exits promptly after P0-02 eviction")
+        .expect("task_ctl_old does not panic")
+        .expect("task_ctl_old exits cleanly");
+
+    // Draining any bytes already buffered in `ctl_old` MUST NOT contain Frame 3.
+    let mut saw_relay_resp = false;
+    while let Some(msg) = recv_non_kx_msg(&mut ctl_old, Duration::from_millis(80)).await {
+        if matches!(msg.union, Some(rendezvous_message::Union::RelayResponse(_))) {
+            saw_relay_resp = true;
+        }
     }
+    assert!(
+        !saw_relay_resp,
+        "dropped RelayResponse MUST NOT be written to stalled ctl_old"
+    );
+
+    drop((ctl_old, host_tcp));
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_host).await;
     store.close().await;
 }
 
@@ -4209,6 +4188,12 @@ async fn s2a_in_flight_handover_rollback_and_path2_ticket_eligibility_and_duplic
         cancel: tokio_util::sync::CancellationToken::new(),
         created_at: now,
         expires_at: now + Duration::from_secs(5),
+        leg_mode: cinder_core::RelayLegMode::NativeBoth,
+        session_correlation_id: None,
+        actor_user_id: None,
+        session_family_id: None,
+        oidc_identity_id: None,
+        oidc_provider_id: None,
     });
     assert_eq!(
         reuse_outcome,

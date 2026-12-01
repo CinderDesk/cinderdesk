@@ -43,14 +43,14 @@ pub fn build_metrics_router(handle: PrometheusHandle, bearer_token: Option<Strin
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    // P3-04: Compare fixed-length SHA-256 digests so secret length is never leaked by timing.
+    let ha = cinder_core::hash_token_sha256(&String::from_utf8_lossy(a));
+    let hb = cinder_core::hash_token_sha256(&String::from_utf8_lossy(b));
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for (&x, &y) in ha.as_bytes().iter().zip(hb.as_bytes().iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    diff == 0 && a.len() == b.len()
 }
 
 async fn serve_metrics(State(state): State<MetricsState>, headers: HeaderMap) -> Response {

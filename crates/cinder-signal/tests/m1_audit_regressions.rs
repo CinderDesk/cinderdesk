@@ -389,3 +389,284 @@ async fn f10_duplicate_active_relay_uuid_is_rejected_and_does_not_reset_quota() 
         "F10: duplicate RequestRelay must never restore claimed_legs quota"
     );
 }
+
+#[tokio::test]
+async fn p0_01_untrusted_relay_server_is_sanitized_on_all_signaling_paths() {
+    use cinder_proto::AddrMangle;
+    use cinder_proto::pb::{LocalAddr, PunchHoleSent, RelayResponse, relay_response};
+
+    // Case 1: configured allowlist -> untrusted SSRF / evil relay rewritten to allowlisted server;
+    // allowlisted value preserved.
+    let cfg = SignalConfig {
+        require_key: false,
+        relay_servers: vec!["relay.trusted.test:21117".to_owned()],
+        ..SignalConfig::default()
+    };
+    let (state, mut udp_rx) = test_state(cfg);
+    let host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 71), 41001));
+    let caller_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 71), 51001));
+
+    let (reg, _) = state
+        .handle_register_pk(
+            RegisterPk {
+                id: "host_p0_01".to_owned(),
+                uuid: Bytes::from_static(b"p0-01-uuid"),
+                pk: Bytes::from(vec![0x33; 32]),
+                ..Default::default()
+            },
+            host_addr,
+            false,
+        )
+        .await;
+    assert_eq!(reg.result, register_pk_response::Result::Ok as i32);
+
+    // RequestRelay with attacker relay_server must be rewritten
+    assert!(
+        state
+            .handle_request_relay(
+                RequestRelay {
+                    id: "host_p0_01".to_owned(),
+                    uuid: "p0-01-relay-uuid".to_owned(),
+                    relay_server: "169.254.169.254:80".to_owned(),
+                    ..Default::default()
+                },
+                caller_addr,
+            )
+            .await
+            .is_none()
+    );
+    let (to_host, _) = udp_rx.recv().await.expect("RequestRelay forwarded to host");
+    let Some(rendezvous_message::Union::RequestRelay(out_rf)) = to_host.union else {
+        panic!("expected RequestRelay");
+    };
+    assert_eq!(out_rf.relay_server, "relay.trusted.test:21117");
+
+    // RelayResponse with evil relay_server must be rewritten
+    state
+        .handle_relay_response(
+            RelayResponse {
+                socket_addr: Bytes::from(AddrMangle::encode(caller_addr)),
+                uuid: "p0-01-relay-uuid".to_owned(),
+                relay_server: "evil.example:21117".to_owned(),
+                version: "1.5.0".to_owned(),
+                union: Some(relay_response::Union::Id("host_p0_01".to_owned())),
+                ..Default::default()
+            },
+            host_addr,
+        )
+        .await;
+    let (to_ctl, _) = udp_rx.recv().await.expect("RelayResponse forwarded");
+    let Some(rendezvous_message::Union::RelayResponse(out_rr)) = to_ctl.union else {
+        panic!("expected RelayResponse");
+    };
+    assert_eq!(out_rr.relay_server, "relay.trusted.test:21117");
+
+    // PunchHole -> PunchHoleSent & LocalAddr with evil relay_server must be rewritten
+    assert!(
+        state
+            .handle_punch_hole_request(
+                PunchHoleRequest {
+                    id: "host_p0_01".to_owned(),
+                    ..Default::default()
+                },
+                caller_addr,
+                true,
+            )
+            .await
+            .is_none()
+    );
+    let _ = udp_rx.recv().await.expect("PunchHole forwarded");
+
+    state
+        .handle_punch_hole_sent(
+            PunchHoleSent {
+                socket_addr: Bytes::from(AddrMangle::encode(caller_addr)),
+                id: "host_p0_01".to_owned(),
+                relay_server: "127.0.0.1:6379".to_owned(),
+                version: "1.5.0".to_owned(),
+                ..Default::default()
+            },
+            host_addr,
+            true,
+        )
+        .await;
+    let (to_ctl_ph, _) = udp_rx.recv().await.expect("PunchHoleResponse forwarded");
+    let Some(rendezvous_message::Union::PunchHoleResponse(out_phr)) = to_ctl_ph.union else {
+        panic!("expected PunchHoleResponse");
+    };
+    assert_eq!(out_phr.relay_server, "relay.trusted.test:21117");
+
+    state
+        .handle_local_addr_from(
+            LocalAddr {
+                socket_addr: Bytes::from(AddrMangle::encode(caller_addr)),
+                id: "host_p0_01".to_owned(),
+                relay_server: "evil.local:21117".to_owned(),
+                version: "1.5.0".to_owned(),
+                ..Default::default()
+            },
+            Some(host_addr),
+            true,
+        )
+        .await;
+    let (to_ctl_la, _) = udp_rx.recv().await.expect("LocalAddr response forwarded");
+    let Some(rendezvous_message::Union::PunchHoleResponse(out_la)) = to_ctl_la.union else {
+        panic!("expected PunchHoleResponse for LocalAddr");
+    };
+    assert_eq!(out_la.relay_server, "relay.trusted.test:21117");
+    // R2-P0-01: Hostname case & default-port normalization on allowlist match
+    assert_eq!(
+        state.sanitize_relay_server("RELAY.TRUSTED.TEST"),
+        "relay.trusted.test:21117"
+    );
+
+    // Case 2: empty relay_servers allowlist -> MUST strip any supplied relay_server to ""
+    // when no server-owned local socket address is present, and derive `<local_ip>:<relay_port>`
+    // when a concrete server-owned local socket address IS provided (R2-P0-01).
+    let (empty_state, _) = test_state(SignalConfig {
+        require_key: false,
+        relay_servers: Vec::new(),
+        relay_port: 21117,
+        ..SignalConfig::default()
+    });
+    assert_eq!(empty_state.sanitize_relay_server("evil.example:21117"), "");
+    assert_eq!(
+        empty_state.sanitize_relay_server_with_local(
+            "evil.example:21117",
+            Some("192.168.10.5:21116".parse().unwrap())
+        ),
+        "192.168.10.5:21117"
+    );
+}
+
+#[tokio::test]
+async fn p0_02_stalled_tcp_peer_is_evicted_without_blocking_udp_loop() {
+    use prost::Message as _;
+    use tokio::net::UdpSocket;
+
+    let (state, udp_rx) = SignalState::new_with_capacities(
+        SignalConfig {
+            require_key: false,
+            ..SignalConfig::default()
+        },
+        ServerKeys::generate(),
+        Arc::new(RuntimeHub::new()),
+        Arc::new(InMemoryPeerStore::new()),
+        Arc::new(AllowAllHook),
+        64,
+        1,
+    );
+    let state = Arc::new(state);
+    let shutdown = CancellationToken::new();
+
+    // Register a TCP host whose duplex buffer is tiny (16B) and stops reading after RegisterPkResponse
+    let (client_io, server_io) = tokio::io::duplex(16);
+    let mut slow_host = FramedStream::new(client_io, 1024 * 1024);
+    let slow_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 99), 41099));
+    let slow_task = tokio::spawn(handle_tcp_signal_stream(
+        Arc::clone(&state),
+        server_io,
+        slow_addr,
+        shutdown.clone(),
+    ));
+    let _ = slow_host.recv_frame_timeout(Duration::from_secs(1)).await; // KeyExchange
+    slow_host
+        .send_message(&RendezvousMessage {
+            union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: "slow_tcp_host".to_owned(),
+                uuid: Bytes::from_static(b"slow-tcp-uuid"),
+                pk: Bytes::from(vec![0x77; 32]),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = slow_host.recv_frame_timeout(Duration::from_secs(1)).await; // RegisterPkResponse
+
+    // Bind real UDP server + client sockets and start run_udp_loop
+    let server_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_udp_addr = server_udp.local_addr().unwrap();
+    let udp_loop = tokio::spawn(cinder_signal::udp::run_udp_loop(
+        Arc::clone(&state),
+        server_udp,
+        udp_rx,
+        shutdown.clone(),
+    ));
+
+    let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Flood slow_tcp_host via UDP PunchHoleRequest while slow_host NEVER reads!
+    for idx in 0..8u32 {
+        let msg = RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: "slow_tcp_host".to_owned(),
+                    webrtc_sdp_offer: format!("offer-{idx}-{}", "a".repeat(128)),
+                    ..Default::default()
+                },
+            )),
+        };
+        client_udp
+            .send_to(&msg.encode_to_vec(), server_udp_addr)
+            .await
+            .unwrap();
+    }
+
+    // Wait briefly for eviction, then verify UDP loop still responds immediately to healthy traffic
+    tokio::time::timeout(Duration::from_secs(2), slow_task)
+        .await
+        .expect("P0-02: stalled TCP host must be evicted and exit promptly")
+        .expect("slow_task join")
+        .expect("slow_task ok");
+
+    let healthy_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let reg_peer = RendezvousMessage {
+        union: Some(rendezvous_message::Union::RegisterPeer(
+            cinder_proto::pb::RegisterPeer {
+                id: "healthy_udp_peer".to_owned(),
+                serial: 0,
+            },
+        )),
+    };
+    healthy_udp
+        .send_to(&reg_peer.encode_to_vec(), server_udp_addr)
+        .await
+        .unwrap();
+    let mut recv_buf = [0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), healthy_udp.recv_from(&mut recv_buf))
+        .await
+        .expect("P0-02: UDP loop must remain responsive after stalled TCP peer")
+        .unwrap();
+    let decoded = RendezvousMessage::decode(&recv_buf[..n]).unwrap();
+    assert!(matches!(
+        decoded.union,
+        Some(rendezvous_message::Union::RegisterPeerResponse(_))
+    ));
+
+    drop(slow_host);
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), udp_loop).await;
+}
+
+#[tokio::test]
+async fn r2_p1_02_online_bitmap_preserves_full_length_above_db_lookup_cap() {
+    let (state, _udp_rx) = test_state(SignalConfig::default());
+    let peers: Vec<String> = (0..2_500).map(|i| format!("peer_{i}")).collect();
+    // Register & mark peer #2499 online so its bit in the tail byte must be set even beyond 2048 peers!
+    let reg = state
+        .handle_register_pk(
+            RegisterPk {
+                id: "peer_2499".to_owned(),
+                uuid: Bytes::from_static(b"uuid-2499"),
+                pk: Bytes::from(vec![0x42; 32]),
+                ..Default::default()
+            },
+            "198.51.100.10:21116".parse().unwrap(),
+            false,
+        )
+        .await;
+    assert_eq!(reg.0.result, register_pk_response::Result::Ok as i32);
+
+    let bitmap = cinder_signal::nat_online::build_online_bitmap_verified(&state, &peers).await;
+    assert_eq!(bitmap.len(), 2_500usize.div_ceil(8)); // 313 bytes
+    assert_ne!(bitmap[2_499 / 8] & (0x80 >> (2_499 % 8)), 0);
+}

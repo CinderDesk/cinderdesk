@@ -10,20 +10,12 @@ use std::path::Path;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// Shared PostgreSQL advisory-lock key namespace for all mutations touching a device identity
-/// (`register_peer_pk_atomic`, `upsert_peer_record`, `import_hbbs_sqlite`) (N03).
-const PEER_LOCK_PREFIX: &str = "cinderdesk:peer_id:";
-
 async fn lock_peer_id_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     peer_id: &str,
 ) -> Result<(), StoreError> {
-    let key = format!("{PEER_LOCK_PREFIX}{peer_id}");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(&key)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
+    crate::postgres::pg_xact_lock_tx(tx, crate::postgres::PgXactLockNamespace::PeerId, peer_id)
+        .await
 }
 
 #[derive(Debug)]
@@ -399,14 +391,14 @@ impl PgStore {
     }
 
     pub async fn update_sysinfo_telemetry(&self, t: SysinfoTelemetry) -> Result<(), StoreError> {
+        let peer_id = crate::models::validate_peer_id(&t.peer_id)?;
         let now = OffsetDateTime::now_utc();
         let new_id = Uuid::now_v7();
-        let info_val: Option<Value> = t
-            .info_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
+        let info_val: Option<Value> =
+            crate::models::normalize_audit_json_value(t.info_json.as_deref());
 
         let mut tx = self.pool.begin().await?;
+        lock_peer_id_tx(&mut tx, peer_id).await?;
         let default_status = Self::get_default_device_status_tx(&mut tx).await?;
         sqlx::query(
             "INSERT INTO devices (
@@ -428,7 +420,7 @@ impl PgStore {
                 updated_at = GREATEST(devices.updated_at, EXCLUDED.updated_at)",
         )
         .bind(new_id)
-        .bind(&t.peer_id)
+        .bind(peer_id)
         .bind(&t.hostname)
         .bind(&t.os_username)
         .bind(&t.platform)
@@ -454,9 +446,11 @@ impl PgStore {
         peer_id: &str,
         http_last_ip: Option<&str>,
     ) -> Result<(), StoreError> {
+        let peer_id = crate::models::validate_peer_id(peer_id)?;
         let now = OffsetDateTime::now_utc();
         let new_id = Uuid::now_v7();
         let mut tx = self.pool.begin().await?;
+        lock_peer_id_tx(&mut tx, peer_id).await?;
         let default_status = Self::get_default_device_status_tx(&mut tx).await?;
         sqlx::query(
             "INSERT INTO devices (
@@ -480,15 +474,105 @@ impl PgStore {
         Ok(())
     }
 
+    /// Verified HTTP `/api/sysinfo` update (R2-P1-06): updates ONLY an existing device whose
+    /// signaling-registered `hw_uuid` matches `hw_uuid`. Returns `Ok(true)` if matched.
+    pub async fn update_sysinfo_telemetry_verified(
+        &self,
+        t: SysinfoTelemetry,
+        hw_uuid: &[u8],
+    ) -> Result<bool, StoreError> {
+        if hw_uuid.is_empty() {
+            return Ok(false);
+        }
+        let peer_id = crate::models::validate_peer_id(&t.peer_id)?;
+        let now = OffsetDateTime::now_utc();
+        let info_val: Option<Value> =
+            crate::models::normalize_audit_json_value(t.info_json.as_deref());
+
+        let mut tx = self.pool.begin().await?;
+        lock_peer_id_tx(&mut tx, peer_id).await?;
+        let res = sqlx::query(
+            "UPDATE devices SET
+                hostname = COALESCE($1, hostname),
+                os_username = COALESCE($2, os_username),
+                platform = COALESCE($3, platform),
+                os = COALESCE($4, os),
+                cpu = COALESCE($5, cpu),
+                memory = COALESCE($6, memory),
+                client_version = COALESCE($7, client_version),
+                mac_address = COALESCE($8, mac_address),
+                http_last_ip = COALESCE($9, http_last_ip),
+                http_last_seen_at = GREATEST(COALESCE(http_last_seen_at, $10), $10),
+                info_json = $11,
+                updated_at = GREATEST(updated_at, $10)
+             WHERE peer_id = $12 AND hw_uuid IS NOT NULL AND hw_uuid = $13",
+        )
+        .bind(&t.hostname)
+        .bind(&t.os_username)
+        .bind(&t.platform)
+        .bind(&t.os)
+        .bind(&t.cpu)
+        .bind(&t.memory)
+        .bind(&t.client_version)
+        .bind(&t.mac_address)
+        .bind(&t.http_last_ip)
+        .bind(now)
+        .bind(&info_val)
+        .bind(peer_id)
+        .bind(hw_uuid)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Verified HTTP `/api/heartbeat` update (R2-P1-06): updates ONLY an existing device whose
+    /// signaling-registered `hw_uuid` matches `hw_uuid`. Returns `Ok(true)` if matched.
+    pub async fn update_heartbeat_telemetry_verified(
+        &self,
+        peer_id: &str,
+        hw_uuid: &[u8],
+        http_last_ip: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        if hw_uuid.is_empty() {
+            return Ok(false);
+        }
+        let peer_id = crate::models::validate_peer_id(peer_id)?;
+        let now = OffsetDateTime::now_utc();
+        let mut tx = self.pool.begin().await?;
+        lock_peer_id_tx(&mut tx, peer_id).await?;
+        let res = sqlx::query(
+            "UPDATE devices SET
+                http_last_ip = COALESCE($1, http_last_ip),
+                http_last_seen_at = GREATEST(COALESCE(http_last_seen_at, $2), $2),
+                updated_at = GREATEST(updated_at, $2)
+             WHERE peer_id = $3 AND hw_uuid IS NOT NULL AND hw_uuid = $4",
+        )
+        .bind(http_last_ip)
+        .bind(now)
+        .bind(peer_id)
+        .bind(hw_uuid)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn flush_presence_batch(
         &self,
         updates: &[DirtyPresence],
     ) -> Result<usize, StoreError> {
+        const BATCH_CHUNK: usize = 500;
         if updates.is_empty() {
             return Ok(0);
         }
-        let mut tx = self.pool.begin().await?;
-        let mut count = 0usize;
+
+        // P1-12 + PERF-05: Deterministically sort by `device_uuid ASC` (deduping to the newest
+        // entry per device) and execute in batched `UNNEST` chunks with `ORDER BY d.id ASC
+        // FOR NO KEY UPDATE` so concurrent cascading updates never invert lock order and
+        // 10k-device Phase B flushes finish in milliseconds instead of 10k serial round trips.
+        let mut by_id: std::collections::BTreeMap<Uuid, &DirtyPresence> =
+            std::collections::BTreeMap::new();
         for entry in updates {
             let Some(binding) = &entry.binding else {
                 continue;
@@ -496,23 +580,67 @@ impl PgStore {
             let Ok(device_uuid) = Uuid::parse_str(binding.device_id.trim()) else {
                 continue;
             };
+            by_id
+                .entry(device_uuid)
+                .and_modify(|existing| {
+                    if entry.last_seen_utc >= existing.last_seen_utc {
+                        *existing = entry;
+                    }
+                })
+                .or_insert(entry);
+        }
+        if by_id.is_empty() {
+            return Ok(0);
+        }
+
+        let sorted: Vec<(Uuid, &DirtyPresence)> = by_id.into_iter().collect();
+        let mut tx = self.pool.begin().await?;
+        let mut count = 0usize;
+        for chunk in sorted.chunks(BATCH_CHUNK) {
+            let mut ids = Vec::with_capacity(chunk.len());
+            let mut peer_ids = Vec::with_capacity(chunk.len());
+            let mut versions = Vec::with_capacity(chunk.len());
+            let mut last_ips = Vec::with_capacity(chunk.len());
+            let mut last_seens = Vec::with_capacity(chunk.len());
+            for (device_uuid, entry) in chunk {
+                if let Some(binding) = &entry.binding {
+                    ids.push(*device_uuid);
+                    peer_ids.push(entry.peer_id.as_str());
+                    versions.push(binding.binding_version);
+                    last_ips.push(entry.last_ip.as_str());
+                    last_seens.push(entry.last_seen_utc);
+                }
+            }
             let res = sqlx::query(
-                "UPDATE devices
-                 SET last_ip = $1,
-                     last_seen_at = $2,
-                     updated_at = GREATEST(updated_at, $3)
-                 WHERE id = $4
-                   AND peer_id = $5
-                   AND peer_id_binding_version = $6
-                   AND (last_seen_at IS NULL OR last_seen_at <= $7)",
+                "WITH batch AS (
+                     SELECT id, peer_id, binding_version, last_ip, last_seen_at
+                     FROM UNNEST($1::uuid[], $2::text[], $3::bigint[], $4::text[], $5::timestamptz[])
+                          AS u(id, peer_id, binding_version, last_ip, last_seen_at)
+                     ORDER BY id ASC
+                 ),
+                 locked AS (
+                     SELECT d.id, b.last_ip, b.last_seen_at
+                     FROM devices d
+                     INNER JOIN batch b
+                       ON d.id = b.id
+                      AND d.peer_id = b.peer_id
+                      AND d.peer_id_binding_version = b.binding_version
+                     WHERE d.last_seen_at IS NULL OR d.last_seen_at <= b.last_seen_at
+                     ORDER BY d.id ASC
+                     FOR NO KEY UPDATE OF d
+                 )
+                 UPDATE devices d
+                 SET last_ip = l.last_ip,
+                     last_seen_at = l.last_seen_at,
+                     updated_at = GREATEST(d.updated_at, l.last_seen_at)
+                 FROM locked l
+                 WHERE d.id = l.id",
             )
-            .bind(&entry.last_ip)
-            .bind(entry.last_seen_utc)
-            .bind(entry.last_seen_utc)
-            .bind(device_uuid)
-            .bind(&entry.peer_id)
-            .bind(binding.binding_version)
-            .bind(entry.last_seen_utc)
+            .bind(&ids)
+            .bind(&peer_ids)
+            .bind(&versions)
+            .bind(&last_ips)
+            .bind(&last_seens)
             .execute(&mut *tx)
             .await?;
             count += res.rows_affected() as usize;
@@ -722,6 +850,23 @@ impl PgStore {
             Some(s) if !s.trim().is_empty() => Some(parse_uuid(s, "device_group_id")?),
             _ => None,
         };
+        let mut tx = self.pool.begin().await?;
+        // P1-12: Pre-lock parent rows in strict L2 (users) -> L5 (device_groups) -> L6 (devices)
+        // order so concurrent user/group deletions never deadlock via FK triggers.
+        if let Some(uid) = owner_uid {
+            let _: Option<(Uuid,)> =
+                sqlx::query_as("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+                    .bind(uid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+        }
+        if let Some(gid) = group_uid {
+            let _: Option<(Uuid,)> =
+                sqlx::query_as("SELECT id FROM device_groups WHERE id = $1 FOR KEY SHARE")
+                    .bind(gid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+        }
         let res = sqlx::query(
             "UPDATE devices
              SET owner_user_id = $1, device_group_id = $2, alias = $3, status = $4, note = $5,
@@ -735,11 +880,14 @@ impl PgStore {
         .bind(note)
         .bind(now)
         .bind(peer_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         if res.rows_affected() == 0 {
+            tx.rollback().await?;
             return Err(StoreError::NotFound(format!("device {peer_id}")));
         }
+        crate::postgres::bump_device_identity_version_tx(&mut tx, now).await?;
+        tx.commit().await?;
         Ok(())
     }
 

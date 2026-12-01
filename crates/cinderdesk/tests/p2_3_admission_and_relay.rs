@@ -387,6 +387,7 @@ async fn verify_p2_3_full_suite(store: &Store) {
         force_relay: false,
         has_webrtc_offer: false,
         token: None,
+        allowed_credential_kind: cinder_core::AllowedCredentialKind::NativeOnly,
     };
     assert!(matches!(
         hook.admit(&corrupt_ctx).await,
@@ -499,6 +500,7 @@ async fn verify_p2_3_full_suite(store: &Store) {
             force_relay: false,
             has_webrtc_offer: false,
             token: token.map(ToOwned::to_owned),
+            allowed_credential_kind: cinder_core::AllowedCredentialKind::NativeOnly,
         };
         let h = hook.clone();
         async move { h.admit(&ctx).await }
@@ -662,6 +664,12 @@ async fn verify_p2_3_full_suite(store: &Store) {
         cancel: CancellationToken::new(),
         created_at: now,
         expires_at: now + Duration::from_secs(30),
+        leg_mode: cinder_core::RelayLegMode::NativeBoth,
+        session_correlation_id: None,
+        actor_user_id: None,
+        session_family_id: None,
+        oidc_identity_id: None,
+        oidc_provider_id: None,
     }));
     assert!(hub.mint_relay_ticket(RelayTicket {
         relay_uuid: uuid_b.clone(),
@@ -675,6 +683,12 @@ async fn verify_p2_3_full_suite(store: &Store) {
         cancel: CancellationToken::new(),
         created_at: now,
         expires_at: now + Duration::from_secs(30),
+        leg_mode: cinder_core::RelayLegMode::NativeBoth,
+        session_correlation_id: None,
+        actor_user_id: None,
+        session_family_id: None,
+        oidc_identity_id: None,
+        oidc_provider_id: None,
     }));
     assert!(hub.mint_relay_ticket(RelayTicket {
         relay_uuid: uuid_other.clone(),
@@ -688,6 +702,12 @@ async fn verify_p2_3_full_suite(store: &Store) {
         cancel: CancellationToken::new(),
         created_at: now,
         expires_at: now + Duration::from_secs(30),
+        leg_mode: cinder_core::RelayLegMode::NativeBoth,
+        session_correlation_id: None,
+        actor_user_id: None,
+        session_family_id: None,
+        oidc_identity_id: None,
+        oidc_provider_id: None,
     }));
 
     // Connect first relay leg for A (waits for peer)
@@ -851,6 +871,12 @@ async fn verify_p2_3_full_suite(store: &Store) {
         cancel: CancellationToken::new(),
         created_at: Instant::now(),
         expires_at: Instant::now() + Duration::from_secs(30),
+        leg_mode: cinder_core::RelayLegMode::NativeBoth,
+        session_correlation_id: None,
+        actor_user_id: None,
+        session_family_id: None,
+        oidc_identity_id: None,
+        oidc_provider_id: None,
     }));
     // CLI resets password directly in DB (ZERO emit_authz!) BEFORE Gate 3 read:
     let b_before = Arc::new(Barrier::new(2));
@@ -902,6 +928,12 @@ async fn verify_p2_3_full_suite(store: &Store) {
         cancel: CancellationToken::new(),
         created_at: Instant::now(),
         expires_at: Instant::now() + Duration::from_secs(30),
+        leg_mode: cinder_core::RelayLegMode::NativeBoth,
+        session_correlation_id: None,
+        actor_user_id: None,
+        session_family_id: None,
+        oidc_identity_id: None,
+        oidc_provider_id: None,
     }));
     let b_after = Arc::new(Barrier::new(2));
     barrier_hook.arm_after_reval(Arc::clone(&b_after));
@@ -1069,13 +1101,14 @@ async fn verify_p2_3_full_suite(store: &Store) {
             }
             "local_addr" => {
                 signal
-                    .handle_local_addr(
+                    .handle_local_addr_from(
                         LocalAddr {
                             socket_addr: Bytes::from(AddrMangle::encode(addr_f)),
                             id: "700010".to_owned(),
                             local_addr: Bytes::from(AddrMangle::encode(host_addr)),
                             ..Default::default()
                         },
+                        Some(host_addr),
                         true,
                     )
                     .await;
@@ -1132,6 +1165,12 @@ async fn verify_p2_3_full_suite(store: &Store) {
         cancel: CancellationToken::new(),
         created_at: Instant::now(),
         expires_at: Instant::now() + Duration::from_secs(30),
+        leg_mode: cinder_core::RelayLegMode::NativeBoth,
+        session_correlation_id: None,
+        actor_user_id: None,
+        session_family_id: None,
+        oidc_identity_id: None,
+        oidc_provider_id: None,
     }));
     set_setting(
         store,
@@ -1164,6 +1203,12 @@ async fn verify_p2_3_full_suite(store: &Store) {
         cancel: CancellationToken::new(),
         created_at: Instant::now(),
         expires_at: Instant::now() + Duration::from_millis(60),
+        leg_mode: cinder_core::RelayLegMode::NativeBoth,
+        session_correlation_id: None,
+        actor_user_id: None,
+        session_family_id: None,
+        oidc_identity_id: None,
+        oidc_provider_id: None,
     }));
     tokio::time::sleep(Duration::from_millis(90)).await;
     assert!(
@@ -1185,6 +1230,12 @@ async fn verify_p2_3_full_suite(store: &Store) {
         cancel: CancellationToken::new(),
         created_at: Instant::now(),
         expires_at: Instant::now() + Duration::from_secs(30),
+        leg_mode: cinder_core::RelayLegMode::NativeBoth,
+        session_correlation_id: None,
+        actor_user_id: None,
+        session_family_id: None,
+        oidc_identity_id: None,
+        oidc_provider_id: None,
     }));
     store
         .update_device_admin(

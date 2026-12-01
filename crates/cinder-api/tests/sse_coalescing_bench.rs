@@ -114,8 +114,15 @@ async fn req_full(
     if let Some(tok) = bearer {
         b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
     }
+    let mut has_ct = false;
     for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            has_ct = true;
+        }
         b = b.header(*k, *v);
+    }
+    if !body.is_empty() && !has_ct {
+        b = b.header(header::CONTENT_TYPE, "application/json");
     }
     let req = b.body(Body::from(body)).unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();

@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "1.0.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
@@ -24,7 +24,7 @@ cinder-signal = { path = "crates/cinder-signal" }
 cinder-store = { path = "crates/cinder-store" }
 
 argon2 = "0.5"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 blake2 = "0.10"
 bytes = "1"
@@ -53,14 +53,17 @@ rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+socket2 = "0.6"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "time", "uuid", "json", "migrate", "tls-rustls-ring-webpki"] }
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "serde", "serde-well-known"] }
+tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["limit", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 webpki-roots = "1"

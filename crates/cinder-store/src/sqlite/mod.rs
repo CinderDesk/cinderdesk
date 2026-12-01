@@ -110,6 +110,24 @@ fn sqlite_migrator() -> Migrator {
                     .into_sql_str(),
                 false,
             ),
+            Migration::new(
+                7,
+                Cow::Borrowed("p3_recovery_hashes_and_webclient_tokens"),
+                MigrationType::Simple,
+                include_str!(
+                    "../../../../migrations/sqlite/0007_p3_recovery_hashes_and_webclient_tokens.sql"
+                )
+                .into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                8,
+                Cow::Borrowed("v1_performance_indexes"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/sqlite/0008_v1_performance_indexes.sql")
+                    .into_sql_str(),
+                false,
+            ),
         ]),
         ..Migrator::DEFAULT
     }
@@ -185,7 +203,8 @@ impl SqliteStore {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5))
             .foreign_keys(true)
-            .pragma("temp_store", "MEMORY");
+            .pragma("temp_store", "MEMORY")
+            .pragma("journal_size_limit", "67108864");
 
         let write_pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -197,7 +216,8 @@ impl SqliteStore {
             .read_only(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5))
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .pragma("temp_store", "MEMORY");
 
         let read_pool = SqlitePoolOptions::new()
             .max_connections(4)

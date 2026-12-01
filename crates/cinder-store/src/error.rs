@@ -20,6 +20,13 @@ pub enum StoreError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    #[error("refresh family revoked: {message}")]
+    RefreshFamilyRevoked {
+        user_id: String,
+        family_ids: Vec<String>,
+        message: String,
+    },
+
     #[error("validation error: {0}")]
     Validation(String),
 

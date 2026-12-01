@@ -335,7 +335,11 @@ impl SqliteStore {
             .unwrap_or_else(|_| PasswordPolicy::default());
         let password_hash = if pre_user_count == 0 {
             validate_long_term_password(password, Some(trimmed), &policy)?;
-            Some(hash_password(password)?)
+            let pw_owned = password.to_owned();
+            let hashed = tokio::task::spawn_blocking(move || hash_password(&pw_owned))
+                .await
+                .map_err(|e| StoreError::Crypto(format!("password hashing failed: {e}")))??;
+            Some(hashed)
         } else {
             None
         };
@@ -379,8 +383,32 @@ impl SqliteStore {
         let password_hash = match password_hash {
             Some(h) => h,
             None => {
+                // Rare race where all users were deleted between pre-check and write lock:
+                // release the write transaction before running Argon2 on a blocking thread.
+                tx.rollback().await?;
                 validate_long_term_password(password, Some(trimmed), &policy)?;
-                hash_password(password)?
+                let pw_owned = password.to_owned();
+                let h = tokio::task::spawn_blocking(move || hash_password(&pw_owned))
+                    .await
+                    .map_err(|e| StoreError::Crypto(format!("password hashing failed: {e}")))??;
+                tx = self.begin_write().await?;
+                let tx_marker_recheck: Option<(String,)> =
+                    sqlx::query_as("SELECT key FROM system_settings WHERE key = ?")
+                        .bind(crate::sqlite::BOOTSTRAP_ADMIN_COMPLETED_KEY)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if tx_marker_recheck.is_some() {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                let (recheck_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if recheck_count > 0 {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                h
             }
         };
         let id = Uuid::now_v7().to_string();
@@ -478,6 +506,9 @@ impl SqliteStore {
     }
 
     pub async fn create_access_token(&self, input: CreateTokenInput) -> Result<String, StoreError> {
+        let peer_id = crate::models::validate_opt_peer_id(input.peer_id.as_deref())?;
+        let device_info_json =
+            crate::models::encode_audit_json_sqlite(input.device_info_json.as_deref());
         let id = Uuid::now_v7().to_string();
         let now = now_ms();
         let expires_at = dt_to_ms(input.expires_at);
@@ -510,9 +541,9 @@ impl SqliteStore {
         .bind(&input.user_id)
         .bind(&input.token_hash)
         .bind(&input.scope)
-        .bind(&input.peer_id)
+        .bind(peer_id)
         .bind(&input.device_uuid)
-        .bind(&input.device_info_json)
+        .bind(&device_info_json)
         .bind(&input.created_ip)
         .bind(now)
         .bind(expires_at)
@@ -548,9 +579,22 @@ impl SqliteStore {
              INNER JOIN users u ON u.id = t.user_id
              WHERE t.token_hash = ?
                AND t.scope = 'client'
+               AND t.client_kind = 'native'
                AND t.revoked_at IS NULL
                AND t.expires_at > ?
-               AND u.is_active = 1",
+               AND u.is_active = 1
+               AND (t.auth_method = 'oidc' OR u.must_change_password = 0)
+               AND (
+                   (t.auth_method != 'oidc' AND t.oidc_identity_id IS NULL)
+                   OR EXISTS (
+                       SELECT 1
+                       FROM user_identities ui
+                       INNER JOIN oidc_providers op ON op.id = ui.provider_id
+                       WHERE ui.id = t.oidc_identity_id
+                         AND ui.user_id = u.id
+                         AND op.is_enabled = 1
+                   )
+               )",
         )
         .bind(token_hash)
         .bind(now)

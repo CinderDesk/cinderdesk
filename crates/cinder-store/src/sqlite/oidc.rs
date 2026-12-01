@@ -594,8 +594,22 @@ impl SqliteStore {
         identity_id: &str,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<bool, StoreError> {
+        self.unlink_user_identity_guarded(user_id, identity_id, audit, None)
+            .await
+    }
+
+    pub async fn unlink_user_identity_guarded(
+        &self,
+        user_id: &str,
+        identity_id: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<bool, StoreError> {
         let now = now_ms();
         let mut tx = self.begin_write().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
 
         let u_row: Option<(Option<String>,)> =
             sqlx::query_as("SELECT password_hash FROM users WHERE id = ?")
@@ -754,6 +768,9 @@ impl SqliteStore {
             )));
         }
 
+        let peer_id = crate::models::validate_opt_peer_id(input.peer_id.as_deref())?;
+        let device_info_json =
+            crate::models::encode_audit_json_sqlite(input.device_info_json.as_deref());
         sqlx::query(
             "INSERT INTO oidc_auth_sessions (
                 code_hash, provider_id, state, nonce, pkce_verifier_enc,
@@ -768,9 +785,9 @@ impl SqliteStore {
         .bind(&input.state)
         .bind(&input.nonce)
         .bind(&pkce_enc)
-        .bind(&input.peer_id)
+        .bind(peer_id)
         .bind(&input.device_uuid)
-        .bind(&input.device_info_json)
+        .bind(&device_info_json)
         .bind(&input.flow_purpose)
         .bind(&input.browser_nonce_hash)
         .bind(&input.link_user_id)
@@ -975,8 +992,9 @@ impl SqliteStore {
         )
         .await?;
 
-        // F10: Atomically revoke any prior browser refresh family inside the same committing
-        // transaction so a failed OIDC login NEVER destroys the user's previous session.
+        // F10 + Reaudit #02: Atomically revoke any prior browser refresh family inside the same
+        // committing transaction and report revoked families so active WebClient sessions terminate.
+        let mut revoked_prev_families = None;
         if let Some(prev_hash) = prev_refresh_token_hash
             && prev_hash != new_refresh_token_hash
         {
@@ -988,7 +1006,7 @@ impl SqliteStore {
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((prev_id, prev_uid, prev_fam)) = prev {
-                Self::revoke_refresh_chain_tx(
+                let (_, families) = Self::revoke_refresh_chain_with_families_tx(
                     &mut tx,
                     &prev_id,
                     &prev_uid,
@@ -996,6 +1014,12 @@ impl SqliteStore {
                     now,
                 )
                 .await?;
+                if !families.is_empty() {
+                    revoked_prev_families = Some(crate::models::RevokedRefreshFamilies {
+                        user_id: prev_uid,
+                        family_ids: families,
+                    });
+                }
             }
         }
 
@@ -1006,6 +1030,7 @@ impl SqliteStore {
             oidc_identity_id: Some(identity_id),
             family_id: new_family_id,
             family_authenticated_at: now_dt,
+            revoked_prev_families,
         })
     }
 
@@ -1287,6 +1312,16 @@ impl SqliteStore {
             .bind(code_hash)
             .execute(&mut *tx)
             .await?;
+
+        // P2-13: Record client OIDC login timestamp on `users.last_login_at`.
+        sqlx::query(
+            "UPDATE users SET last_login_at = ?, updated_at = MAX(updated_at, ?) WHERE id = ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(&user.id)
+        .execute(&mut *tx)
+        .await?;
 
         let meta =
             serde_json::json!({ "provider_id": provider_id, "identity_id": iid }).to_string();

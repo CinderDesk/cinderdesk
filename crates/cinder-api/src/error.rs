@@ -41,6 +41,7 @@ impl From<StoreError> for ApiError {
         match err {
             StoreError::NotFound(m) => Self::NotFound(m),
             StoreError::Forbidden(m) => Self::Forbidden(m),
+            StoreError::RefreshFamilyRevoked { message, .. } => Self::Forbidden(message),
             StoreError::Conflict(m) => Self::Conflict(m),
             StoreError::Validation(m) => Self::BadRequest(m),
             StoreError::PayloadTooLarge(m) => Self::PayloadTooLarge(m),

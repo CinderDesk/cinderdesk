@@ -241,11 +241,7 @@ impl PgStore {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.pool.begin().await?;
         if let Some(guard) = actor_guard {
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))",
-            )
-            .execute(&mut *tx)
-            .await?;
+            crate::postgres::lock_admin_guard_tx(&mut tx).await?;
             Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
         }
         if updates.is_empty() {
@@ -296,11 +292,10 @@ impl PgStore {
     ) -> Result<AuthChallengeRecord, StoreError> {
         let id = Uuid::now_v7();
         let uid = parse_uuid(&input.user_id, "user_id")?;
+        let peer_id = crate::models::validate_opt_peer_id(input.peer_id.as_deref())?;
         let now = OffsetDateTime::now_utc();
-        let device_info_val: Option<Value> = input
-            .device_info_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
+        let device_info_val: Option<Value> =
+            crate::models::normalize_audit_json_value(input.device_info_json.as_deref());
 
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -314,7 +309,7 @@ impl PgStore {
         .bind(&input.token_hash)
         .bind(uid)
         .bind(input.expected_token_version)
-        .bind(&input.peer_id)
+        .bind(peer_id)
         .bind(&input.device_uuid)
         .bind(&device_info_val)
         .bind(input.expires_at)
@@ -502,7 +497,15 @@ impl PgStore {
         .await?;
 
         sqlx::query(
-            "UPDATE access_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
+            "WITH locked AS (
+                 SELECT id FROM access_tokens
+                 WHERE user_id = $2 AND revoked_at IS NULL
+                 ORDER BY id ASC
+                 FOR NO KEY UPDATE
+             )
+             UPDATE access_tokens t SET revoked_at = $1
+             FROM locked
+             WHERE t.id = locked.id",
         )
         .bind(now)
         .bind(uid)
@@ -556,11 +559,12 @@ impl PgStore {
             return Err(err);
         }
 
-        // R10: Atomically revoke prior browser refresh family right before commit.
+        // R10 + Reaudit #02: Atomically revoke prior browser refresh family right before commit.
+        let mut revoked_prev_families = None;
         if let (Some((prev_id, prev_uid, prev_fam)), Some(ref locked_key)) =
             (prev_hint, prev_lock_key)
         {
-            Self::revoke_refresh_chain_tx(
+            let (_, families) = Self::revoke_refresh_chain_with_families_tx(
                 &mut tx,
                 prev_id,
                 prev_uid,
@@ -569,6 +573,12 @@ impl PgStore {
                 now,
             )
             .await?;
+            if !families.is_empty() {
+                revoked_prev_families = Some(crate::models::RevokedRefreshFamilies {
+                    user_id: prev_uid.to_string(),
+                    family_ids: families,
+                });
+            }
         }
 
         tx.commit().await?;
@@ -578,6 +588,7 @@ impl PgStore {
             oidc_identity_id: None,
             family_id: new_family_id,
             family_authenticated_at: now,
+            revoked_prev_families,
         })
     }
 
@@ -646,7 +657,15 @@ impl PgStore {
         }
 
         sqlx::query(
-            "UPDATE access_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
+            "WITH locked AS (
+                 SELECT id FROM access_tokens
+                 WHERE user_id = $2 AND revoked_at IS NULL
+                 ORDER BY id ASC
+                 FOR NO KEY UPDATE
+             )
+             UPDATE access_tokens t SET revoked_at = $1
+             FROM locked
+             WHERE t.id = locked.id",
         )
         .bind(now)
         .bind(uid)
@@ -707,6 +726,7 @@ impl PgStore {
             oidc_identity_id: None,
             family_id: new_family_id,
             family_authenticated_at: now,
+            revoked_prev_families: None,
         })
     }
 
@@ -751,11 +771,7 @@ impl PgStore {
         };
         let mut tx = self.pool.begin().await?;
         if let Some(guard) = actor_guard {
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))",
-            )
-            .execute(&mut *tx)
-            .await?;
+            crate::postgres::lock_admin_guard_tx(&mut tx).await?;
             Self::lock_actor_and_target_users_pg_tx(&mut tx, guard, uid).await?;
         }
 
@@ -787,7 +803,15 @@ impl PgStore {
         .await?;
 
         sqlx::query(
-            "UPDATE access_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
+            "WITH locked AS (
+                 SELECT id FROM access_tokens
+                 WHERE user_id = $2 AND revoked_at IS NULL
+                 ORDER BY id ASC
+                 FOR NO KEY UPDATE
+             )
+             UPDATE access_tokens t SET revoked_at = $1
+             FROM locked
+             WHERE t.id = locked.id",
         )
         .bind(now)
         .bind(uid)
@@ -839,8 +863,27 @@ impl PgStore {
         };
 
         let oidc_family_alive = match (oidc_identity_id, family_id) {
-            (None, _) => true,
+            (None, None) => true,
             (Some(_), None) => false,
+            (None, Some(fid)) => {
+                let now = OffsetDateTime::now_utc();
+                let alive: Option<(i32,)> = sqlx::query_as(
+                    "SELECT 1
+                     FROM access_tokens t
+                     WHERE t.user_id = $1
+                       AND t.family_id = $2
+                       AND t.scope = 'admin_refresh'
+                       AND t.revoked_at IS NULL
+                       AND t.expires_at > $3
+                     LIMIT 1",
+                )
+                .bind(uid)
+                .bind(fid)
+                .bind(now)
+                .fetch_optional(&self.pool)
+                .await?;
+                alive.is_some()
+            }
             (Some(oid), Some(fid)) => {
                 if let Ok(oid_uuid) = Uuid::parse_str(oid.trim()) {
                     let now = OffsetDateTime::now_utc();
@@ -947,7 +990,11 @@ impl PgStore {
             None
         };
 
-        let has_device_acl = if policy_mode == AdmissionPolicyMode::StrictAcl
+        let need_acl_check = policy_mode == AdmissionPolicyMode::StrictAcl
+            || token_record
+                .as_ref()
+                .is_some_and(|tr| tr.client_kind == "webclient");
+        let has_device_acl = if need_acl_check
             && let (Some(dev), Some(tr)) = (device.as_ref(), token_record.as_ref())
             && dev.owner_user_id.as_deref() != Some(tr.user_id.as_str())
             && !matches!(tr.user_role.as_str(), "admin" | "operator")
@@ -1004,10 +1051,16 @@ impl PgStore {
             user_must_change_password: bool,
             auth_method: String,
             oidc_identity_id: Option<Uuid>,
+            oidc_provider_id: Option<Uuid>,
             oidc_provider_enabled: Option<bool>,
             token_revoked_at: Option<OffsetDateTime>,
             token_expires_at: Option<OffsetDateTime>,
             reported_peer_id: Option<String>,
+            client_kind: String,
+            session_family_id: Option<String>,
+            session_family_alive: bool,
+            bound_target_device_id: Option<Uuid>,
+            bound_target_binding_version: Option<i64>,
         }
         impl<'r> FromRow<'r, PgRow> for PgAdmissionRow {
             fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
@@ -1020,14 +1073,21 @@ impl PgStore {
                     user_must_change_password: row.try_get("user_must_change_password")?,
                     auth_method: row.try_get("auth_method")?,
                     oidc_identity_id: row.try_get("oidc_identity_id")?,
+                    oidc_provider_id: row.try_get("oidc_provider_id")?,
                     oidc_provider_enabled: row.try_get("oidc_provider_enabled")?,
                     token_revoked_at: row.try_get("token_revoked_at")?,
                     token_expires_at: row.try_get("token_expires_at")?,
                     reported_peer_id: row.try_get("reported_peer_id")?,
+                    client_kind: row.try_get("client_kind")?,
+                    session_family_id: row.try_get("session_family_id")?,
+                    session_family_alive: row.try_get("session_family_alive")?,
+                    bound_target_device_id: row.try_get("bound_target_device_id")?,
+                    bound_target_binding_version: row.try_get("bound_target_binding_version")?,
                 })
             }
         }
 
+        let now = OffsetDateTime::now_utc();
         let row: Option<PgAdmissionRow> = if where_by_id {
             let Ok(tok_uuid) = Uuid::parse_str(key.trim()) else {
                 return Ok(None);
@@ -1035,9 +1095,19 @@ impl PgStore {
             sqlx::query_as(
                 "SELECT t.id AS token_id, t.user_id, u.role AS user_role, u.is_active AS user_is_active,
                         u.token_version AS user_token_version, u.must_change_password AS user_must_change_password,
-                        t.auth_method, t.oidc_identity_id, p.is_enabled AS oidc_provider_enabled,
+                        t.auth_method, t.oidc_identity_id, ui.provider_id AS oidc_provider_id,
+                        p.is_enabled AS oidc_provider_enabled,
                         t.revoked_at AS token_revoked_at, t.expires_at AS token_expires_at,
-                        t.peer_id AS reported_peer_id
+                        t.peer_id AS reported_peer_id, t.client_kind, t.family_id AS session_family_id,
+                        EXISTS (
+                            SELECT 1 FROM access_tokens f
+                            WHERE f.user_id = t.user_id
+                              AND f.family_id = t.family_id
+                              AND f.scope = 'admin_refresh'
+                              AND f.revoked_at IS NULL
+                              AND (f.expires_at IS NULL OR f.expires_at > $2)
+                        ) AS session_family_alive,
+                        t.bound_target_device_id, t.bound_target_binding_version
                  FROM access_tokens t
                  INNER JOIN users u ON u.id = t.user_id
                  LEFT JOIN user_identities ui ON ui.id = t.oidc_identity_id AND ui.user_id = t.user_id
@@ -1045,15 +1115,26 @@ impl PgStore {
                  WHERE t.id = $1 AND t.scope = 'client'",
             )
             .bind(tok_uuid)
+            .bind(now)
             .fetch_optional(executor)
             .await?
         } else {
             sqlx::query_as(
                 "SELECT t.id AS token_id, t.user_id, u.role AS user_role, u.is_active AS user_is_active,
                         u.token_version AS user_token_version, u.must_change_password AS user_must_change_password,
-                        t.auth_method, t.oidc_identity_id, p.is_enabled AS oidc_provider_enabled,
+                        t.auth_method, t.oidc_identity_id, ui.provider_id AS oidc_provider_id,
+                        p.is_enabled AS oidc_provider_enabled,
                         t.revoked_at AS token_revoked_at, t.expires_at AS token_expires_at,
-                        t.peer_id AS reported_peer_id
+                        t.peer_id AS reported_peer_id, t.client_kind, t.family_id AS session_family_id,
+                        EXISTS (
+                            SELECT 1 FROM access_tokens f
+                            WHERE f.user_id = t.user_id
+                              AND f.family_id = t.family_id
+                              AND f.scope = 'admin_refresh'
+                              AND f.revoked_at IS NULL
+                              AND (f.expires_at IS NULL OR f.expires_at > $2)
+                        ) AS session_family_alive,
+                        t.bound_target_device_id, t.bound_target_binding_version
                  FROM access_tokens t
                  INNER JOIN users u ON u.id = t.user_id
                  LEFT JOIN user_identities ui ON ui.id = t.oidc_identity_id AND ui.user_id = t.user_id
@@ -1061,6 +1142,7 @@ impl PgStore {
                  WHERE t.token_hash = $1 AND t.scope = 'client'",
             )
             .bind(key)
+            .bind(now)
             .fetch_optional(executor)
             .await?
         };
@@ -1082,10 +1164,16 @@ impl PgStore {
             user_must_change_password: r.user_must_change_password,
             auth_method: r.auth_method,
             oidc_identity_id: r.oidc_identity_id.map(|u| u.to_string()),
+            oidc_provider_id: r.oidc_provider_id.map(|u| u.to_string()),
             oidc_identity_alive,
             token_revoked: r.token_revoked_at.is_some(),
             token_expires_at: r.token_expires_at,
             reported_peer_id: r.reported_peer_id,
+            client_kind: r.client_kind,
+            session_family_id: r.session_family_id,
+            session_family_alive: r.session_family_alive,
+            bound_target_device_id: r.bound_target_device_id.map(|u| u.to_string()),
+            bound_target_binding_version: r.bound_target_binding_version,
         }))
     }
 

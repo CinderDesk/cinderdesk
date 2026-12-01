@@ -1,6 +1,9 @@
 use crate::error::ApiError;
 use crate::extract::{ClientAuth, LenientJson, MaybeConnectInfo, extract_client_ip};
 use crate::oidc_client::build_oidc_authorization_url;
+use crate::rate_limit::{
+    MAX_LOGIN_PASSWORD_BYTES, MAX_LOGIN_USERNAME_BYTES, PasswordLoginRateLimiter,
+};
 use crate::server::{ApiState, api_not_found, apply_no_store_headers};
 use axum::Json;
 use axum::Router;
@@ -12,7 +15,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use cinder_core::{
     generate_opaque_token, generate_pkce_verifier, hash_token_sha256, pkce_s256_challenge,
-    verify_password,
 };
 use cinder_store::{
     AddAbPeerInput, AddressBookPeer, AddressBookProfile, AddressBookTag, AuthChallengePurpose,
@@ -145,11 +147,15 @@ struct LoginResponse {
 #[derive(Debug, Deserialize)]
 struct HeartbeatRequest {
     id: String,
+    #[serde(default)]
+    uuid: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SysinfoRequest {
     id: String,
+    #[serde(default)]
+    uuid: Option<String>,
     #[serde(default)]
     hostname: Option<String>,
     #[serde(default)]
@@ -504,8 +510,26 @@ async fn login_options(State(state): State<ApiState>) -> Result<Json<Vec<String>
 
 async fn oidc_auth(
     State(state): State<ApiState>,
+    headers: HeaderMap,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     LenientJson(req): LenientJson<ClientOidcAuthRequest>,
 ) -> Result<Response, ApiError> {
+    let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    let ip_key = crate::rate_limit::normalize_rate_limit_ip(client_ip.as_deref());
+    if state
+        .unauth_client_rate_limiter
+        .check_and_record(&ip_key)
+        .is_err()
+    {
+        return Err(ApiError::TooManyRequests(
+            "Too many OIDC requests from this IP; please retry later".to_owned(),
+        ));
+    }
+    if req.uuid.as_deref().is_some_and(|u| u.len() > 128) {
+        return Err(ApiError::BadRequest(
+            "uuid exceeds maximum length".to_owned(),
+        ));
+    }
     let public_web_url = state
         .config
         .public_web_url
@@ -547,7 +571,11 @@ async fn oidc_auth(
     let pkce_verifier = generate_pkce_verifier();
     let code_challenge = pkce_s256_challenge(&pkce_verifier);
     let device_uuid = decode_optional_uuid(req.uuid.as_deref());
-    let device_info_json = req.device_info.as_ref().map(Value::to_string);
+    let device_info_json = req
+        .device_info
+        .as_ref()
+        .map(Value::to_string)
+        .filter(|s| s.len() <= 4096);
     let expires_at = OffsetDateTime::now_utc() + Duration::seconds(CLIENT_OIDC_SESSION_TTL_SECS);
 
     state
@@ -868,7 +896,12 @@ async fn oidc_auth_query(
         )
             .into_response(),
         ClientOidcQueryOutcome::Failed(reason) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response()
+            debug!(reason = %reason, "client OIDC auth-query returned failure");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "OIDC authentication failed" })),
+            )
+                .into_response()
         }
         ClientOidcQueryOutcome::Expired => (
             StatusCode::BAD_REQUEST,
@@ -904,7 +937,11 @@ async fn login(
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let peer_id = validate_optional_peer_id(req.id, "peer id")?;
     let device_uuid = decode_optional_uuid(req.uuid.as_deref());
-    let device_info_json = req.device_info.as_ref().map(Value::to_string);
+    let device_info_json = req
+        .device_info
+        .as_ref()
+        .map(Value::to_string)
+        .filter(|s| s.len() <= 4096);
 
     // P2-5 Round 2: TOTP verification (`type: "email_code" | "tfa_code"` or non-empty `secret`).
     let secret_opt = req
@@ -1054,19 +1091,22 @@ async fn login(
         return Ok(resp);
     }
 
-    // Round 1: Username + Password authentication (N08: rate-limited + constant-time Argon2).
+    // Round 1: Username + Password authentication (N08 + P0-05: bounded + rate-limited + constant-time Argon2).
     let username = req.username.as_deref().map(str::trim).unwrap_or("");
     let password_plain = req.password.unwrap_or_default();
-    if username.is_empty() || password_plain.is_empty() {
+    if username.is_empty()
+        || password_plain.is_empty()
+        || username.len() > MAX_LOGIN_USERNAME_BYTES
+        || password_plain.len() > MAX_LOGIN_PASSWORD_BYTES
+    {
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_owned(),
         ));
     }
 
-    let username_norm = username.to_ascii_lowercase();
     let attempt_permit = match state
         .login_rate_limiter
-        .try_begin_attempt(&username_norm, client_ip.as_deref())
+        .try_begin_attempt(username, client_ip.as_deref())
     {
         Ok(permit) => permit,
         Err(retry_secs) => {
@@ -1095,17 +1135,17 @@ async fn login(
         ),
     };
 
-    let verified = match tokio::task::spawn_blocking(move || {
-        verify_password(&password_plain, &hash_to_verify)
-    })
+    let verified = match PasswordLoginRateLimiter::verify_password_with_login_permit(
+        password_plain,
+        hash_to_verify,
+        &attempt_permit,
+    )
     .await
     {
         Ok(v) => v,
         Err(e) => {
             attempt_permit.abort();
-            return Err(ApiError::Internal(format!(
-                "password verification task failed: {e}"
-            )));
+            return Err(ApiError::Internal(e));
         }
     };
 
@@ -1248,6 +1288,21 @@ async fn current_user(auth: ClientAuth) -> Json<UserPayload> {
 // Unattended Host Telemetry Handlers
 // ---------------------------------------------------------------------------
 
+fn cap_telemetry_opt(v: Option<String>) -> Option<String> {
+    const MAX_TELEMETRY_FIELD_BYTES: usize = 256;
+    clean_opt(v).map(|s| {
+        if s.len() <= MAX_TELEMETRY_FIELD_BYTES {
+            s
+        } else {
+            let mut end = MAX_TELEMETRY_FIELD_BYTES;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s[..end].to_owned()
+        }
+    })
+}
+
 async fn heartbeat(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -1259,13 +1314,25 @@ async fn heartbeat(
         return Err(ApiError::BadRequest("invalid peer id".to_owned()));
     }
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    let ip_key = crate::rate_limit::normalize_rate_limit_ip(client_ip.as_deref());
+    if state
+        .unauth_client_rate_limiter
+        .check_and_record(&ip_key)
+        .is_err()
+    {
+        return Err(ApiError::TooManyRequests(
+            "Too many heartbeat requests from this IP".to_owned(),
+        ));
+    }
 
-    // F03: Record HTTP telemetry only (`http_last_ip` / `http_last_seen_at`),
-    // never touching signaling identity (`hw_uuid`, `pk`, `last_ip`) or RuntimeHub online status.
-    state
-        .store
-        .update_heartbeat_telemetry(peer_id, client_ip.as_deref())
-        .await?;
+    // F03 + R2-P1-06: Only update an existing signaling-registered device matching `hw_uuid`;
+    // never insert ghost devices or overwrite telemetry without proving hardware UUID ownership.
+    if let Some(hw_uuid) = decode_optional_uuid(req.uuid.as_deref()) {
+        let _ = state
+            .store
+            .update_heartbeat_telemetry_verified(peer_id, &hw_uuid, client_ip.as_deref())
+            .await?;
+    }
     debug!(peer_id, "processed HTTP /api/heartbeat");
     Ok(Json(json!({})))
 }
@@ -1282,14 +1349,31 @@ async fn sysinfo(
     }
 
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
-    let hostname = clean_opt(req.hostname);
-    let os_username = clean_opt(req.username);
-    let os = clean_opt(req.os);
-    let cpu = clean_opt(req.cpu);
-    let memory = clean_opt(req.memory);
-    let client_version = clean_opt(req.version);
-    let mac = clean_opt(req.mac);
-    let platform = clean_opt(req.platform).or_else(|| os.as_deref().and_then(infer_platform));
+    let ip_key = crate::rate_limit::normalize_rate_limit_ip(client_ip.as_deref());
+    if state
+        .unauth_client_rate_limiter
+        .check_and_record(&ip_key)
+        .is_err()
+    {
+        return Err(ApiError::TooManyRequests(
+            "Too many sysinfo requests from this IP".to_owned(),
+        ));
+    }
+    // R2-P1-06: Require signaling-registered `hw_uuid` match so unauthenticated callers cannot
+    // insert ghost devices or overwrite online host metadata. Returning `"ID_NOT_FOUND"` matches
+    // upstream RustDesk `hbbs_http/sync.rs` (retains dirty flag and retries after `:21116` RegisterPk).
+    let Some(hw_uuid) = decode_optional_uuid(req.uuid.as_deref()) else {
+        return Ok((StatusCode::OK, "ID_NOT_FOUND"));
+    };
+    let hostname = cap_telemetry_opt(req.hostname);
+    let os_username = cap_telemetry_opt(req.username);
+    let os = cap_telemetry_opt(req.os);
+    let cpu = cap_telemetry_opt(req.cpu);
+    let memory = cap_telemetry_opt(req.memory);
+    let client_version = cap_telemetry_opt(req.version);
+    let mac = cap_telemetry_opt(req.mac);
+    let platform =
+        cap_telemetry_opt(req.platform).or_else(|| os.as_deref().and_then(infer_platform));
 
     // F02: Persist ONLY an explicit allowlist of non-sensitive telemetry fields into `info_json`.
     // Never serialize raw request JSON (which may carry `preset-address-book-password`).
@@ -1324,25 +1408,32 @@ async fn sysinfo(
         Some(Value::Object(sanitized_info).to_string())
     };
 
-    state
+    let matched = state
         .store
-        .update_sysinfo_telemetry(SysinfoTelemetry {
-            peer_id,
-            hostname,
-            os_username,
-            platform,
-            os,
-            cpu,
-            memory,
-            client_version,
-            mac_address: mac,
-            http_last_ip: client_ip,
-            info_json,
-        })
+        .update_sysinfo_telemetry_verified(
+            SysinfoTelemetry {
+                peer_id,
+                hostname,
+                os_username,
+                platform,
+                os,
+                cpu,
+                memory,
+                client_version,
+                mac_address: mac,
+                http_last_ip: client_ip,
+                info_json,
+            },
+            &hw_uuid,
+        )
         .await?;
 
     // Exact plain-text contract verified in RustDesk `src/hbbs_http/sync.rs:213`.
-    Ok((StatusCode::OK, "SYSINFO_UPDATED"))
+    if matched {
+        Ok((StatusCode::OK, "SYSINFO_UPDATED"))
+    } else {
+        Ok((StatusCode::OK, "ID_NOT_FOUND"))
+    }
 }
 
 async fn sysinfo_ver() -> (StatusCode, &'static str) {
@@ -1421,7 +1512,7 @@ async fn ab_personal(
 ) -> Result<Json<AbPersonalResponse>, ApiError> {
     let guid = state
         .store
-        .get_or_create_personal_ab(&auth.auth.user)
+        .get_or_create_personal_ab_with_guard(&auth.auth.user, Some(auth.write_guard()))
         .await?;
     Ok(Json(AbPersonalResponse { guid }))
 }
@@ -1477,7 +1568,7 @@ async fn ab_peer_add(
     }
     state
         .store
-        .add_ab_peer(
+        .add_ab_peer_guarded(
             &auth.auth.user,
             &guid,
             AddAbPeerInput {
@@ -1494,6 +1585,7 @@ async fn ab_peer_add(
                 note: req.note,
                 tags: req.tags.unwrap_or_default(),
             },
+            Some(auth.write_guard()),
         )
         .await?;
     // Official `ab_model.dart:2004` requires `200 OK` with an EMPTY body `""`.
@@ -1512,7 +1604,7 @@ async fn ab_peer_update(
     }
     state
         .store
-        .update_ab_peer(
+        .update_ab_peer_guarded(
             &auth.auth.user,
             &guid,
             UpdateAbPeerInput {
@@ -1529,6 +1621,7 @@ async fn ab_peer_update(
                 note: req.note,
                 tags: req.tags,
             },
+            Some(auth.write_guard()),
         )
         .await?;
     Ok((StatusCode::OK, ""))
@@ -1542,7 +1635,7 @@ async fn ab_peer_delete(
 ) -> Result<(StatusCode, &'static str), ApiError> {
     state
         .store
-        .delete_ab_peers(&auth.auth.user, &guid, &peer_ids)
+        .delete_ab_peers_guarded(&auth.auth.user, &guid, &peer_ids, Some(auth.write_guard()))
         .await?;
     Ok((StatusCode::OK, ""))
 }
@@ -1555,11 +1648,12 @@ async fn ab_tag_add(
 ) -> Result<(StatusCode, &'static str), ApiError> {
     state
         .store
-        .add_ab_tag(
+        .add_ab_tag_guarded(
             &auth.auth.user,
             &guid,
             &req.name,
             req.color.unwrap_or(DEFAULT_TAG_COLOR),
+            Some(auth.write_guard()),
         )
         .await?;
     Ok((StatusCode::OK, ""))
@@ -1573,7 +1667,13 @@ async fn ab_tag_rename(
 ) -> Result<(StatusCode, &'static str), ApiError> {
     state
         .store
-        .rename_ab_tag(&auth.auth.user, &guid, &req.old, &req.new)
+        .rename_ab_tag_guarded(
+            &auth.auth.user,
+            &guid,
+            &req.old,
+            &req.new,
+            Some(auth.write_guard()),
+        )
         .await?;
     Ok((StatusCode::OK, ""))
 }
@@ -1586,11 +1686,12 @@ async fn ab_tag_update(
 ) -> Result<(StatusCode, &'static str), ApiError> {
     state
         .store
-        .update_ab_tag_color(
+        .update_ab_tag_color_guarded(
             &auth.auth.user,
             &guid,
             &req.name,
             req.color.unwrap_or(DEFAULT_TAG_COLOR),
+            Some(auth.write_guard()),
         )
         .await?;
     Ok((StatusCode::OK, ""))
@@ -1604,7 +1705,7 @@ async fn ab_tag_delete(
 ) -> Result<(StatusCode, &'static str), ApiError> {
     state
         .store
-        .delete_ab_tags(&auth.auth.user, &guid, &names)
+        .delete_ab_tags_guarded(&auth.auth.user, &guid, &names, Some(auth.write_guard()))
         .await?;
     Ok((StatusCode::OK, ""))
 }
@@ -1745,8 +1846,21 @@ fn cap_audit_info_json(
 
 async fn audit_conn(
     State(state): State<ApiState>,
+    headers: HeaderMap,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     LenientJson(req): LenientJson<ConnAuditRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
+    let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    let ip_key = crate::rate_limit::normalize_rate_limit_ip(client_ip.as_deref());
+    if state
+        .unauth_client_rate_limiter
+        .check_and_record(&ip_key)
+        .is_err()
+    {
+        return Err(ApiError::TooManyRequests(
+            "Too many audit requests from this IP".to_owned(),
+        ));
+    }
     let target_peer_id = req.id.replace('\0', "").trim().to_owned();
     if target_peer_id.is_empty() || target_peer_id.len() > 100 {
         return Err(ApiError::BadRequest("invalid peer id".to_owned()));
@@ -1812,9 +1926,11 @@ async fn audit_conn(
         )));
     }
 
-    let inferred_mode = state
-        .hub
-        .infer_recent_transport_mode(&target_peer_id, source_ip.as_deref());
+    let inferred_mode = state.hub.infer_recent_transport_mode(
+        &target_peer_id,
+        source_ip.as_deref(),
+        source_peer_id.as_deref(),
+    );
 
     state
         .store
@@ -1842,8 +1958,21 @@ async fn audit_conn(
 
 async fn audit_file(
     State(state): State<ApiState>,
+    headers: HeaderMap,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     LenientJson(req): LenientJson<FileAuditRequest>,
 ) -> Result<(StatusCode, &'static str), ApiError> {
+    let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    let ip_key = crate::rate_limit::normalize_rate_limit_ip(client_ip.as_deref());
+    if state
+        .unauth_client_rate_limiter
+        .check_and_record(&ip_key)
+        .is_err()
+    {
+        return Err(ApiError::TooManyRequests(
+            "Too many audit requests from this IP".to_owned(),
+        ));
+    }
     let target_peer_id = req.id.replace('\0', "").trim().to_owned();
     if target_peer_id.is_empty() || target_peer_id.len() > 100 {
         return Err(ApiError::BadRequest("invalid peer id".to_owned()));
@@ -1906,8 +2035,12 @@ async fn audit_alarm(
 ) -> Result<(StatusCode, &'static str), ApiError> {
     let target_peer_id = validate_optional_peer_id(req.id, "peer id")?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
-    let rate_key = client_ip.as_deref().unwrap_or("unknown");
-    if state.alarm_rate_limiter.check_and_record(rate_key).is_err() {
+    let rate_key = crate::rate_limit::normalize_rate_limit_ip(client_ip.as_deref());
+    if state
+        .alarm_rate_limiter
+        .check_and_record(&rate_key)
+        .is_err()
+    {
         // M03: Drop rate-limited anonymous alarms silently with empty `200 OK` so official
         // clients behind shared NAT do not retry-storm, while preventing DB / export bloat.
         metrics::counter!(
@@ -1984,8 +2117,9 @@ async fn audit_alarm(
 // ---------------------------------------------------------------------------
 
 fn decode_optional_uuid(raw: Option<&str>) -> Option<Vec<u8>> {
+    // R2-P1-06: Cap raw client UUID string to <= 128 bytes across login/oidc/sysinfo/heartbeat/audits.
     let trimmed = raw?.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > 128 {
         return None;
     }
     BASE64_STD

@@ -1,8 +1,8 @@
 use crate::error::StoreError;
 use crate::models::{
-    CreateAdminRefreshInput, Device, DeviceSummaryCounts, ExpectedDeviceBinding, Page,
-    RotatedAdminSession, SecurityAuditInput, SecurityAuditRecord, UpdateDeviceAdminInput,
-    UpdateUserAdminInput, User,
+    CreateAdminRefreshInput, Device, DeviceSummaryCounts, ExpectedDeviceBinding,
+    IssueWebClientSessionInput, IssuedWebClientSession, Page, RotatedAdminSession,
+    SecurityAuditInput, SecurityAuditRecord, UpdateDeviceAdminInput, UpdateUserAdminInput, User,
 };
 use crate::postgres::devices::PgDeviceJoinedRow;
 use crate::postgres::{PgStore, is_pg_unique_violation, parse_uuid};
@@ -203,6 +203,24 @@ impl PgStore {
         input: CreateAdminRefreshInput,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(String, String), StoreError> {
+        let (id, fid, _) = self
+            .create_admin_refresh_session_with_revocations(input, audit)
+            .await?;
+        Ok((id, fid))
+    }
+
+    pub async fn create_admin_refresh_session_with_revocations(
+        &self,
+        input: CreateAdminRefreshInput,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<
+        (
+            String,
+            String,
+            Option<crate::models::RevokedRefreshFamilies>,
+        ),
+        StoreError,
+    > {
         let uid = parse_uuid(&input.user_id, "user_id")?;
         let oid_uuid = input
             .oidc_identity_id
@@ -297,11 +315,13 @@ impl PgStore {
             Self::insert_security_audit_tx(&mut tx, audit_input).await?;
         }
 
-        // R10: Atomically revoke prior browser refresh family right before commit.
+        // R10 + Reaudit #02: Atomically revoke prior browser refresh family right before commit
+        // and return the revoked `(user_id, family_ids)` so active WebClient sessions terminate.
+        let mut revoked_prev_families = None;
         if let (Some((prev_id, prev_uid, prev_fam)), Some(ref locked_key)) =
             (prev_hint, prev_lock_key)
         {
-            Self::revoke_refresh_chain_tx(
+            let (_, families) = Self::revoke_refresh_chain_with_families_tx(
                 &mut tx,
                 prev_id,
                 prev_uid,
@@ -310,22 +330,28 @@ impl PgStore {
                 now,
             )
             .await?;
+            if !families.is_empty() {
+                revoked_prev_families = Some(crate::models::RevokedRefreshFamilies {
+                    user_id: prev_uid.to_string(),
+                    family_ids: families,
+                });
+            }
         }
 
         tx.commit().await?;
-        Ok((id.to_string(), family_id))
+        Ok((id.to_string(), family_id, revoked_prev_families))
     }
 
     pub(crate) async fn lock_refresh_family_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         lock_id: &str,
     ) -> Result<(), StoreError> {
-        let family_lock_key = format!("cinderdesk:refresh_family:{lock_id}");
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(&family_lock_key)
-            .execute(&mut **tx)
-            .await?;
-        Ok(())
+        crate::postgres::pg_xact_lock_tx(
+            tx,
+            crate::postgres::PgXactLockNamespace::RefreshFamily,
+            lock_id,
+        )
+        .await
     }
 
     async fn collect_refresh_chain_pg_tx(
@@ -376,101 +402,127 @@ impl PgStore {
     }
 
     /// Acquires advisory locks on the initial family (and any pre-existing split historical
-    /// chain families) in ascending `BTreeSet` order BEFORE any L1/L2 row lock so concurrent
-    /// rotate, login, forced-password-change, OIDC callback, and logout transactions share one
-    /// global deadlock-free order: `refresh_family (ASC) -> L1 -> L2 -> access_tokens` (N02).
+    /// chain families) in strictly ascending `i64` advisory lock key order BEFORE any L1/L2 row
+    /// lock, looping to convergence (using a savepoint to re-order if a newly discovered family
+    /// has a smaller lock key than an already-held lock) (N02 + P1-11 + R2-P1-07).
     pub(crate) async fn lock_refresh_chain_families_pg_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         root_id: Uuid,
         user_id: Uuid,
         known_family_id: Option<&str>,
-    ) -> Result<String, StoreError> {
+    ) -> Result<BTreeSet<String>, StoreError> {
         let initial_lock_id = known_family_id
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| root_id.to_string());
-        let (_chain_ids, mut families) =
-            Self::collect_refresh_chain_pg_tx(tx, root_id, user_id).await?;
-        families.insert(initial_lock_id.clone());
-        for fam in &families {
-            Self::lock_refresh_family_tx(tx, fam).await?;
+        let mut locked: BTreeSet<String> = BTreeSet::new();
+        let mut locked_max_key: Option<i64> = None;
+        let mut discovered: BTreeSet<String> = BTreeSet::new();
+        discovered.insert(initial_lock_id);
+
+        sqlx::query("SAVEPOINT sp_refresh_chain_l05")
+            .execute(&mut **tx)
+            .await?;
+
+        loop {
+            let (_chain_ids, fresh_fams) =
+                Self::collect_refresh_chain_pg_tx(tx, root_id, user_id).await?;
+            discovered.extend(fresh_fams);
+            let mut pending: Vec<(i64, String)> = discovered
+                .iter()
+                .filter(|f| !locked.contains(*f))
+                .map(|f| (PgStore::refresh_family_lock_key(f), f.clone()))
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            // R2-P1-07: If convergence discovered a key strictly smaller than an already-held
+            // advisory lock, roll back to the savepoint (releasing held L0.5 locks cleanly) and
+            // re-acquire the full discovered set in strictly ascending `i64` key order!
+            if let (Some(max_held), Some((min_new, _))) = (locked_max_key, pending.first())
+                && *min_new < max_held
+            {
+                sqlx::query("ROLLBACK TO SAVEPOINT sp_refresh_chain_l05")
+                    .execute(&mut **tx)
+                    .await?;
+                locked.clear();
+                locked_max_key = None;
+                let mut all_sorted: Vec<(i64, String)> = discovered
+                    .iter()
+                    .map(|f| (PgStore::refresh_family_lock_key(f), f.clone()))
+                    .collect();
+                all_sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (key, fam) in all_sorted {
+                    Self::lock_refresh_family_tx(tx, &fam).await?;
+                    locked.insert(fam);
+                    locked_max_key = Some(key);
+                }
+                continue;
+            }
+            for (key, fam) in pending {
+                Self::lock_refresh_family_tx(tx, &fam).await?;
+                locked.insert(fam);
+                locked_max_key = Some(key);
+            }
         }
-        Ok(initial_lock_id)
+        sqlx::query("RELEASE SAVEPOINT sp_refresh_chain_l05")
+            .execute(&mut **tx)
+            .await?;
+        Ok(locked)
     }
 
     /// Revokes an admin refresh token family AND any verified `replaced_by_id` ancestor/descendant
-    /// chain strictly scoped to `(user_id, scope = 'admin_refresh')` while serializing on every
-    /// discovered family lock key in deterministic sorted order (R06 + N02).
-    pub(crate) async fn revoke_refresh_chain_tx(
+    /// chain strictly scoped to `(user_id, scope = 'admin_refresh')` using an `ORDER BY id ASC
+    /// FOR NO KEY UPDATE` CTE without acquiring any `L0.5` advisory locks after `L1/L2` (R06 + N02 + P1-11).
+    pub(crate) async fn revoke_refresh_chain_with_families_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         root_id: Uuid,
         user_id: Uuid,
         known_family_id: Option<&str>,
-        already_locked_id: &str,
+        already_locked_families: &BTreeSet<String>,
         now: OffsetDateTime,
-    ) -> Result<u64, StoreError> {
-        let mut locked: HashSet<String> = HashSet::new();
-        locked.insert(already_locked_id.to_owned());
-
-        let (mut chain_ids, mut families) =
+    ) -> Result<(u64, Vec<String>), StoreError> {
+        let (chain_ids, mut families) =
             Self::collect_refresh_chain_pg_tx(tx, root_id, user_id).await?;
         if let Some(fam) = known_family_id {
             families.insert(fam.to_owned());
         }
+        families.extend(already_locked_families.iter().cloned());
 
-        // Acquire advisory locks on any newly discovered distinct family IDs in sorted order
-        // (`families` is a `BTreeSet`, and we sort explicitly for clarity), then re-scan once
-        // under those locks so no concurrent descendant rotation slips through under READ COMMITTED.
-        let mut extra_locks: Vec<String> = families
-            .iter()
-            .filter(|f| !locked.contains(*f))
-            .cloned()
-            .collect();
-        extra_locks.sort();
-        if !extra_locks.is_empty() {
-            for fam in &extra_locks {
-                Self::lock_refresh_family_tx(tx, fam).await?;
-                locked.insert(fam.clone());
-            }
-            let (fresh_ids, fresh_fams) =
-                Self::collect_refresh_chain_pg_tx(tx, root_id, user_id).await?;
-            chain_ids.extend(fresh_ids);
-            families.extend(fresh_fams);
-        }
-
-        let mut affected = 0u64;
-        if !families.is_empty() {
-            let fam_list: Vec<String> = families.into_iter().collect();
-            affected += sqlx::query(
-                "UPDATE access_tokens SET revoked_at = $1
-                 WHERE family_id = ANY($2)
-                   AND user_id = $3
-                   AND scope = 'admin_refresh'
-                   AND revoked_at IS NULL",
-            )
-            .bind(now)
-            .bind(&fam_list)
-            .bind(user_id)
-            .execute(&mut **tx)
-            .await?
-            .rows_affected();
-        }
+        let fam_list: Vec<String> = families.into_iter().collect();
         let id_list: Vec<Uuid> = chain_ids.into_iter().collect();
-        if !id_list.is_empty() {
-            affected += sqlx::query(
-                "UPDATE access_tokens SET revoked_at = $1
-                 WHERE id = ANY($2)
-                   AND user_id = $3
-                   AND scope = 'admin_refresh'
-                   AND revoked_at IS NULL",
+        let affected = if fam_list.is_empty() && id_list.is_empty() {
+            0
+        } else {
+            sqlx::query(
+                "WITH doomed AS (
+                     SELECT id
+                     FROM access_tokens
+                     WHERE user_id = $2
+                       AND revoked_at IS NULL
+                       AND (
+                           (family_id = ANY($3)
+                            AND (scope = 'admin_refresh'
+                                 OR (scope = 'client' AND client_kind = 'webclient')))
+                           OR (id = ANY($4) AND scope = 'admin_refresh')
+                       )
+                     ORDER BY id ASC
+                     FOR NO KEY UPDATE
+                 )
+                 UPDATE access_tokens t
+                 SET revoked_at = $1
+                 FROM doomed d
+                 WHERE t.id = d.id",
             )
             .bind(now)
-            .bind(&id_list)
             .bind(user_id)
+            .bind(&fam_list)
+            .bind(&id_list)
             .execute(&mut **tx)
             .await?
-            .rows_affected();
-        }
-        Ok(affected)
+            .rows_affected()
+        };
+        Ok((affected, fam_list))
     }
 
     pub async fn rotate_admin_refresh_token(
@@ -488,6 +540,10 @@ impl PgStore {
         )
         .await
         .map(|s| s.user)
+        .map_err(|e| match e {
+            StoreError::RefreshFamilyRevoked { message, .. } => StoreError::Forbidden(message),
+            other => other,
+        })
     }
 
     pub async fn rotate_admin_refresh_session(
@@ -520,7 +576,8 @@ impl PgStore {
             return Err(StoreError::NotFound("refresh token not found".to_owned()));
         };
 
-        let initial_lock_id = Self::lock_refresh_chain_families_pg_tx(
+        // L0.5 -> L1 -> L2: Lock refresh chain families to convergence BEFORE L1/L2.
+        let locked_families = Self::lock_refresh_chain_families_pg_tx(
             &mut tx,
             hint_id,
             hint_user_id,
@@ -579,19 +636,21 @@ impl PgStore {
         };
 
         if tok.revoked_at.is_some() || tok.replaced_by_id.is_some() {
-            Self::revoke_refresh_chain_tx(
+            let (_, revoked_families) = Self::revoke_refresh_chain_with_families_tx(
                 &mut tx,
                 tok.id,
                 tok.user_id,
                 tok.family_id.as_deref(),
-                &initial_lock_id,
+                &locked_families,
                 now,
             )
             .await?;
             tx.commit().await?;
-            return Err(StoreError::Forbidden(
-                "refresh token reuse detected; session family revoked".to_owned(),
-            ));
+            return Err(StoreError::RefreshFamilyRevoked {
+                user_id: tok.user_id.to_string(),
+                family_ids: revoked_families,
+                message: "refresh token reuse detected; session family revoked".to_owned(),
+            });
         }
 
         if tok.expires_at <= now {
@@ -609,50 +668,58 @@ impl PgStore {
             return Err(StoreError::Forbidden("user no longer exists".to_owned()));
         };
         if !user_row.is_active {
-            Self::revoke_refresh_chain_tx(
+            let (_, revoked_families) = Self::revoke_refresh_chain_with_families_tx(
                 &mut tx,
                 tok.id,
                 tok.user_id,
                 tok.family_id.as_deref(),
-                &initial_lock_id,
+                &locked_families,
                 now,
             )
             .await?;
             tx.commit().await?;
-            return Err(StoreError::Forbidden("user account is disabled".to_owned()));
+            return Err(StoreError::RefreshFamilyRevoked {
+                user_id: tok.user_id.to_string(),
+                family_ids: revoked_families,
+                message: "user account is disabled".to_owned(),
+            });
         }
 
         // P2-2: Password-origin refresh sessions MUST be revoked when `must_change_password = true`.
         if tok.auth_method == "password" && user_row.must_change_password {
-            Self::revoke_refresh_chain_tx(
+            let (_, revoked_families) = Self::revoke_refresh_chain_with_families_tx(
                 &mut tx,
                 tok.id,
                 tok.user_id,
                 tok.family_id.as_deref(),
-                &initial_lock_id,
+                &locked_families,
                 now,
             )
             .await?;
             tx.commit().await?;
-            return Err(StoreError::Forbidden(
-                "password change required; session family revoked".to_owned(),
-            ));
+            return Err(StoreError::RefreshFamilyRevoked {
+                user_id: tok.user_id.to_string(),
+                family_ids: revoked_families,
+                message: "password change required; session family revoked".to_owned(),
+            });
         }
 
         if tok.auth_method == "oidc" && (!oidc_provider_enabled || tok.oidc_identity_id.is_none()) {
-            Self::revoke_refresh_chain_tx(
+            let (_, revoked_families) = Self::revoke_refresh_chain_with_families_tx(
                 &mut tx,
                 tok.id,
                 tok.user_id,
                 tok.family_id.as_deref(),
-                &initial_lock_id,
+                &locked_families,
                 now,
             )
             .await?;
             tx.commit().await?;
-            return Err(StoreError::Forbidden(
-                "OIDC identity or provider is no longer active".to_owned(),
-            ));
+            return Err(StoreError::RefreshFamilyRevoked {
+                user_id: tok.user_id.to_string(),
+                family_ids: revoked_families,
+                message: "OIDC identity or provider is no longer active".to_owned(),
+            });
         }
 
         // D1a: Validate RFC 3339 wire formattability BEFORE consuming or rotating the old refresh
@@ -685,11 +752,18 @@ impl PgStore {
                      JOIN ancestors a ON t.replaced_by_id = a.id::text
                      WHERE t.user_id = $2
                        AND t.scope = 'admin_refresh'
+                 ),
+                 locked AS (
+                     SELECT id FROM access_tokens
+                     WHERE id IN (SELECT id FROM ancestors)
+                       AND family_id IS NULL
+                     ORDER BY id ASC
+                     FOR NO KEY UPDATE
                  )
-                 UPDATE access_tokens
+                 UPDATE access_tokens t
                  SET family_id = $3
-                 WHERE id IN (SELECT id FROM ancestors)
-                   AND family_id IS NULL",
+                 FROM locked
+                 WHERE t.id = locked.id",
             )
             .bind(tok.id)
             .bind(tok.user_id)
@@ -738,13 +812,18 @@ impl PgStore {
             oidc_identity_id: tok.oidc_identity_id.map(|u| u.to_string()),
             family_id,
             family_authenticated_at,
+            revoked_prev_families: None,
         })
     }
 
-    pub async fn revoke_admin_refresh_family_by_hash(
+    /// P1-11: Strict 8-level lock order `L0.5 (converged refresh_family ASC) -> L1 (oidc_providers
+    /// FOR KEY SHARE ASC) -> L2 (users FOR SHARE) -> access_tokens (ORDER BY id ASC FOR NO KEY UPDATE)`
+    /// preventing `40P01` deadlocks against concurrent OIDC provider deletion, identity unlinking,
+    /// password reset, and refresh rotation.
+    async fn revoke_admin_refresh_family_by_hash_inner(
         &self,
         token_hash: &str,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<(Uuid, u64, Vec<String>)>, StoreError> {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.pool.begin().await?;
         let hint: Option<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
@@ -757,35 +836,63 @@ impl PgStore {
 
         let Some((id, user_id, family_id)) = hint else {
             tx.rollback().await?;
-            return Ok(false);
+            return Ok(None);
         };
 
-        // N02 / R06: Serialize family revocation with any in-flight cross-generation rotation,
-        // re-read `family_id` inside the lock, and walk verified `replaced_by_id` chains strictly
-        // within `(user_id, scope = 'admin_refresh')` while locking any discovered family keys.
-        let initial_lock_id =
+        // L0.5: Converged advisory locks on all reachable refresh families (ASC).
+        let locked_families =
             Self::lock_refresh_chain_families_pg_tx(&mut tx, id, user_id, family_id.as_deref())
                 .await?;
 
+        // L1: Pre-lock any OIDC providers linked to this user FOR KEY SHARE in ASC id order
+        // so concurrent `delete_oidc_provider_guarded` / `unlink_user_identity_guarded`
+        // (`ON DELETE SET NULL` on `access_tokens`) can never invert lock order.
+        let _: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT p.id
+             FROM oidc_providers p
+             WHERE p.id IN (SELECT provider_id FROM user_identities WHERE user_id = $1)
+             ORDER BY p.id ASC
+             FOR KEY SHARE OF p",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        // L2: Lock user row FOR SHARE before touching `access_tokens`.
+        let _: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM users WHERE id = $1 FOR SHARE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
         let current_family_id: Option<String> =
-            sqlx::query_scalar("SELECT family_id FROM access_tokens WHERE id = $1 FOR UPDATE")
+            sqlx::query_scalar("SELECT family_id FROM access_tokens WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?
                 .flatten();
 
         let effective_family = current_family_id.or(family_id);
-        let affected = Self::revoke_refresh_chain_tx(
+        let (affected, families) = Self::revoke_refresh_chain_with_families_tx(
             &mut tx,
             id,
             user_id,
             effective_family.as_deref(),
-            &initial_lock_id,
+            &locked_families,
             now,
         )
         .await?;
         tx.commit().await?;
-        Ok(affected > 0)
+        Ok(Some((user_id, affected, families)))
+    }
+
+    pub async fn revoke_admin_refresh_family_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .revoke_admin_refresh_family_by_hash_inner(token_hash)
+            .await?
+            .is_some_and(|(_, affected, _)| affected > 0))
     }
 
     pub async fn count_users(&self) -> Result<u64, StoreError> {
@@ -803,18 +910,20 @@ impl PgStore {
     ) -> Result<Page<User>, StoreError> {
         let pagination = crate::resolve_pagination(current, page_size, 200);
 
-        let search_pat = search
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", normalize_identifier(s)));
+        let search_pat = search.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            format!(
+                "%{}%",
+                crate::models::escape_like_literal(&normalize_identifier(s))
+            )
+        });
 
         let (total, rows) = match search_pat {
             Some(pat) => {
                 let (t,): (i64,) = sqlx::query_as(
                     "SELECT COUNT(*) FROM users
-                     WHERE username_norm LIKE $1
-                        OR COALESCE(email_norm, '') LIKE $2
-                        OR LOWER(COALESCE(display_name, '')) LIKE $3",
+                     WHERE username_norm LIKE $1 ESCAPE '\\'
+                        OR COALESCE(email_norm, '') LIKE $2 ESCAPE '\\'
+                        OR LOWER(COALESCE(display_name, '')) LIKE $3 ESCAPE '\\'",
                 )
                 .bind(&pat)
                 .bind(&pat)
@@ -831,9 +940,9 @@ impl PgStore {
                     "SELECT ",
                     sql_user_cols!(),
                     " FROM users
-                     WHERE username_norm LIKE $1
-                        OR COALESCE(email_norm, '') LIKE $2
-                        OR LOWER(COALESCE(display_name, '')) LIKE $3
+                     WHERE username_norm LIKE $1 ESCAPE '\\'
+                        OR COALESCE(email_norm, '') LIKE $2 ESCAPE '\\'
+                        OR LOWER(COALESCE(display_name, '')) LIKE $3 ESCAPE '\\'
                      ORDER BY username_norm ASC
                      LIMIT $4 OFFSET $5"
                 ))
@@ -877,9 +986,152 @@ impl PgStore {
         })
     }
 
+    /// Acquires `L1` (`oidc_providers FOR KEY SHARE`) for an OIDC actor guard when `L0.5` has
+    /// already been acquired (N09 + P1-04).
+    pub(crate) async fn lock_actor_oidc_l1_pg_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        guard: crate::models::ActorAuthGuard<'_>,
+        already_locked_provider: Option<Uuid>,
+    ) -> Result<(), StoreError> {
+        if let Some(oid) = guard.oidc_identity_id {
+            if guard.session_family_id.is_none() {
+                return Err(StoreError::Forbidden(
+                    "OIDC session missing family identifier; please sign in again".to_owned(),
+                ));
+            }
+            let Ok(actor_uid) = Uuid::parse_str(guard.user_id.trim()) else {
+                return Err(StoreError::Forbidden("account no longer exists".to_owned()));
+            };
+            let Ok(oid_uuid) = Uuid::parse_str(oid.trim()) else {
+                return Err(StoreError::Forbidden(
+                    "OIDC session or provider has been revoked; please sign in again".to_owned(),
+                ));
+            };
+            let prov_id: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT provider_id FROM user_identities WHERE id = $1 AND user_id = $2",
+            )
+            .bind(oid_uuid)
+            .bind(actor_uid)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((pid,)) = prov_id else {
+                return Err(StoreError::Forbidden(
+                    "OIDC session or provider has been revoked; please sign in again".to_owned(),
+                ));
+            };
+            if already_locked_provider != Some(pid) {
+                let enabled: Option<(bool,)> = sqlx::query_as(
+                    "SELECT is_enabled FROM oidc_providers WHERE id = $1 FOR KEY SHARE",
+                )
+                .bind(pid)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if !matches!(enabled, Some((true,))) {
+                    return Err(StoreError::Forbidden(
+                        "OIDC session or provider has been revoked; please sign in again"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Acquires `L0.5` (`refresh_family` advisory lock) and `L1` (`oidc_providers FOR KEY SHARE`)
+    /// for `guard` BEFORE any `L2 users` row lock so all guarded writes obey the strict 8-level
+    /// acyclic lock hierarchy (`L0 -> L0.5 -> L1 -> L2 -> ... -> leaf`, N09 + P1-04).
+    pub(crate) async fn lock_actor_pre_l2_pg_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        guard: crate::models::ActorAuthGuard<'_>,
+        already_locked_provider: Option<Uuid>,
+    ) -> Result<(), StoreError> {
+        if let Some(fid) = guard.session_family_id {
+            Self::lock_refresh_family_tx(tx, fid).await?;
+        }
+        Self::lock_actor_oidc_l1_pg_tx(tx, guard, already_locked_provider).await
+    }
+
+    /// Verifies leaf `user_identities` / `oidc_providers` / `access_tokens` family liveness after
+    /// `L0.5`, `L1`, and `L2` locks are already held (N09 + P1-04).
+    pub(crate) async fn verify_actor_session_leaf_pg_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        actor_uid: Uuid,
+        guard: crate::models::ActorAuthGuard<'_>,
+    ) -> Result<(), StoreError> {
+        let now = OffsetDateTime::now_utc();
+        match (guard.oidc_identity_id, guard.session_family_id) {
+            (Some(_), None) => {
+                return Err(StoreError::Forbidden(
+                    "OIDC session missing family identifier; please sign in again".to_owned(),
+                ));
+            }
+            (Some(oid), Some(fid)) => {
+                let Ok(oid_uuid) = Uuid::parse_str(oid.trim()) else {
+                    return Err(StoreError::Forbidden(
+                        "OIDC session or provider has been revoked; please sign in again"
+                            .to_owned(),
+                    ));
+                };
+                let alive: Option<(i32,)> = sqlx::query_as(
+                    "SELECT 1
+                     FROM user_identities ui
+                     INNER JOIN oidc_providers p ON p.id = ui.provider_id
+                     INNER JOIN access_tokens t
+                       ON t.user_id = ui.user_id
+                      AND t.oidc_identity_id = ui.id
+                      AND t.family_id = $1
+                     WHERE ui.id = $2
+                       AND ui.user_id = $3
+                       AND p.is_enabled = TRUE
+                       AND t.scope = 'admin_refresh'
+                       AND t.revoked_at IS NULL
+                       AND t.expires_at > $4
+                     LIMIT 1",
+                )
+                .bind(fid)
+                .bind(oid_uuid)
+                .bind(actor_uid)
+                .bind(now)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if alive.is_none() {
+                    return Err(StoreError::Forbidden(
+                        "OIDC session or provider has been revoked; please sign in again"
+                            .to_owned(),
+                    ));
+                }
+            }
+            (None, Some(fid)) => {
+                let alive: Option<(i32,)> = sqlx::query_as(
+                    "SELECT 1
+                     FROM access_tokens t
+                     WHERE t.user_id = $1
+                       AND t.family_id = $2
+                       AND t.scope = 'admin_refresh'
+                       AND t.revoked_at IS NULL
+                       AND t.expires_at > $3
+                     LIMIT 1",
+                )
+                .bind(actor_uid)
+                .bind(fid)
+                .bind(now)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if alive.is_none() {
+                    return Err(StoreError::Forbidden(
+                        "session family has been revoked; please sign in again".to_owned(),
+                    ));
+                }
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
     /// Locks `L2 users (id = actor_uid) FOR KEY SHARE` and verifies live `(is_active, role,
-    /// token_version)` inside an active PostgreSQL write transaction (R01).
-    pub(crate) async fn verify_actor_guard_pg_tx(
+    /// token_version)` plus session/OIDC leaf liveness when the caller has ALREADY acquired
+    /// `L0.5`/`L1` locks in canonical order.
+    pub(crate) async fn verify_actor_guard_l2_and_leaf_pg_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         guard: crate::models::ActorAuthGuard<'_>,
     ) -> Result<Uuid, StoreError> {
@@ -903,12 +1155,23 @@ impl PgStore {
         if !guard.allowed_roles.contains(&role.as_str()) {
             return Err(StoreError::Forbidden("insufficient permissions".to_owned()));
         }
+        Self::verify_actor_session_leaf_pg_tx(tx, actor_uid, guard).await?;
         Ok(actor_uid)
     }
 
-    /// Locks `(actor_uid, target_uid)` in canonical `L2 users (id ASC)` order (`actor_uid FOR KEY
-    /// SHARE`, `target_uid FOR UPDATE`, or a single `FOR UPDATE` when equal) and verifies the
-    /// live actor guard before the caller reads or mutates `target_uid` (R01).
+    /// Full standalone actor guard (`L0.5 -> L1 -> L2 -> leaf`) for write transactions that have
+    /// not yet acquired `L1`/`L2` locks (R01 + N09).
+    pub(crate) async fn verify_actor_guard_pg_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        guard: crate::models::ActorAuthGuard<'_>,
+    ) -> Result<Uuid, StoreError> {
+        Self::lock_actor_pre_l2_pg_tx(tx, guard, None).await?;
+        Self::verify_actor_guard_l2_and_leaf_pg_tx(tx, guard).await
+    }
+
+    /// Locks `(actor_uid, target_uid)` in canonical `L0.5 -> L1 -> L2 users (id ASC)` order
+    /// (`actor_uid FOR KEY SHARE`, `target_uid FOR UPDATE`, or a single `FOR UPDATE` when equal)
+    /// and verifies the live actor guard before the caller reads or mutates `target_uid` (R01 + N09).
     pub(crate) async fn lock_actor_and_target_users_pg_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         guard: crate::models::ActorAuthGuard<'_>,
@@ -917,6 +1180,7 @@ impl PgStore {
         let Ok(actor_uid) = Uuid::parse_str(guard.user_id.trim()) else {
             return Err(StoreError::Forbidden("account no longer exists".to_owned()));
         };
+        Self::lock_actor_pre_l2_pg_tx(tx, guard, None).await?;
         if actor_uid == target_uid {
             let row: Option<(bool, String, i64)> = sqlx::query_as(
                 "SELECT is_active, role, token_version FROM users WHERE id = $1 FOR UPDATE",
@@ -935,10 +1199,11 @@ impl PgStore {
             if !guard.allowed_roles.contains(&role.as_str()) {
                 return Err(StoreError::Forbidden("insufficient permissions".to_owned()));
             }
+            Self::verify_actor_session_leaf_pg_tx(tx, actor_uid, guard).await?;
             return Ok(());
         }
         if actor_uid < target_uid {
-            Self::verify_actor_guard_pg_tx(tx, guard).await?;
+            Self::verify_actor_guard_l2_and_leaf_pg_tx(tx, guard).await?;
             let _: Option<(Uuid,)> =
                 sqlx::query_as("SELECT id FROM users WHERE id = $1 FOR UPDATE")
                     .bind(target_uid)
@@ -950,7 +1215,7 @@ impl PgStore {
                     .bind(target_uid)
                     .fetch_optional(&mut **tx)
                     .await?;
-            Self::verify_actor_guard_pg_tx(tx, guard).await?;
+            Self::verify_actor_guard_l2_and_leaf_pg_tx(tx, guard).await?;
         }
         Ok(())
     }
@@ -984,9 +1249,7 @@ impl PgStore {
         let mut tx = self.pool.begin().await?;
 
         // Serialize admin-role / active-admin invariant checks across concurrent mutations.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))")
-            .execute(&mut *tx)
-            .await?;
+        crate::postgres::lock_admin_guard_tx(&mut tx).await?;
 
         if let Some(guard) = actor_guard {
             Self::lock_actor_and_target_users_pg_tx(&mut tx, guard, uid).await?;
@@ -1150,8 +1413,15 @@ impl PgStore {
 
         if bump_token_version {
             sqlx::query(
-                "UPDATE access_tokens SET revoked_at = $1
-                 WHERE user_id = $2 AND revoked_at IS NULL",
+                "WITH locked AS (
+                     SELECT id FROM access_tokens
+                     WHERE user_id = $2 AND revoked_at IS NULL
+                     ORDER BY id ASC
+                     FOR NO KEY UPDATE
+                 )
+                 UPDATE access_tokens t SET revoked_at = $1
+                 FROM locked
+                 WHERE t.id = locked.id",
             )
             .bind(now)
             .bind(uid)
@@ -1212,9 +1482,7 @@ impl PgStore {
             return Err(StoreError::NotFound(format!("user {user_id}")));
         };
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))")
-            .execute(&mut *tx)
-            .await?;
+        crate::postgres::lock_admin_guard_tx(&mut tx).await?;
 
         if let Some(guard) = actor_guard {
             Self::lock_actor_and_target_users_pg_tx(&mut tx, guard, uid).await?;
@@ -1477,10 +1745,12 @@ impl PgStore {
             parse_uuid(&principal.user_id, "principal.user_id")?
         };
 
-        let search_pat = search
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_lowercase()));
+        let search_pat = search.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            format!(
+                "%{}%",
+                crate::models::escape_like_literal(&s.to_lowercase())
+            )
+        });
         let status_filter = status
             .map(str::trim)
             .filter(|s| matches!(*s, "approved" | "pending" | "blocked"));
@@ -1501,13 +1771,13 @@ impl PgStore {
                AND ($3::text IS NULL OR d.status = $3)
                AND (
                    $4::text IS NULL
-                   OR LOWER(d.peer_id) LIKE $4
-                   OR LOWER(COALESCE(d.alias, '')) LIKE $4
-                   OR LOWER(COALESCE(d.hostname, '')) LIKE $4
-                   OR LOWER(COALESCE(d.os_username, '')) LIKE $4
-                   OR LOWER(COALESCE(d.last_ip, '')) LIKE $4
-                   OR LOWER(COALESCE(d.http_last_ip, '')) LIKE $4
-                   OR LOWER(COALESCE(d.os, '')) LIKE $4
+                   OR LOWER(d.peer_id) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.alias, '')) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.hostname, '')) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.os_username, '')) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.last_ip, '')) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.http_last_ip, '')) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.os, '')) LIKE $4 ESCAPE '\\'
                )",
         )
         .bind(is_op)
@@ -1547,13 +1817,13 @@ impl PgStore {
                AND ($3::text IS NULL OR d.status = $3)
                AND (
                    $4::text IS NULL
-                   OR LOWER(d.peer_id) LIKE $4
-                   OR LOWER(COALESCE(d.alias, '')) LIKE $4
-                   OR LOWER(COALESCE(d.hostname, '')) LIKE $4
-                   OR LOWER(COALESCE(d.os_username, '')) LIKE $4
-                   OR LOWER(COALESCE(d.last_ip, '')) LIKE $4
-                   OR LOWER(COALESCE(d.http_last_ip, '')) LIKE $4
-                   OR LOWER(COALESCE(d.os, '')) LIKE $4
+                   OR LOWER(d.peer_id) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.alias, '')) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.hostname, '')) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.os_username, '')) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.last_ip, '')) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.http_last_ip, '')) LIKE $4 ESCAPE '\\'
+                   OR LOWER(COALESCE(d.os, '')) LIKE $4 ESCAPE '\\'
                )
              ORDER BY COALESCE(d.last_seen_at, d.http_last_seen_at, d.created_at) DESC, d.peer_id ASC
              LIMIT $5 OFFSET $6",
@@ -1573,6 +1843,105 @@ impl PgStore {
         })
     }
 
+    /// Verifies either an Admin JWT `ActorAuthGuard` (`L0.5 -> L1 -> L2 -> leaf`) or a live
+    /// native RustDesk Client API bearer token (`L1 -> L2 -> access_tokens FOR SHARE`) inside the
+    /// active PostgreSQL write transaction (audit #04).
+    pub(crate) async fn verify_write_guard_pg_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        guard: crate::models::WriteAuthGuard<'_>,
+    ) -> Result<(), StoreError> {
+        match guard {
+            crate::models::WriteAuthGuard::Admin(admin_guard) => {
+                let _ = Self::verify_actor_guard_pg_tx(tx, admin_guard).await?;
+                Ok(())
+            }
+            crate::models::WriteAuthGuard::ClientToken {
+                user_id,
+                token_hash,
+            } => {
+                let expected_uid = parse_uuid(user_id, "user_id")?;
+                // Lightweight pre-read hint for lock ordering (L1 oidc_providers -> L2 users -> access_tokens).
+                let hint: Option<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as(
+                    "SELECT id, user_id, auth_method, oidc_identity_id
+                     FROM access_tokens
+                     WHERE token_hash = $1 AND scope = 'client' AND client_kind = 'native'",
+                )
+                .bind(token_hash)
+                .fetch_optional(&mut **tx)
+                .await?;
+                let Some((tok_id, tok_uid, auth_method, oidc_identity_id)) = hint else {
+                    return Err(StoreError::Forbidden(
+                        "client access token is invalid or revoked".to_owned(),
+                    ));
+                };
+                if tok_uid != expected_uid {
+                    return Err(StoreError::Forbidden(
+                        "client access token is invalid or revoked".to_owned(),
+                    ));
+                }
+                // L1: Lock OIDC provider FOR KEY SHARE if OIDC-origin token.
+                if auth_method == "oidc" {
+                    let Some(oid) = oidc_identity_id else {
+                        return Err(StoreError::Forbidden(
+                            "OIDC identity or provider is disabled".to_owned(),
+                        ));
+                    };
+                    let prov: Option<(bool,)> = sqlx::query_as(
+                        "SELECT p.is_enabled
+                         FROM user_identities ui
+                         INNER JOIN oidc_providers p ON p.id = ui.provider_id
+                         WHERE ui.id = $1 AND ui.user_id = $2
+                         FOR KEY SHARE OF p",
+                    )
+                    .bind(oid)
+                    .bind(tok_uid)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                    if !matches!(prov, Some((true,))) {
+                        return Err(StoreError::Forbidden(
+                            "OIDC identity or provider is disabled".to_owned(),
+                        ));
+                    }
+                }
+                // L2: Lock user FOR KEY SHARE.
+                let u_row: Option<(bool, bool)> = sqlx::query_as(
+                    "SELECT is_active, must_change_password FROM users WHERE id = $1 FOR KEY SHARE",
+                )
+                .bind(tok_uid)
+                .fetch_optional(&mut **tx)
+                .await?;
+                let Some((is_active, must_change_pw)) = u_row else {
+                    return Err(StoreError::Forbidden("account no longer exists".to_owned()));
+                };
+                if !is_active || (auth_method == "password" && must_change_pw) {
+                    return Err(StoreError::Forbidden(
+                        "client access token is revoked, expired, or account disabled".to_owned(),
+                    ));
+                }
+                // Leaf: Lock access_tokens row FOR SHARE and verify live unrevoked & unexpired.
+                let tok_row: Option<(Option<OffsetDateTime>, Option<OffsetDateTime>)> =
+                    sqlx::query_as(
+                        "SELECT expires_at, revoked_at FROM access_tokens WHERE id = $1 FOR SHARE",
+                    )
+                    .bind(tok_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                let now = OffsetDateTime::now_utc();
+                let Some((expires_at, revoked_at)) = tok_row else {
+                    return Err(StoreError::Forbidden(
+                        "client access token is invalid or revoked".to_owned(),
+                    ));
+                };
+                if revoked_at.is_some() || expires_at.is_some_and(|exp| exp <= now) {
+                    return Err(StoreError::Forbidden(
+                        "client access token is revoked, expired, or account disabled".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub async fn update_device_admin(
         &self,
         peer_id: &str,
@@ -1585,13 +1954,25 @@ impl PgStore {
         Ok((device, prev_owner))
     }
 
-    /// Updates a device in strict 7-level deadlock-free lock order:
-    /// `L2 users (id ASC FOR KEY SHARE) -> L5 device_groups (id ASC FOR SHARE) -> L6 devices (FOR UPDATE OF d)`.
-    /// Never back-locks L5 or L2 while holding L6; retries up to 3 times if concurrent
-    /// ownership/group changes move the device outside the pre-locked set, then returns `409 Conflict`.
     pub async fn update_device_with_principal(
         &self,
         principal: Option<&Principal>,
+        peer_id: &str,
+        input: UpdateDeviceAdminInput,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<(Device, Option<String>, Option<String>), StoreError> {
+        self.update_device_with_principal_guarded(principal, None, peer_id, input, audit)
+            .await
+    }
+
+    /// Updates a device in strict 8-level deadlock-free lock order:
+    /// `L0.5 refresh_family -> L1 oidc_providers -> L2 users (id ASC FOR KEY SHARE) -> L5 device_groups (id ASC FOR SHARE) -> L6 devices (FOR UPDATE OF d)`.
+    /// Never back-locks L5 or L2 while holding L6; retries up to 3 times if concurrent
+    /// ownership/group changes move the device outside the pre-locked set, then returns `409 Conflict`.
+    pub async fn update_device_with_principal_guarded(
+        &self,
+        principal: Option<&Principal>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
         peer_id: &str,
         input: UpdateDeviceAdminInput,
         audit: Option<SecurityAuditInput<'_>>,
@@ -1603,6 +1984,10 @@ impl PgStore {
                 parse_uuid(&p.user_id, "principal.user_id")?,
                 p.token_version,
             )),
+            None => None,
+        };
+        let guard_actor_uid: Option<Uuid> = match actor_guard {
+            Some(g) => Some(parse_uuid(g.user_id, "actor_guard.user_id")?),
             None => None,
         };
         let requested_owner_uid_res: Result<Option<Uuid>, StoreError> =
@@ -1625,6 +2010,11 @@ impl PgStore {
                 .fetch_optional(&self.pool)
                 .await?;
         let Some((mut hint_owner, mut hint_group)) = hint else {
+            if let Some(guard) = actor_guard {
+                let mut tx = self.pool.begin().await?;
+                Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
+                tx.rollback().await?;
+            }
             return Err(StoreError::NotFound(format!("device {peer_id}")));
         };
 
@@ -1632,10 +2022,18 @@ impl PgStore {
             let now = OffsetDateTime::now_utc();
             let mut tx = self.pool.begin().await?;
 
+            // L0.5 -> L1 before L2 users.
+            if let Some(guard) = actor_guard {
+                Self::lock_actor_pre_l2_pg_tx(&mut tx, guard, None).await?;
+            }
+
             // L2: Lock all involved users in id ASC order with FOR KEY SHARE.
             let mut user_ids = BTreeSet::new();
             if let Some((actor_uid, _)) = actor_check {
                 user_ids.insert(actor_uid);
+            }
+            if let Some(g_uid) = guard_actor_uid {
+                user_ids.insert(g_uid);
             }
             if let Some(u) = hint_owner {
                 user_ids.insert(u);
@@ -1657,6 +2055,24 @@ impl PgStore {
             } else {
                 HashMap::new()
             };
+
+            if let (Some(guard), Some(g_uid)) = (actor_guard, guard_actor_uid) {
+                let Some((is_active, live_role, live_tv)) = locked_user_rows.get(&g_uid) else {
+                    tx.rollback().await?;
+                    return Err(StoreError::Forbidden("account no longer exists".to_owned()));
+                };
+                if !*is_active || *live_tv != guard.expected_token_version {
+                    tx.rollback().await?;
+                    return Err(StoreError::Forbidden(
+                        "account status or credentials changed; please sign in again".to_owned(),
+                    ));
+                }
+                if !guard.allowed_roles.contains(&live_role.as_str()) {
+                    tx.rollback().await?;
+                    return Err(StoreError::Forbidden("insufficient permissions".to_owned()));
+                }
+                Self::verify_actor_session_leaf_pg_tx(&mut tx, g_uid, guard).await?;
+            }
 
             let actor_live_regular_uid: Option<Uuid> = if let Some((actor_uid, expected_tv)) =
                 actor_check
@@ -1983,6 +2399,228 @@ impl PgStore {
         Ok((res.rows_affected() > 0, prev_owner.map(|u| u.to_string())))
     }
 
+    /// P3-2: Single `READ COMMITTED` PostgreSQL write transaction following strict 8-level lock
+    /// order (`L0.5 refresh_family -> L1 oidc_providers -> L2 users`) to atomically verify live
+    /// session/OIDC liveness, device `approved` status & immutable binding, and strict Web ACL,
+    /// then insert a `client_kind = 'webclient'` token + `webclient.session_issued` security audit.
+    pub async fn issue_webclient_session_guarded(
+        &self,
+        guard: &crate::models::ActorAuthGuard<'_>,
+        input: IssueWebClientSessionInput,
+    ) -> Result<IssuedWebClientSession, StoreError> {
+        let Some(family_id) = guard.session_family_id.filter(|s| !s.trim().is_empty()) else {
+            return Err(StoreError::Forbidden(
+                "Web session missing refresh family identifier".to_owned(),
+            ));
+        };
+        let now = OffsetDateTime::now_utc();
+        let mut tx = self.pool.begin().await?;
+        // Audit #17: Explicitly enforce READ COMMITTED (resilient to custom PG default_transaction_isolation)
+        // and evaluate device metadata + ACL membership in a single atomic MVCC SQL statement below.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+
+        // L0.5 (refresh_family) -> L1 (oidc_providers) -> L2 (users) + leaf verification
+        let actor_uid = Self::verify_actor_guard_pg_tx(&mut tx, *guard).await?;
+        let actor_row: Option<(String, String)> =
+            sqlx::query_as("SELECT role, username FROM users WHERE id = $1")
+                .bind(actor_uid)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((actor_role_str, actor_username)) = actor_row else {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden("account no longer exists".to_owned()));
+        };
+        let Some(actor_role) = cinder_core::Role::parse(&actor_role_str) else {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden("invalid actor role".to_owned()));
+        };
+
+        let oidc_identity_uuid = guard
+            .oidc_identity_id
+            .and_then(|s| Uuid::parse_str(s.trim()).ok());
+        let oidc_provider_id: Option<String> = if let Some(oid_uuid) = oidc_identity_uuid {
+            let pid: Option<Uuid> = sqlx::query_scalar(
+                "SELECT provider_id FROM user_identities WHERE id = $1 AND user_id = $2",
+            )
+            .bind(oid_uuid)
+            .bind(actor_uid)
+            .fetch_optional(&mut *tx)
+            .await?;
+            pid.map(|u| u.to_string())
+        } else {
+            None
+        };
+
+        type PgDevRow = (
+            Uuid,
+            i64,
+            String,
+            Option<Uuid>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<String>,
+            bool,
+        );
+        let dev: Option<PgDevRow> = sqlx::query_as(
+            "SELECT d.id, d.peer_id_binding_version, d.status, d.owner_user_id,
+                    d.pk, d.hostname, d.platform,
+                    EXISTS (
+                        SELECT 1
+                        FROM device_group_acls a
+                        WHERE d.device_group_id IS NOT NULL
+                          AND a.device_group_id = d.device_group_id
+                          AND (
+                              (a.principal_type = 'user' AND a.principal_id = $2)
+                              OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                                  SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $2
+                              ))
+                          )
+                    ) AS has_device_acl
+             FROM devices d
+             WHERE d.peer_id = $1",
+        )
+        .bind(&input.target_peer_id)
+        .bind(actor_uid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let is_privileged = matches!(
+            actor_role,
+            cinder_core::Role::Admin | cinder_core::Role::Operator
+        );
+        let Some((
+            dev_uuid,
+            binding_version,
+            status,
+            owner_uid,
+            pk_opt,
+            hostname,
+            platform,
+            has_device_acl,
+        )) = dev
+        else {
+            tx.rollback().await?;
+            // P0-07: Prevent unprivileged Role::User from enumerating peer_id existence.
+            if is_privileged {
+                return Err(StoreError::NotFound("Target device not found".to_owned()));
+            }
+            return Err(StoreError::Forbidden(
+                "Access denied by device ACL policy".to_owned(),
+            ));
+        };
+
+        // P0-07: Strict Web Client ACL MUST run BEFORE revealing approval or public-key state.
+        let acl_allowed = is_privileged || owner_uid == Some(actor_uid) || has_device_acl;
+        if !acl_allowed {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "Access denied by device ACL policy".to_owned(),
+            ));
+        }
+
+        if status != "approved" {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "Target device is not approved".to_owned(),
+            ));
+        }
+        let Some(pk) = pk_opt.filter(|bytes| bytes.len() == 32) else {
+            tx.rollback().await?;
+            return Err(StoreError::Validation(
+                "Target device does not have a valid 32-byte public key".to_owned(),
+            ));
+        };
+
+        let token_uuid = Uuid::now_v7();
+        let token_id = token_uuid.to_string();
+        let dev_id = dev_uuid.to_string();
+        let auth_method = if oidc_identity_uuid.is_some() {
+            "oidc"
+        } else {
+            "password"
+        };
+        sqlx::query(
+            "INSERT INTO access_tokens (
+                id, user_id, token_hash, scope, family_id, auth_method, oidc_identity_id,
+                created_ip, last_used_at, expires_at, created_at,
+                client_kind, bound_target_peer_id, bound_target_device_id, bound_target_binding_version
+             ) VALUES ($1, $2, $3, 'client', $4, $5, $6, $7, $8, $9, $10, 'webclient', $11, $12, $13)",
+        )
+        .bind(token_uuid)
+        .bind(actor_uid)
+        .bind(&input.token_hash)
+        .bind(family_id)
+        .bind(auth_method)
+        .bind(oidc_identity_uuid)
+        .bind(&input.client_ip)
+        .bind(now)
+        .bind(input.expires_at)
+        .bind(now)
+        .bind(&input.target_peer_id)
+        .bind(dev_uuid)
+        .bind(binding_version)
+        .execute(&mut *tx)
+        .await?;
+
+        let meta = serde_json::json!({
+            "session_correlation_id": input.session_correlation_id.to_string(),
+            "device_id": dev_id,
+            "binding_version": binding_version,
+            "token_id": token_id,
+        })
+        .to_string();
+        Self::insert_security_audit_tx(
+            &mut tx,
+            SecurityAuditInput {
+                event_type: "webclient.session_issued",
+                actor_user_id: Some(guard.user_id),
+                actor_username: Some(&actor_username),
+                actor_ip: Some(&input.client_ip),
+                target_type: Some("device"),
+                target_id: Some(&input.target_peer_id),
+                metadata_json: Some(&meta),
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(IssuedWebClientSession {
+            token_id,
+            actor_user_id: guard.user_id.to_owned(),
+            actor_role,
+            actor_token_version: guard.expected_token_version,
+            oidc_identity_id: guard.oidc_identity_id.map(str::to_owned),
+            oidc_provider_id,
+            session_family_id: family_id.to_owned(),
+            target_peer_id: input.target_peer_id,
+            target_binding: PeerBinding {
+                device_id: dev_id,
+                binding_version,
+            },
+            target_pk: pk,
+            target_hostname: hostname,
+            target_platform: platform,
+        })
+    }
+
+    pub async fn revoke_admin_refresh_family_by_hash_with_info(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(String, Vec<String>)>, StoreError> {
+        let Some((user_id, affected, families)) = self
+            .revoke_admin_refresh_family_by_hash_inner(token_hash)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if (affected > 0 || !families.is_empty()) && !families.is_empty() {
+            Ok(Some((user_id.to_string(), families)))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub async fn list_security_audits(
         &self,
         event_type: Option<&str>,
@@ -1993,12 +2631,14 @@ impl PgStore {
             match event_type.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(et) => {
                     sqlx::query_as(
-                        "SELECT id, event_type, actor_user_id, actor_username, actor_ip,
-                            target_type, target_id, metadata_json, created_at
-                     FROM security_audit_logs
-                     WHERE event_type = $1
-                     ORDER BY created_at DESC
-                     LIMIT $2",
+                        "SELECT a.id, a.event_type, a.actor_user_id, a.actor_username,
+                                u.username AS resolved_actor_username, a.actor_ip,
+                                a.target_type, a.target_id, a.metadata_json, a.created_at
+                         FROM security_audit_logs a
+                         LEFT JOIN users u ON u.id::text = a.actor_user_id
+                         WHERE a.event_type = $1
+                         ORDER BY a.created_at DESC, a.id DESC
+                         LIMIT $2",
                     )
                     .bind(et)
                     .bind(limit)
@@ -2007,11 +2647,13 @@ impl PgStore {
                 }
                 None => {
                     sqlx::query_as(
-                        "SELECT id, event_type, actor_user_id, actor_username, actor_ip,
-                            target_type, target_id, metadata_json, created_at
-                     FROM security_audit_logs
-                     ORDER BY created_at DESC
-                     LIMIT $1",
+                        "SELECT a.id, a.event_type, a.actor_user_id, a.actor_username,
+                                u.username AS resolved_actor_username, a.actor_ip,
+                                a.target_type, a.target_id, a.metadata_json, a.created_at
+                         FROM security_audit_logs a
+                         LEFT JOIN users u ON u.id::text = a.actor_user_id
+                         ORDER BY a.created_at DESC, a.id DESC
+                         LIMIT $1",
                     )
                     .bind(limit)
                     .fetch_all(&self.pool)

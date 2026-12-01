@@ -502,13 +502,23 @@ fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_forbidden_ipv4(mapped);
+    // Block all IPv4-mapped IPv6 (`::ffff:0:0/96`) in OIDC outbound SSRF checks — legitimate
+    // public AAAA records never use `::ffff:0:0/96`, and blocking the entire prefix closes
+    // parser/dual-stack SSRF bypasses.
+    if ip.to_ipv4_mapped().is_some() {
+        return true;
     }
     let segs = ip.segments();
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // IPv4-translated SIIT addresses ::ffff:0:0:0/96 (RFC 2765)
+        || (segs[0] == 0
+            && segs[1] == 0
+            && segs[2] == 0
+            && segs[3] == 0
+            && segs[4] == 0xFFFF
+            && segs[5] == 0)
         // Deprecated IPv4-compatible addresses ::/96 (RFC 4291)
         || (segs[0] == 0
             && segs[1] == 0

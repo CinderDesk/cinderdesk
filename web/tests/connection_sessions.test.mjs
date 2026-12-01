@@ -52,9 +52,9 @@ test("merges client_report lifecycle rows and folds sub-1KB race-probe relays in
       action: "close",
       source_peer_id: null,
       source_name: null,
-      source_ip: "221.0.76.231",
+      source_ip: "198.51.100.42",
       target_peer_id: "185669937",
-      target_hostname: "niedemac-mini",
+      target_hostname: "workstation-alpha",
       target_platform: "macOS",
       actor_display: "Anonymous",
       relay_mode: "relay",
@@ -73,9 +73,9 @@ test("merges client_report lifecycle rows and folds sub-1KB race-probe relays in
       action: "close",
       source_peer_id: null,
       source_name: null,
-      source_ip: "221.0.76.231",
+      source_ip: "198.51.100.42",
       target_peer_id: "185669937",
-      target_hostname: "niedemac-mini",
+      target_hostname: "workstation-alpha",
       target_platform: "macOS",
       actor_display: "Anonymous",
       relay_mode: "relay",
@@ -94,7 +94,7 @@ test("merges client_report lifecycle rows and folds sub-1KB race-probe relays in
       action: "new",
       source_peer_id: null,
       source_name: null,
-      source_ip: "221.0.76.231",
+      source_ip: "198.51.100.42",
       target_peer_id: "185669937",
       actor_display: "Anonymous",
       relay_mode: "unknown",
@@ -113,9 +113,9 @@ test("merges client_report lifecycle rows and folds sub-1KB race-probe relays in
       action: "new",
       source_peer_id: null,
       source_name: null,
-      source_ip: "221.0.76.231",
+      source_ip: "198.51.100.42",
       target_peer_id: "185669937",
-      target_hostname: "niedemac-mini",
+      target_hostname: "workstation-alpha",
       target_platform: "macOS",
       actor_display: "Anonymous",
       relay_mode: "webrtc",
@@ -133,11 +133,11 @@ test("merges client_report lifecycle rows and folds sub-1KB race-probe relays in
       conn_type: 0,
       action: null,
       source_peer_id: "271429826",
-      source_hostname: "niedemacbook-pro",
+      source_hostname: "laptop-beta",
       source_name: "Administrator",
       source_ip: null,
       target_peer_id: "185669937",
-      target_hostname: "niedemac-mini",
+      target_hostname: "workstation-alpha",
       target_platform: "macOS",
       actor_display: "admin",
       relay_mode: "webrtc",
@@ -174,10 +174,10 @@ test("merges client_report lifecycle rows and folds sub-1KB race-probe relays in
   assert.equal(s.status, "closed");
   assert.equal(s.transportMode, "webrtc");
   assert.equal(s.sourcePeerId, "271429826");
-  assert.equal(s.sourceHostname, "niedemacbook-pro");
-  assert.equal(s.sourceIp, "221.0.76.231");
+  assert.equal(s.sourceHostname, "laptop-beta");
+  assert.equal(s.sourceIp, "198.51.100.42");
   assert.equal(s.targetPeerId, "185669937");
-  assert.equal(s.targetHostname, "niedemac-mini");
+  assert.equal(s.targetHostname, "workstation-alpha");
   assert.equal(s.targetPlatform, "macOS");
   assert.equal(s.durationMs, 615090);
   assert.equal(s.bytesTx, null);
@@ -200,9 +200,9 @@ test("classifies substantive relay traffic as relay and preserves byte counts", 
       action: "close",
       source_peer_id: null,
       source_name: null,
-      source_ip: "221.0.76.231",
+      source_ip: "198.51.100.42",
       target_peer_id: "185669937",
-      target_hostname: "niedemac-mini",
+      target_hostname: "workstation-alpha",
       target_platform: "macOS",
       actor_display: "Anonymous",
       relay_mode: "relay",
@@ -220,11 +220,11 @@ test("classifies substantive relay traffic as relay and preserves byte counts", 
       conn_type: 0,
       action: "close",
       source_peer_id: "271429826",
-      source_hostname: "niedemacbook-pro",
+      source_hostname: "laptop-beta",
       source_name: "Administrator",
-      source_ip: "221.0.76.231",
+      source_ip: "198.51.100.42",
       target_peer_id: "185669937",
-      target_hostname: "niedemac-mini",
+      target_hostname: "workstation-alpha",
       target_platform: "macOS",
       actor_display: "admin",
       relay_mode: "unknown",
@@ -345,7 +345,7 @@ test("R12: short <=1KB relay probe with unknown client relay_mode stays unknown 
       action: "close",
       source_peer_id: "271429826",
       source_name: "nie",
-      source_ip: "119.180.16.85",
+      source_ip: "203.0.113.85",
       target_peer_id: "185669937",
       actor_display: "admin",
       relay_mode: "unknown",
@@ -364,7 +364,7 @@ test("R12: short <=1KB relay probe with unknown client relay_mode stays unknown 
       action: "close",
       source_peer_id: null,
       source_name: null,
-      source_ip: "119.180.16.85",
+      source_ip: "203.0.113.85",
       target_peer_id: "185669937",
       actor_display: "Anonymous",
       relay_mode: "relay",
@@ -399,7 +399,7 @@ test("A07: observed_* signaling hints keep transportMode unknown and never infla
       action: "close",
       source_peer_id: "271429826",
       source_name: "nie",
-      source_ip: "119.180.16.85",
+      source_ip: "203.0.113.85",
       target_peer_id: "185669937",
       actor_display: "admin",
       relay_mode: "observed_webrtc",
@@ -418,7 +418,7 @@ test("A07: observed_* signaling hints keep transportMode unknown and never infla
       action: "close",
       source_peer_id: "271429826",
       source_name: "nie",
-      source_ip: "119.180.16.85",
+      source_ip: "203.0.113.85",
       target_peer_id: "185669937",
       actor_display: "admin",
       relay_mode: "observed_udp",
@@ -643,7 +643,7 @@ test("A07 CHECK-safe schema: relay_mode=unknown + observed_signaling field keeps
       action: "close",
       source_peer_id: "271429826",
       source_name: "nie",
-      source_ip: "119.180.16.85",
+      source_ip: "203.0.113.85",
       target_peer_id: "185669937",
       actor_display: "admin",
       relay_mode: "unknown",
@@ -663,7 +663,7 @@ test("A07 CHECK-safe schema: relay_mode=unknown + observed_signaling field keeps
       action: "close",
       source_peer_id: "271429826",
       source_name: "nie",
-      source_ip: "119.180.16.85",
+      source_ip: "203.0.113.85",
       target_peer_id: "185669937",
       actor_display: "admin",
       relay_mode: "unknown",
@@ -805,4 +805,159 @@ test("N04: DB-shaped rows map p2p/webrtc/relay/unknown cleanly and exclude unkno
   assert.match(auditsSrc, /stats\.p2pCount/);
   assert.match(auditsSrc, /stats\.tcpCount/);
   assert.match(auditsSrc, /value="p2p"/);
+});
+
+test("Audit #13: WebClient server_relay row with webclient_correlation_id never merges into concurrent native client_report behind same NAT", () => {
+  const raw = [
+    {
+      id: "native-a-1",
+      conn_id: "901",
+      session_id: "sess-native-user-a",
+      source: "client_report",
+      conn_type: 0,
+      action: "close",
+      source_peer_id: "111222333",
+      source_name: "Alice Native",
+      source_ip: "203.0.113.50",
+      target_peer_id: "999888777",
+      actor_user_id: "user-a",
+      actor_display: "alice",
+      relay_mode: "p2p",
+      observed_signaling: null,
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-11-29T01:00:00.000Z",
+      closed_at: "2026-11-29T01:02:00.000Z",
+      duration_ms: 120_000,
+    },
+    {
+      id: "webclient-b-1",
+      conn_id: null,
+      session_id: "relay-uuid-web-b",
+      source: "server_relay",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "203.0.113.50",
+      target_peer_id: "999888777",
+      actor_user_id: "user-b",
+      actor_display: "bob",
+      webclient_correlation_id: "01950000-0000-7000-8000-00000000000b",
+      relay_mode: "relay",
+      bytes_tx: 25_000,
+      bytes_rx: 15_000,
+      opened_at: "2026-11-29T01:00:02.000Z",
+      closed_at: "2026-11-29T01:02:05.000Z",
+      duration_ms: 123_000,
+    },
+    // Also verify conflicting actor_user_id on a non-webclient server_relay never merges into Alice
+    {
+      id: "native-c-relay",
+      conn_id: null,
+      session_id: "relay-uuid-native-c",
+      source: "server_relay",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "203.0.113.50",
+      target_peer_id: "999888777",
+      actor_user_id: "user-c",
+      actor_display: "charlie",
+      relay_mode: "relay",
+      bytes_tx: 8_000,
+      bytes_rx: 4_000,
+      opened_at: "2026-11-29T01:00:03.000Z",
+      closed_at: "2026-11-29T01:01:00.000Z",
+      duration_ms: 57_000,
+    },
+  ];
+
+  const sessions = aggregateConnAuditsToSessions(raw);
+  assert.equal(sessions.length, 3, "Alice native, Bob webclient, and Charlie relay must remain 3 separate sessions");
+
+  const alice = sessions.find((s) => s.id === "native-a-1");
+  assert.equal(alice?.actorDisplay, "alice");
+  assert.equal(alice?.transportMode, "p2p");
+  assert.equal(alice?.bytesTx, null, "Alice must NOT absorb Bob's or Charlie's relay bytes");
+  assert.equal(alice?.bytesRx, null);
+
+  const bob = sessions.find((s) => s.id === "webclient-b-1");
+  assert.equal(bob?.actorDisplay, "bob");
+  assert.equal(bob?.recordOrigin, "webclient_session");
+  assert.equal(bob?.sessionKind, "desktop");
+  assert.equal(bob?.transportMode, "relay");
+  assert.equal(bob?.webclientCorrelationId, "01950000-0000-7000-8000-00000000000b");
+  assert.equal(bob?.bytesTx, 25_000);
+  assert.equal(bob?.bytesRx, 15_000);
+
+  const charlie = sessions.find((s) => s.id === "native-c-relay");
+  assert.equal(charlie?.actorDisplay, "charlie");
+  assert.equal(charlie?.recordOrigin, "unattributed_relay");
+  assert.equal(charlie?.bytesTx, 8_000);
+
+  const stats = computeSessionStats(sessions);
+  assert.equal(stats.total, 1, "Only confirmed client_session counts in total");
+  assert.equal(stats.webclientCount, 1);
+  assert.equal(stats.unattributedRelayCount, 1);
+  assert.equal(stats.totalRelayBytes, 25_000 + 15_000 + 8_000 + 4_000);
+});
+
+test("Re-audit P2-07: single WebClient desktop with both host client_report and server_relay does not double-count stats.total", () => {
+  const raw = [
+    {
+      id: "host-report-wc-1",
+      conn_id: "404",
+      session_id: "sess-host-wc-1",
+      source: "client_report",
+      conn_type: 0,
+      action: "close",
+      source_peer_id: null,
+      source_name: "Web Browser",
+      source_ip: "198.51.100.77",
+      target_peer_id: "555666777",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: null,
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-11-29T02:00:00.000Z",
+      closed_at: "2026-11-29T02:03:00.000Z",
+      duration_ms: 180_000,
+    },
+    {
+      id: "server-relay-wc-1",
+      conn_id: null,
+      session_id: "relay-uuid-wc-1",
+      source: "server_relay",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "198.51.100.77",
+      target_peer_id: "555666777",
+      actor_user_id: "user-admin",
+      actor_display: "admin",
+      webclient_correlation_id: "01950000-0000-7000-8000-000000000077",
+      relay_mode: "relay",
+      bytes_tx: 8192,
+      bytes_rx: 4096,
+      opened_at: "2026-11-29T02:00:00.500Z",
+      closed_at: "2026-11-29T02:03:00.200Z",
+      duration_ms: 179_700,
+    },
+  ];
+
+  const sessions = aggregateConnAuditsToSessions(raw);
+  assert.equal(sessions.length, 2, "Host report and WebClient relay remain separate without heuristic merging");
+  const wc = sessions.find((s) => s.id === "server-relay-wc-1");
+  assert.equal(wc?.recordOrigin, "webclient_session");
+
+  const stats = computeSessionStats(sessions);
+  assert.equal(stats.total, 1, "Single WebClient desktop must not inflate stats.total to 2");
+  assert.equal(stats.webclientCount, 1);
+  assert.equal(stats.unattributedRelayCount, 0);
+  assert.equal(stats.totalRelayBytes, 12288);
 });

@@ -312,6 +312,9 @@ impl SqliteStore {
         &self,
         input: CreateAuthChallengeInput,
     ) -> Result<AuthChallengeRecord, StoreError> {
+        let peer_id = crate::models::validate_opt_peer_id(input.peer_id.as_deref())?;
+        let device_info_json =
+            crate::models::encode_audit_json_sqlite(input.device_info_json.as_deref());
         let id = Uuid::now_v7().to_string();
         let now = now_ms();
         let exp_ms = dt_to_ms(input.expires_at);
@@ -328,9 +331,9 @@ impl SqliteStore {
         .bind(&input.token_hash)
         .bind(&input.user_id)
         .bind(input.expected_token_version)
-        .bind(&input.peer_id)
+        .bind(peer_id)
         .bind(&input.device_uuid)
-        .bind(&input.device_info_json)
+        .bind(&device_info_json)
         .bind(exp_ms)
         .bind(now)
         .execute(&mut *tx)
@@ -542,7 +545,8 @@ impl SqliteStore {
             return Err(err);
         }
 
-        // R10: Atomically revoke any prior browser refresh family right before commit.
+        // R10 + Reaudit #02: Atomically revoke any prior browser refresh family right before commit.
+        let mut revoked_prev_families = None;
         if let Some(ref prev_hash) = input.prev_refresh_token_hash
             && prev_hash != &input.new_refresh_token_hash
         {
@@ -554,7 +558,7 @@ impl SqliteStore {
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((prev_id, prev_uid, prev_fam)) = prev {
-                Self::revoke_refresh_chain_tx(
+                let (_, families) = Self::revoke_refresh_chain_with_families_tx(
                     &mut tx,
                     &prev_id,
                     &prev_uid,
@@ -562,6 +566,12 @@ impl SqliteStore {
                     now,
                 )
                 .await?;
+                if !families.is_empty() {
+                    revoked_prev_families = Some(crate::models::RevokedRefreshFamilies {
+                        user_id: prev_uid,
+                        family_ids: families,
+                    });
+                }
             }
         }
 
@@ -572,6 +582,7 @@ impl SqliteStore {
             oidc_identity_id: None,
             family_id: new_family_id,
             family_authenticated_at: now_dt,
+            revoked_prev_families,
         })
     }
 
@@ -710,6 +721,7 @@ impl SqliteStore {
             oidc_identity_id: None,
             family_id: new_family_id,
             family_authenticated_at: now_dt,
+            revoked_prev_families: None,
         })
     }
 
@@ -833,8 +845,27 @@ impl SqliteStore {
         };
 
         let oidc_family_alive = match (oidc_identity_id, family_id) {
-            (None, _) => true,
+            (None, None) => true,
             (Some(_), None) => false,
+            (None, Some(fid)) => {
+                let now = now_ms();
+                let alive: Option<(i64,)> = sqlx::query_as(
+                    "SELECT 1
+                     FROM access_tokens t
+                     WHERE t.user_id = ?
+                       AND t.family_id = ?
+                       AND t.scope = 'admin_refresh'
+                       AND t.revoked_at IS NULL
+                       AND t.expires_at > ?
+                     LIMIT 1",
+                )
+                .bind(user_id)
+                .bind(fid)
+                .bind(now)
+                .fetch_optional(&self.read_pool)
+                .await?;
+                alive.is_some()
+            }
             (Some(oid), Some(fid)) => {
                 let now = now_ms();
                 let alive: Option<(i64,)> = sqlx::query_as(
@@ -931,7 +962,11 @@ impl SqliteStore {
             None
         };
 
-        let has_device_acl = if policy_mode == AdmissionPolicyMode::StrictAcl
+        let need_acl_check = policy_mode == AdmissionPolicyMode::StrictAcl
+            || token_record
+                .as_ref()
+                .is_some_and(|tr| tr.client_kind == "webclient");
+        let has_device_acl = if need_acl_check
             && let (Some(dev), Some(tr)) = (device.as_ref(), token_record.as_ref())
             && dev.owner_user_id.as_deref() != Some(tr.user_id.as_str())
             && !matches!(tr.user_role.as_str(), "admin" | "operator")
@@ -986,10 +1021,16 @@ impl SqliteStore {
             user_must_change_password: i64,
             auth_method: String,
             oidc_identity_id: Option<String>,
+            oidc_provider_id: Option<String>,
             oidc_provider_enabled: Option<i64>,
             token_revoked_at: Option<i64>,
             token_expires_at: Option<i64>,
             reported_peer_id: Option<String>,
+            client_kind: String,
+            session_family_id: Option<String>,
+            session_family_alive: i64,
+            bound_target_device_id: Option<String>,
+            bound_target_binding_version: Option<i64>,
         }
         impl<'r> FromRow<'r, SqliteRow> for RowData {
             fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
@@ -1002,20 +1043,37 @@ impl SqliteStore {
                     user_must_change_password: row.try_get("user_must_change_password")?,
                     auth_method: row.try_get("auth_method")?,
                     oidc_identity_id: row.try_get("oidc_identity_id")?,
+                    oidc_provider_id: row.try_get("oidc_provider_id")?,
                     oidc_provider_enabled: row.try_get("oidc_provider_enabled")?,
                     token_revoked_at: row.try_get("token_revoked_at")?,
                     token_expires_at: row.try_get("token_expires_at")?,
                     reported_peer_id: row.try_get("reported_peer_id")?,
+                    client_kind: row.try_get("client_kind")?,
+                    session_family_id: row.try_get("session_family_id")?,
+                    session_family_alive: row.try_get("session_family_alive")?,
+                    bound_target_device_id: row.try_get("bound_target_device_id")?,
+                    bound_target_binding_version: row.try_get("bound_target_binding_version")?,
                 })
             }
         }
 
+        let now = now_ms();
         let sql = if where_by_id {
             "SELECT t.id AS token_id, t.user_id, u.role AS user_role, u.is_active AS user_is_active,
                     u.token_version AS user_token_version, u.must_change_password AS user_must_change_password,
-                    t.auth_method, t.oidc_identity_id, p.is_enabled AS oidc_provider_enabled,
+                    t.auth_method, t.oidc_identity_id, ui.provider_id AS oidc_provider_id,
+                    p.is_enabled AS oidc_provider_enabled,
                     t.revoked_at AS token_revoked_at, t.expires_at AS token_expires_at,
-                    t.peer_id AS reported_peer_id
+                    t.peer_id AS reported_peer_id, t.client_kind, t.family_id AS session_family_id,
+                    EXISTS (
+                        SELECT 1 FROM access_tokens f
+                        WHERE f.user_id = t.user_id
+                          AND f.family_id = t.family_id
+                          AND f.scope = 'admin_refresh'
+                          AND f.revoked_at IS NULL
+                          AND (f.expires_at IS NULL OR f.expires_at > ?)
+                    ) AS session_family_alive,
+                    t.bound_target_device_id, t.bound_target_binding_version
              FROM access_tokens t
              INNER JOIN users u ON u.id = t.user_id
              LEFT JOIN user_identities ui ON ui.id = t.oidc_identity_id AND ui.user_id = t.user_id
@@ -1024,9 +1082,19 @@ impl SqliteStore {
         } else {
             "SELECT t.id AS token_id, t.user_id, u.role AS user_role, u.is_active AS user_is_active,
                     u.token_version AS user_token_version, u.must_change_password AS user_must_change_password,
-                    t.auth_method, t.oidc_identity_id, p.is_enabled AS oidc_provider_enabled,
+                    t.auth_method, t.oidc_identity_id, ui.provider_id AS oidc_provider_id,
+                    p.is_enabled AS oidc_provider_enabled,
                     t.revoked_at AS token_revoked_at, t.expires_at AS token_expires_at,
-                    t.peer_id AS reported_peer_id
+                    t.peer_id AS reported_peer_id, t.client_kind, t.family_id AS session_family_id,
+                    EXISTS (
+                        SELECT 1 FROM access_tokens f
+                        WHERE f.user_id = t.user_id
+                          AND f.family_id = t.family_id
+                          AND f.scope = 'admin_refresh'
+                          AND f.revoked_at IS NULL
+                          AND (f.expires_at IS NULL OR f.expires_at > ?)
+                    ) AS session_family_alive,
+                    t.bound_target_device_id, t.bound_target_binding_version
              FROM access_tokens t
              INNER JOIN users u ON u.id = t.user_id
              LEFT JOIN user_identities ui ON ui.id = t.oidc_identity_id AND ui.user_id = t.user_id
@@ -1035,6 +1103,7 @@ impl SqliteStore {
         };
 
         let row: Option<RowData> = sqlx::query_as(sql)
+            .bind(now)
             .bind(key)
             .fetch_optional(executor)
             .await?;
@@ -1056,10 +1125,16 @@ impl SqliteStore {
             user_must_change_password: r.user_must_change_password != 0,
             auth_method: r.auth_method,
             oidc_identity_id: r.oidc_identity_id,
+            oidc_provider_id: r.oidc_provider_id,
             oidc_identity_alive,
             token_revoked: r.token_revoked_at.is_some(),
             token_expires_at: try_opt_ms_to_dt(r.token_expires_at, "access_tokens.expires_at")?,
             reported_peer_id: r.reported_peer_id,
+            client_kind: r.client_kind,
+            session_family_id: r.session_family_id,
+            session_family_alive: r.session_family_alive != 0,
+            bound_target_device_id: r.bound_target_device_id,
+            bound_target_binding_version: r.bound_target_binding_version,
         }))
     }
 

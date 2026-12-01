@@ -315,6 +315,8 @@ pub struct ConnectionAuditRecord {
     pub relay_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_signaling: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webclient_correlation_id: Option<String>,
     pub bytes_tx: Option<i64>,
     pub bytes_rx: Option<i64>,
     #[serde(with = "time::serde::rfc3339")]
@@ -515,22 +517,38 @@ pub fn is_internal_setting_key(key: &str) -> bool {
         || key.starts_with("auth.bootstrap_")
 }
 
-/// In-transaction authorization guard for privileged Web Console write operations (R01).
+/// In-transaction authorization guard for privileged Web Console write operations (R01 + N09).
 ///
-/// When provided to a store mutation, the write transaction locks the actor row in canonical
-/// lock order (`L2 users FOR KEY SHARE` on PostgreSQL; inside `BEGIN IMMEDIATE` on SQLite)
-/// and verifies that the actor still exists, is active, matches `expected_token_version`,
-/// and currently holds a role in `allowed_roles` before mutating data or writing an audit log.
+/// When provided to a store mutation, the write transaction enforces canonical lock order
+/// (`L0.5 refresh_family -> L1 oidc_providers FOR KEY SHARE -> L2 users FOR KEY SHARE` on
+/// PostgreSQL; inside `BEGIN IMMEDIATE` on SQLite) and verifies that the actor still exists,
+/// is active, matches `expected_token_version`, holds a role in `allowed_roles`, and (when
+/// `session_family_id` / `oidc_identity_id` are present) that the backing session family and
+/// OIDC identity/provider remain active before mutating data or writing an audit log.
 #[derive(Debug, Clone, Copy)]
 pub struct ActorAuthGuard<'a> {
     pub user_id: &'a str,
     pub expected_token_version: i64,
     pub allowed_roles: &'static [&'static str],
+    pub oidc_identity_id: Option<&'a str>,
+    pub session_family_id: Option<&'a str>,
 }
 
 impl ActorAuthGuard<'_> {
     pub const ADMIN_ONLY: &'static [&'static str] = &["admin"];
     pub const ADMIN_OR_OPERATOR: &'static [&'static str] = &["admin", "operator"];
+    pub const ANY_ROLE: &'static [&'static str] = &["admin", "operator", "user"];
+}
+
+/// Unified in-transaction write authentication guard covering both Admin JWT sessions
+/// (`ActorAuthGuard`) and RustDesk Client API native bearer tokens (`ClientToken`) (audit #04).
+#[derive(Debug, Clone, Copy)]
+pub enum WriteAuthGuard<'a> {
+    Admin(ActorAuthGuard<'a>),
+    ClientToken {
+        user_id: &'a str,
+        token_hash: &'a str,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -565,6 +583,12 @@ pub struct CreateAdminRefreshInput {
     pub prev_refresh_token_hash: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RevokedRefreshFamilies {
+    pub user_id: String,
+    pub family_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RotatedAdminSession {
     pub user: User,
@@ -572,6 +596,11 @@ pub struct RotatedAdminSession {
     pub oidc_identity_id: Option<String>,
     pub family_id: String,
     pub family_authenticated_at: OffsetDateTime,
+    /// When a re-login or password-change transaction atomically revoked a prior browser refresh
+    /// family (`prev_refresh_token_hash`), carries the revoked `(user_id, family_ids)` so the
+    /// HTTP layer can emit `AuthzEvent::FamilyRevoked` and immediately disconnect active WebClient
+    /// desktops bound to the replaced family (reaudit #02).
+    pub revoked_prev_families: Option<RevokedRefreshFamilies>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -669,10 +698,41 @@ pub struct AdmissionTokenRecord {
     pub user_must_change_password: bool,
     pub auth_method: String,
     pub oidc_identity_id: Option<String>,
+    pub oidc_provider_id: Option<String>,
     pub oidc_identity_alive: bool,
     pub token_revoked: bool,
     pub token_expires_at: Option<OffsetDateTime>,
     pub reported_peer_id: Option<String>,
+    pub client_kind: String,
+    pub session_family_id: Option<String>,
+    pub session_family_alive: bool,
+    pub bound_target_device_id: Option<String>,
+    pub bound_target_binding_version: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IssueWebClientSessionInput {
+    pub target_peer_id: String,
+    pub session_correlation_id: uuid::Uuid,
+    pub token_hash: String,
+    pub expires_at: OffsetDateTime,
+    pub client_ip: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IssuedWebClientSession {
+    pub token_id: String,
+    pub actor_user_id: String,
+    pub actor_role: cinder_core::Role,
+    pub actor_token_version: i64,
+    pub oidc_identity_id: Option<String>,
+    pub oidc_provider_id: Option<String>,
+    pub session_family_id: String,
+    pub target_peer_id: String,
+    pub target_binding: cinder_core::PeerBinding,
+    pub target_pk: Vec<u8>,
+    pub target_hostname: Option<String>,
+    pub target_platform: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -879,6 +939,16 @@ pub struct DisableTotpInput {
     pub code: String,
     pub new_refresh_token_hash: String,
     pub new_refresh_expires_at: OffsetDateTime,
+    pub current_session_oid: Option<String>,
+    pub current_session_fid: Option<String>,
+    pub actor_ip: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegenerateTotpRecoveryCodesInput {
+    pub user_id: String,
+    pub expected_token_version: i64,
+    pub totp_code: String,
     pub current_session_oid: Option<String>,
     pub current_session_fid: Option<String>,
     pub actor_ip: Option<String>,
@@ -1112,7 +1182,49 @@ fn strip_json_nul(val: serde_json::Value) -> serde_json::Value {
 }
 
 /// Normalizes optional raw audit JSON text into a guaranteed valid, NUL-free `serde_json::Value`
-/// (N05 + M04). Plain non-JSON strings are wrapped into `{"raw": "..."}` identically across SQLite
+/// Escapes SQL `LIKE` wildcard and escape characters (`\`, `%`, `_`) so literal substring
+/// searches (including Windows domain accounts like `CORP\alice`) behave identically on
+/// SQLite and PostgreSQL when paired with `ESCAPE '\'` (P1-14).
+#[must_use]
+pub(crate) fn escape_like_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Validates a required `peer_id` (`1..=100` bytes, no NUL bytes) across both SQLite and
+/// PostgreSQL so oversized or NUL-bearing client inputs return `400 Validation` instead of
+/// PostgreSQL `22001` / `22021` `500 Internal Server Error` (P1-14).
+pub(crate) fn validate_peer_id(raw: &str) -> Result<&str, crate::error::StoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 100 || trimmed.contains('\0') {
+        return Err(crate::error::StoreError::Validation(
+            "peer_id must be 1..=100 bytes and contain no NUL characters".to_owned(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validates an optional `peer_id`, normalizing empty strings to `None` (P1-14).
+pub(crate) fn validate_opt_peer_id(
+    raw: Option<&str>,
+) -> Result<Option<&str>, crate::error::StoreError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => Ok(Some(validate_peer_id(v)?)),
+        None => Ok(None),
+    }
+}
+
+/// Normalizes optional raw JSON text for `JSONB` (PostgreSQL) or `CHECK(json_valid(...))` (SQLite)
+/// (N05 + M04 + P1-14). Plain non-JSON strings are wrapped into `{"raw": "..."}` identically across SQLite
 /// and PostgreSQL so neither engine drops content, trips `CHECK(json_valid(...))`, or hits PG `22P05`.
 pub(crate) fn normalize_audit_json_value(raw: Option<&str>) -> Option<serde_json::Value> {
     let trimmed = raw?.trim();
@@ -1140,8 +1252,8 @@ pub(crate) fn encode_audit_json_sqlite(raw: Option<&str>) -> Option<String> {
 }
 
 /// Builds a sanitized `serde_json::Value` for `connection_audits.info_json`, stripping any
-/// client-supplied reserved `_cinder_observed_signaling` key and attaching the server-observed
-/// signaling hint when present.
+/// client-supplied reserved `_cinder_observed_signaling` and `_cinder_webclient_correlation_id`
+/// keys and attaching the server-observed signaling hint when present.
 fn build_conn_audit_info_value(
     info_json: Option<&str>,
     observed_signaling: Option<&str>,
@@ -1158,6 +1270,7 @@ fn build_conn_audit_info_value(
                 }
                 None => serde_json::Map::new(),
             };
+            obj.remove(cinder_core::WEBCLIENT_CORRELATION_META_KEY);
             obj.insert(
                 OBSERVED_SIGNALING_INFO_KEY.to_owned(),
                 serde_json::Value::String(obs.to_owned()),
@@ -1167,6 +1280,7 @@ fn build_conn_audit_info_value(
         None => parsed.map(|mut val| {
             if let serde_json::Value::Object(ref mut map) = val {
                 map.remove(OBSERVED_SIGNALING_INFO_KEY);
+                map.remove(cinder_core::WEBCLIENT_CORRELATION_META_KEY);
             }
             val
         }),

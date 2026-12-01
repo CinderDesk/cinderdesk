@@ -1,11 +1,42 @@
-use cinder_core::hash_password;
-use dashmap::DashMap;
+use crate::error::ApiError;
+use cinder_core::{hash_password, normalize_identifier, verify_password};
+use dashmap::{DashMap, DashSet};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_TRACKED_KEYS: usize = 16_384;
+/// Hard safety cap above `MAX_TRACKED_KEYS` when every tracked slot is actively locked/in-flight.
+const HARD_MAX_TRACKED_KEYS: usize = MAX_TRACKED_KEYS * 2;
+/// Maximum byte length accepted for login usernames before normalization/bucketing (P0-05).
+pub const MAX_LOGIN_USERNAME_BYTES: usize = 256;
+/// Maximum byte length accepted for passwords before Argon2 hashing/verification (P0-05 / P1-15).
+pub const MAX_LOGIN_PASSWORD_BYTES: usize = 1024;
 const FALLBACK_DUMMY_ARGON2_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// Normalizes a client IP string into a rate-limit bucket key (P0-05):
+/// - Canonicalizes IPv4-mapped IPv6 (`::ffff:1.2.3.4` -> `1.2.3.4`).
+/// - Keeps IPv4 addresses at `/32` granularity.
+/// - Collapses IPv6 addresses to their `/64` prefix so rotating interface IDs in a standard
+///   `/64` allocation cannot bypass IP rate limits.
+#[must_use]
+pub fn normalize_rate_limit_ip(raw_ip: Option<&str>) -> String {
+    let Some(trimmed) = raw_ip.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "unknown".to_owned();
+    };
+    match trimmed.parse::<IpAddr>() {
+        Ok(ip) => match ip.to_canonical() {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                let prefix = Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+                format!("{prefix}/64")
+            }
+        },
+        Err(_) => trimmed.chars().take(64).collect(),
+    }
+}
 
 /// Lazily initialized valid Argon2id hash with the exact same parameters as `cinder_core::hash_password`,
 /// used to equalize password-verification latency for nonexistent, disabled, or passwordless accounts (N08).
@@ -19,7 +50,8 @@ pub fn dummy_password_hash() -> &'static str {
         .as_str()
 }
 
-/// Bounded per-key fixed-window rate limiter (used for anonymous `/api/audit/alarm`, N06 / M03).
+/// Bounded per-key fixed-window rate limiter (used for anonymous `/api/audit/alarm` and
+/// forced-password-change challenge throttling, N06 / M03 / P0-05 / P1-15).
 #[derive(Debug)]
 pub struct FixedWindowRateLimiter {
     window: Duration,
@@ -44,13 +76,23 @@ impl FixedWindowRateLimiter {
             self.entries
                 .retain(|_, (started, _)| now.saturating_duration_since(*started) < self.window);
             if self.entries.len() >= MAX_TRACKED_KEYS {
-                let mut to_remove = Vec::with_capacity(64);
-                for entry in self.entries.iter().take(64) {
-                    to_remove.push(entry.key().clone());
+                // P0-05: Never blindly evict actively rate-limited entries (`count >= max_requests`).
+                // Evict only lowest-count / oldest non-saturated entries first.
+                let mut candidates: Vec<(String, u32, Instant)> = self
+                    .entries
+                    .iter()
+                    .filter(|e| e.value().1 < self.max_requests)
+                    .map(|e| (e.key().clone(), e.value().1, e.value().0))
+                    .collect();
+                candidates.sort_by_key(|(_, count, started)| (*count, *started));
+                for (k, _, _) in candidates.into_iter().take(64) {
+                    let _ = self
+                        .entries
+                        .remove_if(&k, |_, (_, count)| *count < self.max_requests);
                 }
-                for k in to_remove {
-                    self.entries.remove(&k);
-                }
+            }
+            if self.entries.len() >= HARD_MAX_TRACKED_KEYS && !self.entries.contains_key(key) {
+                return Err(1);
             }
         }
 
@@ -80,18 +122,20 @@ struct BucketState {
 }
 
 /// Password login brute-force & Argon2 concurrency protection across `/admin/api/auth/login`
-/// and `/api/login` (N08 + M01):
+/// and `/api/login` (N08 + M01 + P0-05 + P1-15):
 ///
-/// 1. **Atomic slot reservation (`try_begin_attempt`)**: reserves an `in_flight` slot BEFORE
-///    spawning Argon2 so concurrent bursts cannot bypass per-`(username, ip)`, per-`ip`, or
-///    per-`username` distributed limits.
-/// 2. **Per-`(username, ip)` lockout** prevents an attacker from locking out a legitimate admin
+/// 1. **Global Argon2 concurrency semaphore** is acquired FIRST so saturated bursts never
+///    pollute rate-limit maps or exceed worst-case memory/CPU bounds.
+/// 2. **Per-IP window cap** (IPv6 `/64` normalized) is checked BEFORE per-account maps so a
+///    rate-limited IP cannot flood `pair_buckets` or `distributed_account_buckets` with random
+///    usernames.
+/// 3. **Per-`(username, ip)` lockout** prevents an attacker from locking out a legitimate admin
 ///    signing in from another IP address (account-DoS defense).
-/// 3. **Per-`ip` window cap** bounds credential stuffing & random-username floods from a single IP.
-/// 4. **Looser per-`username` distributed cap** bounds distributed guessing across many IPs without
-///    letting a single attacker IP saturate it (since `(username, ip)` stops any one IP early).
-/// 5. **Global Argon2 concurrency semaphore** caps simultaneous Argon2id verifications (19 MiB each)
-///    to bound worst-case memory and CPU usage under unauthenticated bursts.
+/// 4. **Looser per-`username` distributed cap** bounds distributed guessing across many IPs.
+/// 5. **Protected eviction** never evicts `locked_until > now` or `in_flight > 0` buckets.
+/// 6. **Unified guarded Argon2 helpers** (`verify_password_guarded` / `hash_password_guarded`)
+///    ensure every Argon2 operation in `cinder-api` enforces password length caps and holds an
+///    `OwnedSemaphorePermit`.
 #[derive(Debug)]
 pub struct PasswordLoginRateLimiter {
     pair_max_failures: u32,
@@ -106,6 +150,9 @@ pub struct PasswordLoginRateLimiter {
     ip_buckets: DashMap<String, BucketState>,
     distributed_account_buckets: DashMap<String, BucketState>,
     argon2_semaphore: Arc<Semaphore>,
+    challenge_in_flight: DashSet<String>,
+    challenge_rate_limiter: FixedWindowRateLimiter,
+    last_prune_at: std::sync::Mutex<Instant>,
 }
 
 impl Default for PasswordLoginRateLimiter {
@@ -181,78 +228,178 @@ impl PasswordLoginRateLimiter {
             ip_buckets: DashMap::new(),
             distributed_account_buckets: DashMap::new(),
             argon2_semaphore: Arc::new(Semaphore::new(max_concurrent_argon2.max(1))),
+            challenge_in_flight: DashSet::new(),
+            challenge_rate_limiter: FixedWindowRateLimiter::new(5, Duration::from_secs(10 * 60)),
+            last_prune_at: std::sync::Mutex::new(Instant::now()),
         }
     }
 
-    /// Atomically checks all rate limits AND reserves an in-flight slot + global Argon2
-    /// concurrency permit. Returns `Err(retry_after_secs)` immediately on saturation.
+    /// Atomically acquires a global Argon2 permit and reserves per-IP, per-`(username, ip)`,
+    /// and per-`username` distributed slots (P0-05).
+    ///
+    /// - Normalizes `username` via `cinder_core::normalize_identifier` (full Unicode case-folding,
+    ///   matching `users.username_norm` in SQLite and PostgreSQL).
+    /// - Normalizes `client_ip` with IPv6 `/64` prefix bucketing.
+    /// - Checks `argon2_semaphore` and `ip_buckets` BEFORE inserting into account maps so
+    ///   rate-limited or saturated traffic cannot pollute account buckets or evict active locks.
     pub fn try_begin_attempt(
         self: &Arc<Self>,
-        username_norm: &str,
+        username: &str,
         client_ip: Option<&str>,
     ) -> Result<LoginAttemptPermit, u64> {
         let now = Instant::now();
         self.prune_if_needed(now);
 
-        let ip_key = client_ip
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("unknown");
-        let pair_key = format!("{username_norm}\0{ip_key}");
+        // 1. Acquire global Argon2 concurrency permit FIRST (non-blocking shed on saturation).
+        let Ok(argon2_permit) = Arc::clone(&self.argon2_semaphore).try_acquire_owned() else {
+            return Err(1);
+        };
 
-        // 1. Reserve per-(username, ip) slot atomically.
+        let username_norm = normalize_identifier(username);
+        let username_key: String = if username_norm.len() > MAX_LOGIN_USERNAME_BYTES {
+            username_norm
+                .chars()
+                .take(MAX_LOGIN_USERNAME_BYTES)
+                .collect()
+        } else {
+            username_norm
+        };
+        let ip_key = normalize_rate_limit_ip(client_ip);
+        let pair_key = format!("{username_key}\0{ip_key}");
+
+        // 2. Reserve per-IP slot BEFORE touching per-account maps (prevents random-username flood
+        //    from a blocked IP polluting `pair_buckets` / `distributed_account_buckets`).
         Self::reserve_bucket(
+            &self.ip_buckets,
+            &ip_key,
+            now,
+            self.ip_max_failures,
+            self.ip_window,
+            self.base_lockout,
+        )?;
+
+        // 3. Reserve per-(username, ip) slot atomically.
+        if let Err(retry) = Self::reserve_bucket(
             &self.pair_buckets,
             &pair_key,
             now,
             self.pair_max_failures,
             self.pair_window,
             self.base_lockout,
-        )?;
-
-        // 2. Reserve per-IP slot atomically.
-        if let Err(retry) = Self::reserve_bucket(
-            &self.ip_buckets,
-            ip_key,
-            now,
-            self.ip_max_failures,
-            self.ip_window,
-            self.base_lockout,
         ) {
-            Self::release_in_flight_only(&self.pair_buckets, &pair_key);
+            Self::release_in_flight_and_cleanup(&self.ip_buckets, &ip_key);
             return Err(retry);
         }
 
-        // 3. Reserve looser per-username distributed slot atomically.
+        // 4. Reserve looser per-username distributed slot atomically.
         if let Err(retry) = Self::reserve_bucket(
             &self.distributed_account_buckets,
-            username_norm,
+            &username_key,
             now,
             self.distributed_account_max_failures,
             self.distributed_account_window,
             self.base_lockout,
         ) {
-            Self::release_in_flight_only(&self.ip_buckets, ip_key);
-            Self::release_in_flight_only(&self.pair_buckets, &pair_key);
+            Self::release_in_flight_and_cleanup(&self.pair_buckets, &pair_key);
+            Self::release_in_flight_and_cleanup(&self.ip_buckets, &ip_key);
             return Err(retry);
         }
 
-        // 4. Acquire global Argon2 concurrency permit (non-blocking shed on saturation).
-        let Ok(argon2_permit) = Arc::clone(&self.argon2_semaphore).try_acquire_owned() else {
-            Self::release_in_flight_only(&self.distributed_account_buckets, username_norm);
-            Self::release_in_flight_only(&self.ip_buckets, ip_key);
-            Self::release_in_flight_only(&self.pair_buckets, &pair_key);
-            return Err(1);
-        };
-
         Ok(LoginAttemptPermit {
             limiter: Arc::clone(self),
-            username_norm: username_norm.to_owned(),
-            ip_key: ip_key.to_owned(),
+            username_norm: username_key,
+            ip_key,
             pair_key,
             _argon2_permit: Some(argon2_permit),
             resolved: false,
         })
+    }
+
+    /// Acquires a global Argon2 concurrency permit without mutating password-login failure
+    /// buckets (re-audit P2-08).
+    pub fn try_acquire_argon2_permit(&self) -> Result<OwnedSemaphorePermit, u64> {
+        Arc::clone(&self.argon2_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| 1)
+    }
+
+    /// Guards a pre-auth password-change challenge against concurrent replay and repeated
+    /// Argon2 brute-force/DoS (P1-15): allows at most 1 in-flight request and 5 total attempts
+    /// per 10-minute window per `challenge_hash`.
+    pub fn try_begin_challenge_attempt(
+        self: &Arc<Self>,
+        challenge_hash: &str,
+    ) -> Result<ChallengeAttemptGuard, u64> {
+        if !self.challenge_in_flight.insert(challenge_hash.to_owned()) {
+            return Err(1);
+        }
+        let guard = ChallengeAttemptGuard {
+            limiter: Arc::clone(self),
+            challenge_hash: challenge_hash.to_owned(),
+        };
+        self.challenge_rate_limiter
+            .check_and_record(challenge_hash)?;
+        Ok(guard)
+    }
+
+    /// Verifies a password on the blocking pool while holding a global Argon2 concurrency
+    /// permit and enforcing `MAX_LOGIN_PASSWORD_BYTES` (P0-05 / P1-15).
+    pub async fn verify_password_guarded(
+        &self,
+        password: String,
+        existing_hash: String,
+    ) -> Result<bool, ApiError> {
+        if password.len() > MAX_LOGIN_PASSWORD_BYTES {
+            return Ok(false);
+        }
+        let permit = self.try_acquire_argon2_permit().map_err(|secs| {
+            ApiError::TooManyRequests(format!(
+                "Too many password verification requests; try again in {secs} seconds"
+            ))
+        })?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            verify_password(&password, &existing_hash)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("password verification task failed: {e}")))
+    }
+
+    /// Hashes a password with Argon2id on the blocking pool while holding a global Argon2
+    /// concurrency permit and enforcing `MAX_LOGIN_PASSWORD_BYTES` (P0-05 / P1-15).
+    pub async fn hash_password_guarded(&self, password: String) -> Result<String, ApiError> {
+        if password.len() > MAX_LOGIN_PASSWORD_BYTES {
+            return Err(ApiError::BadRequest(format!(
+                "Password must be at most {MAX_LOGIN_PASSWORD_BYTES} bytes"
+            )));
+        }
+        let permit = self.try_acquire_argon2_permit().map_err(|secs| {
+            ApiError::TooManyRequests(format!(
+                "Too many password hashing requests; try again in {secs} seconds"
+            ))
+        })?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            hash_password(&password)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("password hash task failed: {e}")))?
+        .map_err(|e| ApiError::Internal(format!("password hash failed: {e}")))
+    }
+
+    /// Verifies a password on the blocking pool under an already-acquired `LoginAttemptPermit`
+    /// (which already owns an Argon2 semaphore permit).
+    pub async fn verify_password_with_login_permit(
+        password: String,
+        existing_hash: String,
+        _permit: &LoginAttemptPermit,
+    ) -> Result<bool, String> {
+        if password.len() > MAX_LOGIN_PASSWORD_BYTES {
+            return Ok(false);
+        }
+        tokio::task::spawn_blocking(move || verify_password(&password, &existing_hash))
+            .await
+            .map_err(|e| format!("password verification task failed: {e}"))
     }
 
     fn reserve_bucket(
@@ -263,6 +410,9 @@ impl PasswordLoginRateLimiter {
         window: Duration,
         base_lockout: Duration,
     ) -> Result<(), u64> {
+        if map.len() >= HARD_MAX_TRACKED_KEYS && !map.contains_key(key) {
+            return Err(1);
+        }
         let mut entry = map.entry(key.to_owned()).or_insert(BucketState {
             window_started: now,
             failures: 0,
@@ -301,9 +451,14 @@ impl PasswordLoginRateLimiter {
         Ok(())
     }
 
-    fn release_in_flight_only(map: &DashMap<String, BucketState>, key: &str) {
-        if let Some(mut entry) = map.get_mut(key) {
-            entry.in_flight = entry.in_flight.saturating_sub(1);
+    fn release_in_flight_and_cleanup(map: &DashMap<String, BucketState>, key: &str) {
+        use dashmap::mapref::entry::Entry;
+        if let Entry::Occupied(mut occ) = map.entry(key.to_owned()) {
+            let st = occ.get_mut();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            if st.in_flight == 0 && st.failures == 0 && st.locked_until.is_none() {
+                occ.remove();
+            }
         }
     }
 
@@ -343,13 +498,19 @@ impl PasswordLoginRateLimiter {
     }
 
     fn finish_success(&self, pair_key: &str, ip_key: &str, username_norm: &str) {
-        // Release in-flight on IP and distributed buckets; clear `(username, ip)` failure history.
-        Self::release_in_flight_only(&self.ip_buckets, ip_key);
-        Self::release_in_flight_only(&self.distributed_account_buckets, username_norm);
-        if let Some(mut entry) = self.pair_buckets.get_mut(pair_key) {
-            entry.in_flight = entry.in_flight.saturating_sub(1);
-            entry.failures = 0;
-            entry.locked_until = None;
+        // Release in-flight on IP and distributed buckets (cleaning up empty entries);
+        // clear `(username, ip)` failure history and remove if idle.
+        Self::release_in_flight_and_cleanup(&self.ip_buckets, ip_key);
+        Self::release_in_flight_and_cleanup(&self.distributed_account_buckets, username_norm);
+        use dashmap::mapref::entry::Entry;
+        if let Entry::Occupied(mut occ) = self.pair_buckets.entry(pair_key.to_owned()) {
+            let st = occ.get_mut();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            st.failures = 0;
+            st.locked_until = None;
+            if st.in_flight == 0 {
+                occ.remove();
+            }
         }
     }
 
@@ -385,9 +546,9 @@ impl PasswordLoginRateLimiter {
     }
 
     fn finish_abort(&self, pair_key: &str, ip_key: &str, username_norm: &str) {
-        Self::release_in_flight_only(&self.pair_buckets, pair_key);
-        Self::release_in_flight_only(&self.ip_buckets, ip_key);
-        Self::release_in_flight_only(&self.distributed_account_buckets, username_norm);
+        Self::release_in_flight_and_cleanup(&self.pair_buckets, pair_key);
+        Self::release_in_flight_and_cleanup(&self.ip_buckets, ip_key);
+        Self::release_in_flight_and_cleanup(&self.distributed_account_buckets, username_norm);
     }
 
     fn prune_map(map: &DashMap<String, BucketState>, now: Instant, window: Duration) {
@@ -397,25 +558,48 @@ impl PasswordLoginRateLimiter {
         map.retain(|_, st| {
             st.in_flight > 0
                 || st.locked_until.is_some_and(|u| u > now)
-                || now.saturating_duration_since(st.window_started) < window
+                || (st.failures > 0 && now.saturating_duration_since(st.window_started) < window)
         });
         if map.len() >= MAX_TRACKED_KEYS {
-            let mut to_remove = Vec::with_capacity(64);
-            for entry in map.iter() {
-                if entry.value().in_flight == 0 {
-                    to_remove.push(entry.key().clone());
-                    if to_remove.len() >= 64 {
-                        break;
-                    }
-                }
-            }
-            for k in to_remove {
-                map.remove(&k);
+            // P0-05: NEVER evict actively locked (`locked_until > now`) or `in_flight > 0` buckets.
+            // Prefer evicting lowest-failure / oldest unlocked buckets first.
+            let mut candidates: Vec<(String, u32, Instant)> = map
+                .iter()
+                .filter(|entry| {
+                    let st = entry.value();
+                    st.in_flight == 0 && st.locked_until.is_none_or(|u| u <= now)
+                })
+                .map(|entry| {
+                    let st = entry.value();
+                    (entry.key().clone(), st.failures, st.window_started)
+                })
+                .collect();
+            candidates.sort_by_key(|(_, failures, started)| (*failures, *started));
+            for (k, _, _) in candidates.into_iter().take(64) {
+                let _ = map.remove_if(&k, |_, st| {
+                    st.in_flight == 0 && st.locked_until.is_none_or(|u| u <= now)
+                });
             }
         }
     }
 
     fn prune_if_needed(&self, now: Instant) {
+        if self.pair_buckets.len() < MAX_TRACKED_KEYS
+            && self.ip_buckets.len() < MAX_TRACKED_KEYS
+            && self.distributed_account_buckets.len() < MAX_TRACKED_KEYS
+        {
+            return;
+        }
+        // Throttle full-table prune scans above 16,384 keys to at most once per second so
+        // sustained credential-stuffing floods cannot burn O(N) CPU on every login request.
+        if let Ok(mut last) = self.last_prune_at.try_lock() {
+            if now.saturating_duration_since(*last) < Duration::from_secs(1) {
+                return;
+            }
+            *last = now;
+        } else {
+            return;
+        }
         Self::prune_map(&self.pair_buckets, now, self.pair_window);
         Self::prune_map(&self.ip_buckets, now, self.ip_window);
         Self::prune_map(
@@ -423,6 +607,21 @@ impl PasswordLoginRateLimiter {
             now,
             self.distributed_account_window,
         );
+    }
+}
+
+/// RAII guard preventing concurrent Argon2 replay on the same `WebForcePwChange` challenge (P1-15).
+#[derive(Debug)]
+pub struct ChallengeAttemptGuard {
+    limiter: Arc<PasswordLoginRateLimiter>,
+    challenge_hash: String,
+}
+
+impl Drop for ChallengeAttemptGuard {
+    fn drop(&mut self) {
+        self.limiter
+            .challenge_in_flight
+            .remove(&self.challenge_hash);
     }
 }
 
@@ -472,5 +671,140 @@ impl Drop for LoginAttemptPermit {
             self.limiter
                 .finish_failure(&self.pair_key, &self.ip_key, &self.username_norm);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p0_05_unicode_case_folding_and_ipv6_slash64_share_buckets() {
+        let limiter = Arc::new(PasswordLoginRateLimiter::new_with_limits(
+            2,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+            20,
+            Duration::from_secs(60),
+            50,
+            Duration::from_secs(60),
+            4,
+        ));
+
+        // Two failures using different Unicode cases and different IPv6 addresses in the same /64
+        let p1 = limiter
+            .try_begin_attempt("Müller", Some("2001:db8:abcd:0001::1"))
+            .unwrap();
+        p1.fail();
+
+        let p2 = limiter
+            .try_begin_attempt("MÜLLER", Some("2001:db8:abcd:0001:ffff::99"))
+            .unwrap();
+        p2.fail();
+
+        // Third attempt with lowercase + third IPv6 address in the same /64 MUST be locked out!
+        assert!(
+            limiter
+                .try_begin_attempt("müller", Some("2001:db8:abcd:0001::dead"))
+                .is_err(),
+            "P0-05: Unicode case variants within same IPv6 /64 must hit shared lockout bucket"
+        );
+    }
+
+    #[test]
+    fn p0_05_blocked_ip_and_saturated_semaphore_do_not_pollute_account_buckets() {
+        let limiter = Arc::new(PasswordLoginRateLimiter::new_with_limits(
+            5,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+            1,
+            Duration::from_secs(60),
+            50,
+            Duration::from_secs(60),
+            1,
+        ));
+
+        // Exhaust IP limit (1 failure)
+        let p1 = limiter
+            .try_begin_attempt("victim", Some("203.0.113.50"))
+            .unwrap();
+        p1.fail();
+        assert_eq!(limiter.pair_buckets.len(), 1);
+        assert_eq!(limiter.distributed_account_buckets.len(), 1);
+
+        // Blocked IP spamming random usernames MUST NOT insert any new pair/distributed buckets
+        for i in 0..50 {
+            assert!(
+                limiter
+                    .try_begin_attempt(&format!("rand_{i}"), Some("203.0.113.50"))
+                    .is_err()
+            );
+        }
+        assert_eq!(limiter.pair_buckets.len(), 1);
+        assert_eq!(limiter.distributed_account_buckets.len(), 1);
+
+        // Hold the sole Argon2 permit; new attempts from other IPs MUST NOT create buckets
+        let _held = limiter.try_acquire_argon2_permit().unwrap();
+        assert!(
+            limiter
+                .try_begin_attempt("other_user", Some("198.51.100.1"))
+                .is_err()
+        );
+        assert_eq!(limiter.ip_buckets.len(), 1);
+        assert_eq!(limiter.pair_buckets.len(), 1);
+    }
+
+    #[test]
+    fn p0_05_prune_never_evicts_actively_locked_bucket() {
+        let map: DashMap<String, BucketState> = DashMap::new();
+        let now = Instant::now();
+        let locked_key = "admin\x00198.51.100.10".to_owned();
+        map.insert(
+            locked_key.clone(),
+            BucketState {
+                window_started: now,
+                failures: 5,
+                in_flight: 0,
+                locked_until: Some(now + Duration::from_secs(300)),
+            },
+        );
+        for i in 0..MAX_TRACKED_KEYS {
+            map.insert(
+                format!("noise_{i}\x00198.51.100.11"),
+                BucketState {
+                    window_started: now,
+                    failures: 1,
+                    in_flight: 0,
+                    locked_until: None,
+                },
+            );
+        }
+        PasswordLoginRateLimiter::prune_map(&map, now, Duration::from_secs(900));
+        assert!(
+            map.contains_key(&locked_key),
+            "P0-05: actively locked bucket MUST survive eviction under table pressure"
+        );
+        assert!(map.len() < MAX_TRACKED_KEYS);
+    }
+
+    #[test]
+    fn p1_15_challenge_attempt_blocks_concurrent_replay_and_caps_attempts() {
+        let limiter = Arc::new(PasswordLoginRateLimiter::default());
+        let g1 = limiter.try_begin_challenge_attempt("hash-1").unwrap();
+        assert!(
+            limiter.try_begin_challenge_attempt("hash-1").is_err(),
+            "P1-15: concurrent replay of same challenge must be rejected"
+        );
+        drop(g1);
+        for _ in 0..4 {
+            let g = limiter.try_begin_challenge_attempt("hash-1").unwrap();
+            drop(g);
+        }
+        assert!(
+            limiter.try_begin_challenge_attempt("hash-1").is_err(),
+            "P1-15: 6th attempt on same challenge must be rate-limited"
+        );
     }
 }

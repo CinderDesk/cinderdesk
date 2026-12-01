@@ -7,7 +7,8 @@ RUN corepack enable && corepack prepare pnpm@12.21.0 --activate
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./
-RUN pnpm typecheck && pnpm lint && pnpm build
+COPY scripts/check_web_bundle_budget.mjs /src/scripts/check_web_bundle_budget.mjs
+RUN pnpm typecheck && pnpm lint && pnpm build && node /src/scripts/check_web_bundle_budget.mjs dist && rm -rf dist/.vite
 
 # Stage 2: Build static Linux musl single binary with embedded SPA
 FROM rust:1.94-alpine AS rust-builder

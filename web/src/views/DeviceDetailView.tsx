@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Copy, Save, Trash2 } from "lucide-react";
+import { ArrowLeft, Copy, Monitor, Save, Trash2 } from "lucide-react";
 import UserSearchSelect from "../components/UserSearchSelect";
 import { adminApi } from "../lib/api";
 import {
@@ -19,9 +19,11 @@ import { resolveConnectivity, usePresenceStore } from "../store/presence";
 export default function DeviceDetailView({
   peerId,
   onBack,
+  onConnectBrowser,
 }: {
   peerId: string;
   onBack: () => void;
+  onConnectBrowser?: (peerId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const user = useAuthStore((s) => s.user);
@@ -183,23 +185,38 @@ export default function DeviceDetailView({
           Back to Fleet
         </button>
 
-        {canDelete && (
-          <button
-            type="button"
-            disabled={deleteMut.isPending}
-            onClick={() => {
-              if (
-                window.confirm(`Delete device ${d.peer_id} from inventory?`)
-              ) {
-                deleteMut.mutate();
-              }
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            Delete Device
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {onConnectBrowser &&
+            d.status === "approved" &&
+            connectivity === "online" && (
+              <button
+                type="button"
+                onClick={() => onConnectBrowser(d.peer_id)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-neutral-950 hover:bg-amber-400"
+              >
+                <Monitor className="h-3.5 w-3.5" />
+                Connect in Browser
+              </button>
+            )}
+
+          {canDelete && (
+            <button
+              type="button"
+              disabled={deleteMut.isPending}
+              onClick={() => {
+                if (
+                  window.confirm(`Delete device ${d.peer_id} from inventory?`)
+                ) {
+                  deleteMut.mutate();
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete Device
+            </button>
+          )}
+        </div>
       </div>
 
       {deleteMut.isError && (

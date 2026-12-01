@@ -177,8 +177,9 @@ impl PgStore {
         let Ok(actor_uid) = Uuid::parse_str(guard.user_id.trim()) else {
             return Err(StoreError::Forbidden("account no longer exists".to_owned()));
         };
+        Self::lock_actor_pre_l2_pg_tx(tx, guard, None).await?;
         if actor_uid == target_uid {
-            Self::verify_actor_guard_pg_tx(tx, guard).await?;
+            Self::verify_actor_guard_l2_and_leaf_pg_tx(tx, guard).await?;
             let row: Option<(String,)> =
                 sqlx::query_as("SELECT username FROM users WHERE id = $1 FOR KEY SHARE")
                     .bind(target_uid)
@@ -187,7 +188,7 @@ impl PgStore {
             return Ok(row.map(|(u,)| u));
         }
         if actor_uid < target_uid {
-            Self::verify_actor_guard_pg_tx(tx, guard).await?;
+            Self::verify_actor_guard_l2_and_leaf_pg_tx(tx, guard).await?;
             let row: Option<(String,)> =
                 sqlx::query_as("SELECT username FROM users WHERE id = $1 FOR KEY SHARE")
                     .bind(target_uid)
@@ -200,7 +201,7 @@ impl PgStore {
                     .bind(target_uid)
                     .fetch_optional(&mut **tx)
                     .await?;
-            Self::verify_actor_guard_pg_tx(tx, guard).await?;
+            Self::verify_actor_guard_l2_and_leaf_pg_tx(tx, guard).await?;
             Ok(row.map(|(u,)| u))
         }
     }

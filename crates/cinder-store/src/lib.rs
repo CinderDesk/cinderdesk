@@ -14,6 +14,7 @@ pub mod error;
 pub mod models;
 pub mod pagination;
 pub mod postgres;
+pub(crate) mod recovery_hash;
 pub mod sqlite;
 pub mod store;
 

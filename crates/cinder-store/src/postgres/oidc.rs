@@ -254,11 +254,7 @@ impl PgStore {
 
         let mut tx = self.pool.begin().await?;
         if let Some(guard) = actor_guard {
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))",
-            )
-            .execute(&mut *tx)
-            .await?;
+            crate::postgres::lock_admin_guard_tx(&mut tx).await?;
             Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
         }
         let res = sqlx::query(
@@ -344,14 +340,16 @@ impl PgStore {
 
         // L0: ADMIN_GUARD_LOCK when guarded or disabling (serializes admin role / provider changes)
         if actor_guard.is_some() || input.is_enabled == Some(false) {
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))",
-            )
-            .execute(&mut *tx)
-            .await?;
+            crate::postgres::lock_admin_guard_tx(&mut tx).await?;
+        }
+        // L0.5: actor refresh_family advisory lock BEFORE L1/L2 (N09 + P1-04)
+        if let Some(guard) = actor_guard
+            && let Some(fid) = guard.session_family_id
+        {
+            Self::lock_refresh_family_tx(&mut tx, fid).await?;
         }
 
-        // L1: oidc_providers FOR UPDATE
+        // L1: oidc_providers FOR UPDATE (and actor OIDC provider FOR KEY SHARE if different; safe under L0)
         let cur: Option<PgOidcProviderRow> = sqlx::query_as(
             "SELECT id, name, issuer_url, client_id, client_secret_enc, token_endpoint_auth_method,
                     scopes, auto_register, is_enabled, created_at, updated_at
@@ -360,9 +358,10 @@ impl PgStore {
         .bind(pid)
         .fetch_optional(&mut *tx)
         .await?;
-        // L2: Verify live actor guard AFTER L1 lock (canonical L0 -> L1 -> L2 order)
+        // L1(actor provider if != pid) -> L2 -> leaf
         if let Some(guard) = actor_guard {
-            Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
+            Self::lock_actor_oidc_l1_pg_tx(&mut tx, guard, Some(pid)).await?;
+            Self::verify_actor_guard_l2_and_leaf_pg_tx(&mut tx, guard).await?;
         }
         let Some(cur) = cur else {
             tx.rollback().await?;
@@ -534,10 +533,13 @@ impl PgStore {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.pool.begin().await?;
 
-        // L0 -> L1 -> L2
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))")
-            .execute(&mut *tx)
-            .await?;
+        // L0 -> L0.5 -> L1 -> L2
+        crate::postgres::lock_admin_guard_tx(&mut tx).await?;
+        if let Some(guard) = actor_guard
+            && let Some(fid) = guard.session_family_id
+        {
+            Self::lock_refresh_family_tx(&mut tx, fid).await?;
+        }
 
         let exists: Option<(Uuid,)> =
             sqlx::query_as("SELECT id FROM oidc_providers WHERE id = $1 FOR UPDATE")
@@ -545,7 +547,8 @@ impl PgStore {
                 .fetch_optional(&mut *tx)
                 .await?;
         if let Some(guard) = actor_guard {
-            Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
+            Self::lock_actor_oidc_l1_pg_tx(&mut tx, guard, Some(pid)).await?;
+            Self::verify_actor_guard_l2_and_leaf_pg_tx(&mut tx, guard).await?;
         }
         if exists.is_none() {
             tx.rollback().await?;
@@ -607,23 +610,41 @@ impl PgStore {
             .collect())
     }
 
-    /// Strict 7-level lock order: `L0 ADMIN_GUARD_LOCK -> L2 users FOR UPDATE`.
+    /// Strict 8-level lock order: `L0 ADMIN_GUARD_LOCK -> L0.5 refresh_family -> L1 oidc_providers -> L2 users FOR UPDATE`.
     pub async fn unlink_user_identity(
         &self,
         user_id: &str,
         identity_id: &str,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<bool, StoreError> {
+        self.unlink_user_identity_guarded(user_id, identity_id, audit, None)
+            .await
+    }
+
+    pub async fn unlink_user_identity_guarded(
+        &self,
+        user_id: &str,
+        identity_id: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<bool, StoreError> {
         let uid = parse_uuid(user_id, "user_id")?;
         let Ok(iid) = Uuid::parse_str(identity_id.trim()) else {
+            if let Some(guard) = actor_guard {
+                let mut tx = self.pool.begin().await?;
+                Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
+                tx.rollback().await?;
+            }
             return Ok(false);
         };
         let now = OffsetDateTime::now_utc();
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))")
-            .execute(&mut *tx)
-            .await?;
+        crate::postgres::lock_admin_guard_tx(&mut tx).await?;
+
+        if let Some(guard) = actor_guard {
+            Self::lock_actor_and_target_users_pg_tx(&mut tx, guard, uid).await?;
+        }
 
         let u_row: Option<(Option<String>,)> =
             sqlx::query_as("SELECT password_hash FROM users WHERE id = $1 FOR UPDATE")
@@ -667,8 +688,15 @@ impl PgStore {
         }
 
         sqlx::query(
-            "UPDATE access_tokens SET revoked_at = $1
-             WHERE user_id = $2 AND oidc_identity_id = $3 AND revoked_at IS NULL",
+            "WITH locked AS (
+                 SELECT id FROM access_tokens
+                 WHERE user_id = $2 AND oidc_identity_id = $3 AND revoked_at IS NULL
+                 ORDER BY id ASC
+                 FOR NO KEY UPDATE
+             )
+             UPDATE access_tokens t SET revoked_at = $1
+             FROM locked
+             WHERE t.id = locked.id",
         )
         .bind(now)
         .bind(uid)
@@ -763,12 +791,9 @@ impl PgStore {
             .as_deref()
             .map(|s| parse_uuid(s, "link_user_id"))
             .transpose()?;
-        let device_info_val: Option<serde_json::Value> = input
-            .device_info_json
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|e| StoreError::Validation(format!("invalid device_info_json: {e}")))?;
+        let peer_id = crate::models::validate_opt_peer_id(input.peer_id.as_deref())?;
+        let device_info_val: Option<serde_json::Value> =
+            crate::models::normalize_audit_json_value(input.device_info_json.as_deref());
         let now = OffsetDateTime::now_utc();
         let pkce_enc = self.envelope.encrypt(
             "oidc_auth_sessions",
@@ -805,7 +830,7 @@ impl PgStore {
         .bind(&input.state)
         .bind(&input.nonce)
         .bind(&pkce_enc)
-        .bind(&input.peer_id)
+        .bind(peer_id)
         .bind(&input.device_uuid)
         .bind(&device_info_val)
         .bind(&input.flow_purpose)
@@ -1087,11 +1112,12 @@ impl PgStore {
             )
             .await?;
 
-            // F10: Atomically revoke prior browser refresh family right before commit.
+            // F10 + Reaudit #02: Atomically revoke prior browser refresh family right before commit.
+            let mut revoked_prev_families = None;
             if let (Some((prev_id, prev_uid, prev_fam)), Some(locked_key)) =
                 (&prev_hint, &prev_lock_key)
             {
-                Self::revoke_refresh_chain_tx(
+                let (_, families) = Self::revoke_refresh_chain_with_families_tx(
                     &mut tx,
                     *prev_id,
                     *prev_uid,
@@ -1100,6 +1126,12 @@ impl PgStore {
                     now,
                 )
                 .await?;
+                if !families.is_empty() {
+                    revoked_prev_families = Some(crate::models::RevokedRefreshFamilies {
+                        user_id: prev_uid.to_string(),
+                        family_ids: families,
+                    });
+                }
             }
 
             tx.commit().await?;
@@ -1109,6 +1141,7 @@ impl PgStore {
                 oidc_identity_id: Some(ident_str),
                 family_id: new_family_id,
                 family_authenticated_at: now,
+                revoked_prev_families,
             });
         }
 
@@ -1382,7 +1415,7 @@ impl PgStore {
         .fetch_optional(&mut *tx)
         .await?;
         let u_row: Option<PgAdminUserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {SQL_USER_COLS} FROM users WHERE id = $1"
+            "SELECT {SQL_USER_COLS} FROM users WHERE id = $1 FOR NO KEY UPDATE"
         )))
         .bind(uid)
         .fetch_optional(&mut *tx)
@@ -1455,6 +1488,16 @@ impl PgStore {
             .execute(&mut *tx)
             .await?;
 
+        // P2-13: Record client OIDC login timestamp on `users.last_login_at`.
+        sqlx::query(
+            "UPDATE users SET last_login_at = $1, updated_at = GREATEST(updated_at, $2) WHERE id = $3",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(uid)
+        .execute(&mut *tx)
+        .await?;
+
         let meta = serde_json::json!({
             "provider_id": provider_id.to_string(),
             "identity_id": iid.to_string()
@@ -1478,7 +1521,8 @@ impl PgStore {
         Ok(ClientOidcQueryOutcome::Authenticated(Box::new(user)))
     }
 
-    /// Strict 7-level lock order: `L1 oidc_providers (FOR KEY SHARE) -> L2 users (FOR UPDATE)`.
+    /// Strict 8-level lock order (P1-13): `L0.5 refresh_family (advisory) -> L1 oidc_providers
+    /// (FOR KEY SHARE) -> L2 users (FOR UPDATE)`.
     pub async fn complete_oidc_account_link(
         &self,
         code_hash: &str,
@@ -1490,21 +1534,24 @@ impl PgStore {
         let pid = parse_uuid(provider_id, "provider_id")?;
         let now = OffsetDateTime::now_utc();
 
-        let hint: Option<(Option<Uuid>,)> = sqlx::query_as(
-            "SELECT link_user_id FROM oidc_auth_sessions
+        let hint: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
+            "SELECT link_user_id, link_refresh_family_id FROM oidc_auth_sessions
              WHERE code_hash = $1 AND provider_id = $2 AND status = 'pending' AND flow_purpose = 'account_link'",
         )
         .bind(code_hash)
         .bind(pid)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((Some(hint_uid),)) = hint else {
+        let Some((Some(hint_uid), Some(hint_fam))) = hint else {
             return Err(StoreError::Forbidden(
                 "OIDC link session not found or already used".to_owned(),
             ));
         };
 
         let mut tx = self.pool.begin().await?;
+        // L0.5: Serialize against concurrent refresh rotation/logout on the linking session family
+        // BEFORE acquiring L1 oidc_providers or L2 users row locks (P1-13).
+        Self::lock_refresh_family_tx(&mut tx, &hint_fam).await?;
         // L1: oidc_providers FOR KEY SHARE
         let prov: Option<(String, bool)> = sqlx::query_as(
             "SELECT name, is_enabled FROM oidc_providers WHERE id = $1 FOR KEY SHARE",
@@ -1732,9 +1779,18 @@ async fn revoke_provider_tokens_and_sessions_pg(
             .await?;
 
     sqlx::query(
-        "UPDATE access_tokens SET revoked_at = $1
-         WHERE revoked_at IS NULL
-           AND oidc_identity_id IN (SELECT id FROM user_identities WHERE provider_id = $2)",
+        "WITH doomed AS (
+             SELECT id
+             FROM access_tokens
+             WHERE revoked_at IS NULL
+               AND oidc_identity_id IN (SELECT id FROM user_identities WHERE provider_id = $2)
+             ORDER BY id ASC
+             FOR NO KEY UPDATE
+         )
+         UPDATE access_tokens t
+         SET revoked_at = $1
+         FROM doomed d
+         WHERE t.id = d.id",
     )
     .bind(now)
     .bind(provider_id)

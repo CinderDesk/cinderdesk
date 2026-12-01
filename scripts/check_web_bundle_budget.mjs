@@ -14,6 +14,73 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 export const MAX_INITIAL_JS_GZIP_BYTES = 153_600;
+export const FORBIDDEN_INITIAL_STATIC_PATTERNS = [
+  "webclient",
+  "tweetnacl",
+  "@noble",
+  "fzstd",
+];
+
+/**
+ * Matches a Rollup module id (preferring project-relative or `node_modules/...` canonical ids)
+ * against a forbidden lazy-only module pattern using project-relative source path and package
+ * identity rather than naive substring matching over arbitrary parent checkout directories (#10).
+ *
+ * @param {string} rawModuleId
+ * @param {string} pattern
+ * @returns {boolean}
+ */
+export function moduleIdMatchesForbiddenPattern(rawModuleId, pattern) {
+  if (typeof rawModuleId !== "string" || !rawModuleId) return false;
+  const normalized = rawModuleId
+    .split("?", 1)[0]
+    .replace(/^\0/, "virtual:")
+    .replace(/\\/g, "/")
+    .toLowerCase();
+  const pat = pattern.toLowerCase();
+
+  // Check third-party package identity inside `node_modules/` (handles both standard and pnpm layouts)
+  const lastNm = normalized.lastIndexOf("node_modules/");
+  if (lastNm !== -1) {
+    const pkgPath = normalized.slice(lastNm + "node_modules/".length);
+    if (pat.startsWith("@")) {
+      return (
+        pkgPath === pat ||
+        pkgPath.startsWith(`${pat}/`) ||
+        pkgPath.startsWith(`.pnpm/${pat}+`) ||
+        pkgPath.startsWith(`.pnpm/${pat}@`)
+      );
+    }
+    if (
+      pkgPath === pat ||
+      pkgPath.startsWith(`${pat}/`) ||
+      pkgPath.startsWith(`.pnpm/${pat}@`) ||
+      pkgPath.startsWith(`.pnpm/${pat}+`)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  // Project-relative source path check: strip any leading `virtual:` or `./`
+  const rel = normalized.replace(/^virtual:/, "").replace(/^\.\//, "");
+  if (pat === "webclient") {
+    return (
+      rel === "src/webclient" ||
+      rel.startsWith("src/webclient/") ||
+      rel === "webclient" ||
+      rel.startsWith("webclient/")
+    );
+  }
+  // Custom pattern fallback on project-relative segments (never matching parent absolute paths)
+  if (rel.startsWith("/") || /^[a-z]:\//i.test(rel)) {
+    const srcIdx = rel.lastIndexOf("/src/");
+    if (srcIdx === -1) return false;
+    const insideSrc = rel.slice(srcIdx + 1);
+    return insideSrc.split("/").includes(pat);
+  }
+  return rel.split("/").includes(pat) || rel.startsWith(`${pat}/`);
+}
 
 /**
  * Evaluates the gzipped initial JS bundle budget from a Vite build directory containing
@@ -100,8 +167,11 @@ export function evaluateManifestBundleBudget(distDir, options = {}) {
   }
 
   // Recursive DFS strictly over static `imports` (never `dynamicImports`), deduplicating shared chunks.
+  const forbiddenPatterns =
+    options.forbiddenInitialPatterns ?? FORBIDDEN_INITIAL_STATIC_PATTERNS;
   const visitedKeys = new Set();
   const uniqueJsFiles = new Set();
+  const forbiddenStaticHits = [];
   const queue = [...entryKeys];
 
   while (queue.length > 0) {
@@ -120,6 +190,16 @@ export function evaluateManifestBundleBudget(distDir, options = {}) {
       };
     }
 
+    const inspectFields = [key, chunk.name, chunk.src, chunk.file]
+      .filter((v) => typeof v === "string")
+      .join(" ")
+      .toLowerCase();
+    for (const pat of forbiddenPatterns) {
+      if (inspectFields.includes(pat.toLowerCase())) {
+        forbiddenStaticHits.push(`${key} (${chunk.file ?? "unknown"}) matched "${pat}"`);
+      }
+    }
+
     if (typeof chunk.file === "string" && /\.(m?js)$/i.test(chunk.file)) {
       uniqueJsFiles.add(chunk.file);
     }
@@ -131,6 +211,103 @@ export function evaluateManifestBundleBudget(distDir, options = {}) {
         }
       }
     }
+  }
+
+  if (forbiddenStaticHits.length > 0) {
+    return {
+      passed: false,
+      reason: `Forbidden lazy-only module statically reachable from initial entry: ${forbiddenStaticHits.join("; ")}`,
+      manifestPath,
+      entryKeys,
+      maxBytes,
+      totalGzipBytes: 0,
+      files: [],
+    };
+  }
+
+  // #10/#14: Inspect actual Rollup module graph (`.vite/initial-modules.json`) so libraries inlined
+  // directly into `index-*.js` (whose names never appear in Vite's chunk manifest) are caught too,
+  // and fail closed if ANY initial JS chunk is missing or empty in the module graph manifest.
+  const moduleGraphPath = join(absDist, ".vite", "initial-modules.json");
+  if (existsSync(moduleGraphPath)) {
+    let moduleGraph;
+    try {
+      moduleGraph = JSON.parse(readFileSync(moduleGraphPath, "utf8"));
+    } catch (err) {
+      return {
+        passed: false,
+        reason: `Failed to parse module graph manifest at ${moduleGraphPath}: ${err instanceof Error ? err.message : String(err)}`,
+        manifestPath,
+        entryKeys,
+        maxBytes,
+        totalGzipBytes: 0,
+        files: [],
+      };
+    }
+    if (!moduleGraph || typeof moduleGraph !== "object" || Array.isArray(moduleGraph)) {
+      return {
+        passed: false,
+        reason: `Invalid Rollup module graph manifest structure at ${moduleGraphPath}`,
+        manifestPath,
+        entryKeys,
+        maxBytes,
+        totalGzipBytes: 0,
+        files: [],
+      };
+    }
+    const missingChunks = [];
+    const inlinedHits = [];
+    for (const relFile of [...uniqueJsFiles].sort()) {
+      const modIds = moduleGraph[relFile];
+      if (
+        !Array.isArray(modIds) ||
+        modIds.length === 0 ||
+        !modIds.every((m) => typeof m === "string" && m.length > 0)
+      ) {
+        missingChunks.push(relFile);
+        continue;
+      }
+      for (const modId of modIds) {
+        for (const pat of forbiddenPatterns) {
+          if (moduleIdMatchesForbiddenPattern(modId, pat)) {
+            inlinedHits.push(`${relFile} includes "${modId}" (matched "${pat}")`);
+            break;
+          }
+        }
+      }
+    }
+    if (missingChunks.length > 0) {
+      return {
+        passed: false,
+        reason: `Rollup module graph manifest is missing valid module entries for initial JS chunk(s): ${missingChunks.join(", ")}`,
+        manifestPath,
+        entryKeys,
+        maxBytes,
+        totalGzipBytes: 0,
+        files: [],
+      };
+    }
+    if (inlinedHits.length > 0) {
+      return {
+        passed: false,
+        reason: `Forbidden lazy-only module bundled inline into initial JS entry: ${inlinedHits.slice(0, 5).join("; ")}`,
+        manifestPath,
+        entryKeys,
+        maxBytes,
+        totalGzipBytes: 0,
+        files: [],
+      };
+    }
+  } else if (options.requireModuleGraph === true) {
+    return {
+      passed: false,
+      reason: `Missing Rollup module graph manifest at ${moduleGraphPath}`,
+      manifestPath,
+      entryKeys,
+      maxBytes,
+      totalGzipBytes: 0,
+      files: [],
+    };
   }
 
   if (uniqueJsFiles.size === 0) {
@@ -179,7 +356,9 @@ export function evaluateManifestBundleBudget(distDir, options = {}) {
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const distArg = process.argv[2] || "web/dist";
-  const result = evaluateManifestBundleBudget(distArg);
+  const result = evaluateManifestBundleBudget(distArg, {
+    requireModuleGraph: true,
+  });
   for (const item of result.files) {
     console.log(`  [initial-js] ${item.file}: ${item.gzipBytes} bytes gzipped`);
   }

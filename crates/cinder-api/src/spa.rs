@@ -8,17 +8,22 @@ use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
 
 const SPA_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+// P2-08: Dedicated Workers do not inherit document CSP under W3C CSP3; emit explicit Worker CSP on JS assets.
+const WORKER_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'";
 
 #[derive(RustEmbed)]
 #[folder = "../../web/dist"]
-#[allow_missing = true]
+#[cfg_attr(debug_assertions, allow_missing = true)]
 struct WebAssets;
 
 pub async fn serve_spa(uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
 
-    // Never expose Vite build metadata (e.g. `.vite/manifest.json`) or hidden dotfiles.
-    if raw_path.starts_with(".vite/") || raw_path == ".vite" {
+    // Never expose Vite build metadata (e.g. `.vite/manifest.json`) or any hidden dotfile/dotdir segment.
+    if raw_path
+        .split('/')
+        .any(|seg| !seg.is_empty() && seg.starts_with('.'))
+    {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     }
 
@@ -69,6 +74,15 @@ fn build_asset_response(path: &str, bytes: Vec<u8>) -> Response {
     if path == "index.html" || mime.essence_str() == "text/html" {
         resp.headers_mut()
             .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(SPA_CSP));
+    } else if path.ends_with(".js")
+        || path.ends_with(".mjs")
+        || mime.essence_str() == "application/javascript"
+        || mime.essence_str() == "text/javascript"
+    {
+        resp.headers_mut().insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(WORKER_CSP),
+        );
     }
     resp
 }

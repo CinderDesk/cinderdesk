@@ -19,16 +19,16 @@ pub use ab_names::disambiguate_shared_ab_names;
 pub use auth::{AdminAction, Authorizer, DefaultAuthorizer, DeviceAclPermission, Principal, Role};
 pub use config::{
     ApiConfig, AppConfig, MetricsConfig, RelayConfig, ServerSetupInfo, SignalConfig,
-    validate_public_web_url,
+    TrustedProxyNet, validate_public_web_url,
 };
 pub use error::CoreError;
 pub use hub::{
     ActiveSession, AuthzEvent, CompletedSession, DirtyPresence, IntentUpsertRequest,
     KickedSessionSnapshot, MAX_INTENT_CORRELATION_ITEMS, MintTicketOutcome, OutboundIceToken,
     OutboundPunchToken, OutboundRelayToken, PeerBinding, PeerPresence, PendingConnectionIntent,
-    PresenceSnapshot, RelayTicket, ReverseReplyAction, ReverseReplyKind, RuntimeEvent, RuntimeHub,
-    SequencedEvent, SessionGuard, SessionTerminalState, TransportHintKind,
-    extract_sdp_dtls_fingerprints,
+    PresenceSnapshot, RelayLegClaimer, RelayLegMode, RelayTicket, ReverseReplyAction,
+    ReverseReplyKind, RuntimeEvent, RuntimeHub, SequencedEvent, SessionGuard, SessionTerminalState,
+    TransportHintKind, extract_sdp_dtls_fingerprints,
 };
 pub use ids::{AttemptId, DeviceId, SessionId, UserId};
 pub use keys::{PublicKeyFileStatus, ServerKeys};
@@ -46,7 +46,8 @@ pub use password_policy::{
 };
 pub use security::{
     AdminJwtClaims, AdminJwtSigner, CryptoEnvelope, MasterKey, generate_opaque_token,
-    hash_password, hash_token_sha256, normalize_identifier, validate_username, verify_password,
+    hash_password, hash_token_sha256, normalize_identifier, random_u64, validate_username,
+    verify_password,
 };
 pub use time_util::{
     MAX_RFC3339_UNIX_MS, MAX_SUPPORTED_UNIX_MS, MIN_RFC3339_UNIX_MS, MIN_SUPPORTED_UNIX_MS,
@@ -54,13 +55,19 @@ pub use time_util::{
     try_format_rfc3339, try_from_unix_timestamp_millis, try_to_unix_timestamp_millis,
 };
 pub use totp::{
-    MFA_LOCKOUT_SECS, MFA_MAX_FAILED_ATTEMPTS, RECOVERY_CODE_COUNT, TOTP_DIGITS, TOTP_PERIOD_SECS,
-    TOTP_SECRET_BYTES, TOTP_SKEW_STEPS, base32_decode, base32_encode, build_otpauth_uri,
-    generate_recovery_codes, generate_totp_secret, normalize_recovery_code, totp_code_at_step,
-    verify_and_consume_recovery_code, verify_totp_code,
+    HashedRecoveryCode, MFA_LOCKOUT_SECS, MFA_MAX_FAILED_ATTEMPTS, RECOVERY_CODE_COUNT,
+    TOTP_DIGITS, TOTP_PERIOD_SECS, TOTP_SECRET_BYTES, TOTP_SKEW_STEPS, base32_decode,
+    base32_encode, build_otpauth_uri, generate_recovery_codes, generate_totp_secret,
+    hash_recovery_code, hash_recovery_codes, normalize_recovery_code, totp_code_at_step,
+    verify_and_consume_hashed_recovery_code, verify_and_consume_recovery_code, verify_totp_code,
 };
 pub use traits::{
     AdmissionDecision, AdmissionHook, AdmissionPolicyConfig, AdmissionPolicyMode, AllowAllHook,
-    CallerIdentity, ConnectionRequestContext, DefaultDeviceStatus, InMemoryPeerStore, PeerRecord,
-    PeerStore, RegisterPkOutcome, RelayAdmissionGate, RevalidationRequest, VerifiedUserToken,
+    AllowedCredentialKind, CallerIdentity, ConnectionRequestContext, DefaultDeviceStatus,
+    InMemoryPeerStore, PeerRecord, PeerStore, RegisterPkOutcome, RelayAdmissionGate,
+    RevalidationRequest, VerifiedUserToken, WEBCLIENT_CORRELATION_META_KEY, WS_INBOUND_QUEUE_BYTES,
+    WS_OUTBOUND_QUEUE_BYTES, WS_OUTBOUND_QUEUE_FRAMES, WS_RELAY_HANDSHAKE_MAX_FRAME_BYTES,
+    WS_RELAY_PAIRED_MAX_FRAME_BYTES, WS_SIGNAL_MAX_FRAME_BYTES, WS_SPECULATIVE_PREALLOC_CAP,
+    WsBoxedStream, WsFrameLimitSwitch, WsRelaySessionContext, WsSignalSessionContext,
+    WsTransportBridge,
 };

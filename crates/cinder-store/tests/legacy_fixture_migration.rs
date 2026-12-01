@@ -252,9 +252,52 @@ async fn sqlite_legacy_v1_fixture_migrates_to_v5_and_matches_contracts() {
             .await
             .unwrap();
     assert_eq!(
-        migrated_ver, 6,
-        "SQLite store must upgrade fixture to schema v6"
+        migrated_ver, 8,
+        "SQLite store must upgrade fixture to schema v8"
     );
+    let fk_violations: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(store.as_sqlite().unwrap().read_pool())
+        .await
+        .unwrap();
+    assert!(
+        fk_violations.is_empty(),
+        "SQLite upgrade must have zero foreign key violations: {fk_violations:?}"
+    );
+    // R07: Verify cross-column CHECK constraint on `access_tokens` enforces native/webclient invariants on INSERT and UPDATE.
+    let bad_insert = sqlx::query(
+        "INSERT INTO access_tokens (id, user_id, token_hash, scope, client_kind, expires_at, created_at)
+         VALUES ('01900000-0000-7000-8000-000000009991', ?, 'bad-webclient-hash', 'client', 'webclient', 4102444800000, 1700000000000)",
+    )
+    .bind(LEGACY_USER_ID)
+    .execute(store.as_sqlite().unwrap().write_pool())
+    .await;
+    assert!(
+        bad_insert.is_err(),
+        "SQLite CHECK must reject webclient token missing family_id and bound target fields"
+    );
+    let good_native_id = "01900000-0000-7000-8000-000000009992";
+    sqlx::query(
+        "INSERT INTO access_tokens (id, user_id, token_hash, scope, expires_at, created_at)
+         VALUES (?, ?, 'good-native-hash', 'client', 4102444800000, 1700000000000)",
+    )
+    .bind(good_native_id)
+    .bind(LEGACY_USER_ID)
+    .execute(store.as_sqlite().unwrap().write_pool())
+    .await
+    .unwrap();
+    let bad_update = sqlx::query("UPDATE access_tokens SET client_kind = 'webclient' WHERE id = ?")
+        .bind(good_native_id)
+        .execute(store.as_sqlite().unwrap().write_pool())
+        .await;
+    assert!(
+        bad_update.is_err(),
+        "SQLite CHECK must reject UPDATE mutating native token to incomplete webclient token"
+    );
+    sqlx::query("DELETE FROM access_tokens WHERE id = ?")
+        .bind(good_native_id)
+        .execute(store.as_sqlite().unwrap().write_pool())
+        .await
+        .unwrap();
     // Upgraded legacy DB with existing users/devices MUST preserve `audit.retention_days == 0`
     // even after running first-start default seeding twice.
     store.ensure_default_system_settings().await.unwrap();
@@ -591,8 +634,19 @@ async fn postgres_legacy_v1_fixture_migrates_to_v3_and_matches_contracts() {
             .await
             .unwrap();
     assert_eq!(
-        migrated_ver, 4,
-        "PG store must upgrade fixture to schema v4"
+        migrated_ver, 6,
+        "PG store must upgrade fixture to schema v6"
+    );
+    let bad_pg_insert = sqlx::query(
+        "INSERT INTO access_tokens (id, user_id, token_hash, scope, client_kind, expires_at, created_at)
+         VALUES ('01900000-0000-7000-8000-000000009991'::uuid, $1::uuid, 'bad-webclient-hash', 'client', 'webclient', NOW() + INTERVAL '5 minutes', NOW())",
+    )
+    .bind(LEGACY_USER_ID)
+    .execute(store.as_postgres().unwrap().pool())
+    .await;
+    assert!(
+        bad_pg_insert.is_err(),
+        "PG CHECK must reject incomplete webclient token"
     );
 
     assert_upgraded_fixture_contracts(&store, start_ver, migrated_ver).await;

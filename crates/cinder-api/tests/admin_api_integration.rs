@@ -73,8 +73,15 @@ async fn req_full(
     if let Some(tok) = bearer {
         b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
     }
+    let mut has_ct = false;
     for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            has_ct = true;
+        }
         b = b.header(*k, *v);
+    }
+    if !body.is_empty() && !has_ct {
+        b = b.header(header::CONTENT_TYPE, "application/json");
     }
     let req = b.body(Body::from(body)).unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();
@@ -103,7 +110,7 @@ async fn admin_auth_rotating_refresh_replay_detection_and_token_version_revocati
         Method::POST,
         "/admin/api/auth/login",
         None,
-        &[("host", "cudev.ztoy.me")],
+        &[("host", "rd.example.test")],
         json!({"username": "admin", "password": "Pass!123456"}).to_string(),
     )
     .await;
@@ -141,7 +148,7 @@ async fn admin_auth_rotating_refresh_replay_detection_and_token_version_revocati
         "/admin/api/auth/refresh",
         None,
         &[
-            ("host", "cudev.ztoy.me"),
+            ("host", "rd.example.test"),
             ("cookie", &cookie1),
             ("x-cinder-csrf", "1"),
         ],
@@ -163,7 +170,7 @@ async fn admin_auth_rotating_refresh_replay_detection_and_token_version_revocati
         "/admin/api/auth/refresh",
         None,
         &[
-            ("host", "cudev.ztoy.me"),
+            ("host", "rd.example.test"),
             ("cookie", &cookie1),
             ("x-cinder-csrf", "1"),
         ],
@@ -179,7 +186,7 @@ async fn admin_auth_rotating_refresh_replay_detection_and_token_version_revocati
         "/admin/api/auth/refresh",
         None,
         &[
-            ("host", "cudev.ztoy.me"),
+            ("host", "rd.example.test"),
             ("cookie", &cookie2),
             ("x-cinder-csrf", "1"),
         ],
@@ -587,7 +594,8 @@ async fn m2_audit_sse_authz_revocation_ownership_null_clear_overview_ab_dto_and_
     let mut remote_req = Request::builder()
         .method(Method::POST)
         .uri("/admin/api/auth/login")
-        .header("host", "cudev.ztoy.me")
+        .header("host", "rd.example.test")
+        .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({"username": "admin", "password": "Pass!123456"}).to_string(),
         ))
@@ -609,6 +617,7 @@ async fn m2_audit_sse_authz_revocation_ownership_null_clear_overview_ab_dto_and_
                 .method(Method::POST)
                 .uri("/admin/api/auth/login")
                 .header("host", "localhost:21114")
+                .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"username": u, "password": "Pass!123456"}).to_string(),
                 ))
@@ -2475,6 +2484,12 @@ async fn verify_p1_delete_user_sse_revocation_and_s1_device_cas(
             cancel: tokio_util::sync::CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
+            leg_mode: cinder_core::RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            actor_user_id: None,
+            session_family_id: None,
+            oidc_identity_id: None,
+            oidc_provider_id: None,
         },
         &tokio_util::sync::CancellationToken::new(),
     );
@@ -3658,6 +3673,17 @@ async fn verify_p2_2_settings_password_rotation_and_sse_revalidation(
     assert!(me_body["password_changed_at"].as_str().is_some());
 
     // Pure OIDC account cannot call change-password (returns 400)
+    let (_, oidc_fid) = store
+        .create_admin_refresh_token(
+            &oidc_only.id,
+            oidc_only.token_version,
+            "p1-13-oidc-only-rt-hash",
+            None,
+            OffsetDateTime::now_utc() + time::Duration::hours(1),
+            None,
+        )
+        .await
+        .unwrap();
     let oidc_jwt = key
         .admin_jwt_signer()
         .unwrap()
@@ -3669,7 +3695,7 @@ async fn verify_p2_2_settings_password_rotation_and_sse_revalidation(
             iat: OffsetDateTime::now_utc().unix_timestamp(),
             exp: OffsetDateTime::now_utc().unix_timestamp() + 900,
             oid: None,
-            fid: None,
+            fid: Some(oidc_fid),
         })
         .unwrap();
     let (st_oidc_chg, _, _) = req_json(
@@ -4207,6 +4233,12 @@ async fn verify_p2_3_admission_settings_and_live_kick(store: &Store, key: &Maste
             cancel: tokio_util::sync::CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
+            leg_mode: cinder_core::RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            actor_user_id: None,
+            session_family_id: None,
+            oidc_identity_id: None,
+            oidc_provider_id: None,
         };
         let parent_cancel = tokio_util::sync::CancellationToken::new();
         let guard = hub.register_relay_session(&ticket, &parent_cancel);

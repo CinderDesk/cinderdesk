@@ -203,11 +203,7 @@ impl PgStore {
 
         let mut tx = self.pool.begin().await?;
         if let Some(guard) = actor_guard {
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))",
-            )
-            .execute(&mut *tx)
-            .await?;
+            crate::postgres::lock_admin_guard_tx(&mut tx).await?;
             Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
         }
         let res = sqlx::query(
@@ -338,7 +334,11 @@ impl PgStore {
             .unwrap_or_else(|_| PasswordPolicy::default());
         let password_hash = if pre_user_count == 0 {
             validate_long_term_password(password, Some(trimmed), &policy)?;
-            Some(hash_password(password)?)
+            let pw_owned = password.to_owned();
+            let hashed = tokio::task::spawn_blocking(move || hash_password(&pw_owned))
+                .await
+                .map_err(|e| StoreError::Crypto(format!("password hashing failed: {e}")))??;
+            Some(hashed)
         } else {
             None
         };
@@ -350,9 +350,7 @@ impl PgStore {
         });
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('cinderdesk:admin_guard', 0))")
-            .execute(&mut *tx)
-            .await?;
+        crate::postgres::lock_admin_guard_tx(&mut tx).await?;
 
         let tx_marker: Option<(String,)> =
             sqlx::query_as("SELECT key FROM system_settings WHERE key = $1")
@@ -385,8 +383,31 @@ impl PgStore {
         let password_hash = match password_hash {
             Some(h) => h,
             None => {
+                tx.rollback().await?;
                 validate_long_term_password(password, Some(trimmed), &policy)?;
-                hash_password(password)?
+                let pw_owned = password.to_owned();
+                let h = tokio::task::spawn_blocking(move || hash_password(&pw_owned))
+                    .await
+                    .map_err(|e| StoreError::Crypto(format!("password hashing failed: {e}")))??;
+                tx = self.pool.begin().await?;
+                crate::postgres::lock_admin_guard_tx(&mut tx).await?;
+                let tx_marker_recheck: Option<(String,)> =
+                    sqlx::query_as("SELECT key FROM system_settings WHERE key = $1")
+                        .bind(crate::postgres::BOOTSTRAP_ADMIN_COMPLETED_KEY)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if tx_marker_recheck.is_some() {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                let (recheck_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if recheck_count > 0 {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                h
             }
         };
         let id = Uuid::now_v7();
@@ -475,10 +496,9 @@ impl PgStore {
         let uid = parse_uuid(&input.user_id, "user_id")?;
         let id = Uuid::now_v7();
         let now = OffsetDateTime::now_utc();
-        let device_info_val: Option<Value> = input
-            .device_info_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
+        let peer_id = crate::models::validate_opt_peer_id(input.peer_id.as_deref())?;
+        let device_info_val: Option<Value> =
+            crate::models::normalize_audit_json_value(input.device_info_json.as_deref());
 
         let mut tx = self.pool.begin().await?;
         // N09: Acquire FOR NO KEY UPDATE upfront so concurrent client logins for the same user
@@ -509,7 +529,7 @@ impl PgStore {
         .bind(uid)
         .bind(&input.token_hash)
         .bind(&input.scope)
-        .bind(&input.peer_id)
+        .bind(peer_id)
         .bind(&input.device_uuid)
         .bind(&device_info_val)
         .bind(&input.created_ip)
@@ -547,9 +567,22 @@ impl PgStore {
              INNER JOIN users u ON u.id = t.user_id
              WHERE t.token_hash = $1
                AND t.scope = 'client'
+               AND t.client_kind = 'native'
                AND t.revoked_at IS NULL
                AND t.expires_at > $2
-               AND u.is_active = TRUE",
+               AND u.is_active = TRUE
+               AND (t.auth_method = 'oidc' OR u.must_change_password = FALSE)
+               AND (
+                   (t.auth_method != 'oidc' AND t.oidc_identity_id IS NULL)
+                   OR EXISTS (
+                       SELECT 1
+                       FROM user_identities ui
+                       INNER JOIN oidc_providers op ON op.id = ui.provider_id
+                       WHERE ui.id = t.oidc_identity_id
+                         AND ui.user_id = u.id
+                         AND op.is_enabled = TRUE
+                   )
+               )",
         )
         .bind(token_hash)
         .bind(now)

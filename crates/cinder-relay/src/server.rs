@@ -2,8 +2,9 @@ use crate::error::RelayError;
 use crate::pump::pump_bidirectional;
 use bytes::BytesMut;
 use cinder_core::{
-    AdmissionDecision, AllowAllHook, AttemptId, RelayAdmissionGate, RelayConfig,
-    RevalidationRequest, RuntimeHub, ServerKeys,
+    AdmissionDecision, AllowAllHook, AttemptId, RelayAdmissionGate, RelayConfig, RelayLegClaimer,
+    RevalidationRequest, RuntimeHub, ServerKeys, WS_RELAY_HANDSHAKE_MAX_FRAME_BYTES,
+    WS_RELAY_PAIRED_MAX_FRAME_BYTES, WsFrameLimitSwitch, WsRelaySessionContext,
 };
 use cinder_proto::FramedStream;
 use cinder_proto::pb::{RendezvousMessage, rendezvous_message};
@@ -11,12 +12,14 @@ use dashmap::DashMap;
 use prost::Message as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+
+const WS_RELAY_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Transport-agnostic object-safe stream trait allowing TCP, duplex test streams,
 /// and (Phase 3) WebSocket adapters to be paired transparently in `cinder-relay`.
@@ -27,6 +30,7 @@ struct PairedLeg {
     stream: Box<dyn RelayStream>,
     leftover: BytesMut,
     remote_addr: SocketAddr,
+    ws_frame_limit: Option<WsFrameLimitSwitch>,
 }
 
 pub struct RelayState {
@@ -69,7 +73,7 @@ impl RelayState {
         &self.hub
     }
 
-    /// Transport-agnostic `:21117` relay handler. Works over any `AsyncRead + AsyncWrite + Unpin + Send`.
+    /// Transport-agnostic `:21117` native relay handler. Works over any `AsyncRead + AsyncWrite + Unpin + Send`.
     pub async fn handle_stream<S>(
         self: &Arc<Self>,
         stream: S,
@@ -79,11 +83,75 @@ impl RelayState {
     where
         S: RelayStream,
     {
-        let mut framed = FramedStream::new(stream, self.config.max_handshake_packet_length);
+        // P1-08: Tighten unauthenticated native `:21117` first-frame timeout to 5s (matching `/ws/relay`).
+        let handshake_timeout = self.config.pair_timeout.min(WS_RELAY_FIRST_FRAME_TIMEOUT);
+        self.handle_stream_inner(
+            stream,
+            remote_addr,
+            RelayLegClaimer::Native,
+            self.config.max_handshake_packet_length,
+            handshake_timeout,
+            None,
+            shutdown,
+        )
+        .await
+    }
+
+    /// Server-enforced `/ws/relay` handler for Browser Web Clients (P3-2).
+    ///
+    /// Enforces:
+    /// - `64 KiB` pre-pairing handshake frame limit and independent `5s` first-frame timeout.
+    /// - Atomic leg-role claim (`RelayLegClaimer::WebClient { session_correlation_id }`) so a
+    ///   cross-session hijack or native ticket cannot be claimed.
+    /// - Event-driven upgrade of `frame_limit` to `16 MiB` ONLY after Gate 3 DB revalidation
+    ///   passes at pairing time.
+    /// - Deterministic TX/RX direction (`leg A = WS controller`, `leg B = TCP host`) regardless
+    ///   of which leg arrives first.
+    pub async fn handle_ws_stream<S>(
+        self: &Arc<Self>,
+        stream: S,
+        ws_ctx: WsRelaySessionContext,
+        frame_limit: WsFrameLimitSwitch,
+        shutdown: CancellationToken,
+    ) -> Result<(), RelayError>
+    where
+        S: RelayStream,
+    {
+        let remote_addr = SocketAddr::new(ws_ctx.real_client_ip, 0);
+        let handshake_timeout = self.config.pair_timeout.min(WS_RELAY_FIRST_FRAME_TIMEOUT);
+        self.handle_stream_inner(
+            stream,
+            remote_addr,
+            RelayLegClaimer::WebClient {
+                session_correlation_id: ws_ctx.session_correlation_id,
+            },
+            WS_RELAY_HANDSHAKE_MAX_FRAME_BYTES,
+            handshake_timeout,
+            Some(frame_limit),
+            shutdown,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_stream_inner<S>(
+        self: &Arc<Self>,
+        stream: S,
+        remote_addr: SocketAddr,
+        claimer: RelayLegClaimer,
+        max_handshake_bytes: usize,
+        handshake_timeout: Duration,
+        ws_frame_limit: Option<WsFrameLimitSwitch>,
+        shutdown: CancellationToken,
+    ) -> Result<(), RelayError>
+    where
+        S: RelayStream,
+    {
+        let mut framed = FramedStream::new(stream, max_handshake_bytes);
         let raw = match tokio::select! {
             biased;
             () = shutdown.cancelled() => return Ok(()),
-            res = framed.recv_frame_timeout(self.config.pair_timeout) => res,
+            res = framed.recv_frame_timeout(handshake_timeout) => res,
         } {
             Ok(Some(Ok(bytes))) => bytes,
             Ok(Some(Err(err))) => return Err(RelayError::Proto(err)),
@@ -106,11 +174,15 @@ impl RelayState {
         }
 
         // Validate against RuntimeHub RelayTicket with bounded arrival-grace Notify window,
-        // aborting immediately on shutdown so long arrival_grace windows never stall drain (S5).
-        // Never trust `rf.id` as source_peer_id (official clients may send target ID there).
+        // enforcing atomic leg-role & correlation-id claim under a single DashMap lock (R04).
         let Some(ticket) = self
             .hub
-            .claim_relay_ticket_with_grace_cancel(&rf.uuid, self.config.arrival_grace, &shutdown)
+            .claim_relay_ticket_with_grace_for(
+                &rf.uuid,
+                claimer,
+                self.config.arrival_grace,
+                &shutdown,
+            )
             .await
         else {
             if shutdown.is_cancelled() {
@@ -119,6 +191,7 @@ impl RelayState {
             warn!(
                 %remote_addr,
                 relay_uuid = %rf.uuid,
+                ?claimer,
                 "rejecting relay connection: no valid RelayTicket within arrival grace"
             );
             return Err(RelayError::UnauthorizedTicket(rf.uuid));
@@ -145,6 +218,7 @@ impl RelayState {
                 stream: Box::new(raw_stream),
                 leftover,
                 remote_addr,
+                ws_frame_limit,
             });
             return Ok(());
         }
@@ -167,6 +241,7 @@ impl RelayState {
                 stream: Box::new(raw_stream),
                 leftover,
                 remote_addr,
+                ws_frame_limit,
             });
             return Ok(());
         }
@@ -223,6 +298,12 @@ impl RelayState {
             .await;
         if let AdmissionDecision::Deny { reason } = reval {
             let _ = self.hub.cancel_relay_ticket(&relay_uuid, ticket.attempt_id);
+            if let Some(ref lim) = ws_frame_limit {
+                lim.abort_outbound();
+            }
+            if let Some(ref lim) = peer_leg.ws_frame_limit {
+                lim.abort_outbound();
+            }
             warn!(
                 %relay_uuid,
                 attempt_id = %ticket.attempt_id,
@@ -237,27 +318,92 @@ impl RelayState {
             return Err(RelayError::UnauthorizedTicket(relay_uuid));
         }
 
+        // Event-driven upgrade of the WebSocket leg's frame limit from 64 KiB -> 16 MiB
+        // strictly AFTER Gate 3 DB revalidation passes.
+        let this_is_ws = ws_frame_limit.is_some();
+        let peer_is_ws = peer_leg.ws_frame_limit.is_some();
+        if let Some(ref lim) = ws_frame_limit {
+            lim.enable_paired(WS_RELAY_PAIRED_MAX_FRAME_BYTES);
+        }
+        if let Some(ref lim) = peer_leg.ws_frame_limit {
+            lim.enable_paired(WS_RELAY_PAIRED_MAX_FRAME_BYTES);
+        }
+
         let guard = self.hub.register_relay_session(&ticket, &shutdown);
+
+        // Deterministic TX/RX direction (P3-2 §3.4):
+        // Whenever one leg is WebSocket (controller) and the other is native TCP (host),
+        // always assign leg A = WS controller and leg B = TCP host so `bytes_tx` is always
+        // controller -> host and `bytes_rx` is always host -> controller regardless of arrival order.
+        let (stream_a, leftover_a, addr_a, stream_b, leftover_b, addr_b): (
+            Box<dyn RelayStream>,
+            BytesMut,
+            SocketAddr,
+            Box<dyn RelayStream>,
+            BytesMut,
+            SocketAddr,
+        ) = if peer_is_ws && !this_is_ws {
+            (
+                peer_leg.stream,
+                peer_leg.leftover,
+                peer_leg.remote_addr,
+                Box::new(raw_stream),
+                leftover,
+                remote_addr,
+            )
+        } else {
+            (
+                Box::new(raw_stream),
+                leftover,
+                remote_addr,
+                peer_leg.stream,
+                peer_leg.leftover,
+                peer_leg.remote_addr,
+            )
+        };
+
         info!(
             session_id = %guard.session_id(),
             attempt_id = %ticket.attempt_id,
             %relay_uuid,
-            leg_a = %remote_addr,
-            leg_b = %peer_leg.remote_addr,
+            leg_a = %addr_a,
+            leg_b = %addr_b,
             target_peer_id = %ticket.target_peer_id,
             source_peer_id = ?ticket.source_peer_id,
+            session_correlation_id = ?ticket.session_correlation_id,
             "relay session active"
         );
 
         let outcome = pump_bidirectional(
-            raw_stream,
-            leftover,
-            peer_leg.stream,
-            peer_leg.leftover,
+            stream_a,
+            leftover_a,
+            stream_b,
+            leftover_b,
             &guard,
             self.config.idle_timeout,
         )
         .await;
+
+        // Audit #07 + Reaudit #06:
+        // - On Kick, revocation, shutdown, idle timeout, or I/O error: abort outbound immediately
+        //   without flushing buffered application frames.
+        // - On clean EOF: signal `notify_eof()` so the WebSocket writer switches to a bounded
+        //   total drain deadline and cannot stay pinned forever by a silent/stalled browser.
+        if outcome == crate::pump::PumpOutcome::Eof {
+            if let Some(ref lim) = ws_frame_limit {
+                lim.notify_eof();
+            }
+            if let Some(ref lim) = peer_leg.ws_frame_limit {
+                lim.notify_eof();
+            }
+        } else {
+            if let Some(ref lim) = ws_frame_limit {
+                lim.abort_outbound();
+            }
+            if let Some(ref lim) = peer_leg.ws_frame_limit {
+                lim.abort_outbound();
+            }
+        }
 
         let bytes_tx = guard
             .bytes_tx_counter()
@@ -284,6 +430,93 @@ pub struct RelayServer {
     listener: TcpListener,
 }
 
+fn normalize_ip_quota_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
+
+struct PerIpConnLimiter {
+    per_ip_max: usize,
+    buckets: DashMap<std::net::IpAddr, Arc<tokio::sync::Semaphore>>,
+}
+
+struct PerIpConnPermit {
+    key: std::net::IpAddr,
+    limiter: Arc<PerIpConnLimiter>,
+    sem: Option<Arc<tokio::sync::Semaphore>>,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for PerIpConnPermit {
+    fn drop(&mut self) {
+        self._permit = None;
+        if let Some(sem) = self.sem.take() {
+            let ptr = Arc::as_ptr(&sem);
+            drop(sem);
+            let _ = self.limiter.buckets.remove_if(&self.key, |_, v| {
+                Arc::as_ptr(v) == ptr && Arc::strong_count(v) == 1
+            });
+        }
+    }
+}
+
+impl PerIpConnLimiter {
+    fn new(per_ip_max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            per_ip_max: per_ip_max.max(1),
+            buckets: DashMap::new(),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<PerIpConnPermit> {
+        const MAX_TRACKED_IPS: usize = 65_536;
+        let key = normalize_ip_quota_key(ip);
+        if self.buckets.len() >= MAX_TRACKED_IPS && !self.buckets.contains_key(&key) {
+            self.buckets.retain(|_, v| Arc::strong_count(v) > 1);
+            if self.buckets.len() >= MAX_TRACKED_IPS {
+                return None;
+            }
+        }
+        let sem = Arc::clone(
+            self.buckets
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(self.per_ip_max)))
+                .value(),
+        );
+        let permit = Arc::clone(&sem).try_acquire_owned().ok()?;
+        Some(PerIpConnPermit {
+            key,
+            limiter: Arc::clone(self),
+            sem: Some(sem),
+            _permit: Some(permit),
+        })
+    }
+}
+
+fn bind_dual_stack_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let domain = match addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    let _ = sock.set_reuse_address(true);
+    if let SocketAddr::V6(v6) = addr
+        && v6.ip().is_unspecified()
+        && let Err(err) = sock.set_only_v6(false)
+    {
+        warn!(%addr, error = %err, "failed to set IPV6_V6ONLY=0 on dual-stack relay listener");
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    TcpListener::from_std(sock.into())
+}
+
 impl RelayServer {
     pub async fn bind(
         config: RelayConfig,
@@ -299,7 +532,7 @@ impl RelayServer {
         hub: Arc<RuntimeHub>,
         admission: Arc<dyn RelayAdmissionGate>,
     ) -> Result<Self, RelayError> {
-        let listener = TcpListener::bind(config.bind_addr()).await?;
+        let listener = bind_dual_stack_tcp(config.bind_addr())?;
         let local_addr = listener.local_addr()?;
         info!(%local_addr, "cinder-relay listening on TCP");
         let state = Arc::new(RelayState::with_admission(config, keys, hub, admission));
@@ -316,6 +549,11 @@ impl RelayServer {
     }
 
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), RelayError> {
+        // P1-08 + R2-P1-04: Cap global & per-IP concurrent `:21117` relay streams and back off 50ms on accept errors.
+        const MAX_RELAY_CONNS: usize = 16_384;
+        const MAX_RELAY_CONNS_PER_IP: usize = 512;
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_RELAY_CONNS));
+        let ip_limiter = PerIpConnLimiter::new(MAX_RELAY_CONNS_PER_IP);
         let mut active_tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -327,10 +565,22 @@ impl RelayServer {
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok((stream, remote_addr)) => {
+                            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                debug!(%remote_addr, ":21117 relay connection cap reached; dropping");
+                                drop(stream);
+                                continue;
+                            };
+                            let Some(ip_permit) = ip_limiter.try_acquire(remote_addr.ip()) else {
+                                debug!(%remote_addr, ":21117 per-IP relay connection cap reached; dropping");
+                                drop(stream);
+                                continue;
+                            };
                             let _ = stream.set_nodelay(true);
                             let state = Arc::clone(&self.state);
                             let task_cancel = shutdown.clone();
                             active_tasks.spawn(async move {
+                                let _permit = permit;
+                                let _ip_permit = ip_permit;
                                 if let Err(err) = state.handle_stream(stream, remote_addr, task_cancel).await {
                                     debug!(%remote_addr, error = %err, "relay stream ended with error");
                                 }
@@ -338,6 +588,7 @@ impl RelayServer {
                         }
                         Err(err) => {
                             warn!(error = %err, "cinder-relay accept error");
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         }
                     }
                 }
@@ -510,6 +761,12 @@ mod tests {
             cancel: CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
+            leg_mode: cinder_core::RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            actor_user_id: None,
+            session_family_id: None,
+            oidc_identity_id: None,
+            oidc_provider_id: None,
         });
 
         // Switch both clients to raw streams and exchange encrypted-like bytes
@@ -618,5 +875,187 @@ mod tests {
             "S5: shutdown cancellation took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn mixed_ws_and_tcp_relay_both_arrival_orders_and_deterministic_tx_rx() {
+        use bytes::Bytes;
+        use cinder_core::{RelayLegMode, WS_OUTBOUND_QUEUE_BYTES};
+        use cinder_proto::WsFramedBridgeStream;
+        use uuid::Uuid;
+
+        for tcp_first in [false, true] {
+            let keys = ServerKeys::generate();
+            let hub = Arc::new(RuntimeHub::new());
+            let state = Arc::new(RelayState::new(
+                RelayConfig::default(),
+                keys.clone(),
+                Arc::clone(&hub),
+            ));
+            let shutdown = CancellationToken::new();
+            let corr_id = Uuid::now_v7();
+            let wrong_corr_id = Uuid::now_v7();
+            let relay_uuid = format!("mixed-uuid-{tcp_first}");
+            let now = Instant::now();
+
+            assert!(hub.mint_relay_ticket(RelayTicket {
+                relay_uuid: relay_uuid.clone(),
+                attempt_id: AttemptId::new(),
+                source_peer_id: None,
+                source_remote_addr: SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(198, 51, 100, 77),
+                    40123,
+                )),
+                target_peer_id: "200000001".to_owned(),
+                target_binding: None,
+                verified_caller: None,
+                checked_epoch: 1,
+                cancel: CancellationToken::new(),
+                created_at: now,
+                expires_at: now + Duration::from_secs(30),
+                leg_mode: RelayLegMode::WebAndNative {
+                    session_correlation_id: corr_id,
+                },
+                session_correlation_id: Some(corr_id),
+                actor_user_id: Some("u-web".to_owned()),
+                session_family_id: Some("fam-web".to_owned()),
+                oidc_identity_id: None,
+                oidc_provider_id: None,
+            }));
+
+            // First prove a cross-session hijack with wrong correlation ID fails without
+            // consuming the legitimate WS slot.
+            {
+                let bad_limit = WsFrameLimitSwitch::new(WS_RELAY_HANDSHAKE_MAX_FRAME_BYTES);
+                let (bad_bridge, bad_in, _bad_out, _bad_sem) =
+                    WsFramedBridgeStream::channel_pair(bad_limit.clone(), shutdown.clone());
+                let bad_req = RendezvousMessage {
+                    union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                        uuid: relay_uuid.clone(),
+                        licence_key: keys.public_key_base64().to_owned(),
+                        ..Default::default()
+                    })),
+                };
+                assert!(
+                    bad_in
+                        .send_payload(Bytes::from(bad_req.encode_to_vec()), &shutdown)
+                        .await
+                );
+                let err = state
+                    .handle_ws_stream(
+                        bad_bridge,
+                        WsRelaySessionContext {
+                            session_correlation_id: wrong_corr_id,
+                            real_client_ip: std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)),
+                            user_id: "u-evil".to_owned(),
+                            oidc_identity_id: None,
+                            session_family_id: "fam-evil".to_owned(),
+                            webclient_token_id: "tok-evil".to_owned(),
+                            bound_target_peer_id: "200000001".to_owned(),
+                        },
+                        bad_limit.clone(),
+                        shutdown.clone(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, RelayError::UnauthorizedTicket(_)));
+                assert!(!bad_limit.is_paired());
+            }
+
+            // Now pair legitimate WS controller leg with native TCP host leg.
+            let frame_limit = WsFrameLimitSwitch::new(WS_RELAY_HANDSHAKE_MAX_FRAME_BYTES);
+            let (ws_bridge, ws_in_tx, mut ws_out_rx, ws_sem) =
+                WsFramedBridgeStream::channel_pair(frame_limit.clone(), shutdown.clone());
+            let (tcp_client, tcp_server) = tokio::io::duplex(256 * 1024);
+
+            let handshake_msg = RendezvousMessage {
+                union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                    uuid: relay_uuid.clone(),
+                    licence_key: keys.public_key_base64().to_owned(),
+                    ..Default::default()
+                })),
+            };
+            let handshake_bytes = Bytes::from(handshake_msg.encode_to_vec());
+
+            let st_ws = Arc::clone(&state);
+            let sh_ws = shutdown.clone();
+            let lim_ws = frame_limit.clone();
+            let ws_ctx = WsRelaySessionContext {
+                session_correlation_id: corr_id,
+                real_client_ip: std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)),
+                user_id: "u-web".to_owned(),
+                oidc_identity_id: None,
+                session_family_id: "fam-web".to_owned(),
+                webclient_token_id: "tok-web".to_owned(),
+                bound_target_peer_id: "200000001".to_owned(),
+            };
+
+            let st_tcp = Arc::clone(&state);
+            let sh_tcp = shutdown.clone();
+            let host_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), 51117));
+
+            let mut host_framed = FramedStream::new(tcp_client, WS_RELAY_PAIRED_MAX_FRAME_BYTES);
+
+            let (ws_task, tcp_task) = if tcp_first {
+                host_framed.send_message(&handshake_msg).await.unwrap();
+                let t_tcp = tokio::spawn(async move {
+                    st_tcp.handle_stream(tcp_server, host_addr, sh_tcp).await
+                });
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                assert!(ws_in_tx.send_payload(handshake_bytes, &shutdown).await);
+                let t_ws = tokio::spawn(async move {
+                    st_ws
+                        .handle_ws_stream(ws_bridge, ws_ctx, lim_ws, sh_ws)
+                        .await
+                });
+                (t_ws, t_tcp)
+            } else {
+                assert!(ws_in_tx.send_payload(handshake_bytes, &shutdown).await);
+                let t_ws = tokio::spawn(async move {
+                    st_ws
+                        .handle_ws_stream(ws_bridge, ws_ctx, lim_ws, sh_ws)
+                        .await
+                });
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                host_framed.send_message(&handshake_msg).await.unwrap();
+                let t_tcp = tokio::spawn(async move {
+                    st_tcp.handle_stream(tcp_server, host_addr, sh_tcp).await
+                });
+                (t_ws, t_tcp)
+            };
+
+            // Controller (WS) sends a small 10-byte frame -> Host (TCP) receives it.
+            let ctl_payload = Bytes::from_static(b"mouse-move");
+            assert!(ws_in_tx.send_payload(ctl_payload.clone(), &shutdown).await);
+            let host_got = host_framed.recv_frame().await.unwrap().unwrap();
+            assert_eq!(&host_got[..], &ctl_payload[..]);
+
+            // Host (TCP) sends a 128 KiB video keyframe (> 64 KiB handshake limit!) -> WS receives it.
+            assert!(frame_limit.is_paired());
+            let video_payload = vec![0x7Eu8; 128 * 1024];
+            let send_fut = host_framed.send_payload(video_payload.clone());
+            let recv_fut = ws_out_rx.recv();
+            let (send_res, ws_got) = tokio::join!(send_fut, recv_fut);
+            send_res.unwrap();
+            let ws_got = ws_got.expect("WS must receive 128 KiB frame after pairing");
+            assert_eq!(&ws_got.payload[..], &video_payload[..]);
+            drop(ws_got);
+
+            drop(ws_in_tx);
+            drop(host_framed);
+            ws_task.await.unwrap().unwrap();
+            tcp_task.await.unwrap().unwrap();
+
+            assert_eq!(ws_sem.available_permits(), WS_OUTBOUND_QUEUE_BYTES);
+            let completed = hub.completed_sessions();
+            assert_eq!(completed.len(), 1);
+            assert_eq!(completed[0].session_correlation_id, Some(corr_id));
+            assert_eq!(completed[0].actor_user_id.as_deref(), Some("u-web"));
+            // Deterministic TX/RX regardless of arrival order:
+            // bytes_tx = controller(WS)->host(TCP) (1-byte header + 10B = 11B)
+            // bytes_rx = host(TCP)->controller(WS) (3-byte header + 128 KiB = 131075B)
+            assert_eq!(completed[0].bytes_tx, 11);
+            assert_eq!(completed[0].bytes_rx, (3 + 128 * 1024) as u64);
+        }
     }
 }

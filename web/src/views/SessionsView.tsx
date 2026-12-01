@@ -161,10 +161,30 @@ export default function SessionsView() {
                       </div>
                     </td>
                     <td className="px-4 py-3">
-                      <div className="font-mono">{sess.source_ip}</div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono">{sess.source_ip}</span>
+                        {sess.session_correlation_id && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                            Web Client
+                          </span>
+                        )}
+                      </div>
                       {sess.source_peer_id && (
                         <div className="cinder-muted font-mono text-[11px]">
                           peer {sess.source_peer_id}
+                        </div>
+                      )}
+                      {sess.actor_user_id && (
+                        <div className="cinder-muted font-mono text-[11px]">
+                          actor {sess.actor_user_id.slice(0, 8)}…
+                        </div>
+                      )}
+                      {sess.session_correlation_id && (
+                        <div
+                          className="cinder-muted font-mono text-[11px]"
+                          title={sess.session_correlation_id}
+                        >
+                          corr {sess.session_correlation_id.slice(0, 8)}…
                         </div>
                       )}
                     </td>

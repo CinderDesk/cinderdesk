@@ -159,3 +159,148 @@ test("fails closed when a referenced static import chunk or disk asset is missin
     rmSync(fixture, { recursive: true, force: true });
   }
 });
+
+test("P3-3 bundle isolation: rejects static webclient/tweetnacl/@noble/fzstd imports from initial entry while allowing dynamicImports", () => {
+  const cleanFixture = makeFixture(
+    {
+      "index.html": {
+        file: "assets/index-entry.js",
+        isEntry: true,
+        imports: ["_core.js"],
+        dynamicImports: ["src/webclient/WebClientView.tsx"],
+      },
+      "_core.js": { file: "assets/core.js" },
+      "src/webclient/WebClientView.tsx": {
+        file: "assets/WebClientView-abc.js",
+        isDynamicEntry: true,
+        imports: ["_tweetnacl.js"],
+      },
+      "_tweetnacl.js": { file: "assets/tweetnacl-xyz.js" },
+    },
+    {
+      "assets/index-entry.js": "export const ok = 1;",
+      "assets/core.js": "export const core = 1;",
+      "assets/WebClientView-abc.js": "export const wc = 1;",
+      "assets/tweetnacl-xyz.js": "export const nacl = 1;",
+    },
+  );
+  const leakyFixture = makeFixture(
+    {
+      "index.html": {
+        file: "assets/index-entry.js",
+        isEntry: true,
+        imports: ["_tweetnacl.js"],
+      },
+      "_tweetnacl.js": { file: "assets/tweetnacl-xyz.js" },
+    },
+    {
+      "assets/index-entry.js": "export const ok = 1;",
+      "assets/tweetnacl-xyz.js": "export const nacl = 1;",
+    },
+  );
+
+  try {
+    const cleanRes = evaluateManifestBundleBudget(cleanFixture);
+    assert.equal(cleanRes.passed, true);
+
+    const leakyRes = evaluateManifestBundleBudget(leakyFixture);
+    assert.equal(leakyRes.passed, false);
+    assert.match(leakyRes.reason, /tweetnacl/i);
+  } finally {
+    rmSync(cleanFixture, { recursive: true, force: true });
+    rmSync(leakyFixture, { recursive: true, force: true });
+  }
+});
+
+test("#10/#14 Rollup module graph gate: allows parent checkout dir named webclient, catches inline @noble/hashes or src/webclient, and rejects missing/empty entries", () => {
+  const cleanCheckoutNamedWebclient = makeFixture(
+    {
+      "index.html": {
+        file: "assets/index-entry.js",
+        isEntry: true,
+      },
+    },
+    {
+      "assets/index-entry.js": "export const small = 1;",
+      ".vite/initial-modules.json": JSON.stringify({
+        "assets/index-entry.js": [
+          "src/main.tsx",
+          "node_modules/react/index.js",
+          "/tmp/webclient/cinderdesk/web/src/App.tsx",
+        ],
+      }),
+    },
+  );
+  const inlineLeakyFixture = makeFixture(
+    {
+      "index.html": {
+        file: "assets/index-entry.js",
+        isEntry: true,
+      },
+    },
+    {
+      "assets/index-entry.js": "export const small = 1;",
+      ".vite/initial-modules.json": JSON.stringify({
+        "assets/index-entry.js": [
+          "src/main.tsx",
+          "node_modules/@noble/hashes/sha2.js",
+        ],
+      }),
+    },
+  );
+  const incompleteGraphFixture = makeFixture(
+    {
+      "index.html": {
+        file: "assets/index-entry.js",
+        isEntry: true,
+      },
+    },
+    {
+      "assets/index-entry.js": "export const small = 1;",
+      ".vite/initial-modules.json": JSON.stringify({
+        "assets/other-chunk.js": ["src/other.tsx"],
+      }),
+    },
+  );
+  const missingGraphFixture = makeFixture(
+    {
+      "index.html": {
+        file: "assets/index-entry.js",
+        isEntry: true,
+      },
+    },
+    {
+      "assets/index-entry.js": "export const small = 1;",
+    },
+  );
+
+  try {
+    const cleanRes = evaluateManifestBundleBudget(cleanCheckoutNamedWebclient, {
+      requireModuleGraph: true,
+    });
+    assert.equal(cleanRes.passed, true);
+
+    const inlineRes = evaluateManifestBundleBudget(inlineLeakyFixture, {
+      requireModuleGraph: true,
+    });
+    assert.equal(inlineRes.passed, false);
+    assert.match(inlineRes.reason, /@noble/i);
+
+    const incompleteRes = evaluateManifestBundleBudget(incompleteGraphFixture, {
+      requireModuleGraph: true,
+    });
+    assert.equal(incompleteRes.passed, false);
+    assert.match(incompleteRes.reason, /missing valid module entries/i);
+
+    const missingRes = evaluateManifestBundleBudget(missingGraphFixture, {
+      requireModuleGraph: true,
+    });
+    assert.equal(missingRes.passed, false);
+    assert.match(missingRes.reason, /initial-modules\.json/i);
+  } finally {
+    rmSync(cleanCheckoutNamedWebclient, { recursive: true, force: true });
+    rmSync(inlineLeakyFixture, { recursive: true, force: true });
+    rmSync(incompleteGraphFixture, { recursive: true, force: true });
+    rmSync(missingGraphFixture, { recursive: true, force: true });
+  }
+});

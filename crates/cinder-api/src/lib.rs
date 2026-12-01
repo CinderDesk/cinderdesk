@@ -10,6 +10,7 @@ pub mod rate_limit;
 pub mod server;
 pub mod spa;
 pub mod sse_coalesce;
+pub mod webclient;
 
 pub use error::ApiError;
 pub use metrics_server::{MetricsServer, build_metrics_router, install_prometheus_recorder};
@@ -17,3 +18,4 @@ pub use oidc_client::{
     BoxFuture, OidcClient, OidcClientError, OidcTokenResponse, OidcTransport, OidcTransportError,
 };
 pub use server::{ApiServer, ApiState, SseTicket, apply_no_store_headers, build_router};
+pub use webclient::WebClientTicketStore;

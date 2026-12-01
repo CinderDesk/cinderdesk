@@ -22,35 +22,40 @@ fn is_reserved_name(name: &str) -> bool {
 /// Returns `(guid, display_name)` sorted in the canonical `(raw_name ASC, guid ASC)` order.
 #[must_use]
 pub fn disambiguate_shared_ab_names(items: &[(String, String)]) -> Vec<(String, String)> {
+    // P1-04: Normalize empty names to "Shared" BEFORE sorting and counting so `("", "")` and
+    // `("g2", "Shared")` properly collide and get distinct suffixes.
     let mut ordered: Vec<(&str, &str)> = items
         .iter()
-        .map(|(guid, name)| (guid.as_str(), name.trim()))
+        .map(|(guid, name)| {
+            let trimmed = name.trim();
+            let base = if trimmed.is_empty() {
+                "Shared"
+            } else {
+                trimmed
+            };
+            (guid.as_str(), base)
+        })
         .collect();
     ordered.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
 
     let mut base_counts: HashMap<String, usize> = HashMap::with_capacity(ordered.len());
-    for &(_, raw_name) in &ordered {
-        let key = raw_name.to_ascii_lowercase();
+    for &(_, base) in &ordered {
+        let key = base.to_ascii_lowercase();
         *base_counts.entry(key).or_insert(0) += 1;
     }
 
     let mut claimed: HashSet<String> = HashSet::with_capacity(ordered.len() * 2);
     // Reserve un-colliding, non-reserved base names first so a suffixed collision candidate
     // can never steal another book's clean unique base name!
-    for &(_, raw_name) in &ordered {
-        let key = raw_name.to_ascii_lowercase();
-        if !is_reserved_name(raw_name) && base_counts.get(&key).copied().unwrap_or(0) == 1 {
+    for &(_, base) in &ordered {
+        let key = base.to_ascii_lowercase();
+        if !is_reserved_name(base) && base_counts.get(&key).copied().unwrap_or(0) == 1 {
             claimed.insert(key);
         }
     }
 
     let mut out = Vec::with_capacity(ordered.len());
-    for (guid, raw_name) in ordered {
-        let base = if raw_name.is_empty() {
-            "Shared"
-        } else {
-            raw_name
-        };
+    for (guid, base) in ordered {
         let base_key = base.to_ascii_lowercase();
         let needs_suffix =
             is_reserved_name(base) || base_counts.get(&base_key).copied().unwrap_or(0) > 1;
@@ -65,11 +70,15 @@ pub fn disambiguate_shared_ab_names(items: &[(String, String)]) -> Vec<(String, 
             .filter(|c| *c != '-')
             .map(|c| c.to_ascii_lowercase())
             .collect();
+        let compact_chars = compact.chars().count();
         let mut chosen: Option<String> = None;
 
+        // P1-04: Slice strictly by UTF-8 char boundaries (`chars().take`) so multi-byte GUIDs
+        // can never panic under `panic = "abort"`.
         for prefix_len in [6usize, 8, 12] {
-            if compact.len() >= prefix_len {
-                let candidate = format!("{base} ({})", &compact[..prefix_len]);
+            if compact_chars >= prefix_len {
+                let prefix: String = compact.chars().take(prefix_len).collect();
+                let candidate = format!("{base} ({prefix})");
                 let cand_key = candidate.to_ascii_lowercase();
                 if !is_reserved_name(&candidate) && claimed.insert(cand_key) {
                     chosen = Some(candidate);
@@ -211,6 +220,24 @@ mod tests {
         assert!(
             elapsed.as_millis() < 200,
             "1,000-book disambiguation must be sub-200ms, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wave4_p1_04_handles_multibyte_utf8_guids_and_empty_name_collision() {
+        let items = vec![
+            ("测试汉字guid-123456".to_owned(), "Ops".to_owned()),
+            ("测试汉字guid-abcdef".to_owned(), "Ops".to_owned()),
+            ("".to_owned(), "   ".to_owned()),
+            ("g2".to_owned(), "Shared".to_owned()),
+        ];
+        let out = disambiguate_shared_ab_names(&items);
+        assert_eq!(out.len(), 4);
+        let unique: HashSet<String> = out.iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
+        assert_eq!(
+            unique.len(),
+            4,
+            "empty name + explicit Shared and multi-byte UTF-8 GUIDs must produce 4 unique names: {out:?}"
         );
     }
 }

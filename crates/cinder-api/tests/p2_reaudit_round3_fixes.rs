@@ -100,7 +100,9 @@ fn build_app_with_limiter(
     let cfg = ApiConfig {
         public_web_url: Some("https://rd.example.com".to_owned()),
         allow_insecure_cookies,
-        trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        trusted_proxies: vec![cinder_core::TrustedProxyNet::from_ip(IpAddr::V4(
+            Ipv4Addr::LOCALHOST,
+        ))],
         ..ApiConfig::default()
     };
     let state = ApiState::new(
@@ -1474,7 +1476,10 @@ async fn postgres_p2_round3_fixes_and_n02_concurrency() {
             )
             .await
             .expect_err("M02: prior refresh family must be revoked after OIDC login");
-        assert!(matches!(post_rot, StoreError::Forbidden(_)));
+        assert!(matches!(
+            post_rot,
+            StoreError::Forbidden(_) | StoreError::RefreshFamilyRevoked { .. }
+        ));
     }
 
     cleanup_postgres_schema(&base_url, &schema, store).await;

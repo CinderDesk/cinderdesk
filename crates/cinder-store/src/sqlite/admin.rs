@@ -1,8 +1,8 @@
 use crate::error::StoreError;
 use crate::models::{
-    CreateAdminRefreshInput, Device, DeviceSummaryCounts, ExpectedDeviceBinding, Page,
-    RotatedAdminSession, SecurityAuditInput, SecurityAuditRecord, UpdateDeviceAdminInput,
-    UpdateUserAdminInput, User,
+    CreateAdminRefreshInput, Device, DeviceSummaryCounts, ExpectedDeviceBinding,
+    IssueWebClientSessionInput, IssuedWebClientSession, Page, RotatedAdminSession,
+    SecurityAuditInput, SecurityAuditRecord, UpdateDeviceAdminInput, UpdateUserAdminInput, User,
 };
 use crate::sqlite::{
     SqliteStore, dt_to_ms, is_unique_violation, ms_to_dt, now_ms, try_ms_to_dt, try_opt_ms_to_dt,
@@ -325,6 +325,24 @@ impl SqliteStore {
         input: CreateAdminRefreshInput,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(String, String), StoreError> {
+        let (id, fid, _) = self
+            .create_admin_refresh_session_with_revocations(input, audit)
+            .await?;
+        Ok((id, fid))
+    }
+
+    pub async fn create_admin_refresh_session_with_revocations(
+        &self,
+        input: CreateAdminRefreshInput,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<
+        (
+            String,
+            String,
+            Option<crate::models::RevokedRefreshFamilies>,
+        ),
+        StoreError,
+    > {
         let id = Uuid::now_v7().to_string();
         let family_id = input
             .family_id
@@ -383,8 +401,10 @@ impl SqliteStore {
             Self::insert_security_audit_tx(&mut tx, audit_input).await?;
         }
 
-        // R10: Atomically revoke any prior browser refresh family inside the same committing
-        // transaction so a failed login / stale token_version never destroys the prior session.
+        // R10 + Reaudit #02: Atomically revoke any prior browser refresh family inside the same
+        // committing transaction and return the revoked `(user_id, family_ids)` so the HTTP layer
+        // can broadcast `AuthzEvent::FamilyRevoked` for active WebClient sessions.
+        let mut revoked_prev_families = None;
         if let Some(ref prev_hash) = input.prev_refresh_token_hash
             && prev_hash != &input.token_hash
         {
@@ -396,7 +416,7 @@ impl SqliteStore {
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((prev_id, prev_uid, prev_fam)) = prev {
-                Self::revoke_refresh_chain_tx(
+                let (_, families) = Self::revoke_refresh_chain_with_families_tx(
                     &mut tx,
                     &prev_id,
                     &prev_uid,
@@ -404,11 +424,17 @@ impl SqliteStore {
                     now,
                 )
                 .await?;
+                if !families.is_empty() {
+                    revoked_prev_families = Some(crate::models::RevokedRefreshFamilies {
+                        user_id: prev_uid,
+                        family_ids: families,
+                    });
+                }
             }
         }
 
         tx.commit().await?;
-        Ok((id, family_id))
+        Ok((id, family_id, revoked_prev_families))
     }
 
     /// Revokes an admin refresh token family AND any verified `replaced_by_id` ancestor/descendant
@@ -420,6 +446,19 @@ impl SqliteStore {
         known_family_id: Option<&str>,
         now: i64,
     ) -> Result<u64, StoreError> {
+        let (affected, _) =
+            Self::revoke_refresh_chain_with_families_tx(tx, root_id, user_id, known_family_id, now)
+                .await?;
+        Ok(affected)
+    }
+
+    pub(crate) async fn revoke_refresh_chain_with_families_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        root_id: &str,
+        user_id: &str,
+        known_family_id: Option<&str>,
+        now: i64,
+    ) -> Result<(u64, Vec<String>), StoreError> {
         let mut chain_ids: HashSet<String> = HashSet::new();
         let mut families: HashSet<String> = HashSet::new();
         chain_ids.insert(root_id.to_owned());
@@ -463,10 +502,15 @@ impl SqliteStore {
         }
 
         let mut affected = 0u64;
-        for fam in &families {
+        let mut sorted_families: Vec<String> = families.into_iter().collect();
+        sorted_families.sort();
+        for fam in &sorted_families {
             affected += sqlx::query(
                 "UPDATE access_tokens SET revoked_at = ?
-                 WHERE family_id = ? AND user_id = ? AND scope = 'admin_refresh' AND revoked_at IS NULL",
+                 WHERE family_id = ?
+                   AND user_id = ?
+                   AND (scope = 'admin_refresh' OR (scope = 'client' AND client_kind = 'webclient'))
+                   AND revoked_at IS NULL",
             )
             .bind(now)
             .bind(fam)
@@ -487,7 +531,7 @@ impl SqliteStore {
             .await?
             .rows_affected();
         }
-        Ok(affected)
+        Ok((affected, sorted_families))
     }
 
     /// Atomically rotates an admin refresh token.
@@ -510,6 +554,10 @@ impl SqliteStore {
         )
         .await
         .map(|s| s.user)
+        .map_err(|e| match e {
+            StoreError::RefreshFamilyRevoked { message, .. } => StoreError::Forbidden(message),
+            other => other,
+        })
     }
 
     pub async fn rotate_admin_refresh_session(
@@ -541,7 +589,7 @@ impl SqliteStore {
 
         // Replay detection: already revoked or already replaced -> revoke whole family & chain!
         if tok.revoked_at.is_some() || tok.replaced_by_id.is_some() {
-            Self::revoke_refresh_chain_tx(
+            let (_, revoked_families) = Self::revoke_refresh_chain_with_families_tx(
                 &mut tx,
                 &tok.id,
                 &tok.user_id,
@@ -550,9 +598,11 @@ impl SqliteStore {
             )
             .await?;
             tx.commit().await?;
-            return Err(StoreError::Forbidden(
-                "refresh token reuse detected; session family revoked".to_owned(),
-            ));
+            return Err(StoreError::RefreshFamilyRevoked {
+                user_id: tok.user_id,
+                family_ids: revoked_families,
+                message: "refresh token reuse detected; session family revoked".to_owned(),
+            });
         }
 
         if tok.expires_at <= now {
@@ -579,7 +629,7 @@ impl SqliteStore {
             return Err(StoreError::Forbidden("user no longer exists".to_owned()));
         };
         if user_row.is_active == 0 {
-            Self::revoke_refresh_chain_tx(
+            let (_, revoked_families) = Self::revoke_refresh_chain_with_families_tx(
                 &mut tx,
                 &tok.id,
                 &tok.user_id,
@@ -588,12 +638,16 @@ impl SqliteStore {
             )
             .await?;
             tx.commit().await?;
-            return Err(StoreError::Forbidden("user account is disabled".to_owned()));
+            return Err(StoreError::RefreshFamilyRevoked {
+                user_id: tok.user_id,
+                family_ids: revoked_families,
+                message: "user account is disabled".to_owned(),
+            });
         }
 
         // P2-2: Password-origin refresh sessions MUST be revoked when `must_change_password = true`.
         if tok.auth_method == "password" && user_row.must_change_password != 0 {
-            Self::revoke_refresh_chain_tx(
+            let (_, revoked_families) = Self::revoke_refresh_chain_with_families_tx(
                 &mut tx,
                 &tok.id,
                 &tok.user_id,
@@ -602,9 +656,11 @@ impl SqliteStore {
             )
             .await?;
             tx.commit().await?;
-            return Err(StoreError::Forbidden(
-                "password change required; session family revoked".to_owned(),
-            ));
+            return Err(StoreError::RefreshFamilyRevoked {
+                user_id: tok.user_id,
+                family_ids: revoked_families,
+                message: "password change required; session family revoked".to_owned(),
+            });
         }
 
         // P2-5/§2.4 invariant: OIDC refresh requires bound identity & enabled provider.
@@ -625,7 +681,7 @@ impl SqliteStore {
                 false
             };
             if !valid_oidc {
-                Self::revoke_refresh_chain_tx(
+                let (_, revoked_families) = Self::revoke_refresh_chain_with_families_tx(
                     &mut tx,
                     &tok.id,
                     &tok.user_id,
@@ -634,9 +690,11 @@ impl SqliteStore {
                 )
                 .await?;
                 tx.commit().await?;
-                return Err(StoreError::Forbidden(
-                    "OIDC identity or provider is no longer active".to_owned(),
-                ));
+                return Err(StoreError::RefreshFamilyRevoked {
+                    user_id: tok.user_id,
+                    family_ids: revoked_families,
+                    message: "OIDC identity or provider is no longer active".to_owned(),
+                });
             }
         }
 
@@ -731,6 +789,7 @@ impl SqliteStore {
             oidc_identity_id: tok.oidc_identity_id,
             family_id,
             family_authenticated_at,
+            revoked_prev_families: None,
         })
     }
 
@@ -776,17 +835,19 @@ impl SqliteStore {
         page_size: u64,
     ) -> Result<Page<User>, StoreError> {
         let pagination = crate::resolve_pagination(current, page_size, 200);
-        let pattern = search
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_lowercase()));
+        let pattern = search.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            format!(
+                "%{}%",
+                crate::models::escape_like_literal(&s.to_lowercase())
+            )
+        });
 
         let (total, rows): (i64, Vec<AdminUserRow>) = match pattern {
             Some(pat) => {
                 let (t,): (i64,) = sqlx::query_as(
                     "SELECT COUNT(*) FROM users
-                     WHERE username_norm LIKE ? OR COALESCE(email_norm, '') LIKE ?
-                        OR LOWER(COALESCE(display_name, '')) LIKE ?",
+                     WHERE username_norm LIKE ? ESCAPE '\\' OR COALESCE(email_norm, '') LIKE ? ESCAPE '\\'
+                        OR LOWER(COALESCE(display_name, '')) LIKE ? ESCAPE '\\'",
                 )
                 .bind(&pat)
                 .bind(&pat)
@@ -804,8 +865,8 @@ impl SqliteStore {
                     "SELECT ",
                     sql_user_cols!(),
                     " FROM users
-                     WHERE username_norm LIKE ? OR COALESCE(email_norm, '') LIKE ?
-                        OR LOWER(COALESCE(display_name, '')) LIKE ?
+                     WHERE username_norm LIKE ? ESCAPE '\\' OR COALESCE(email_norm, '') LIKE ? ESCAPE '\\'
+                        OR LOWER(COALESCE(display_name, '')) LIKE ? ESCAPE '\\'
                      ORDER BY username_norm ASC
                      LIMIT ? OFFSET ?"
                 ))
@@ -852,8 +913,9 @@ impl SqliteStore {
         })
     }
 
-    /// Re-verifies a privileged Web Console actor's live `(is_active, role, token_version)`
-    /// inside an active `BEGIN IMMEDIATE` write transaction (R01).
+    /// Re-verifies a Web Console actor's live `(is_active, role, token_version)` plus optional
+    /// OIDC identity/provider and refresh-session family liveness inside an active `BEGIN IMMEDIATE`
+    /// write transaction (R01 + N09).
     pub(crate) async fn verify_actor_guard_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         guard: crate::models::ActorAuthGuard<'_>,
@@ -873,6 +935,67 @@ impl SqliteStore {
         }
         if !guard.allowed_roles.contains(&role.as_str()) {
             return Err(StoreError::Forbidden("insufficient permissions".to_owned()));
+        }
+        let now = now_ms();
+        match (guard.oidc_identity_id, guard.session_family_id) {
+            (Some(_), None) => {
+                return Err(StoreError::Forbidden(
+                    "OIDC session missing family identifier; please sign in again".to_owned(),
+                ));
+            }
+            (Some(oid), Some(fid)) => {
+                let alive: Option<(i64,)> = sqlx::query_as(
+                    "SELECT 1
+                     FROM user_identities ui
+                     INNER JOIN oidc_providers p ON p.id = ui.provider_id
+                     INNER JOIN access_tokens t
+                       ON t.user_id = ui.user_id
+                      AND t.oidc_identity_id = ui.id
+                      AND t.family_id = ?
+                     WHERE ui.id = ?
+                       AND ui.user_id = ?
+                       AND p.is_enabled = 1
+                       AND t.scope = 'admin_refresh'
+                       AND t.revoked_at IS NULL
+                       AND t.expires_at > ?
+                     LIMIT 1",
+                )
+                .bind(fid)
+                .bind(oid)
+                .bind(guard.user_id)
+                .bind(now)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if alive.is_none() {
+                    return Err(StoreError::Forbidden(
+                        "OIDC session or provider has been revoked; please sign in again"
+                            .to_owned(),
+                    ));
+                }
+            }
+            (None, Some(fid)) => {
+                let alive: Option<(i64,)> = sqlx::query_as(
+                    "SELECT 1
+                     FROM access_tokens t
+                     WHERE t.user_id = ?
+                       AND t.family_id = ?
+                       AND t.scope = 'admin_refresh'
+                       AND t.revoked_at IS NULL
+                       AND t.expires_at > ?
+                     LIMIT 1",
+                )
+                .bind(guard.user_id)
+                .bind(fid)
+                .bind(now)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if alive.is_none() {
+                    return Err(StoreError::Forbidden(
+                        "session family has been revoked; please sign in again".to_owned(),
+                    ));
+                }
+            }
+            (None, None) => {}
         }
         Ok(())
     }
@@ -1348,10 +1471,12 @@ impl SqliteStore {
     ) -> Result<Page<Device>, StoreError> {
         let pagination = crate::resolve_pagination(current, page_size, 5000);
 
-        let search_pat = search
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_lowercase()));
+        let search_pat = search.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            format!(
+                "%{}%",
+                crate::models::escape_like_literal(&s.to_lowercase())
+            )
+        });
         let status_filter = status
             .map(str::trim)
             .filter(|s| matches!(*s, "approved" | "pending" | "blocked"));
@@ -1373,7 +1498,7 @@ impl SqliteStore {
             "1 = 1"
         };
         let search_clause = if search_pat.is_some() {
-            "(LOWER(d.peer_id) LIKE ? OR LOWER(COALESCE(d.alias, '')) LIKE ? OR LOWER(COALESCE(d.hostname, '')) LIKE ? OR LOWER(COALESCE(d.os_username, '')) LIKE ? OR LOWER(COALESCE(d.last_ip, '')) LIKE ? OR LOWER(COALESCE(d.http_last_ip, '')) LIKE ? OR LOWER(COALESCE(d.os, '')) LIKE ?)"
+            "(LOWER(d.peer_id) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.alias, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.hostname, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.os_username, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.last_ip, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.http_last_ip, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.os, '')) LIKE ? ESCAPE '\\')"
         } else {
             "1 = 1"
         };
@@ -1445,6 +1570,91 @@ impl SqliteStore {
         })
     }
 
+    /// Verifies either an Admin JWT `ActorAuthGuard` or a live native RustDesk Client API
+    /// bearer token inside the active SQLite write transaction (audit #04).
+    pub(crate) async fn verify_write_guard_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        guard: crate::models::WriteAuthGuard<'_>,
+    ) -> Result<(), StoreError> {
+        match guard {
+            crate::models::WriteAuthGuard::Admin(admin_guard) => {
+                Self::verify_actor_guard_tx(tx, admin_guard).await
+            }
+            crate::models::WriteAuthGuard::ClientToken {
+                user_id,
+                token_hash,
+            } => {
+                let now = now_ms();
+                type TokRow = (
+                    String,
+                    String,
+                    Option<String>,
+                    Option<i64>,
+                    Option<i64>,
+                    i64,
+                    i64,
+                );
+                let row: Option<TokRow> = sqlx::query_as(
+                    "SELECT t.user_id, t.auth_method, t.oidc_identity_id, t.expires_at,
+                            t.revoked_at, u.is_active, u.must_change_password
+                     FROM access_tokens t
+                     INNER JOIN users u ON u.id = t.user_id
+                     WHERE t.token_hash = ? AND t.scope = 'client' AND t.client_kind = 'native'",
+                )
+                .bind(token_hash)
+                .fetch_optional(&mut **tx)
+                .await?;
+                let Some((
+                    tok_uid,
+                    auth_method,
+                    oidc_identity_id,
+                    expires_at,
+                    revoked_at,
+                    is_active,
+                    must_change_pw,
+                )) = row
+                else {
+                    return Err(StoreError::Forbidden(
+                        "client access token is invalid or revoked".to_owned(),
+                    ));
+                };
+                if tok_uid != user_id
+                    || revoked_at.is_some()
+                    || expires_at.is_some_and(|exp| exp <= now)
+                    || is_active == 0
+                    || (auth_method == "password" && must_change_pw != 0)
+                {
+                    return Err(StoreError::Forbidden(
+                        "client access token is revoked, expired, or account disabled".to_owned(),
+                    ));
+                }
+                if auth_method == "oidc" {
+                    let Some(oid) = oidc_identity_id else {
+                        return Err(StoreError::Forbidden(
+                            "OIDC identity or provider is disabled".to_owned(),
+                        ));
+                    };
+                    let prov: Option<(i64,)> = sqlx::query_as(
+                        "SELECT p.is_enabled
+                         FROM user_identities ui
+                         INNER JOIN oidc_providers p ON p.id = ui.provider_id
+                         WHERE ui.id = ? AND ui.user_id = ?",
+                    )
+                    .bind(&oid)
+                    .bind(&tok_uid)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                    if !matches!(prov, Some((1,))) {
+                        return Err(StoreError::Forbidden(
+                            "OIDC identity or provider is disabled".to_owned(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub async fn update_device_admin(
         &self,
         peer_id: &str,
@@ -1467,8 +1677,24 @@ impl SqliteStore {
         input: UpdateDeviceAdminInput,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(Device, Option<String>, Option<String>), StoreError> {
+        self.update_device_with_principal_guarded(principal, None, peer_id, input, audit)
+            .await
+    }
+
+    pub async fn update_device_with_principal_guarded(
+        &self,
+        principal: Option<&Principal>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+        peer_id: &str,
+        input: UpdateDeviceAdminInput,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<(Device, Option<String>, Option<String>), StoreError> {
         let now = now_ms();
         let mut tx = self.begin_write().await?;
+
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
 
         // F06: Always re-verify the live DB actor (is_active, role, token_version) inside the
         // write transaction rather than trusting the caller's pre-authenticated Principal role.
@@ -1743,6 +1969,241 @@ impl SqliteStore {
         Ok((res.rows_affected() > 0, prev_owner))
     }
 
+    /// P3-2: Atomically validates the Web actor's live session family & OIDC liveness, target
+    /// device `approved` status, immutable `(device_id, peer_id_binding_version, pk)`, and strict
+    /// Web ACL, then inserts a `client_kind = 'webclient'` token + `webclient.session_issued`
+    /// security audit in a single SQLite write transaction.
+    pub async fn issue_webclient_session_guarded(
+        &self,
+        guard: &crate::models::ActorAuthGuard<'_>,
+        input: IssueWebClientSessionInput,
+    ) -> Result<IssuedWebClientSession, StoreError> {
+        let Some(family_id) = guard.session_family_id.filter(|s| !s.trim().is_empty()) else {
+            return Err(StoreError::Forbidden(
+                "Web session missing refresh family identifier".to_owned(),
+            ));
+        };
+        let now = now_ms();
+        let expires_at_ms = dt_to_ms(input.expires_at);
+        let mut tx = self.begin_write().await?;
+
+        Self::verify_actor_guard_tx(&mut tx, *guard).await?;
+        let actor_row: Option<(String, String)> =
+            sqlx::query_as("SELECT role, username FROM users WHERE id = ?")
+                .bind(guard.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((actor_role_str, actor_username)) = actor_row else {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden("account no longer exists".to_owned()));
+        };
+        let Some(actor_role) = cinder_core::Role::parse(&actor_role_str) else {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden("invalid actor role".to_owned()));
+        };
+
+        let oidc_provider_id: Option<String> = if let Some(oid) = guard.oidc_identity_id {
+            sqlx::query_scalar(
+                "SELECT provider_id FROM user_identities WHERE id = ? AND user_id = ?",
+            )
+            .bind(oid)
+            .bind(guard.user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+
+        type DevRow = (
+            String,
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<String>,
+        );
+        let dev: Option<DevRow> = sqlx::query_as(
+            "SELECT id, peer_id_binding_version, status, owner_user_id, device_group_id, pk, hostname, platform
+             FROM devices WHERE peer_id = ?",
+        )
+        .bind(&input.target_peer_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let is_privileged = matches!(
+            actor_role,
+            cinder_core::Role::Admin | cinder_core::Role::Operator
+        );
+        let Some((
+            dev_id,
+            binding_version,
+            status,
+            owner_user_id,
+            device_group_id,
+            pk_opt,
+            hostname,
+            platform,
+        )) = dev
+        else {
+            tx.rollback().await?;
+            // P0-07: Prevent unprivileged Role::User from enumerating peer_id existence.
+            if is_privileged {
+                return Err(StoreError::NotFound("Target device not found".to_owned()));
+            }
+            return Err(StoreError::Forbidden(
+                "Access denied by device ACL policy".to_owned(),
+            ));
+        };
+
+        // P0-07: Strict Web Client ACL MUST run BEFORE revealing approval or public-key state.
+        let acl_allowed = if is_privileged || owner_user_id.as_deref() == Some(guard.user_id) {
+            true
+        } else if let Some(ref dgid) = device_group_id {
+            let acl_row: Option<(i64,)> = sqlx::query_as(
+                "SELECT 1
+                     FROM device_group_acls a
+                     WHERE a.device_group_id = ?
+                       AND (
+                           (a.principal_type = 'user' AND a.principal_id = ?)
+                           OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                               SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
+                           ))
+                       )
+                     LIMIT 1",
+            )
+            .bind(dgid)
+            .bind(guard.user_id)
+            .bind(guard.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            acl_row.is_some()
+        } else {
+            false
+        };
+        if !acl_allowed {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "Access denied by device ACL policy".to_owned(),
+            ));
+        }
+
+        if status != "approved" {
+            tx.rollback().await?;
+            return Err(StoreError::Forbidden(
+                "Target device is not approved".to_owned(),
+            ));
+        }
+        let Some(pk) = pk_opt.filter(|bytes| bytes.len() == 32) else {
+            tx.rollback().await?;
+            return Err(StoreError::Validation(
+                "Target device does not have a valid 32-byte public key".to_owned(),
+            ));
+        };
+
+        let token_id = Uuid::now_v7().to_string();
+        let auth_method = if guard.oidc_identity_id.is_some() {
+            "oidc"
+        } else {
+            "password"
+        };
+        sqlx::query(
+            "INSERT INTO access_tokens (
+                id, user_id, token_hash, scope, family_id, auth_method, oidc_identity_id,
+                created_ip, last_used_at, expires_at, created_at,
+                client_kind, bound_target_peer_id, bound_target_device_id, bound_target_binding_version
+             ) VALUES (?, ?, ?, 'client', ?, ?, ?, ?, ?, ?, ?, 'webclient', ?, ?, ?)",
+        )
+        .bind(&token_id)
+        .bind(guard.user_id)
+        .bind(&input.token_hash)
+        .bind(family_id)
+        .bind(auth_method)
+        .bind(guard.oidc_identity_id)
+        .bind(&input.client_ip)
+        .bind(now)
+        .bind(expires_at_ms)
+        .bind(now)
+        .bind(&input.target_peer_id)
+        .bind(&dev_id)
+        .bind(binding_version)
+        .execute(&mut *tx)
+        .await?;
+
+        let meta = serde_json::json!({
+            "session_correlation_id": input.session_correlation_id.to_string(),
+            "device_id": dev_id,
+            "binding_version": binding_version,
+            "token_id": token_id,
+        })
+        .to_string();
+        Self::insert_security_audit_tx(
+            &mut tx,
+            SecurityAuditInput {
+                event_type: "webclient.session_issued",
+                actor_user_id: Some(guard.user_id),
+                actor_username: Some(&actor_username),
+                actor_ip: Some(&input.client_ip),
+                target_type: Some("device"),
+                target_id: Some(&input.target_peer_id),
+                metadata_json: Some(&meta),
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(IssuedWebClientSession {
+            token_id,
+            actor_user_id: guard.user_id.to_owned(),
+            actor_role,
+            actor_token_version: guard.expected_token_version,
+            oidc_identity_id: guard.oidc_identity_id.map(str::to_owned),
+            oidc_provider_id,
+            session_family_id: family_id.to_owned(),
+            target_peer_id: input.target_peer_id,
+            target_binding: PeerBinding {
+                device_id: dev_id,
+                binding_version,
+            },
+            target_pk: pk,
+            target_hostname: hostname,
+            target_platform: platform,
+        })
+    }
+
+    pub async fn revoke_admin_refresh_family_by_hash_with_info(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(String, Vec<String>)>, StoreError> {
+        let now = now_ms();
+        let mut tx = self.begin_write().await?;
+        let tok: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, user_id, family_id FROM access_tokens
+             WHERE token_hash = ? AND scope = 'admin_refresh'",
+        )
+        .bind(token_hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((id, user_id, family_id)) = tok else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let (affected, families) = Self::revoke_refresh_chain_with_families_tx(
+            &mut tx,
+            &id,
+            &user_id,
+            family_id.as_deref(),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        if (affected > 0 || !families.is_empty()) && !families.is_empty() {
+            Ok(Some((user_id, families)))
+        } else {
+            Ok(None)
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Read-Only Security Audits Query
     // -----------------------------------------------------------------------
@@ -1757,11 +2218,13 @@ impl SqliteStore {
         {
             Some(et) => {
                 sqlx::query_as(
-                    "SELECT id, event_type, actor_user_id, actor_username, actor_ip,
-                            target_type, target_id, metadata_json, created_at
-                     FROM security_audit_logs
-                     WHERE event_type = ?
-                     ORDER BY created_at DESC
+                    "SELECT a.id, a.event_type, a.actor_user_id, a.actor_username,
+                            u.username AS resolved_actor_username, a.actor_ip,
+                            a.target_type, a.target_id, a.metadata_json, a.created_at
+                     FROM security_audit_logs a
+                     LEFT JOIN users u ON u.id = a.actor_user_id
+                     WHERE a.event_type = ?
+                     ORDER BY a.created_at DESC, a.id DESC
                      LIMIT ?",
                 )
                 .bind(et)
@@ -1771,10 +2234,12 @@ impl SqliteStore {
             }
             None => {
                 sqlx::query_as(
-                    "SELECT id, event_type, actor_user_id, actor_username, actor_ip,
-                            target_type, target_id, metadata_json, created_at
-                     FROM security_audit_logs
-                     ORDER BY created_at DESC
+                    "SELECT a.id, a.event_type, a.actor_user_id, a.actor_username,
+                            u.username AS resolved_actor_username, a.actor_ip,
+                            a.target_type, a.target_id, a.metadata_json, a.created_at
+                     FROM security_audit_logs a
+                     LEFT JOIN users u ON u.id = a.actor_user_id
+                     ORDER BY a.created_at DESC, a.id DESC
                      LIMIT ?",
                 )
                 .bind(limit)

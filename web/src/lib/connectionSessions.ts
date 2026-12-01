@@ -11,7 +11,10 @@ export type TransportMode =
 
 export type ObservedSignalingKind = "webrtc" | "udp" | "tcp" | "lan";
 
-export type SessionRecordOrigin = "client_session" | "unattributed_relay";
+export type SessionRecordOrigin =
+  | "client_session"
+  | "webclient_session"
+  | "unattributed_relay";
 
 export type SessionStatus = "active" | "closed" | "failed";
 
@@ -58,6 +61,7 @@ export interface ConnectionSessionRecord {
   sourceIp: string | null;
   sourceName: string | null;
   actorDisplay: string;
+  webclientCorrelationId?: string | null;
   targetPeerId: string;
   targetHostname: string | null;
   targetPlatform: string | null;
@@ -84,6 +88,7 @@ export interface ConnectionSessionStats {
   confirmedTransportCount: number;
   unknownCount: number;
   observedSignalingCount: number;
+  webclientCount: number;
   unattributedRelayCount: number;
   /** Direct P2P percentage over confirmed transports only (`direct + relay`); `null` when unconfirmed (N04). */
   directRatePct: number | null;
@@ -455,6 +460,7 @@ export function aggregateConnAuditsToSessions(
     durationMs: number | null;
     sourcePeerId: string | null;
     sourceIp: string | null;
+    actorUserId: string | null;
     matchedRelays: ConnectionAuditItem[];
   }
 
@@ -508,17 +514,22 @@ export function aggregateConnAuditsToSessions(
       durationMs,
       sourcePeerId: sorted.find((r) => r.source_peer_id)?.source_peer_id ?? null,
       sourceIp: sorted.find((r) => r.source_ip)?.source_ip ?? null,
+      actorUserId: sorted.find((r) => r.actor_user_id)?.actor_user_id ?? null,
       matchedRelays: [],
     });
   }
 
-  // Pass 3 (R11): Deterministic, order-independent relay attribution.
-  // Attribute a `server_relay` row to a client session ONLY when it uniquely matches
-  // a single candidate session; ambiguous relays remain unattributed standalone records.
+  // Pass 3 (R11 + Audit #13): Deterministic, order-independent relay attribution.
+  // Attribute a `server_relay` row to a client session ONLY when it is NOT a browser Web Client
+  // relay row (`webclient_correlation_id` is absent), does not conflict on `actor_user_id`, and
+  // uniquely matches a single candidate session.
   const attributedRelayIds = new Set<string>();
   const ambiguousRelayIds = new Set<string>();
 
   for (const rel of relayRows) {
+    if (rel.webclient_correlation_id?.trim()) {
+      continue;
+    }
     const relMs = Date.parse(rel.opened_at);
     const candidates = preparedSessions.filter((sess) => {
       if (sess.first.target_peer_id !== rel.target_peer_id) return false;
@@ -530,6 +541,13 @@ export function aggregateConnAuditsToSessions(
         rel.source_peer_id &&
         sess.sourcePeerId &&
         rel.source_peer_id !== sess.sourcePeerId
+      ) {
+        return false;
+      }
+      if (
+        rel.actor_user_id &&
+        sess.actorUserId &&
+        rel.actor_user_id !== sess.actorUserId
       ) {
         return false;
       }
@@ -747,21 +765,25 @@ export function aggregateConnAuditsToSessions(
   // `directRatePct` denominator.
   for (const rel of relayRows) {
     if (attributedRelayIds.has(rel.id)) continue;
-    const isShortProbe = isDiscardedRaceProbeRelay(rel);
-    const isAmbiguous = ambiguousRelayIds.has(rel.id);
-    const transportDetail = isAmbiguous
-      ? "Unattributed server relay leg (ambiguous concurrent sessions; excluded from session totals)"
-      : isShortProbe
-        ? "Unattributed short server relay leg (<=1 KB; no matching client session on page)"
-        : "Unattributed server relay observation (:21117; no matching client session on page)";
+    const wcCorrId = rel.webclient_correlation_id?.trim() || null;
+    const isWebClient = wcCorrId != null;
+    const isShortProbe = !isWebClient && isDiscardedRaceProbeRelay(rel);
+    const isAmbiguous = !isWebClient && ambiguousRelayIds.has(rel.id);
+    const transportDetail = isWebClient
+      ? "Browser Web Client relayed desktop session (/ws/relay)"
+      : isAmbiguous
+        ? "Unattributed server relay leg (ambiguous concurrent sessions; excluded from session totals)"
+        : isShortProbe
+          ? "Unattributed short server relay leg (<=1 KB; no matching client session on page)"
+          : "Unattributed server relay observation (:21117; no matching client session on page)";
     sessions.push({
       id: rel.id,
       connId: rel.conn_id,
       sessionId: rel.session_id,
-      recordOrigin: "unattributed_relay",
+      recordOrigin: isWebClient ? "webclient_session" : "unattributed_relay",
       isShortProbe,
       status: rel.closed_at ? "closed" : "active",
-      sessionKind: "other",
+      sessionKind: isWebClient ? "desktop" : "other",
       transportMode: "relay",
       observedSignaling: null,
       transportDetail,
@@ -773,6 +795,7 @@ export function aggregateConnAuditsToSessions(
       sourceIp: rel.source_ip,
       sourceName: rel.source_name,
       actorDisplay: rel.actor_display ?? "Anonymous",
+      webclientCorrelationId: wcCorrId,
       targetPeerId: rel.target_peer_id,
       targetHostname: rel.target_hostname ?? null,
       targetPlatform: rel.target_platform ?? null,
@@ -782,9 +805,15 @@ export function aggregateConnAuditsToSessions(
       signalingSteps: [
         {
           offsetMs: 0,
-          stage: isShortProbe ? "Short Relay Leg (:21117)" : "Relay Paired (:21117)",
-          detail: `Relayed stream between ${rel.source_ip ?? "caller"} and ${rel.target_peer_id}`,
-          tone: isShortProbe ? "info" : "warn",
+          stage: isWebClient
+            ? "Web Client Relay (/ws/relay)"
+            : isShortProbe
+              ? "Short Relay Leg (:21117)"
+              : "Relay Paired (:21117)",
+          detail: isWebClient
+            ? `Browser Web Client session (${wcCorrId}) to ${rel.target_peer_id}`
+            : `Relayed stream between ${rel.source_ip ?? "caller"} and ${rel.target_peer_id}`,
+          tone: isWebClient ? "ok" : isShortProbe ? "info" : "warn",
         },
       ],
       probeRelays: [],
@@ -813,6 +842,7 @@ export function computeSessionStats(
   let relayCount = 0;
   let unknownCount = 0;
   let observedSignalingCount = 0;
+  let webclientCount = 0;
   let unattributedRelayCount = 0;
   let totalRelayBytes = 0;
   let totalDurationMs = 0;
@@ -820,6 +850,18 @@ export function computeSessionStats(
 
   for (const s of sessions) {
     rawRowsCollapsed += s.rawEvents.length;
+
+    // Re-audit P2-07: WebClient server_relay rows stay visible with actor attribution and
+    // contribute their bytes to `totalRelayBytes`, while counted separately in `webclientCount`
+    // so hosts that also submit `/api/audit/conn` (`client_report`) are never double-counted
+    // in `total` or `directRatePct`.
+    if (s.recordOrigin === "webclient_session") {
+      webclientCount += 1;
+      if (s.bytesTx != null || s.bytesRx != null) {
+        totalRelayBytes += (s.bytesTx ?? 0) + (s.bytesRx ?? 0);
+      }
+      continue;
+    }
 
     // A09: Unattributed relay observations stay visible and contribute to relay bytes,
     // but are counted separately from confirmed client sessions and directRatePct.
@@ -897,6 +939,7 @@ export function computeSessionStats(
     confirmedTransportCount,
     unknownCount,
     observedSignalingCount,
+    webclientCount,
     unattributedRelayCount,
     directRatePct,
     totalRelayBytes,

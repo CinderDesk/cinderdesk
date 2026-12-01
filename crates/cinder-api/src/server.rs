@@ -5,6 +5,7 @@ use crate::oidc_client::{OidcClient, OidcTransport};
 use crate::rate_limit::{FixedWindowRateLimiter, PasswordLoginRateLimiter};
 use crate::spa::serve_spa;
 use crate::sse_coalesce::SseEventCoalescer;
+use crate::webclient::{WebClientTicketStore, ws_relay_upgrade, ws_signal_upgrade};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{CACHE_CONTROL, HeaderValue, PRAGMA};
@@ -15,6 +16,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use cinder_core::{
     AdminJwtSigner, ApiConfig, Authorizer, DefaultAuthorizer, Role, RuntimeHub, ServerSetupInfo,
+    WsTransportBridge,
 };
 use cinder_store::{AUDIT_EXPORT_MAX_BYTES, AUDIT_EXPORT_MAX_ROWS, Store};
 use dashmap::DashMap;
@@ -50,6 +52,7 @@ pub struct ApiState {
     pub jwt_signer: AdminJwtSigner,
     pub authorizer: Arc<dyn Authorizer>,
     pub sse_tickets: Arc<DashMap<String, SseTicket>>,
+    pub sse_user_counts: Arc<DashMap<String, usize>>,
     pub sse_coalescer: Arc<SseEventCoalescer>,
     pub oidc_client: Arc<OidcClient>,
     pub presence_ttl: Duration,
@@ -69,8 +72,14 @@ pub struct ApiState {
     pub audit_export_max_rows: usize,
     /// Per-IP rate limiter for anonymous `/api/audit/alarm` ingestion (N06).
     pub alarm_rate_limiter: Arc<FixedWindowRateLimiter>,
+    /// Per-IP rate limiter for unauthenticated client telemetry/audit/OIDC endpoints (P1-16).
+    pub unauth_client_rate_limiter: Arc<FixedWindowRateLimiter>,
     /// Per-account exponential backoff & per-IP failure limiter for password logins (N08).
     pub login_rate_limiter: Arc<PasswordLoginRateLimiter>,
+    /// Bounded single-use WebSocket ticket store & per-IP unpaired handshake limiter (P3-2).
+    pub webclient_tickets: Arc<WebClientTicketStore>,
+    /// Optional zero-cycle bridge into live `SignalState` and `RelayState` for `/ws/id` & `/ws/relay`.
+    pub ws_bridge: Option<Arc<dyn WsTransportBridge>>,
 }
 
 impl ApiState {
@@ -94,6 +103,7 @@ impl ApiState {
             jwt_signer,
             authorizer: Arc::new(DefaultAuthorizer),
             sse_tickets: Arc::new(DashMap::new()),
+            sse_user_counts: Arc::new(DashMap::new()),
             sse_coalescer: Arc::new(SseEventCoalescer::new()),
             oidc_client,
             presence_ttl,
@@ -106,8 +116,20 @@ impl ApiState {
             audit_export_max_bytes: AUDIT_EXPORT_MAX_BYTES,
             audit_export_max_rows: AUDIT_EXPORT_MAX_ROWS,
             alarm_rate_limiter: Arc::new(FixedWindowRateLimiter::new(30, Duration::from_secs(60))),
+            unauth_client_rate_limiter: Arc::new(FixedWindowRateLimiter::new(
+                600,
+                Duration::from_secs(60),
+            )),
             login_rate_limiter: Arc::new(PasswordLoginRateLimiter::default()),
+            webclient_tickets: Arc::new(WebClientTicketStore::new()),
+            ws_bridge: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_ws_bridge(mut self, bridge: Arc<dyn WsTransportBridge>) -> Self {
+        self.ws_bridge = Some(bridge);
+        self
     }
 
     #[must_use]
@@ -143,6 +165,16 @@ pub fn apply_no_store_headers(resp: &mut Response) {
         .insert(PRAGMA, HeaderValue::from_static("no-cache"));
 }
 
+async fn apply_admin_no_store(req: Request<Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    // P2-08: Guarantee `Cache-Control: no-store` on every `/admin/api/*` response by construction
+    // (skipping SSE streams which set their own `no-cache` header).
+    if !resp.headers().contains_key(CACHE_CONTROL) {
+        apply_no_store_headers(&mut resp);
+    }
+    resp
+}
+
 pub fn build_router(state: ApiState) -> Router {
     let trace_layer = TraceLayer::new_for_http().make_span_with(|request: &Request<Body>| {
         tracing::info_span!(
@@ -155,8 +187,13 @@ pub fn build_router(state: ApiState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/ws/id", get(ws_signal_upgrade))
+        .route("/ws/relay", get(ws_relay_upgrade))
         .nest("/api", client_api_router())
-        .nest("/admin/api", admin_api_router())
+        .nest(
+            "/admin/api",
+            admin_api_router().layer(middleware::from_fn(apply_admin_no_store)),
+        )
         .fallback(serve_spa)
         .layer(middleware::from_fn(record_http_metrics))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
@@ -170,6 +207,8 @@ async fn record_http_metrics(req: Request<Body>, next: Next) -> Response {
         "admin_api"
     } else if path.starts_with("/api") {
         "client_api"
+    } else if path.starts_with("/ws/") {
+        "webclient_ws"
     } else if path == "/healthz" || path == "/readyz" {
         "health"
     } else {
@@ -227,12 +266,29 @@ impl ApiServer {
         let make_svc = self
             .router
             .into_make_service_with_connect_info::<SocketAddr>();
-        axum::serve(self.listener, make_svc)
-            .with_graceful_shutdown(async move {
-                shutdown.cancelled().await;
+        let shutdown_signal = shutdown.clone();
+        let serve_fut = std::future::IntoFuture::into_future(
+            axum::serve(self.listener, make_svc).with_graceful_shutdown(async move {
+                shutdown_signal.cancelled().await;
                 info!("cinder-api stopping HTTP listener");
-            })
-            .await
+            }),
+        );
+        tokio::pin!(serve_fut);
+
+        // P2-07: Bound post-shutdown HTTP drain to 1750ms so a TCP ZeroWindow slow SSE
+        // client can never stall graceful shutdown past the Phase A budget.
+        tokio::select! {
+            res = &mut serve_fut => res,
+            () = shutdown.cancelled() => {
+                match tokio::time::timeout(Duration::from_millis(1750), serve_fut).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        tracing::warn!("cinder-api graceful HTTP drain exceeded 1750ms; forcing close");
+                        Ok(())
+                    }
+                }
+            }
+        }
     }
 }
 

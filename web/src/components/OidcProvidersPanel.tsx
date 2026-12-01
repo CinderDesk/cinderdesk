@@ -421,7 +421,7 @@ export default function OidcProvidersPanel() {
                 <th className="py-2 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border-subtle)]">
+            <tbody className="divide-y divide-[var(--border-hairline)]">
               {providers.map((p) => (
                 <tr key={p.id}>
                   <td className="py-2.5 pr-3 font-medium">{p.name}</td>

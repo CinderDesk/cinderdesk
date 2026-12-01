@@ -582,6 +582,8 @@ async fn f05_server_relay_audit_is_idempotent_by_session_id() {
         bytes_tx: 1024,
         bytes_rx: 512,
         kicked: false,
+        session_correlation_id: None,
+        actor_user_id: None,
     };
 
     // Duplicate DB writes of the exact same session_id are strictly idempotent
@@ -611,6 +613,8 @@ async fn f05_server_relay_audit_is_idempotent_by_session_id() {
         bytes_tx: 4096,
         bytes_rx: 2048,
         kicked: false,
+        session_correlation_id: None,
+        actor_user_id: None,
     };
     store
         .record_completed_relay_session(&synthetic)
@@ -1468,7 +1472,7 @@ async fn conn_audit_with_mode_and_device_enrichment_roundtrip() {
     store
         .update_sysinfo_telemetry(SysinfoTelemetry {
             peer_id: "185669937".to_owned(),
-            hostname: Some("niedemac-mini".to_owned()),
+            hostname: Some("workstation-01".to_owned()),
             os_username: Some("nie".to_owned()),
             platform: Some("Mac OS".to_owned()),
             os: Some("macOS 15".to_owned()),
@@ -1501,7 +1505,7 @@ async fn conn_audit_with_mode_and_device_enrichment_roundtrip() {
                 action: None,
                 source_peer_id: Some("123117386".to_owned()),
                 source_name: Some("nie".to_owned()),
-                source_ip: Some("119.180.16.85".to_owned()),
+                source_ip: Some("203.0.113.85".to_owned()),
                 info_json: None,
             },
             Some("webrtc"),
@@ -1524,7 +1528,490 @@ async fn conn_audit_with_mode_and_device_enrichment_roundtrip() {
     assert_eq!(page.data[0].source_hostname.as_deref(), Some("Nie MBP"));
     assert_eq!(
         page.data[0].target_hostname.as_deref(),
-        Some("niedemac-mini")
+        Some("workstation-01")
     );
     assert_eq!(page.data[0].target_platform.as_deref(), Some("Mac OS"));
+}
+
+#[tokio::test]
+async fn p0_07_webclient_session_handles_null_pk_without_500_and_enforces_acl_first() {
+    use cinder_store::{ActorAuthGuard, IssueWebClientSessionInput, StoreError, SysinfoTelemetry};
+    use uuid::Uuid;
+
+    let (_file, store) = temp_store().await;
+
+    let admin = store
+        .create_user(CreateUserInput {
+            username: "p007_admin".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some("hash".to_owned()),
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let regular = store
+        .create_user(CreateUserInput {
+            username: "p007_user".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some("hash".to_owned()),
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let (_, admin_fid) = store
+        .create_admin_refresh_token(
+            &admin.id,
+            admin.token_version,
+            "p007-admin-rt",
+            None,
+            OffsetDateTime::now_utc() + time::Duration::hours(1),
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, user_fid) = store
+        .create_admin_refresh_token(
+            &regular.id,
+            regular.token_version,
+            "p007-user-rt",
+            None,
+            OffsetDateTime::now_utc() + time::Duration::hours(1),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Device inserted purely via sysinfo has `pk IS NULL` and default `status = 'approved'`.
+    store
+        .update_sysinfo_telemetry(SysinfoTelemetry {
+            peer_id: "900700001".to_owned(),
+            hostname: Some("null-pk-host".to_owned()),
+            os_username: None,
+            platform: Some("Linux".to_owned()),
+            os: None,
+            cpu: None,
+            memory: None,
+            client_version: None,
+            mac_address: None,
+            http_last_ip: Some("198.51.100.7".to_owned()),
+            info_json: None,
+        })
+        .await
+        .unwrap();
+
+    // Unapproved device with valid pk
+    store
+        .register_peer_pk_atomic(cinder_core::PeerRecord {
+            peer_id: "900700002".to_owned(),
+            binding: None,
+            hw_uuid: b"hw-p007-2".to_vec(),
+            pk: vec![0x42; 32],
+            last_ip: "198.51.100.8".to_owned(),
+            updated_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let dev2 = store
+        .get_device_by_peer_id("900700002")
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE devices SET status = 'pending' WHERE id = ?")
+        .bind(&dev2.id)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+
+    let admin_guard = ActorAuthGuard {
+        user_id: &admin.id,
+        expected_token_version: admin.token_version,
+        allowed_roles: ActorAuthGuard::ANY_ROLE,
+        oidc_identity_id: None,
+        session_family_id: Some(&admin_fid),
+    };
+    let user_guard = ActorAuthGuard {
+        user_id: &regular.id,
+        expected_token_version: regular.token_version,
+        allowed_roles: ActorAuthGuard::ANY_ROLE,
+        oidc_identity_id: None,
+        session_family_id: Some(&user_fid),
+    };
+
+    let make_input = |peer_id: &str, hash: &str| IssueWebClientSessionInput {
+        target_peer_id: peer_id.to_owned(),
+        token_hash: hash.to_owned(),
+        expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(5),
+        client_ip: "198.51.100.20".to_owned(),
+        session_correlation_id: Uuid::now_v7(),
+    };
+
+    // 1. Admin requesting null-pk device gets Validation (400), NOT Sqlx UnexpectedNull (500)!
+    let err_null_pk = store
+        .issue_webclient_session_guarded(&admin_guard, make_input("900700001", "tok-1"))
+        .await
+        .expect_err("null pk must fail with Validation");
+    assert!(
+        matches!(err_null_pk, StoreError::Validation(_)),
+        "P0-07: expected StoreError::Validation on null pk, got {err_null_pk:?}"
+    );
+
+    // 2. Unprivileged Role::User gets identical ACL Forbidden for nonexistent, pending, and null-pk devices!
+    for (peer_id, hash) in [
+        ("900799999", "tok-u1"),
+        ("900700002", "tok-u2"),
+        ("900700001", "tok-u3"),
+    ] {
+        let err = store
+            .issue_webclient_session_guarded(&user_guard, make_input(peer_id, hash))
+            .await
+            .expect_err("unprivileged user must be rejected");
+        assert!(
+            matches!(err, StoreError::Forbidden(ref msg) if msg.contains("ACL")),
+            "P0-07: Role::User must receive uniform ACL Forbidden for {peer_id}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wave2_p1_12_p1_13_p1_14_and_perf_02_05_regressions() {
+    use cinder_core::{CompletedSession, PeerRecord, SessionId};
+    use cinder_store::{
+        ActorAuthGuard, CreateOidcProviderInput, CreateTokenInput, StoreError, SysinfoTelemetry,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use uuid::Uuid;
+
+    let (_file, store) = temp_store().await;
+
+    // 1. P1-12: assign_device_admin_metadata bumps authz.device_identity_version
+    store
+        .register_peer_pk_atomic(PeerRecord {
+            peer_id: "920100001".to_owned(),
+            binding: None,
+            hw_uuid: b"hw-w2-1".to_vec(),
+            pk: vec![0x51; 32],
+            last_ip: "198.51.100.1".to_owned(),
+            updated_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let v_before: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(CAST(value_json AS INTEGER), 0) FROM system_settings WHERE key = 'authz.device_identity_version'",
+    )
+    .fetch_optional(store.read_pool())
+    .await
+    .unwrap()
+    .unwrap_or(0);
+    store
+        .assign_device_admin_metadata("920100001", None, None, Some("lab-1"), "approved", None)
+        .await
+        .unwrap();
+    let v_after: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(CAST(value_json AS INTEGER), 0) FROM system_settings WHERE key = 'authz.device_identity_version'",
+    )
+    .fetch_one(store.read_pool())
+    .await
+    .unwrap();
+    assert!(
+        v_after > v_before,
+        "P1-12: assign_device_admin_metadata must bump device_identity_version ({v_before} -> {v_after})"
+    );
+
+    // 2. P1-13: authenticate_client_token enforces must_change_password and OIDC provider liveness
+    let admin = store
+        .create_user(CreateUserInput {
+            username: "w2_admin".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some("hash".to_owned()),
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let oidc_provider = store
+        .create_oidc_provider(
+            CreateOidcProviderInput {
+                name: "w2-idp".to_owned(),
+                issuer_url: "https://idp.example.test".to_owned(),
+                client_id: "cid".to_owned(),
+                client_secret: "csecret".to_owned(),
+                token_endpoint_auth_method: None,
+                scopes: None,
+                auto_register: true,
+                is_enabled: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let identity_id = Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO user_identities (id, user_id, provider_id, subject, email, created_at)
+         VALUES (?, ?, ?, 'sub-w2', 'w2@example.test', ?)",
+    )
+    .bind(&identity_id)
+    .bind(&admin.id)
+    .bind(&oidc_provider.id)
+    .bind(dt_to_ms(OffsetDateTime::now_utc()))
+    .execute(store.write_pool())
+    .await
+    .unwrap();
+
+    let pw_hash = "w2-pw-token-hash";
+    let oidc_hash = "w2-oidc-token-hash";
+    let exp = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    store
+        .create_access_token(CreateTokenInput {
+            user_id: admin.id.clone(),
+            expected_token_version: admin.token_version,
+            token_hash: pw_hash.to_owned(),
+            scope: "client".to_owned(),
+            peer_id: Some("920100001".to_owned()),
+            device_uuid: None,
+            device_info_json: None,
+            created_ip: None,
+            expires_at: exp,
+        })
+        .await
+        .unwrap();
+    let oidc_tok_id = store
+        .create_access_token(CreateTokenInput {
+            user_id: admin.id.clone(),
+            expected_token_version: admin.token_version,
+            token_hash: oidc_hash.to_owned(),
+            scope: "client".to_owned(),
+            peer_id: Some("920100001".to_owned()),
+            device_uuid: None,
+            device_info_json: None,
+            created_ip: None,
+            expires_at: exp,
+        })
+        .await
+        .unwrap();
+    sqlx::query("UPDATE access_tokens SET auth_method = 'oidc', oidc_identity_id = ? WHERE id = ?")
+        .bind(&identity_id)
+        .bind(&oidc_tok_id)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+
+    // Force password change: password token MUST be rejected, OIDC token stays valid while IdP enabled
+    sqlx::query("UPDATE users SET must_change_password = 1 WHERE id = ?")
+        .bind(&admin.id)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .authenticate_client_token(pw_hash)
+            .await
+            .unwrap()
+            .is_none(),
+        "P1-13: password client token must be rejected when must_change_password=1"
+    );
+    assert!(
+        store
+            .authenticate_client_token(oidc_hash)
+            .await
+            .unwrap()
+            .is_some(),
+        "P1-13: OIDC client token remains valid while IdP is enabled"
+    );
+    // Disabling IdP MUST immediately invalidate OIDC client token
+    sqlx::query("UPDATE oidc_providers SET is_enabled = 0 WHERE id = ?")
+        .bind(&oidc_provider.id)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .authenticate_client_token(oidc_hash)
+            .await
+            .unwrap()
+            .is_none(),
+        "P1-13: OIDC client token must be rejected when IdP is disabled"
+    );
+
+    // P1-13: Shared AB guarded writes reject revoked refresh family
+    sqlx::query("UPDATE users SET must_change_password = 0 WHERE id = ?")
+        .bind(&admin.id)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let (_, fid) = store
+        .create_admin_refresh_token(
+            &admin.id,
+            admin.token_version,
+            "w2-admin-refresh-hash",
+            None,
+            exp,
+            None,
+        )
+        .await
+        .unwrap();
+    let guard = ActorAuthGuard {
+        user_id: &admin.id,
+        expected_token_version: admin.token_version,
+        allowed_roles: ActorAuthGuard::ANY_ROLE,
+        oidc_identity_id: None,
+        session_family_id: Some(&fid),
+    };
+    let ab = store
+        .create_shared_ab_guarded(&admin, "Wave2 AB", None, None, Some(guard))
+        .await
+        .unwrap();
+    // Revoke the refresh family -> guarded write MUST fail with Forbidden (stale session)
+    sqlx::query("UPDATE access_tokens SET revoked_at = ? WHERE family_id = ?")
+        .bind(dt_to_ms(OffsetDateTime::now_utc()))
+        .bind(&fid)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let revoked_err = store
+        .update_shared_ab_meta_guarded(&admin, &ab.guid, Some("Renamed"), None, None, Some(guard))
+        .await
+        .expect_err("revoked session family must block shared AB write");
+    assert!(
+        matches!(revoked_err, StoreError::Forbidden(_)),
+        "P1-13: expected Forbidden for revoked family on shared AB write, got {revoked_err:?}"
+    );
+
+    // 3. P1-14: LIKE escaping, JSON NUL stripping, and >100 byte peer_id validation
+    store
+        .create_user(CreateUserInput {
+            username: "CORP\\alice_100%".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: None,
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    store
+        .create_user(CreateUserInput {
+            username: "CORP_bob_other".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: None,
+            role: "user".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let matched_page = store
+        .list_users_admin(Some("CORP\\alice_100%"), 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(matched_page.total, 1);
+    assert_eq!(matched_page.data[0].username, "CORP\\alice_100%");
+
+    // NUL byte in sysinfo JSON is stripped cleanly; oversized peer_id fails with Validation
+    store
+        .update_sysinfo_telemetry(SysinfoTelemetry {
+            peer_id: "920100001".to_owned(),
+            hostname: Some("host-w2".to_owned()),
+            os_username: None,
+            platform: None,
+            os: None,
+            cpu: None,
+            memory: None,
+            client_version: None,
+            mac_address: None,
+            http_last_ip: None,
+            info_json: Some("{\"note\":\"abc\\u0000def\"}".to_owned()),
+        })
+        .await
+        .unwrap();
+    let huge_peer = "9".repeat(101);
+    let err_peer = store
+        .update_sysinfo_telemetry(SysinfoTelemetry {
+            peer_id: huge_peer,
+            hostname: None,
+            os_username: None,
+            platform: None,
+            os: None,
+            cpu: None,
+            memory: None,
+            client_version: None,
+            mac_address: None,
+            http_last_ip: None,
+            info_json: None,
+        })
+        .await
+        .expect_err("peer_id > 100 bytes must fail validation");
+    assert!(matches!(err_peer, StoreError::Validation(_)));
+
+    // 4. PERF-02 / PERF-05: New v8 indexes exist and batch relay session persistence is idempotent
+    let idx_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+            'idx_user_identities_user_id',
+            'idx_device_group_acls_principal',
+            'idx_ab_rules_principal_lookup',
+            'idx_oidc_auth_sessions_resolved_token',
+            'idx_access_tokens_scope_revoked',
+            'idx_conn_audits_unclosed_opened',
+            'idx_conn_audits_opened_id'
+        )",
+    )
+    .fetch_one(store.read_pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        idx_count, 7,
+        "PERF-02: all v8 performance indexes must exist"
+    );
+
+    let now = OffsetDateTime::now_utc();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)), 21117);
+    let corr_id = Uuid::now_v7();
+    let batch_sessions = vec![
+        CompletedSession {
+            session_id: SessionId::new(),
+            attempt_id: cinder_core::AttemptId::new(),
+            relay_uuid: "w2-relay-1".to_owned(),
+            source_peer_id: Some("920100001".to_owned()),
+            source_remote_addr: addr,
+            target_peer_id: "920100002".to_owned(),
+            started_at: now - time::Duration::seconds(5),
+            closed_at: now,
+            bytes_tx: 1024,
+            bytes_rx: 2048,
+            kicked: false,
+            session_correlation_id: Some(corr_id),
+            actor_user_id: Some(admin.id.clone()),
+        },
+        CompletedSession {
+            session_id: SessionId::new(),
+            attempt_id: cinder_core::AttemptId::new(),
+            relay_uuid: "w2-relay-2".to_owned(),
+            source_peer_id: Some("920100001".to_owned()),
+            source_remote_addr: addr,
+            target_peer_id: "920100002".to_owned(),
+            started_at: now - time::Duration::seconds(3),
+            closed_at: now,
+            bytes_tx: 512,
+            bytes_rx: 768,
+            kicked: false,
+            session_correlation_id: None,
+            actor_user_id: None,
+        },
+    ];
+    store
+        .record_completed_relay_sessions_batch(&batch_sessions)
+        .await
+        .unwrap();
+    // Retry exact same batch -> idempotent no-op (no duplicate rows, no error)
+    store
+        .record_completed_relay_sessions_batch(&batch_sessions)
+        .await
+        .unwrap();
+    let stored_sessions = store.list_conn_audits(Some("920100002"), 20).await.unwrap();
+    assert_eq!(stored_sessions.len(), 2);
 }

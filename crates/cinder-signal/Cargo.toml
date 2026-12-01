@@ -15,6 +15,7 @@ cinder-proto.workspace = true
 dashmap.workspace = true
 metrics.workspace = true
 prost.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }

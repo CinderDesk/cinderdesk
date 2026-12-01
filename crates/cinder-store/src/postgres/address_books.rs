@@ -189,19 +189,45 @@ impl<'r> FromRow<'r, PgRow> for PgPeerTagPairRow {
 
 impl PgStore {
     pub async fn get_or_create_personal_ab(&self, user: &User) -> Result<String, StoreError> {
-        let uid = parse_uuid(&user.id, "user.id")?;
-        let existing: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM address_books WHERE kind = 'personal' AND owner_user_id = $1",
+        self.get_or_create_personal_ab_with_guard(user, None).await
+    }
+
+    pub async fn get_or_create_personal_ab_guarded(
+        &self,
+        user: &User,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<String, StoreError> {
+        self.get_or_create_personal_ab_with_guard(
+            user,
+            actor_guard.map(crate::models::WriteAuthGuard::Admin),
         )
-        .bind(uid)
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some((guid,)) = existing {
-            return Ok(guid.to_string());
+        .await
+    }
+
+    pub async fn get_or_create_personal_ab_with_guard(
+        &self,
+        user: &User,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<String, StoreError> {
+        let uid = parse_uuid(&user.id, "user.id")?;
+        if guard.is_none() {
+            let existing: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT id FROM address_books WHERE kind = 'personal' AND owner_user_id = $1",
+            )
+            .bind(uid)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some((guid,)) = existing {
+                return Ok(guid.to_string());
+            }
         }
 
         let guid = Uuid::now_v7();
         let now = OffsetDateTime::now_utc();
+        let mut tx = self.pool.begin().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_pg_tx(&mut tx, g).await?;
+        }
         let inserted: Option<(Uuid,)> = sqlx::query_as(
             "INSERT INTO address_books (id, kind, owner_user_id, name, created_at, updated_at)
              VALUES ($1, 'personal', $2, 'Personal', $3, $4)
@@ -212,10 +238,11 @@ impl PgStore {
         .bind(uid)
         .bind(now)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
 
         if let Some((created_guid,)) = inserted {
+            tx.commit().await?;
             return Ok(created_guid.to_string());
         }
 
@@ -223,8 +250,9 @@ impl PgStore {
             "SELECT id FROM address_books WHERE kind = 'personal' AND owner_user_id = $1",
         )
         .bind(uid)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(existing_guid.to_string())
     }
 
@@ -520,6 +548,18 @@ impl PgStore {
         note: Option<&str>,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<SharedAbSummary, StoreError> {
+        self.create_shared_ab_guarded(user, name, note, audit, None)
+            .await
+    }
+
+    pub async fn create_shared_ab_guarded(
+        &self,
+        user: &User,
+        name: &str,
+        note: Option<&str>,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<SharedAbSummary, StoreError> {
         let uid = parse_uuid(&user.id, "user.id")?;
         let clean_name = validate_ab_name(name)?;
         let clean_note = note
@@ -531,7 +571,10 @@ impl PgStore {
         let now = OffsetDateTime::now_utc();
 
         let mut tx = self.pool.begin().await?;
-        // L2 -> L4 lock order (F06: verify live actor active & token_version)
+        // L0.5 -> L1 -> L2 -> L4 lock order (F06 + P1-13)
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
+        }
         let _live_is_admin =
             Self::verify_live_ab_actor_tx(&mut tx, uid, user.token_version).await?;
         sqlx::query(
@@ -578,6 +621,19 @@ impl PgStore {
         note: Option<Option<&str>>,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<SharedAbSummary, StoreError> {
+        self.update_shared_ab_meta_guarded(user, ab_guid, name, note, audit, None)
+            .await
+    }
+
+    pub async fn update_shared_ab_meta_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        name: Option<&str>,
+        note: Option<Option<&str>>,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<SharedAbSummary, StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!(
                 "shared address book {ab_guid}"
@@ -585,6 +641,9 @@ impl PgStore {
         };
         let now = OffsetDateTime::now_utc();
         let mut tx = self.pool.begin().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
+        }
         let (kind, _owner, perm, live_is_admin) =
             Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if kind != "shared" {
@@ -661,12 +720,26 @@ impl PgStore {
         ab_guid: &str,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<bool, StoreError> {
+        self.delete_shared_ab_guarded(user, ab_guid, audit, None)
+            .await
+    }
+
+    pub async fn delete_shared_ab_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<bool, StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Ok(false);
         };
         let uid = parse_uuid(&user.id, "user.id")?;
         let mut tx = self.pool.begin().await?;
-        // L2 -> L4 lock order: verify live actor first, then lock address_books FOR UPDATE
+        // L0.5 -> L1 -> L2 -> L4 lock order (P1-13)
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
+        }
         let live_is_admin = Self::verify_live_ab_actor_tx(&mut tx, uid, user.token_version).await?;
         let existing: Option<(String, Option<Uuid>)> = sqlx::query_as(
             "SELECT kind, owner_user_id FROM address_books WHERE id = $1 FOR UPDATE",
@@ -778,6 +851,29 @@ impl PgStore {
         rule: i32,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<SharedAbRuleRecord, StoreError> {
+        self.upsert_shared_ab_rule_guarded(
+            user,
+            ab_guid,
+            principal_type,
+            principal_id,
+            rule,
+            audit,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_shared_ab_rule_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        principal_type: &str,
+        principal_id: Option<&str>,
+        rule: i32,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<SharedAbRuleRecord, StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!(
                 "shared address book {ab_guid}"
@@ -823,7 +919,12 @@ impl PgStore {
 
         let mut tx = self.pool.begin().await?;
 
-        // F06 + strict 7-level lock order: lock L2 users (actor + optional target user in
+        // L0.5 -> L1 before L2 users (P1-13: strict 8-level lock order).
+        if let Some(guard) = actor_guard {
+            Self::lock_actor_pre_l2_pg_tx(&mut tx, guard, None).await?;
+        }
+
+        // F06 + strict 8-level lock order: lock L2 users (actor + optional target user in
         // sorted id ASC order) -> L3 user_groups (if user_group) -> L4 address_books (FOR UPDATE).
         let (live_is_admin, principal_name): (bool, Option<String>) =
             match (principal_type, target_pid) {
@@ -854,6 +955,22 @@ impl PgStore {
                                 .to_owned(),
                         ));
                     }
+                    if let Some(guard) = actor_guard {
+                        if *actor_tv != guard.expected_token_version {
+                            tx.rollback().await?;
+                            return Err(StoreError::Forbidden(
+                                "account status or credentials changed; please sign in again"
+                                    .to_owned(),
+                            ));
+                        }
+                        if !guard.allowed_roles.contains(&actor_role.as_str()) {
+                            tx.rollback().await?;
+                            return Err(StoreError::Forbidden(
+                                "insufficient permissions".to_owned(),
+                            ));
+                        }
+                        Self::verify_actor_session_leaf_pg_tx(&mut tx, uid, guard).await?;
+                    }
                     let Some((uname, _, _, _)) = by_id.get(&pid) else {
                         tx.rollback().await?;
                         return Err(StoreError::NotFound(format!("user {pid}")));
@@ -863,6 +980,9 @@ impl PgStore {
                 ("user_group", Some(pid)) => {
                     let is_admin =
                         Self::verify_live_ab_actor_tx(&mut tx, uid, user.token_version).await?;
+                    if let Some(guard) = actor_guard {
+                        Self::verify_actor_session_leaf_pg_tx(&mut tx, uid, guard).await?;
+                    }
                     let row: Option<(String,)> =
                         sqlx::query_as("SELECT name FROM user_groups WHERE id = $1 FOR KEY SHARE")
                             .bind(pid)
@@ -877,6 +997,9 @@ impl PgStore {
                 ("everyone", None) => {
                     let is_admin =
                         Self::verify_live_ab_actor_tx(&mut tx, uid, user.token_version).await?;
+                    if let Some(guard) = actor_guard {
+                        Self::verify_actor_session_leaf_pg_tx(&mut tx, uid, guard).await?;
+                    }
                     (is_admin, None)
                 }
                 _ => unreachable!(),
@@ -980,6 +1103,18 @@ impl PgStore {
         rule_id: &str,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<bool, StoreError> {
+        self.delete_shared_ab_rule_guarded(user, ab_guid, rule_id, audit, None)
+            .await
+    }
+
+    pub async fn delete_shared_ab_rule_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        rule_id: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<bool, StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!(
                 "shared address book {ab_guid}"
@@ -990,7 +1125,10 @@ impl PgStore {
         };
         let uid = parse_uuid(&user.id, "user.id")?;
         let mut tx = self.pool.begin().await?;
-        // L2 -> L4 lock order: verify live actor first, then lock address_books FOR UPDATE
+        // L0.5 -> L1 -> L2 -> L4 lock order (P1-13)
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_pg_tx(&mut tx, guard).await?;
+        }
         let live_is_admin = Self::verify_live_ab_actor_tx(&mut tx, uid, user.token_version).await?;
         let ab_row: Option<(String, Option<Uuid>)> = sqlx::query_as(
             "SELECT kind, owner_user_id FROM address_books WHERE id = $1 FOR UPDATE",
@@ -1159,6 +1297,16 @@ impl PgStore {
         ab_guid: &str,
         input: AddAbPeerInput,
     ) -> Result<(), StoreError> {
+        self.add_ab_peer_guarded(user, ab_guid, input, None).await
+    }
+
+    pub async fn add_ab_peer_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        input: AddAbPeerInput,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!("address book {ab_guid}")));
         };
@@ -1181,6 +1329,9 @@ impl PgStore {
         };
 
         let mut tx = self.pool.begin().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_pg_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1243,12 +1394,26 @@ impl PgStore {
         ab_guid: &str,
         input: UpdateAbPeerInput,
     ) -> Result<(), StoreError> {
+        self.update_ab_peer_guarded(user, ab_guid, input, None)
+            .await
+    }
+
+    pub async fn update_ab_peer_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        input: UpdateAbPeerInput,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!("address book {ab_guid}")));
         };
         let now = OffsetDateTime::now_utc();
 
         let mut tx = self.pool.begin().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_pg_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1393,10 +1558,24 @@ impl PgStore {
         ab_guid: &str,
         peer_ids: &[String],
     ) -> Result<(), StoreError> {
+        self.delete_ab_peers_guarded(user, ab_guid, peer_ids, None)
+            .await
+    }
+
+    pub async fn delete_ab_peers_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        peer_ids: &[String],
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!("address book {ab_guid}")));
         };
         let mut tx = self.pool.begin().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_pg_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1445,6 +1624,18 @@ impl PgStore {
         name: &str,
         color: i64,
     ) -> Result<(), StoreError> {
+        self.add_ab_tag_guarded(user, ab_guid, name, color, None)
+            .await
+    }
+
+    pub async fn add_ab_tag_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        name: &str,
+        color: i64,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!("address book {ab_guid}")));
         };
@@ -1458,6 +1649,9 @@ impl PgStore {
         let tag_id = Uuid::now_v7();
         let now = OffsetDateTime::now_utc();
         let mut tx = self.pool.begin().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_pg_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1489,6 +1683,18 @@ impl PgStore {
         old_name: &str,
         new_name: &str,
     ) -> Result<(), StoreError> {
+        self.rename_ab_tag_guarded(user, ab_guid, old_name, new_name, None)
+            .await
+    }
+
+    pub async fn rename_ab_tag_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        old_name: &str,
+        new_name: &str,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!("address book {ab_guid}")));
         };
@@ -1500,6 +1706,9 @@ impl PgStore {
         }
 
         let mut tx = self.pool.begin().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_pg_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1537,10 +1746,25 @@ impl PgStore {
         name: &str,
         color: i64,
     ) -> Result<(), StoreError> {
+        self.update_ab_tag_color_guarded(user, ab_guid, name, color, None)
+            .await
+    }
+
+    pub async fn update_ab_tag_color_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        name: &str,
+        color: i64,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!("address book {ab_guid}")));
         };
         let mut tx = self.pool.begin().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_pg_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1569,10 +1793,26 @@ impl PgStore {
         new_name: Option<&str>,
         color: Option<i64>,
     ) -> Result<AddressBookTag, StoreError> {
+        self.update_ab_tag_guarded(user, ab_guid, old_name, new_name, color, None)
+            .await
+    }
+
+    pub async fn update_ab_tag_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        old_name: &str,
+        new_name: Option<&str>,
+        color: Option<i64>,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<AddressBookTag, StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!("address book {ab_guid}")));
         };
         let mut tx = self.pool.begin().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_pg_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1641,10 +1881,24 @@ impl PgStore {
         ab_guid: &str,
         names: &[String],
     ) -> Result<(), StoreError> {
+        self.delete_ab_tags_guarded(user, ab_guid, names, None)
+            .await
+    }
+
+    pub async fn delete_ab_tags_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        names: &[String],
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let Ok(ab_id) = Uuid::parse_str(ab_guid.trim()) else {
             return Err(StoreError::NotFound(format!("address book {ab_guid}")));
         };
         let mut tx = self.pool.begin().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_pg_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_id).await?;
         if perm < 2 {
             tx.rollback().await?;

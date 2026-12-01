@@ -819,6 +819,7 @@ async fn run_f05_f06_admission_and_live_role_recheck(store: Store) {
             force_relay: false,
             has_webrtc_offer: false,
             token: Some(raw_tok.to_owned()),
+            allowed_credential_kind: cinder_core::AllowedCredentialKind::NativeOnly,
         })
         .await;
     let verified = match dec {

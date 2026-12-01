@@ -192,19 +192,44 @@ impl<'r> FromRow<'r, SqliteRow> for PeerTagPairRow {
 impl SqliteStore {
     /// Returns the user's personal address book GUID, creating one atomically if absent.
     pub async fn get_or_create_personal_ab(&self, user: &User) -> Result<String, StoreError> {
-        let existing: Option<(String,)> = sqlx::query_as(
-            "SELECT id FROM address_books WHERE kind = 'personal' AND owner_user_id = ?",
+        self.get_or_create_personal_ab_with_guard(user, None).await
+    }
+
+    pub async fn get_or_create_personal_ab_guarded(
+        &self,
+        user: &User,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<String, StoreError> {
+        self.get_or_create_personal_ab_with_guard(
+            user,
+            actor_guard.map(crate::models::WriteAuthGuard::Admin),
         )
-        .bind(&user.id)
-        .fetch_optional(&self.read_pool)
-        .await?;
-        if let Some((guid,)) = existing {
-            return Ok(guid);
+        .await
+    }
+
+    pub async fn get_or_create_personal_ab_with_guard(
+        &self,
+        user: &User,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<String, StoreError> {
+        if guard.is_none() {
+            let existing: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM address_books WHERE kind = 'personal' AND owner_user_id = ?",
+            )
+            .bind(&user.id)
+            .fetch_optional(&self.read_pool)
+            .await?;
+            if let Some((guid,)) = existing {
+                return Ok(guid);
+            }
         }
 
         let guid = Uuid::now_v7().to_string();
         let now = now_ms();
         let mut tx = self.begin_write().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_tx(&mut tx, g).await?;
+        }
         let existing_tx: Option<(String,)> = sqlx::query_as(
             "SELECT id FROM address_books WHERE kind = 'personal' AND owner_user_id = ?",
         )
@@ -523,6 +548,18 @@ impl SqliteStore {
         note: Option<&str>,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<SharedAbSummary, StoreError> {
+        self.create_shared_ab_guarded(user, name, note, audit, None)
+            .await
+    }
+
+    pub async fn create_shared_ab_guarded(
+        &self,
+        user: &User,
+        name: &str,
+        note: Option<&str>,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<SharedAbSummary, StoreError> {
         let clean_name = validate_ab_name(name)?;
         let clean_note = note
             .map(str::trim)
@@ -532,6 +569,9 @@ impl SqliteStore {
         let now = now_ms();
 
         let mut tx = self.begin_write().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
         let _live_is_admin = Self::verify_live_ab_actor_tx(&mut tx, user).await?;
         sqlx::query(
             "INSERT INTO address_books (id, kind, owner_user_id, name, note, created_at, updated_at)
@@ -577,8 +617,24 @@ impl SqliteStore {
         note: Option<Option<&str>>,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<SharedAbSummary, StoreError> {
+        self.update_shared_ab_meta_guarded(user, ab_guid, name, note, audit, None)
+            .await
+    }
+
+    pub async fn update_shared_ab_meta_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        name: Option<&str>,
+        note: Option<Option<&str>>,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<SharedAbSummary, StoreError> {
         let now = now_ms();
         let mut tx = self.begin_write().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
         let (kind, _owner, perm, live_is_admin) =
             Self::authorize_ab_access_tx(&mut tx, user, ab_guid).await?;
         if kind != "shared" {
@@ -656,7 +712,21 @@ impl SqliteStore {
         ab_guid: &str,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<bool, StoreError> {
+        self.delete_shared_ab_guarded(user, ab_guid, audit, None)
+            .await
+    }
+
+    pub async fn delete_shared_ab_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<bool, StoreError> {
         let mut tx = self.begin_write().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
         let live_is_admin = Self::verify_live_ab_actor_tx(&mut tx, user).await?;
         let existing: Option<(String, Option<String>)> =
             sqlx::query_as("SELECT kind, owner_user_id FROM address_books WHERE id = ?")
@@ -758,6 +828,29 @@ impl SqliteStore {
         rule: i32,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<SharedAbRuleRecord, StoreError> {
+        self.upsert_shared_ab_rule_guarded(
+            user,
+            ab_guid,
+            principal_type,
+            principal_id,
+            rule,
+            audit,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_shared_ab_rule_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        principal_type: &str,
+        principal_id: Option<&str>,
+        rule: i32,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<SharedAbRuleRecord, StoreError> {
         if !matches!(principal_type, "user" | "user_group" | "everyone") {
             return Err(StoreError::Validation(format!(
                 "invalid principal_type '{principal_type}' (expected user|user_group|everyone)"
@@ -781,6 +874,9 @@ impl SqliteStore {
         }
 
         let mut tx = self.begin_write().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
         let live_is_admin = Self::verify_live_ab_actor_tx(&mut tx, user).await?;
 
         // Verify principal exists inside write tx
@@ -908,7 +1004,22 @@ impl SqliteStore {
         rule_id: &str,
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<bool, StoreError> {
+        self.delete_shared_ab_rule_guarded(user, ab_guid, rule_id, audit, None)
+            .await
+    }
+
+    pub async fn delete_shared_ab_rule_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        rule_id: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<bool, StoreError> {
         let mut tx = self.begin_write().await?;
+        if let Some(guard) = actor_guard {
+            Self::verify_actor_guard_tx(&mut tx, guard).await?;
+        }
         let live_is_admin = Self::verify_live_ab_actor_tx(&mut tx, user).await?;
         let ab_row: Option<(String, Option<String>)> =
             sqlx::query_as("SELECT kind, owner_user_id FROM address_books WHERE id = ?")
@@ -1079,6 +1190,16 @@ impl SqliteStore {
         ab_guid: &str,
         input: AddAbPeerInput,
     ) -> Result<(), StoreError> {
+        self.add_ab_peer_guarded(user, ab_guid, input, None).await
+    }
+
+    pub async fn add_ab_peer_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        input: AddAbPeerInput,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let peer_id = input.peer_id.trim();
         if peer_id.is_empty() || peer_id.len() > 100 {
             return Err(StoreError::Validation("invalid peer id".to_owned()));
@@ -1097,6 +1218,9 @@ impl SqliteStore {
         };
 
         let mut tx = self.begin_write().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_guid).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1158,8 +1282,22 @@ impl SqliteStore {
         ab_guid: &str,
         input: UpdateAbPeerInput,
     ) -> Result<(), StoreError> {
+        self.update_ab_peer_guarded(user, ab_guid, input, None)
+            .await
+    }
+
+    pub async fn update_ab_peer_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        input: UpdateAbPeerInput,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let now = now_ms();
         let mut tx = self.begin_write().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_guid).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1294,7 +1432,21 @@ impl SqliteStore {
         ab_guid: &str,
         peer_ids: &[String],
     ) -> Result<(), StoreError> {
+        self.delete_ab_peers_guarded(user, ab_guid, peer_ids, None)
+            .await
+    }
+
+    pub async fn delete_ab_peers_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        peer_ids: &[String],
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let mut tx = self.begin_write().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_guid).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1342,6 +1494,18 @@ impl SqliteStore {
         name: &str,
         color: i64,
     ) -> Result<(), StoreError> {
+        self.add_ab_tag_guarded(user, ab_guid, name, color, None)
+            .await
+    }
+
+    pub async fn add_ab_tag_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        name: &str,
+        color: i64,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let name = name.trim();
         if name.is_empty() {
             return Err(StoreError::Validation(
@@ -1352,6 +1516,9 @@ impl SqliteStore {
         let tag_id = Uuid::now_v7().to_string();
         let now = now_ms();
         let mut tx = self.begin_write().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_guid).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1383,6 +1550,18 @@ impl SqliteStore {
         old_name: &str,
         new_name: &str,
     ) -> Result<(), StoreError> {
+        self.rename_ab_tag_guarded(user, ab_guid, old_name, new_name, None)
+            .await
+    }
+
+    pub async fn rename_ab_tag_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        old_name: &str,
+        new_name: &str,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let new_name = new_name.trim();
         if new_name.is_empty() {
             return Err(StoreError::Validation(
@@ -1391,6 +1570,9 @@ impl SqliteStore {
         }
 
         let mut tx = self.begin_write().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_guid).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1427,7 +1609,22 @@ impl SqliteStore {
         name: &str,
         color: i64,
     ) -> Result<(), StoreError> {
+        self.update_ab_tag_color_guarded(user, ab_guid, name, color, None)
+            .await
+    }
+
+    pub async fn update_ab_tag_color_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        name: &str,
+        color: i64,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let mut tx = self.begin_write().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_guid).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1456,7 +1653,23 @@ impl SqliteStore {
         new_name: Option<&str>,
         color: Option<i64>,
     ) -> Result<AddressBookTag, StoreError> {
+        self.update_ab_tag_guarded(user, ab_guid, old_name, new_name, color, None)
+            .await
+    }
+
+    pub async fn update_ab_tag_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        old_name: &str,
+        new_name: Option<&str>,
+        color: Option<i64>,
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<AddressBookTag, StoreError> {
         let mut tx = self.begin_write().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_guid).await?;
         if perm < 2 {
             tx.rollback().await?;
@@ -1525,7 +1738,21 @@ impl SqliteStore {
         ab_guid: &str,
         names: &[String],
     ) -> Result<(), StoreError> {
+        self.delete_ab_tags_guarded(user, ab_guid, names, None)
+            .await
+    }
+
+    pub async fn delete_ab_tags_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        names: &[String],
+        guard: Option<crate::models::WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
         let mut tx = self.begin_write().await?;
+        if let Some(g) = guard {
+            Self::verify_write_guard_tx(&mut tx, g).await?;
+        }
         let (_, _, perm, _) = Self::authorize_ab_access_tx(&mut tx, user, ab_guid).await?;
         if perm < 2 {
             tx.rollback().await?;

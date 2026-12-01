@@ -1,5 +1,7 @@
 use crate::error::SignalError;
-use crate::server::{PinnedTargetIdentity, SignalState};
+use crate::server::{
+    PinnedTargetIdentity, SignalState, send_heartbeat_bounded, send_message_bounded,
+};
 use cinder_core::{AdmissionHook, PeerBinding, PeerStore};
 use cinder_proto::pb::{RendezvousMessage, rendezvous_message};
 use cinder_proto::{FramedStream, ServerKeyExchange};
@@ -14,8 +16,10 @@ use tracing::debug;
 struct TcpSessionCleanup<P: PeerStore, A: AdmissionHook> {
     state: Arc<SignalState<P, A>>,
     norm_addr: SocketAddr,
+    local_addr: Option<SocketAddr>,
     conn_id: u64,
     tx: mpsc::Sender<RendezvousMessage>,
+    conn_cancel: CancellationToken,
     registered_peer_id: Option<String>,
     registered_binding: Option<PeerBinding>,
     /// Target identity pinned for the lifetime of this controller TCP connection (audit item A).
@@ -61,12 +65,31 @@ where
     P: PeerStore,
     A: AdmissionHook,
 {
-    let (norm_addr, conn_id, tx, mut outbound_rx) = state.register_tcp_session(remote_addr);
+    handle_tcp_signal_stream_with_local(state, stream, remote_addr, None, shutdown).await
+}
+
+pub(crate) async fn handle_tcp_signal_stream_with_local<S, P, A>(
+    state: Arc<SignalState<P, A>>,
+    stream: S,
+    remote_addr: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    shutdown: CancellationToken,
+) -> Result<(), SignalError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    P: PeerStore,
+    A: AdmissionHook,
+{
+    let conn_cancel = shutdown.child_token();
+    let (norm_addr, conn_id, tx, mut outbound_rx) =
+        state.register_tcp_session(remote_addr, conn_cancel.clone());
     let mut cleanup = TcpSessionCleanup {
         state: Arc::clone(&state),
         norm_addr,
+        local_addr,
         conn_id,
         tx,
+        conn_cancel: conn_cancel.clone(),
         registered_peer_id: None,
         registered_binding: None,
         pinned_target: None,
@@ -77,7 +100,9 @@ where
 
     let server_kx = if state.send_key_exchange_enabled() {
         let (kx_state, kx_msg) = ServerKeyExchange::start(state.keys());
-        framed.send_message(&kx_msg).await?;
+        if !send_message_bounded(&mut framed, &kx_msg, &conn_cancel).await? {
+            return Ok(());
+        }
         Some(kx_state)
     } else {
         None
@@ -87,7 +112,7 @@ where
     // or sent an immediate plaintext message (zero timing heuristic).
     let first_bytes = match tokio::select! {
         biased;
-        () = shutdown.cancelled() => return Ok(()),
+        () = conn_cancel.cancelled() => return Ok(()),
         res = framed.recv_frame_timeout(idle_timeout) => res,
     } {
         Ok(Some(Ok(bytes))) => bytes,
@@ -95,7 +120,7 @@ where
         Ok(None) | Err(_) => return Ok(()),
     };
 
-    if !first_bytes.is_empty() {
+    if first_bytes.len() > 1 {
         let first_msg =
             RendezvousMessage::decode(first_bytes).map_err(cinder_proto::ProtoError::from)?;
         match first_msg.union {
@@ -115,13 +140,15 @@ where
                 }
             }
         }
-    } else {
-        framed.send_heartbeat().await?;
+    } else if !send_heartbeat_bounded(&mut framed, &conn_cancel).await? {
+        return Ok(());
     }
 
     // Steady-state loop multiplexing inbound client frames, outbound routed responses
     // (PunchHoleResponse, RelayResponse, trickled IceCandidate, TCP mediator messages),
     // and proactive server heartbeats for registered TCP-only hosts (F04).
+    const MAX_UNAUTH_CONN_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
+    let connected_at = tokio::time::Instant::now();
     let heartbeat_interval = (idle_timeout / 2).max(std::time::Duration::from_millis(50));
     let mut heartbeat_tick = tokio::time::interval(heartbeat_interval);
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -130,26 +157,35 @@ where
     let mut last_inbound_at = tokio::time::Instant::now();
 
     loop {
-        let idle_deadline = last_inbound_at + idle_timeout;
+        let mut idle_deadline = last_inbound_at + idle_timeout;
+        // R2-P1-04: Unregistered, unpinned `:21116` TCP connections cannot stay parked forever
+        // via 0-byte/1-byte keepalive heartbeats; cap their maximum lifetime at 60s.
+        if cleanup.registered_peer_id.is_none() && cleanup.pinned_target.is_none() {
+            idle_deadline = idle_deadline.min(connected_at + MAX_UNAUTH_CONN_LIFETIME);
+        }
         let idle_sleep = tokio::time::sleep_until(idle_deadline);
         tokio::pin!(idle_sleep);
 
         tokio::select! {
             biased;
-            () = shutdown.cancelled() => break,
+            () = conn_cancel.cancelled() => break,
             () = &mut idle_sleep => {
-                debug!(%norm_addr, peer_id = ?cleanup.registered_peer_id, ":21116 TCP idle timeout");
+                debug!(%norm_addr, peer_id = ?cleanup.registered_peer_id, ":21116 TCP idle or unauthenticated lifetime timeout");
                 break;
             }
             _ = heartbeat_tick.tick(), if cleanup.registered_peer_id.is_some() => {
                 // Official TCP-only hosts wait for server empty-frame heartbeats and echo them back.
-                framed.send_heartbeat().await?;
+                if !send_heartbeat_bounded(&mut framed, &conn_cancel).await? {
+                    break;
+                }
             }
             maybe_out = outbound_rx.recv() => {
                 let Some(out_msg) = maybe_out else {
                     break;
                 };
-                framed.send_message(&out_msg).await?;
+                if !send_message_bounded(&mut framed, &out_msg, &conn_cancel).await? {
+                    break;
+                }
             }
             maybe_in = framed.recv_frame() => {
                 let Some(frame_res) = maybe_in else {
@@ -157,7 +193,7 @@ where
                 };
                 let bytes = frame_res?;
                 last_inbound_at = tokio::time::Instant::now();
-                if bytes.is_empty() {
+                if bytes.len() <= 1 {
                     if let Some(peer_id) = &cleanup.registered_peer_id {
                         // Refresh online TTL upon receiving host heartbeat reply without
                         // echoing back (prevents ping-pong loop), only while this TCP
@@ -176,8 +212,8 @@ where
                             cleanup.registered_binding = None;
                             break;
                         }
-                    } else {
-                        framed.send_heartbeat().await?;
+                    } else if !send_heartbeat_bounded(&mut framed, &conn_cancel).await? {
+                        break;
                     }
                     continue;
                 }
@@ -221,12 +257,14 @@ where
                 .handle_punch_hole_request_on_tcp(
                     ph,
                     norm_addr,
+                    cleanup.local_addr,
                     cleanup.conn_id,
                     &mut cleanup.pinned_target,
                 )
                 .await
+                && !send_message_bounded(framed, &immediate_reply, &cleanup.conn_cancel).await?
             {
-                framed.send_message(&immediate_reply).await?;
+                return Ok(false);
             }
             Ok(true)
         }
@@ -235,12 +273,14 @@ where
                 .handle_request_relay_on_tcp(
                     rf,
                     norm_addr,
+                    cleanup.local_addr,
                     cleanup.conn_id,
                     &mut cleanup.pinned_target,
                 )
                 .await
+                && !send_message_bounded(framed, &immediate_reply, &cleanup.conn_cancel).await?
             {
-                framed.send_message(&immediate_reply).await?;
+                return Ok(false);
             }
             Ok(true)
         }
@@ -253,7 +293,9 @@ where
             Ok(false)
         }
         Some(rendezvous_message::Union::LocalAddr(la)) => {
-            state.handle_local_addr(la, false).await;
+            state
+                .handle_local_addr_from(la, Some(norm_addr), false)
+                .await;
             Ok(false)
         }
         Some(rendezvous_message::Union::IceCandidate(ice)) => {
@@ -271,31 +313,39 @@ where
         }
         Some(rendezvous_message::Union::TestNatRequest(tar)) => {
             let reply = state.build_test_nat_response(&tar, norm_addr);
-            framed.send_message(&reply).await?;
+            let _ = send_message_bounded(framed, &reply, &cleanup.conn_cancel).await?;
             Ok(false)
         }
         Some(rendezvous_message::Union::RegisterPk(rk)) => {
-            let (resp, registered) = state.handle_register_pk(rk, norm_addr, true).await;
+            let prev_peer = cleanup.registered_peer_id.clone();
+            let prev_binding = cleanup.registered_binding.clone();
+            let (resp, registered) = state
+                .handle_register_pk_tcp(
+                    rk,
+                    norm_addr,
+                    cleanup.tx.clone(),
+                    cleanup.conn_cancel.clone(),
+                    cleanup.local_addr,
+                )
+                .await;
             if let Some((peer_id, binding)) = registered {
-                if let Some(prev_peer_id) = cleanup.registered_peer_id.as_deref()
+                if let Some(prev_peer_id) = prev_peer.as_deref()
                     && prev_peer_id != peer_id
                 {
                     state.unregister_tcp_peer(
                         prev_peer_id,
-                        cleanup.registered_binding.as_ref(),
+                        prev_binding.as_ref(),
                         &cleanup.tx,
                         norm_addr,
                     );
                 }
-                state.register_tcp_peer(peer_id.clone(), binding.clone(), cleanup.tx.clone());
                 cleanup.registered_peer_id = Some(peer_id);
                 cleanup.registered_binding = binding;
             }
             let reply = RendezvousMessage {
                 union: Some(rendezvous_message::Union::RegisterPkResponse(resp)),
             };
-            framed.send_message(&reply).await?;
-            Ok(true)
+            send_message_bounded(framed, &reply, &cleanup.conn_cancel).await
         }
         _ => {
             debug!(%norm_addr, "ignoring unhandled message on :21116 TCP");

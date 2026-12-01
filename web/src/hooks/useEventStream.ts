@@ -26,13 +26,6 @@ export function useEventStream(): void {
   const queryClient = useQueryClient();
 
   useEffect(() => {
-    if (
-      import.meta.env.DEV &&
-      typeof window !== "undefined" &&
-      new URLSearchParams(window.location.search).get("demo") === "1"
-    ) {
-      return;
-    }
     if (!userId) {
       usePresenceStore.getState().reset();
       return;

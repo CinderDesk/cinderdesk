@@ -294,6 +294,12 @@ async fn live_dual_node_5s_production_heartbeat_ha_failover_drill() {
         cancel: CancellationToken::new(),
         created_at: Instant::now(),
         expires_at: Instant::now() + Duration::from_secs(30),
+        leg_mode: cinder_core::RelayLegMode::NativeBoth,
+        session_correlation_id: None,
+        actor_user_id: None,
+        session_family_id: None,
+        oidc_identity_id: None,
+        oidc_provider_id: None,
     }));
     let leg1 = TcpStream::connect(rel_a_addr).await.unwrap();
     let leg2 = TcpStream::connect(rel_a_addr).await.unwrap();

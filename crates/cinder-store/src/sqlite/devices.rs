@@ -408,6 +408,8 @@ impl SqliteStore {
     /// - NEVER overwrites admin-assigned `owner_user_id`, `device_group_id`, `alias`, `status`, or `note`.
     /// - Records HTTP observation strictly in `http_last_ip` / `http_last_seen_at`.
     pub async fn update_sysinfo_telemetry(&self, t: SysinfoTelemetry) -> Result<(), StoreError> {
+        let peer_id = crate::models::validate_peer_id(&t.peer_id)?;
+        let info_json = crate::models::encode_audit_json_sqlite(t.info_json.as_deref());
         let now = now_ms();
         let new_id = Uuid::now_v7().to_string();
 
@@ -433,7 +435,7 @@ impl SqliteStore {
                 updated_at = MAX(devices.updated_at, excluded.updated_at)",
         )
         .bind(&new_id)
-        .bind(&t.peer_id)
+        .bind(peer_id)
         .bind(&t.hostname)
         .bind(&t.os_username)
         .bind(&t.platform)
@@ -444,7 +446,7 @@ impl SqliteStore {
         .bind(&t.mac_address)
         .bind(&t.http_last_ip)
         .bind(now)
-        .bind(&t.info_json)
+        .bind(&info_json)
         .bind(default_status.as_str())
         .bind(now)
         .bind(now)
@@ -461,6 +463,7 @@ impl SqliteStore {
         peer_id: &str,
         http_last_ip: Option<&str>,
     ) -> Result<(), StoreError> {
+        let peer_id = crate::models::validate_peer_id(peer_id)?;
         let now = now_ms();
         let new_id = Uuid::now_v7().to_string();
         let mut tx = self.begin_write().await?;
@@ -485,6 +488,90 @@ impl SqliteStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Verified HTTP `/api/sysinfo` update (R2-P1-06): updates ONLY an existing device whose
+    /// signaling-registered `hw_uuid` matches `hw_uuid`. Never inserts ghost devices and never
+    /// modifies `hw_uuid`, `pk`, `last_ip`, or admin metadata. Returns `Ok(true)` if matched.
+    pub async fn update_sysinfo_telemetry_verified(
+        &self,
+        t: SysinfoTelemetry,
+        hw_uuid: &[u8],
+    ) -> Result<bool, StoreError> {
+        if hw_uuid.is_empty() {
+            return Ok(false);
+        }
+        let peer_id = crate::models::validate_peer_id(&t.peer_id)?;
+        let info_json = crate::models::encode_audit_json_sqlite(t.info_json.as_deref());
+        let now = now_ms();
+
+        let mut tx = self.begin_write().await?;
+        let res = sqlx::query(
+            "UPDATE devices SET
+                hostname = COALESCE(?, hostname),
+                os_username = COALESCE(?, os_username),
+                platform = COALESCE(?, platform),
+                os = COALESCE(?, os),
+                cpu = COALESCE(?, cpu),
+                memory = COALESCE(?, memory),
+                client_version = COALESCE(?, client_version),
+                mac_address = COALESCE(?, mac_address),
+                http_last_ip = COALESCE(?, http_last_ip),
+                http_last_seen_at = MAX(COALESCE(http_last_seen_at, 0), ?),
+                info_json = ?,
+                updated_at = MAX(updated_at, ?)
+             WHERE peer_id = ? AND hw_uuid IS NOT NULL AND hw_uuid = ?",
+        )
+        .bind(&t.hostname)
+        .bind(&t.os_username)
+        .bind(&t.platform)
+        .bind(&t.os)
+        .bind(&t.cpu)
+        .bind(&t.memory)
+        .bind(&t.client_version)
+        .bind(&t.mac_address)
+        .bind(&t.http_last_ip)
+        .bind(now)
+        .bind(&info_json)
+        .bind(now)
+        .bind(peer_id)
+        .bind(hw_uuid)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Verified HTTP `/api/heartbeat` update (R2-P1-06): updates ONLY an existing device whose
+    /// signaling-registered `hw_uuid` matches `hw_uuid`. Returns `Ok(true)` if matched.
+    pub async fn update_heartbeat_telemetry_verified(
+        &self,
+        peer_id: &str,
+        hw_uuid: &[u8],
+        http_last_ip: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        if hw_uuid.is_empty() {
+            return Ok(false);
+        }
+        let peer_id = crate::models::validate_peer_id(peer_id)?;
+        let now = now_ms();
+        let mut tx = self.begin_write().await?;
+        let res = sqlx::query(
+            "UPDATE devices SET
+                http_last_ip = COALESCE(?, http_last_ip),
+                http_last_seen_at = MAX(COALESCE(http_last_seen_at, 0), ?),
+                updated_at = MAX(updated_at, ?)
+             WHERE peer_id = ? AND hw_uuid IS NOT NULL AND hw_uuid = ?",
+        )
+        .bind(http_last_ip)
+        .bind(now)
+        .bind(now)
+        .bind(peer_id)
+        .bind(hw_uuid)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Coalesced batch flush of dirty in-memory `RuntimeHub` signaling presence records
@@ -561,8 +648,10 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         if res.rows_affected() == 0 {
+            tx.rollback().await?;
             return Err(StoreError::NotFound(format!("device {peer_id}")));
         }
+        crate::sqlite::bump_device_identity_version_tx(&mut tx, now).await?;
         tx.commit().await?;
         Ok(())
     }

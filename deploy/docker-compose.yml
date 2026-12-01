@@ -13,10 +13,13 @@ services:
       CINDER_DATA_DIR: /data
       # Set CINDER_PUBLIC_HOST to your server's external domain or IP (never localhost for remote clients).
       CINDER_PUBLIC_HOST: ${CINDER_PUBLIC_HOST:-}
+      # Public HTTPS base URL of the Web Console (required for OIDC SSO callbacks and WebClient origin checks).
+      CINDER_PUBLIC_WEB_URL: ${CINDER_PUBLIC_WEB_URL:-}
       CINDER_API_BIND_IP: 0.0.0.0
       CINDER_API_PORT: 21114
-      # Comma-separated exact IP addresses (not CIDRs) of trusted TLS reverse proxies.
-      CINDER_TRUSTED_PROXIES: ${CINDER_TRUSTED_PROXIES:-127.0.0.1}
+      # Comma-separated exact IPs or CIDR ranges of trusted TLS reverse proxies
+      # (includes Docker default bridge 172.16.0.0/12 so host Caddy/Nginx works out of the box).
+      CINDER_TRUSTED_PROXIES: ${CINDER_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}
       # One-time initial admin bootstrap (only runs when the `users` table is empty; disabled by default).
       # Once initialized (or on any database that already has users), `system_settings['auth.bootstrap_admin_completed']`
       # is persisted so deleting, disabling, or rotating an admin never recreates or resets accounts on restart.

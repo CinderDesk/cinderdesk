@@ -13,6 +13,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Laptop,
+  Monitor,
   RefreshCw,
   Search,
   Server,
@@ -56,12 +57,14 @@ function FleetRow({
   focused,
   onSelect,
   onFocusPeer,
+  onConnectBrowser,
 }: {
   device: AdminDevice;
   rowIndex: number;
   focused: boolean;
   onSelect: (peerId: string, index: number) => void;
   onFocusPeer: (peerId: string, index: number) => void;
+  onConnectBrowser?: (peerId: string) => void;
 }) {
   const live = usePresenceStore((s) => s.byPeerId[device.peer_id]);
   const freshness = usePresenceStore((s) => s.freshness);
@@ -71,67 +74,87 @@ function FleetRow({
   const displayIp = live?.last_ip || device.last_ip || device.http_last_ip || "—";
   const lastSeen =
     live?.observed_at || device.last_seen_at || device.http_last_seen_at;
+  const canConnectBrowser =
+    Boolean(onConnectBrowser) &&
+    device.status === "approved" &&
+    connectivity === "online";
 
   return (
-    <button
-      type="button"
-      data-peer-id={device.peer_id}
-      onFocus={() => onFocusPeer(device.peer_id, rowIndex)}
-      onClick={() => onSelect(device.peer_id, rowIndex)}
-      className={`cinder-border flex h-full w-full items-center gap-3 border-b px-4 text-left transition-colors hover:bg-amber-500/5 ${
+    <div
+      className={`cinder-border flex h-full w-full items-center gap-2 border-b pr-3 transition-colors hover:bg-amber-500/5 ${
         focused ? "bg-amber-500/10" : ""
       }`}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-3">
-        <div className="cinder-elevated hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg sm:flex">
-          <Laptop className="cinder-muted h-4 w-4" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span className="truncate text-sm font-semibold">
-              {device.alias || device.hostname || device.peer_id}
-            </span>
-            <span className="cinder-muted font-mono text-xs">
-              {device.peer_id}
-            </span>
+      <button
+        type="button"
+        data-peer-id={device.peer_id}
+        onFocus={() => onFocusPeer(device.peer_id, rowIndex)}
+        onClick={() => onSelect(device.peer_id, rowIndex)}
+        className="flex h-full min-w-0 flex-1 items-center gap-3 pl-4 text-left"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <div className="cinder-elevated hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg sm:flex">
+            <Laptop className="cinder-muted h-4 w-4" />
           </div>
-          <div className="cinder-muted flex items-center gap-2 truncate text-xs">
-            <span className="truncate">
-              {[
-                device.os || device.platform,
-                device.os_username,
-                device.client_version && `v${device.client_version}`,
-              ]
-                .filter(Boolean)
-                .join(" · ") || "No telemetry yet"}
-            </span>
-            {/* M2-14: Always keep admission state visible on narrow screens */}
-            <span className="shrink-0 lg:hidden">
-              <AdmissionBadge status={device.status} compact />
-            </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <span className="truncate text-sm font-semibold">
+                {device.alias || device.hostname || device.peer_id}
+              </span>
+              <span className="cinder-muted font-mono text-xs">
+                {device.peer_id}
+              </span>
+            </div>
+            <div className="cinder-muted flex items-center gap-2 truncate text-xs">
+              <span className="truncate">
+                {[
+                  device.os || device.platform,
+                  device.os_username,
+                  device.client_version && `v${device.client_version}`,
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || "No telemetry yet"}
+              </span>
+              {/* M2-14: Always keep admission state visible on narrow screens */}
+              <span className="shrink-0 lg:hidden">
+                <AdmissionBadge status={device.status} compact />
+              </span>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div className="hidden w-32 shrink-0 font-mono text-xs md:block">
-        <div className="truncate">{displayIp}</div>
-        <div className="cinder-muted text-[11px]">
-          {formatRelativeTime(lastSeen)}
+        <div className="hidden w-32 shrink-0 font-mono text-xs md:block">
+          <div className="truncate">{displayIp}</div>
+          <div className="cinder-muted text-[11px]">
+            {formatRelativeTime(lastSeen)}
+          </div>
         </div>
-      </div>
 
-      <div className="flex shrink-0 items-center gap-2">
-        <ConnectivityBadge
-          state={connectivity}
-          stale={stale}
-          disconnected={disconnected}
-        />
-        <div className="hidden lg:block">
-          <AdmissionBadge status={device.status} />
+        <div className="flex shrink-0 items-center gap-2">
+          <ConnectivityBadge
+            state={connectivity}
+            stale={stale}
+            disconnected={disconnected}
+          />
+          <div className="hidden lg:block">
+            <AdmissionBadge status={device.status} />
+          </div>
+          <ChevronRight className="cinder-muted h-4 w-4 shrink-0" />
         </div>
-        <ChevronRight className="cinder-muted h-4 w-4 shrink-0" />
-      </div>
-    </button>
+      </button>
+
+      {canConnectBrowser && (
+        <button
+          type="button"
+          onClick={() => onConnectBrowser?.(device.peer_id)}
+          aria-label={`Connect in Browser to ${device.peer_id}`}
+          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-600 hover:bg-amber-500/25 dark:text-amber-300"
+        >
+          <Monitor className="h-3 w-3" />
+          <span className="hidden sm:inline">Connect</span>
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -154,6 +177,7 @@ function VirtualizedFleetList({
   onScrollTopChange,
   onSelect,
   onFocusPeer,
+  onConnectBrowser,
 }: {
   containerRef: RefObject<HTMLDivElement | null>;
   returnFocusCancelledRef: RefObject<boolean>;
@@ -167,6 +191,7 @@ function VirtualizedFleetList({
   onScrollTopChange: (scrollTop: number) => void;
   onSelect: (peerId: string, index: number) => void;
   onFocusPeer: (peerId: string, index: number) => void;
+  onConnectBrowser?: (peerId: string) => void;
 }) {
   "use no memo";
 
@@ -401,6 +426,7 @@ function VirtualizedFleetList({
                 focused={focusedPeerId === device.peer_id}
                 onSelect={onSelect}
                 onFocusPeer={onFocusPeer}
+                onConnectBrowser={onConnectBrowser}
               />
             </div>
           );
@@ -412,8 +438,10 @@ function VirtualizedFleetList({
 
 export function FleetView({
   onSelectDevice,
+  onConnectBrowser,
 }: {
   onSelectDevice: (peerId: string) => void;
+  onConnectBrowser?: (peerId: string) => void;
 }) {
   const userId = useAuthStore((s) => s.user?.id ?? "anon");
 
@@ -484,9 +512,8 @@ export function FleetView({
   const presenceRevision = usePresenceStore((s) =>
     onlineFilter === "all" ? 0 : s.revision,
   );
-  const freshness = usePresenceStore((s) =>
-    onlineFilter === "all" ? "live" : s.freshness,
-  );
+  const sseFreshness = usePresenceStore((s) => s.freshness);
+  const freshness = onlineFilter === "all" ? "live" : sseFreshness;
   const onlineCount = usePresenceStore((s) => s.onlineCount);
 
   const [debouncedSearch, setDebouncedSearch] = useState(() => search.trim());
@@ -515,14 +542,15 @@ export function FleetView({
     placeholderData: (prev, prevQuery) =>
       selectFleetPlaceholderData(prev, prevQuery?.queryKey, devicesQueryKey),
     staleTime: 15_000,
-    refetchInterval: 30_000,
+    // PERF-11: Relax 5,000-row full list polling to 120s while SSE presence is live.
+    refetchInterval: sseFreshness === "live" ? 120_000 : 30_000,
   });
 
   const overviewQuery = useQuery({
     queryKey: ["overview", userId],
     queryFn: () => adminApi.overview(),
     staleTime: 15_000,
-    refetchInterval: 30_000,
+    refetchInterval: sseFreshness === "live" ? 60_000 : 30_000,
   });
 
   // Pre-build lowercase search haystacks once per fetched page without temporary array
@@ -961,6 +989,7 @@ export function FleetView({
               returnFocusCancelledRef.current = false;
               setFocusedPeer(peerId, idx);
             }}
+            onConnectBrowser={onConnectBrowser}
           />
         )}
 

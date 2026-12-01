@@ -1,6 +1,9 @@
 use crate::error::ApiError;
-use crate::extract::{LenientJson, MaybeConnectInfo, extract_client_ip};
+use crate::extract::{MaybeConnectInfo, extract_client_ip, forwarded_proto_is_https};
 use crate::oidc_client::build_oidc_authorization_url;
+use crate::rate_limit::{
+    MAX_LOGIN_PASSWORD_BYTES, MAX_LOGIN_USERNAME_BYTES, PasswordLoginRateLimiter,
+};
 use crate::server::{ApiState, SseTicket, api_not_found, apply_no_store_headers};
 use axum::Json;
 use axum::Router;
@@ -18,9 +21,8 @@ use cinder_core::{
     AdminAction, AdminJwtClaims, AdmissionPolicyMode, AuthzEvent, DefaultDeviceStatus,
     DeviceAclPermission, PasswordPolicy, PeerBinding, Principal, Role, RuntimeEvent, SessionId,
     build_otpauth_uri, generate_opaque_token, generate_pkce_verifier, generate_temporary_password,
-    generate_totp_secret, hash_password, hash_token_sha256, pkce_s256_challenge,
-    validate_long_term_password, validate_oidc_https_url, validate_temporary_password,
-    verify_password,
+    generate_totp_secret, hash_token_sha256, pkce_s256_challenge, validate_long_term_password,
+    validate_oidc_https_url, validate_temporary_password,
 };
 use cinder_store::{
     ActorAuthGuard, AddAbPeerInput, AddressBookPeer, AuditCursor, AuditExportFormat, AuditKind,
@@ -28,10 +30,10 @@ use cinder_store::{
     CompleteForcedPasswordChangeInput, ConfirmTotpSetupInput, CreateAdminRefreshInput,
     CreateAuthChallengeInput, CreateOidcAuthSessionInput, CreateOidcProviderInput, CreateUserInput,
     Device, DisableTotpInput, ExpectedDeviceBinding, MAX_AUDIT_RETENTION_DAYS, MfaVerifyOutcome,
-    SETTING_ADMISSION_DEFAULT_DEVICE_STATUS, SETTING_ADMISSION_POLICY_MODE,
-    SETTING_AUDIT_RETENTION_DAYS, SETTING_AUTH_PASSWORD_POLICY, SecurityAuditInput,
-    UpdateAbPeerInput, UpdateDeviceAdminInput, UpdateOidcProviderInput, UpdateUserAdminInput, User,
-    VerifyMfaChallengeInput, is_internal_setting_key,
+    RegenerateTotpRecoveryCodesInput, SETTING_ADMISSION_DEFAULT_DEVICE_STATUS,
+    SETTING_ADMISSION_POLICY_MODE, SETTING_AUDIT_RETENTION_DAYS, SETTING_AUTH_PASSWORD_POLICY,
+    SecurityAuditInput, UpdateAbPeerInput, UpdateDeviceAdminInput, UpdateOidcProviderInput,
+    UpdateUserAdminInput, User, VerifyMfaChallengeInput, WriteAuthGuard, is_internal_setting_key,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
@@ -54,6 +56,20 @@ const SSE_TICKET_TTL: Duration = Duration::from_secs(30);
 const REFRESH_COOKIE_NAME: &str = "cinder_refresh";
 const OIDC_NONCE_COOKIE_NAME: &str = "cinder_oidc_nonce";
 
+fn emit_revoked_refresh_families(
+    hub: &cinder_core::RuntimeHub,
+    revoked: Option<cinder_store::RevokedRefreshFamilies>,
+) {
+    if let Some(revoked) = revoked {
+        for family_id in revoked.family_ids {
+            hub.emit_authz(AuthzEvent::FamilyRevoked {
+                user_id: revoked.user_id.clone(),
+                family_id,
+            });
+        }
+    }
+}
+
 pub fn admin_api_router() -> Router<ApiState> {
     Router::new()
         // Authentication & Account Security
@@ -67,6 +83,10 @@ pub fn admin_api_router() -> Router<ApiState> {
         .route("/auth/totp/setup", post(auth_totp_setup))
         .route("/auth/totp/confirm", post(auth_totp_confirm))
         .route("/auth/totp/disable", post(auth_totp_disable))
+        .route(
+            "/auth/totp/recovery-codes/regenerate",
+            post(auth_totp_regenerate_recovery_codes),
+        )
         .route("/auth/oidc/providers", get(list_public_oidc_providers))
         .route("/auth/oidc/start", post(auth_oidc_start))
         .route("/auth/oidc/callback", get(auth_oidc_callback))
@@ -179,6 +199,10 @@ pub fn admin_api_router() -> Router<ApiState> {
         // Live Relay Sessions & Audits
         .route("/sessions", get(list_sessions))
         .route("/sessions/{id}/kick", post(kick_session))
+        .route(
+            "/webclient/sessions",
+            post(crate::webclient::create_webclient_session),
+        )
         .route("/audits/connections", get(list_conn_audits))
         .route("/audits/files", get(list_file_audits))
         .route("/audits/security", get(list_security_audits))
@@ -207,7 +231,7 @@ impl AdminAuth {
         }
     }
 
-    fn actor_guard(
+    pub(crate) fn actor_guard(
         &self,
         allowed_roles: &'static [&'static str],
     ) -> cinder_store::ActorAuthGuard<'_> {
@@ -215,6 +239,8 @@ impl AdminAuth {
             user_id: &self.principal.user_id,
             expected_token_version: self.principal.token_version,
             allowed_roles,
+            oidc_identity_id: self.oid.as_deref(),
+            session_family_id: self.fid.as_deref(),
         }
     }
 }
@@ -256,22 +282,29 @@ impl FromRequestParts<ApiState> for AdminAuth {
             ));
         }
 
-        if claims.oid.is_some() {
-            let liveness = state
-                .store
-                .check_admin_session_liveness(
-                    &user.id,
-                    claims.oid.as_deref(),
-                    claims.fid.as_deref(),
+        // P1-13: Every production admin JWT MUST carry a non-empty `fid` (session family ID)
+        // so server-side session family revocation and OIDC/logout liveness are always enforced.
+        let fid = claims
+            .fid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::Unauthorized(
+                    "session family claim missing; please sign in again".to_owned(),
                 )
-                .await?;
-            if !matches!(liveness, Some(l) if l.is_active && l.token_version == claims.tv && l.oidc_family_alive)
-            {
-                return Err(ApiError::Unauthorized(
-                    "OIDC session family has been revoked; please sign in again".to_owned(),
-                ));
-            }
-        } else if user.must_change_password {
+            })?;
+        let liveness = state
+            .store
+            .check_admin_session_liveness(&user.id, claims.oid.as_deref(), Some(fid))
+            .await?;
+        if !matches!(liveness, Some(l) if l.is_active && l.token_version == claims.tv && l.oidc_family_alive)
+        {
+            return Err(ApiError::Unauthorized(
+                "session family has been revoked; please sign in again".to_owned(),
+            ));
+        }
+        if claims.oid.is_none() && user.must_change_password {
             return Err(ApiError::Unauthorized(
                 "password change required; please sign in again".to_owned(),
             ));
@@ -752,24 +785,27 @@ async fn auth_login(
     State(state): State<ApiState>,
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
-    LenientJson(req): LenientJson<AdminLoginRequest>,
+    Json(req): Json<AdminLoginRequest>,
 ) -> Result<Response, ApiError> {
     ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
 
     let username = req.username.trim();
-    if username.is_empty() || req.password.is_empty() {
+    if username.is_empty()
+        || req.password.is_empty()
+        || username.len() > MAX_LOGIN_USERNAME_BYTES
+        || req.password.len() > MAX_LOGIN_PASSWORD_BYTES
+    {
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_owned(),
         ));
     }
 
-    // N08 + M01: Atomically reserve per-(username, ip), per-ip, distributed-account slots
-    // and a global Argon2 concurrency permit BEFORE querying DB or spawning Argon2.
+    // N08 + M01 + P0-05: Atomically acquire global Argon2 permit and reserve per-IP (/64 IPv6),
+    // per-(Unicode-normalized username, ip), and per-username distributed slots BEFORE querying DB.
     let login_client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
-    let username_norm = username.to_ascii_lowercase();
     let attempt_permit = match state
         .login_rate_limiter
-        .try_begin_attempt(&username_norm, login_client_ip.as_deref())
+        .try_begin_attempt(username, login_client_ip.as_deref())
     {
         Ok(permit) => permit,
         Err(retry_secs) => {
@@ -801,17 +837,17 @@ async fn auth_login(
     };
 
     let password_plain = req.password;
-    let verified = match tokio::task::spawn_blocking(move || {
-        verify_password(&password_plain, &hash_to_verify)
-    })
+    let verified = match PasswordLoginRateLimiter::verify_password_with_login_permit(
+        password_plain,
+        hash_to_verify,
+        &attempt_permit,
+    )
     .await
     {
         Ok(v) => v,
         Err(e) => {
             attempt_permit.abort();
-            return Err(ApiError::Internal(format!(
-                "password verification task failed: {e}"
-            )));
+            return Err(ApiError::Internal(e));
         }
     };
 
@@ -906,7 +942,7 @@ async fn auth_login(
 
     match state
         .store
-        .create_admin_refresh_session(
+        .create_admin_refresh_session_with_revocations(
             CreateAdminRefreshInput {
                 user_id: user.id.clone(),
                 expected_token_version: user.token_version,
@@ -931,7 +967,9 @@ async fn auth_login(
         )
         .await
     {
-        Ok(_) => {}
+        Ok((_, _, revoked_prev)) => {
+            emit_revoked_refresh_families(&state.hub, revoked_prev);
+        }
         Err(cinder_store::StoreError::Forbidden(_)) => {
             return Err(ApiError::Unauthorized(
                 "Account credentials or status changed during login".to_owned(),
@@ -941,7 +979,12 @@ async fn auth_login(
     }
 
     let secure_cookie = should_set_secure_cookie(&headers, peer_addr, &state);
-    let cookie = build_refresh_cookie(&raw_refresh, ADMIN_REFRESH_TTL_DAYS * 86_400, secure_cookie);
+    let cookie = build_refresh_cookie_for_base(
+        state.config.public_web_url.as_deref(),
+        &raw_refresh,
+        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        secure_cookie,
+    );
 
     let payload = AdminLoginResponse::Authenticated {
         access_token,
@@ -961,7 +1004,7 @@ async fn auth_mfa_verify(
     State(state): State<ApiState>,
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
-    LenientJson(req): LenientJson<MfaVerifyRequest>,
+    Json(req): Json<MfaVerifyRequest>,
 ) -> Result<Response, ApiError> {
     ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
 
@@ -1071,7 +1114,7 @@ async fn auth_mfa_verify(
 
     match state
         .store
-        .create_admin_refresh_session(
+        .create_admin_refresh_session_with_revocations(
             CreateAdminRefreshInput {
                 user_id: user.id.clone(),
                 expected_token_version: user.token_version,
@@ -1096,7 +1139,9 @@ async fn auth_mfa_verify(
         )
         .await
     {
-        Ok(_) => {}
+        Ok((_, _, revoked_prev)) => {
+            emit_revoked_refresh_families(&state.hub, revoked_prev);
+        }
         Err(cinder_store::StoreError::Forbidden(_)) => {
             return Err(ApiError::Unauthorized(
                 "Account credentials or status changed during login".to_owned(),
@@ -1106,7 +1151,12 @@ async fn auth_mfa_verify(
     }
 
     let secure_cookie = should_set_secure_cookie(&headers, peer_addr, &state);
-    let cookie = build_refresh_cookie(&raw_refresh, ADMIN_REFRESH_TTL_DAYS * 86_400, secure_cookie);
+    let cookie = build_refresh_cookie_for_base(
+        state.config.public_web_url.as_deref(),
+        &raw_refresh,
+        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        secure_cookie,
+    );
 
     let payload = AdminLoginResponse::Authenticated {
         access_token,
@@ -1145,12 +1195,13 @@ async fn auth_totp_setup(
     let expires_at = OffsetDateTime::now_utc() + TimeDuration::seconds(TOTP_SETUP_TTL_SECS);
     match state
         .store
-        .begin_totp_setup(
+        .begin_totp_setup_guarded(
             &auth.user.id,
             auth.user.token_version,
             &setup_id,
             &secret,
             expires_at,
+            Some(auth.actor_guard(ActorAuthGuard::ANY_ROLE)),
         )
         .await
     {
@@ -1179,7 +1230,7 @@ async fn auth_totp_confirm(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
-    LenientJson(req): LenientJson<TotpConfirmRequest>,
+    Json(req): Json<TotpConfirmRequest>,
 ) -> Result<Response, ApiError> {
     ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
 
@@ -1222,6 +1273,7 @@ async fn auth_totp_confirm(
         is_active: session.user.is_active,
         role: session.user.role.clone(),
     });
+    emit_revoked_refresh_families(&state.hub, session.revoked_prev_families);
 
     let access_token = sign_user_jwt_with_session(
         &state,
@@ -1231,7 +1283,12 @@ async fn auth_totp_confirm(
     )?;
     let user_dto = AdminUserDto::try_from(&session.user)?;
     let secure_cookie = should_set_secure_cookie(&headers, peer_addr, &state);
-    let cookie = build_refresh_cookie(&raw_refresh, ADMIN_REFRESH_TTL_DAYS * 86_400, secure_cookie);
+    let cookie = build_refresh_cookie_for_base(
+        state.config.public_web_url.as_deref(),
+        &raw_refresh,
+        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        secure_cookie,
+    );
 
     let mut resp = (
         StatusCode::OK,
@@ -1255,7 +1312,7 @@ async fn auth_totp_disable(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
-    LenientJson(req): LenientJson<TotpDisableRequest>,
+    Json(req): Json<TotpDisableRequest>,
 ) -> Result<Response, ApiError> {
     ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
 
@@ -1264,21 +1321,20 @@ async fn auth_totp_disable(
             "OIDC-only accounts do not have local TOTP 2FA".to_owned(),
         ));
     };
-    let current_plain = req.current_password;
-    let pw_ok =
-        tokio::task::spawn_blocking(move || verify_password(&current_plain, &existing_hash))
-            .await
-            .map_err(|e| ApiError::Internal(format!("password verification task failed: {e}")))?;
-    if !pw_ok {
-        return Err(ApiError::BadRequest(
-            "Current password is incorrect".to_owned(),
-        ));
-    }
-
     let code = req.code.trim();
     if code.is_empty() {
         return Err(ApiError::BadRequest(
             "A valid TOTP or recovery code is required".to_owned(),
+        ));
+    }
+
+    let pw_ok = state
+        .login_rate_limiter
+        .verify_password_guarded(req.current_password, existing_hash)
+        .await?;
+    if !pw_ok {
+        return Err(ApiError::BadRequest(
+            "Current password is incorrect".to_owned(),
         ));
     }
 
@@ -1315,6 +1371,7 @@ async fn auth_totp_disable(
         is_active: session.user.is_active,
         role: session.user.role.clone(),
     });
+    emit_revoked_refresh_families(&state.hub, session.revoked_prev_families);
 
     let access_token = sign_user_jwt_with_session(
         &state,
@@ -1324,7 +1381,12 @@ async fn auth_totp_disable(
     )?;
     let user_dto = AdminUserDto::try_from(&session.user)?;
     let secure_cookie = should_set_secure_cookie(&headers, peer_addr, &state);
-    let cookie = build_refresh_cookie(&raw_refresh, ADMIN_REFRESH_TTL_DAYS * 86_400, secure_cookie);
+    let cookie = build_refresh_cookie_for_base(
+        state.config.public_web_url.as_deref(),
+        &raw_refresh,
+        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        secure_cookie,
+    );
 
     let payload = AdminLoginResponse::Authenticated {
         access_token,
@@ -1339,11 +1401,82 @@ async fn auth_totp_disable(
     Ok(resp)
 }
 
+#[derive(Debug, Deserialize)]
+struct TotpRegenerateRecoveryCodesRequest {
+    current_password: String,
+    #[serde(alias = "code")]
+    totp_code: String,
+}
+
+/// `POST /admin/api/auth/totp/recovery-codes/regenerate` (audit #14)
+///
+/// Regenerates 10 fresh single-use TOTP recovery codes WITHOUT modifying the active TOTP secret.
+async fn auth_totp_regenerate_recovery_codes(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
+    auth: AdminAuth,
+    Json(req): Json<TotpRegenerateRecoveryCodesRequest>,
+) -> Result<Response, ApiError> {
+    ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
+
+    let Some(existing_hash) = auth.user.password_hash.clone() else {
+        return Err(ApiError::BadRequest(
+            "OIDC-only accounts do not have local TOTP 2FA".to_owned(),
+        ));
+    };
+    let code = req.totp_code.trim();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::BadRequest(
+            "A valid 6-digit TOTP verification code is required".to_owned(),
+        ));
+    }
+
+    let pw_ok = state
+        .login_rate_limiter
+        .verify_password_guarded(req.current_password, existing_hash)
+        .await?;
+    if !pw_ok {
+        return Err(ApiError::BadRequest(
+            "Current password is incorrect".to_owned(),
+        ));
+    }
+
+    let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    let recovery_codes = match state
+        .store
+        .regenerate_totp_recovery_codes(RegenerateTotpRecoveryCodesInput {
+            user_id: auth.user.id.clone(),
+            expected_token_version: auth.user.token_version,
+            totp_code: code.to_owned(),
+            current_session_oid: auth.oid.clone(),
+            current_session_fid: auth.fid.clone(),
+            actor_ip: client_ip,
+        })
+        .await
+    {
+        Ok(codes) => codes,
+        Err(cinder_store::StoreError::Forbidden(msg)) => return Err(ApiError::Unauthorized(msg)),
+        Err(cinder_store::StoreError::Conflict(msg)) if msg.contains("too many failed") => {
+            return Err(ApiError::TooManyRequests(msg));
+        }
+        Err(err) => return Err(ApiError::from(err)),
+    };
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({ "recovery_codes": recovery_codes })),
+    )
+        .into_response();
+    apply_no_store_headers(&mut resp);
+    Ok(resp)
+}
+
 async fn auth_complete_password_change(
     State(state): State<ApiState>,
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
-    LenientJson(req): LenientJson<CompletePasswordChangeRequest>,
+    Json(req): Json<CompletePasswordChangeRequest>,
 ) -> Result<Response, ApiError> {
     ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
 
@@ -1354,6 +1487,14 @@ async fn auth_complete_password_change(
         ));
     }
     let challenge_hash = hash_token_sha256(raw_challenge);
+    let _challenge_guard = state
+        .login_rate_limiter
+        .try_begin_challenge_attempt(&challenge_hash)
+        .map_err(|secs| {
+            ApiError::TooManyRequests(format!(
+                "Too many password-change attempts; try again in {secs} seconds"
+            ))
+        })?;
     let challenge = state
         .store
         .get_auth_challenge_by_hash(&challenge_hash)
@@ -1392,22 +1533,20 @@ async fn auth_complete_password_change(
     validate_long_term_password(&req.new_password, Some(&user.username), &policy)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    let candidate_check = req.new_password.clone();
-    let is_same =
-        tokio::task::spawn_blocking(move || verify_password(&candidate_check, &existing_hash))
-            .await
-            .map_err(|e| ApiError::Internal(format!("password verification task failed: {e}")))?;
+    let is_same = state
+        .login_rate_limiter
+        .verify_password_guarded(req.new_password.clone(), existing_hash)
+        .await?;
     if is_same {
         return Err(ApiError::BadRequest(
             "New password must be different from your current password".to_owned(),
         ));
     }
 
-    let new_pw_plain = req.new_password;
-    let new_password_hash = tokio::task::spawn_blocking(move || hash_password(&new_pw_plain))
-        .await
-        .map_err(|e| ApiError::Internal(format!("password hash task failed: {e}")))?
-        .map_err(|e| ApiError::Internal(format!("password hash failed: {e}")))?;
+    let new_password_hash = state
+        .login_rate_limiter
+        .hash_password_guarded(req.new_password)
+        .await?;
 
     // R10: Revoke any prior browser refresh family atomically inside `complete_forced_password_change`.
     let prev_refresh_token_hash =
@@ -1441,6 +1580,7 @@ async fn auth_complete_password_change(
         is_active: session.user.is_active,
         role: session.user.role.clone(),
     });
+    emit_revoked_refresh_families(&state.hub, session.revoked_prev_families);
 
     let access_token = sign_user_jwt_with_session(
         &state,
@@ -1450,7 +1590,12 @@ async fn auth_complete_password_change(
     )?;
     let user_dto = AdminUserDto::try_from(&session.user)?;
     let secure_cookie = should_set_secure_cookie(&headers, peer_addr, &state);
-    let cookie = build_refresh_cookie(&raw_refresh, ADMIN_REFRESH_TTL_DAYS * 86_400, secure_cookie);
+    let cookie = build_refresh_cookie_for_base(
+        state.config.public_web_url.as_deref(),
+        &raw_refresh,
+        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        secure_cookie,
+    );
 
     let payload = AdminLoginResponse::Authenticated {
         access_token,
@@ -1470,7 +1615,7 @@ async fn auth_change_password(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
-    LenientJson(req): LenientJson<ChangePasswordRequest>,
+    Json(req): Json<ChangePasswordRequest>,
 ) -> Result<Response, ApiError> {
     ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
 
@@ -1480,11 +1625,10 @@ async fn auth_change_password(
         ));
     };
 
-    let current_plain = req.current_password.clone();
-    let current_ok =
-        tokio::task::spawn_blocking(move || verify_password(&current_plain, &existing_hash))
-            .await
-            .map_err(|e| ApiError::Internal(format!("password verification task failed: {e}")))?;
+    let current_ok = state
+        .login_rate_limiter
+        .verify_password_guarded(req.current_password.clone(), existing_hash)
+        .await?;
     if !current_ok {
         return Err(ApiError::BadRequest(
             "Current password is incorrect".to_owned(),
@@ -1501,11 +1645,10 @@ async fn auth_change_password(
     validate_long_term_password(&req.new_password, Some(&auth.user.username), &policy)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    let new_pw_plain = req.new_password;
-    let new_password_hash = tokio::task::spawn_blocking(move || hash_password(&new_pw_plain))
-        .await
-        .map_err(|e| ApiError::Internal(format!("password hash task failed: {e}")))?
-        .map_err(|e| ApiError::Internal(format!("password hash failed: {e}")))?;
+    let new_password_hash = state
+        .login_rate_limiter
+        .hash_password_guarded(req.new_password)
+        .await?;
 
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let raw_refresh = generate_opaque_token();
@@ -1535,6 +1678,7 @@ async fn auth_change_password(
         is_active: session.user.is_active,
         role: session.user.role.clone(),
     });
+    emit_revoked_refresh_families(&state.hub, session.revoked_prev_families);
 
     let access_token = sign_user_jwt_with_session(
         &state,
@@ -1544,7 +1688,12 @@ async fn auth_change_password(
     )?;
     let user_dto = AdminUserDto::try_from(&session.user)?;
     let secure_cookie = should_set_secure_cookie(&headers, peer_addr, &state);
-    let cookie = build_refresh_cookie(&raw_refresh, ADMIN_REFRESH_TTL_DAYS * 86_400, secure_cookie);
+    let cookie = build_refresh_cookie_for_base(
+        state.config.public_web_url.as_deref(),
+        &raw_refresh,
+        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        secure_cookie,
+    );
 
     let payload = AdminLoginResponse::Authenticated {
         access_token,
@@ -1609,6 +1758,23 @@ async fn auth_refresh(
         .await
     {
         Ok(s) => s,
+        Err(cinder_store::StoreError::RefreshFamilyRevoked {
+            user_id,
+            family_ids,
+            ..
+        }) => {
+            // Audit #02: Emit FamilyRevoked for EVERY family revoked during replay/chain revocation
+            // so active Web Client sessions bound to that family disconnect immediately.
+            for family_id in family_ids {
+                state.hub.emit_authz(AuthzEvent::FamilyRevoked {
+                    user_id: user_id.clone(),
+                    family_id,
+                });
+            }
+            return Err(ApiError::Unauthorized(
+                "invalid or revoked refresh session".to_owned(),
+            ));
+        }
         Err(cinder_store::StoreError::NotFound(_))
         | Err(cinder_store::StoreError::Forbidden(_)) => {
             // P1-2: Do NOT blindly emit `Set-Cookie: Max-Age=0` on a rejected refresh.
@@ -1628,7 +1794,12 @@ async fn auth_refresh(
         Some(session.family_id),
     )?;
     let secure_cookie = should_set_secure_cookie(&headers, peer_addr, &state);
-    let cookie = build_refresh_cookie(&raw_new, ADMIN_REFRESH_TTL_DAYS * 86_400, secure_cookie);
+    let cookie = build_refresh_cookie_for_base(
+        state.config.public_web_url.as_deref(),
+        &raw_new,
+        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        secure_cookie,
+    );
 
     let payload = AdminLoginResponse::Authenticated {
         access_token,
@@ -1652,15 +1823,25 @@ async fn auth_logout(
     ensure_admin_csrf_header(&headers)?;
     if let Some(raw) = extract_cookie(&headers, REFRESH_COOKIE_NAME) {
         let hash = hash_token_sha256(&raw);
-        // M2-13: Never silently report logout success if DB revocation failed.
-        state
+        // M2-13 + Audit #02: Never silently report logout success if DB revocation failed,
+        // and emit FamilyRevoked for EVERY family revoked across the connected replacement chain.
+        if let Some((user_id, family_ids)) = state
             .store
-            .revoke_admin_refresh_family_by_hash(&hash)
-            .await?;
+            .revoke_admin_refresh_family_by_hash_with_info(&hash)
+            .await?
+        {
+            for family_id in family_ids {
+                state.hub.emit_authz(AuthzEvent::FamilyRevoked {
+                    user_id: user_id.clone(),
+                    family_id,
+                });
+            }
+        }
     }
 
     let secure_cookie = should_set_secure_cookie(&headers, peer_addr, &state);
-    let clear = build_refresh_cookie("", 0, secure_cookie);
+    let clear =
+        build_refresh_cookie_for_base(state.config.public_web_url.as_deref(), "", 0, secure_cookie);
     let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     if let Ok(hv) = HeaderValue::from_str(&clear) {
         resp.headers_mut().append(SET_COOKIE, hv);
@@ -1717,9 +1898,20 @@ async fn issue_sse_ticket(
     auth: AdminAuth,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ReadFleet)?;
+    const MAX_PENDING_SSE_TICKETS: usize = 4096;
     let now = Instant::now();
-    // Lazily prune expired SSE tickets.
-    state.sse_tickets.retain(|_, v| v.expires_at > now);
+    // P2-07: Prune expired SSE tickets when busy and enforce a hard capacity ceiling.
+    if state.sse_tickets.len() >= 256 {
+        state.sse_tickets.retain(|_, v| v.expires_at > now);
+    }
+    if state.sse_tickets.len() >= MAX_PENDING_SSE_TICKETS {
+        state.sse_tickets.retain(|_, v| v.expires_at > now);
+        if state.sse_tickets.len() >= MAX_PENDING_SSE_TICKETS {
+            return Err(ApiError::TooManyRequests(
+                "Too many pending SSE tickets; please retry".to_owned(),
+            ));
+        }
+    }
 
     let ticket = generate_opaque_token();
     state.sse_tickets.insert(
@@ -1809,13 +2001,42 @@ async fn events_stream(
     let reval_timeout = state.sse_revalidation_timeout;
     let reval_min_gap = state.sse_revalidation_min_gap;
 
-    struct SseConnGuard;
+    // Enforce per-user concurrent SSE connection cap (16) with RAII decrement on stream drop.
+    const MAX_SSE_CONNS_PER_USER: usize = 16;
+    let sse_user_counts = Arc::clone(&state.sse_user_counts);
+    {
+        let mut entry = sse_user_counts
+            .entry(stream_user_id.clone())
+            .or_insert(0usize);
+        if *entry >= MAX_SSE_CONNS_PER_USER {
+            return Err(ApiError::TooManyRequests(
+                "Too many concurrent event streams for this account".to_owned(),
+            ));
+        }
+        *entry += 1;
+    }
+
+    struct SseConnGuard {
+        counts: Arc<dashmap::DashMap<String, usize>>,
+        user_id: String,
+    }
     impl Drop for SseConnGuard {
         fn drop(&mut self) {
             metrics::gauge!("cinder_sse_connections_active").decrement(1.0);
+            if let Some(mut entry) = self.counts.get_mut(&self.user_id) {
+                *entry = entry.saturating_sub(1);
+                if *entry == 0 {
+                    drop(entry);
+                    let _ = self.counts.remove_if(&self.user_id, |_, c| *c == 0);
+                }
+            }
         }
     }
     metrics::gauge!("cinder_sse_connections_active").increment(1.0);
+    let conn_guard = SseConnGuard {
+        counts: sse_user_counts,
+        user_id: stream_user_id.clone(),
+    };
 
     struct StreamCtx {
         rx: tokio::sync::broadcast::Receiver<cinder_core::SequencedEvent>,
@@ -2113,6 +2334,22 @@ async fn events_stream(
                             return Err(());
                         }
                     }
+                    Ok(AuthzEvent::FamilyRevoked { user_id, family_id }) => {
+                        if user_id == self.user_id
+                            && self.fid.as_deref() == Some(family_id.as_str())
+                        {
+                            debug!(
+                                user_id = %self.user_id,
+                                "closing SSE stream before pending delivery after session family revocation"
+                            );
+                            return Err(());
+                        }
+                    }
+                    Ok(AuthzEvent::OidcProviderDisabled { .. }) => {
+                        if self.oid.is_some() {
+                            self.revalidate_session_db().await?;
+                        }
+                    }
                     Ok(
                         AuthzEvent::DevicePolicyChanged { .. }
                         | AuthzEvent::SystemPolicyChanged
@@ -2211,7 +2448,7 @@ async fn events_stream(
         reval_interval,
         reval_timeout,
         reval_min_gap,
-        _conn_guard: SseConnGuard,
+        _conn_guard: conn_guard,
     };
 
     let stream = futures_util::stream::unfold(ctx, move |mut ctx| async move {
@@ -2346,6 +2583,22 @@ async fn events_stream(
                                     identity_id = %identity_id,
                                     "closing live SSE stream after OIDC identity revocation"
                                 );
+                                return None;
+                            }
+                        }
+                        Ok(AuthzEvent::FamilyRevoked { user_id, family_id }) => {
+                            if user_id == ctx.user_id
+                                && ctx.fid.as_deref() == Some(family_id.as_str())
+                            {
+                                debug!(
+                                    user_id = %ctx.user_id,
+                                    "closing live SSE stream after session family revocation"
+                                );
+                                return None;
+                            }
+                        }
+                        Ok(AuthzEvent::OidcProviderDisabled { .. }) => {
+                            if ctx.oid.is_some() && ctx.revalidate_session_db().await.is_err() {
                                 return None;
                             }
                         }
@@ -2547,7 +2800,7 @@ async fn overview(State(state): State<ApiState>, auth: AdminAuth) -> Result<Json
             .count() as u64
     };
     let active_sessions = if auth.principal.is_operator_or_admin() {
-        state.hub.active_sessions().len() as u64
+        state.hub.active_session_count() as u64
     } else {
         0
     };
@@ -2655,15 +2908,16 @@ async fn update_device(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(peer_id): Path<String>,
-    LenientJson(req): LenientJson<UpdateDeviceRequest>,
+    Json(req): Json<UpdateDeviceRequest>,
 ) -> Result<Json<AdminDeviceDto>, ApiError> {
     auth.require(&state, AdminAction::ReadFleet)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let status_patched = req.status.is_some();
     let (updated, prev_owner, prev_group) = state
         .store
-        .update_device_with_principal(
+        .update_device_with_principal_guarded(
             Some(&auth.principal),
+            Some(auth.actor_guard(ActorAuthGuard::ANY_ROLE)),
             &peer_id,
             UpdateDeviceAdminInput {
                 alias: req.alias,
@@ -2798,7 +3052,7 @@ async fn create_user(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
-    LenientJson(req): LenientJson<CreateUserRequest>,
+    Json(req): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<AdminUserDto>), ApiError> {
     auth.require(&state, AdminAction::WriteUsers)?;
     // P2-2: Admin-created users default to `must_change_password = true` (temporary initial password tier).
@@ -2811,11 +3065,10 @@ async fn create_user(
         validate_long_term_password(&req.password, Some(&req.username), &policy)
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
-    let pw = req.password;
-    let password_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
-        .await
-        .map_err(|e| ApiError::Internal(format!("password hash task failed: {e}")))?
-        .map_err(|e| ApiError::Internal(format!("password hash failed: {e}")))?;
+    let password_hash = state
+        .login_rate_limiter
+        .hash_password_guarded(req.password)
+        .await?;
 
     let password_changed_at = if must_change_password {
         None
@@ -2864,7 +3117,7 @@ async fn update_user(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(user_id): Path<String>,
-    LenientJson(req): LenientJson<UpdateUserRequest>,
+    Json(req): Json<UpdateUserRequest>,
 ) -> Result<Json<AdminUserDto>, ApiError> {
     auth.require(&state, AdminAction::WriteUsers)?;
     let (password_hash, password_validated_for_must_change) =
@@ -2886,10 +3139,7 @@ async fn update_user(
                     validate_long_term_password(&pw, Some(&existing.username), &policy)
                         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
                 }
-                let h = tokio::task::spawn_blocking(move || hash_password(&pw))
-                    .await
-                    .map_err(|e| ApiError::Internal(format!("password hash task failed: {e}")))?
-                    .map_err(|e| ApiError::Internal(format!("password hash failed: {e}")))?;
+                let h = state.login_rate_limiter.hash_password_guarded(pw).await?;
                 (Some(h), Some(effective_must_change))
             }
             None => (None, None),
@@ -2939,7 +3189,7 @@ async fn reset_user_password(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(user_id): Path<String>,
-    LenientJson(req): LenientJson<ResetPasswordRequest>,
+    Json(req): Json<ResetPasswordRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::WriteUsers)?;
     let target = state
@@ -2977,11 +3227,10 @@ async fn reset_user_password(
         }
     };
 
-    let pw_to_hash = plain_password;
-    let new_hash = tokio::task::spawn_blocking(move || hash_password(&pw_to_hash))
-        .await
-        .map_err(|e| ApiError::Internal(format!("password hash task failed: {e}")))?
-        .map_err(|e| ApiError::Internal(format!("password hash failed: {e}")))?;
+    let new_hash = state
+        .login_rate_limiter
+        .hash_password_guarded(plain_password)
+        .await?;
 
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let meta = json!({
@@ -3097,7 +3346,7 @@ async fn patch_settings(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
-    LenientJson(body): LenientJson<Map<String, Value>>,
+    Json(body): Json<Map<String, Value>>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageSettings)?;
     if body.is_empty() {
@@ -3236,7 +3485,13 @@ async fn get_personal_ab(
     Query(query): Query<PersonalAbQuery>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
-    let guid = state.store.get_or_create_personal_ab(&auth.user).await?;
+    let guid = state
+        .store
+        .get_or_create_personal_ab_guarded(
+            &auth.user,
+            Some(auth.actor_guard(cinder_store::ActorAuthGuard::ANY_ROLE)),
+        )
+        .await?;
     let page = query.current.max(1);
     // M2-11: Match the storage layer's 200-row ceiling so response `pageSize` and SQL offset
     // always agree for every API caller.
@@ -3261,13 +3516,17 @@ async fn get_personal_ab(
 async fn add_personal_ab_peer(
     State(state): State<ApiState>,
     auth: AdminAuth,
-    LenientJson(req): LenientJson<AdminAddAbPeerRequest>,
+    Json(req): Json<AdminAddAbPeerRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
-    let guid = state.store.get_or_create_personal_ab(&auth.user).await?;
+    let guard = auth.actor_guard(ActorAuthGuard::ANY_ROLE);
+    let guid = state
+        .store
+        .get_or_create_personal_ab_guarded(&auth.user, Some(guard))
+        .await?;
     state
         .store
-        .add_ab_peer(
+        .add_ab_peer_guarded(
             &auth.user,
             &guid,
             AddAbPeerInput {
@@ -3284,6 +3543,7 @@ async fn add_personal_ab_peer(
                 note: req.note,
                 tags: req.tags,
             },
+            Some(WriteAuthGuard::Admin(guard)),
         )
         .await?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true }))))
@@ -3293,13 +3553,17 @@ async fn update_personal_ab_peer(
     State(state): State<ApiState>,
     auth: AdminAuth,
     Path(peer_id): Path<String>,
-    LenientJson(req): LenientJson<AdminUpdateAbPeerRequest>,
+    Json(req): Json<AdminUpdateAbPeerRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
-    let guid = state.store.get_or_create_personal_ab(&auth.user).await?;
+    let guard = auth.actor_guard(ActorAuthGuard::ANY_ROLE);
+    let guid = state
+        .store
+        .get_or_create_personal_ab_guarded(&auth.user, Some(guard))
+        .await?;
     state
         .store
-        .update_ab_peer(
+        .update_ab_peer_guarded(
             &auth.user,
             &guid,
             UpdateAbPeerInput {
@@ -3311,6 +3575,7 @@ async fn update_personal_ab_peer(
                 tags: req.tags,
                 ..UpdateAbPeerInput::default()
             },
+            Some(WriteAuthGuard::Admin(guard)),
         )
         .await?;
     Ok(Json(json!({ "ok": true })))
@@ -3322,10 +3587,19 @@ async fn delete_personal_ab_peer(
     Path(peer_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
-    let guid = state.store.get_or_create_personal_ab(&auth.user).await?;
+    let guard = auth.actor_guard(ActorAuthGuard::ANY_ROLE);
+    let guid = state
+        .store
+        .get_or_create_personal_ab_guarded(&auth.user, Some(guard))
+        .await?;
     state
         .store
-        .delete_ab_peers(&auth.user, &guid, &[peer_id])
+        .delete_ab_peers_guarded(
+            &auth.user,
+            &guid,
+            &[peer_id],
+            Some(WriteAuthGuard::Admin(guard)),
+        )
         .await?;
     Ok(Json(json!({ "deleted": true })))
 }
@@ -3333,17 +3607,22 @@ async fn delete_personal_ab_peer(
 async fn add_personal_ab_tag(
     State(state): State<ApiState>,
     auth: AdminAuth,
-    LenientJson(req): LenientJson<AdminAddTagRequest>,
+    Json(req): Json<AdminAddTagRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
-    let guid = state.store.get_or_create_personal_ab(&auth.user).await?;
+    let guard = auth.actor_guard(ActorAuthGuard::ANY_ROLE);
+    let guid = state
+        .store
+        .get_or_create_personal_ab_guarded(&auth.user, Some(guard))
+        .await?;
     state
         .store
-        .add_ab_tag(
+        .add_ab_tag_guarded(
             &auth.user,
             &guid,
             &req.name,
             req.color.unwrap_or(4_280_391_411),
+            Some(WriteAuthGuard::Admin(guard)),
         )
         .await?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true }))))
@@ -3353,13 +3632,24 @@ async fn update_personal_ab_tag(
     State(state): State<ApiState>,
     auth: AdminAuth,
     Path(old_name): Path<String>,
-    LenientJson(req): LenientJson<AdminUpdateTagRequest>,
+    Json(req): Json<AdminUpdateTagRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
-    let guid = state.store.get_or_create_personal_ab(&auth.user).await?;
+    let guard = auth.actor_guard(ActorAuthGuard::ANY_ROLE);
+    let guid = state
+        .store
+        .get_or_create_personal_ab_guarded(&auth.user, Some(guard))
+        .await?;
     let updated = state
         .store
-        .update_ab_tag(&auth.user, &guid, &old_name, req.name.as_deref(), req.color)
+        .update_ab_tag_guarded(
+            &auth.user,
+            &guid,
+            &old_name,
+            req.name.as_deref(),
+            req.color,
+            Some(WriteAuthGuard::Admin(guard)),
+        )
         .await?;
     Ok(Json(json!({ "ok": true, "tag": updated })))
 }
@@ -3370,10 +3660,19 @@ async fn delete_personal_ab_tag(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
-    let guid = state.store.get_or_create_personal_ab(&auth.user).await?;
+    let guard = auth.actor_guard(ActorAuthGuard::ANY_ROLE);
+    let guid = state
+        .store
+        .get_or_create_personal_ab_guarded(&auth.user, Some(guard))
+        .await?;
     state
         .store
-        .delete_ab_tags(&auth.user, &guid, &[name])
+        .delete_ab_tags_guarded(
+            &auth.user,
+            &guid,
+            &[name],
+            Some(WriteAuthGuard::Admin(guard)),
+        )
         .await?;
     Ok(Json(json!({ "deleted": true })))
 }
@@ -3454,7 +3753,7 @@ async fn create_user_group(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
-    LenientJson(req): LenientJson<CreateGroupRequest>,
+    Json(req): Json<CreateGroupRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require(&state, AdminAction::ManageGroups)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
@@ -3485,7 +3784,7 @@ async fn update_user_group(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(id): Path<String>,
-    LenientJson(req): LenientJson<UpdateGroupRequest>,
+    Json(req): Json<UpdateGroupRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageGroups)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
@@ -3562,7 +3861,7 @@ async fn add_user_group_member(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(id): Path<String>,
-    LenientJson(req): LenientJson<AddGroupMemberRequest>,
+    Json(req): Json<AddGroupMemberRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require(&state, AdminAction::ManageGroups)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
@@ -3643,7 +3942,7 @@ async fn create_device_group(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
-    LenientJson(req): LenientJson<CreateGroupRequest>,
+    Json(req): Json<CreateGroupRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require(&state, AdminAction::ManageGroups)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
@@ -3674,7 +3973,7 @@ async fn update_device_group(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(id): Path<String>,
-    LenientJson(req): LenientJson<UpdateGroupRequest>,
+    Json(req): Json<UpdateGroupRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageGroups)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
@@ -3751,7 +4050,7 @@ async fn upsert_device_group_acl(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(id): Path<String>,
-    LenientJson(req): LenientJson<UpsertDeviceGroupAclRequest>,
+    Json(req): Json<UpsertDeviceGroupAclRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageGroups)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
@@ -3843,14 +4142,14 @@ async fn create_shared_ab(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
-    LenientJson(req): LenientJson<CreateSharedAbRequest>,
+    Json(req): Json<CreateSharedAbRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let meta = json!({ "name": req.name }).to_string();
     let created = state
         .store
-        .create_shared_ab(
+        .create_shared_ab_guarded(
             &auth.user,
             &req.name,
             req.note.as_deref(),
@@ -3863,6 +4162,7 @@ async fn create_shared_ab(
                 target_id: None,
                 metadata_json: Some(&meta),
             }),
+            Some(auth.actor_guard(ActorAuthGuard::ANY_ROLE)),
         )
         .await?;
     Ok((StatusCode::CREATED, Json(json!(created))))
@@ -3901,14 +4201,14 @@ async fn update_shared_ab(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(guid): Path<String>,
-    LenientJson(req): LenientJson<UpdateSharedAbRequest>,
+    Json(req): Json<UpdateSharedAbRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let note_arg = req.note.as_ref().map(|opt| opt.as_deref());
     let updated = state
         .store
-        .update_shared_ab_meta(
+        .update_shared_ab_meta_guarded(
             &auth.user,
             &guid,
             req.name.as_deref(),
@@ -3922,6 +4222,7 @@ async fn update_shared_ab(
                 target_id: Some(&guid),
                 metadata_json: None,
             }),
+            Some(auth.actor_guard(ActorAuthGuard::ANY_ROLE)),
         )
         .await?;
     Ok(Json(json!(updated)))
@@ -3938,7 +4239,7 @@ async fn delete_shared_ab(
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let deleted = state
         .store
-        .delete_shared_ab(
+        .delete_shared_ab_guarded(
             &auth.user,
             &guid,
             Some(SecurityAuditInput {
@@ -3950,6 +4251,7 @@ async fn delete_shared_ab(
                 target_id: Some(&guid),
                 metadata_json: None,
             }),
+            Some(auth.actor_guard(ActorAuthGuard::ANY_ROLE)),
         )
         .await?;
     if !deleted {
@@ -3962,12 +4264,13 @@ async fn add_shared_ab_peer(
     State(state): State<ApiState>,
     auth: AdminAuth,
     Path(guid): Path<String>,
-    LenientJson(req): LenientJson<AdminAddAbPeerRequest>,
+    Json(req): Json<AdminAddAbPeerRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
+    let guard = WriteAuthGuard::Admin(auth.actor_guard(ActorAuthGuard::ANY_ROLE));
     state
         .store
-        .add_ab_peer(
+        .add_ab_peer_guarded(
             &auth.user,
             &guid,
             AddAbPeerInput {
@@ -3984,6 +4287,7 @@ async fn add_shared_ab_peer(
                 note: req.note,
                 tags: req.tags,
             },
+            Some(guard),
         )
         .await?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true }))))
@@ -3993,12 +4297,13 @@ async fn update_shared_ab_peer(
     State(state): State<ApiState>,
     auth: AdminAuth,
     Path((guid, peer_id)): Path<(String, String)>,
-    LenientJson(req): LenientJson<AdminUpdateAbPeerRequest>,
+    Json(req): Json<AdminUpdateAbPeerRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
+    let guard = WriteAuthGuard::Admin(auth.actor_guard(ActorAuthGuard::ANY_ROLE));
     state
         .store
-        .update_ab_peer(
+        .update_ab_peer_guarded(
             &auth.user,
             &guid,
             UpdateAbPeerInput {
@@ -4010,6 +4315,7 @@ async fn update_shared_ab_peer(
                 tags: req.tags,
                 ..UpdateAbPeerInput::default()
             },
+            Some(guard),
         )
         .await?;
     Ok(Json(json!({ "ok": true })))
@@ -4021,9 +4327,10 @@ async fn delete_shared_ab_peer(
     Path((guid, peer_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
+    let guard = WriteAuthGuard::Admin(auth.actor_guard(ActorAuthGuard::ANY_ROLE));
     state
         .store
-        .delete_ab_peers(&auth.user, &guid, &[peer_id])
+        .delete_ab_peers_guarded(&auth.user, &guid, &[peer_id], Some(guard))
         .await?;
     Ok(Json(json!({ "deleted": true })))
 }
@@ -4032,16 +4339,18 @@ async fn add_shared_ab_tag(
     State(state): State<ApiState>,
     auth: AdminAuth,
     Path(guid): Path<String>,
-    LenientJson(req): LenientJson<AdminAddTagRequest>,
+    Json(req): Json<AdminAddTagRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
+    let guard = WriteAuthGuard::Admin(auth.actor_guard(ActorAuthGuard::ANY_ROLE));
     state
         .store
-        .add_ab_tag(
+        .add_ab_tag_guarded(
             &auth.user,
             &guid,
             &req.name,
             req.color.unwrap_or(4_280_391_411),
+            Some(guard),
         )
         .await?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true }))))
@@ -4051,12 +4360,20 @@ async fn update_shared_ab_tag(
     State(state): State<ApiState>,
     auth: AdminAuth,
     Path((guid, old_name)): Path<(String, String)>,
-    LenientJson(req): LenientJson<AdminUpdateTagRequest>,
+    Json(req): Json<AdminUpdateTagRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
+    let guard = WriteAuthGuard::Admin(auth.actor_guard(ActorAuthGuard::ANY_ROLE));
     let updated = state
         .store
-        .update_ab_tag(&auth.user, &guid, &old_name, req.name.as_deref(), req.color)
+        .update_ab_tag_guarded(
+            &auth.user,
+            &guid,
+            &old_name,
+            req.name.as_deref(),
+            req.color,
+            Some(guard),
+        )
         .await?;
     Ok(Json(json!({ "ok": true, "tag": updated })))
 }
@@ -4067,9 +4384,10 @@ async fn delete_shared_ab_tag(
     Path((guid, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
+    let guard = WriteAuthGuard::Admin(auth.actor_guard(ActorAuthGuard::ANY_ROLE));
     state
         .store
-        .delete_ab_tags(&auth.user, &guid, &[name])
+        .delete_ab_tags_guarded(&auth.user, &guid, &[name], Some(guard))
         .await?;
     Ok(Json(json!({ "deleted": true })))
 }
@@ -4090,7 +4408,7 @@ async fn upsert_shared_ab_rule(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(guid): Path<String>,
-    LenientJson(req): LenientJson<UpsertSharedAbRuleRequest>,
+    Json(req): Json<UpsertSharedAbRuleRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageOwnAb)?;
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
@@ -4103,7 +4421,7 @@ async fn upsert_shared_ab_rule(
     .to_string();
     let saved = state
         .store
-        .upsert_shared_ab_rule(
+        .upsert_shared_ab_rule_guarded(
             &auth.user,
             &guid,
             &req.principal_type,
@@ -4118,6 +4436,7 @@ async fn upsert_shared_ab_rule(
                 target_id: None,
                 metadata_json: Some(&meta),
             }),
+            Some(auth.actor_guard(ActorAuthGuard::ANY_ROLE)),
         )
         .await?;
     Ok(Json(json!(saved)))
@@ -4135,7 +4454,7 @@ async fn delete_shared_ab_rule(
     let meta = json!({ "ab_id": guid, "rule_id": rule_id }).to_string();
     let deleted = state
         .store
-        .delete_shared_ab_rule(
+        .delete_shared_ab_rule_guarded(
             &auth.user,
             &guid,
             &rule_id,
@@ -4148,6 +4467,7 @@ async fn delete_shared_ab_rule(
                 target_id: Some(&rule_id),
                 metadata_json: Some(&meta),
             }),
+            Some(auth.actor_guard(ActorAuthGuard::ANY_ROLE)),
         )
         .await?;
     if !deleted {
@@ -4181,6 +4501,8 @@ async fn list_sessions(
                 "bytes_tx": s.bytes_tx.load(std::sync::atomic::Ordering::Relaxed),
                 "bytes_rx": s.bytes_rx.load(std::sync::atomic::Ordering::Relaxed),
                 "can_kick": s.can_kick,
+                "session_correlation_id": s.session_correlation_id.map(|u| u.to_string()),
+                "actor_user_id": s.actor_user_id,
             })
         })
         .collect();
@@ -4213,6 +4535,8 @@ async fn kick_session(
         "source_peer_id": snap.source_peer_id,
         "source_ip": snap.source_remote_addr.ip().to_string(),
         "target_peer_id": snap.target_peer_id,
+        "session_correlation_id": snap.session_correlation_id.map(|u| u.to_string()),
+        "actor_user_id": snap.actor_user_id,
     })
     .to_string();
 
@@ -4544,9 +4868,9 @@ fn sign_user_jwt_with_session(
         .map_err(|e| ApiError::Internal(format!("failed to sign JWT: {e}")))
 }
 
-/// M2-07: Enforces TLS/loopback boundary on Admin credential exchange (`/admin/api/auth/login`
-/// and `/admin/api/auth/refresh`) when bound to a non-loopback interface.
-fn ensure_secure_admin_auth_transport(
+/// M2-07 / Audit #19 / P0-06: Enforces TLS/loopback boundary on Admin credential exchange and
+/// WebClient session/WebSocket endpoints when bound to a non-loopback interface.
+pub(crate) fn ensure_secure_admin_auth_transport(
     headers: &HeaderMap,
     peer_addr: Option<std::net::SocketAddr>,
     state: &ApiState,
@@ -4558,16 +4882,11 @@ fn ensure_secure_admin_auth_transport(
         // In-memory unit tests without TCP ConnectInfo.
         return Ok(());
     };
-    let ip = addr.ip();
+    let ip = addr.ip().to_canonical();
     if ip.is_loopback() {
         return Ok(());
     }
-    if state.config.trusted_proxies.contains(&ip)
-        && headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|p| p.eq_ignore_ascii_case("https"))
-    {
+    if forwarded_proto_is_https(headers, peer_addr, &state.config.trusted_proxies) {
         return Ok(());
     }
     Err(ApiError::Forbidden(
@@ -4584,30 +4903,40 @@ fn should_set_secure_cookie(
         return false;
     }
 
-    let trusted_proxy = peer_addr
-        .map(|a| a.ip().is_loopback() || state.config.trusted_proxies.contains(&a.ip()))
-        .unwrap_or(false);
-
-    if trusted_proxy
-        && let Some(proto) = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-        && proto.eq_ignore_ascii_case("https")
-    {
+    if forwarded_proto_is_https(headers, peer_addr, &state.config.trusted_proxies) {
         return true;
     }
 
-    // Plain HTTP on localhost/127.0.0.1/[::1] works cleanly for local dev; remote domains require Secure.
-    if let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) {
-        let host_no_port = strip_host_header_port(host);
-        if host_no_port.eq_ignore_ascii_case("localhost")
-            || host_no_port == "127.0.0.1"
-            || host_no_port == "[::1]"
-        {
-            return false;
+    // P1-16: Only allow non-`Secure` cookies on an actual loopback transport (or in-memory unit
+    // tests with no ConnectInfo AND a loopback Host header). NEVER strip `; Secure` on a remote
+    // or dual-stack non-loopback connection merely because an attacker sent `Host: localhost`.
+    let is_loopback_peer = peer_addr.map(|a| a.ip().to_canonical().is_loopback());
+    match is_loopback_peer {
+        Some(true) => {
+            if let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) {
+                let host_no_port = strip_host_header_port(host);
+                if host_no_port.eq_ignore_ascii_case("localhost")
+                    || host_no_port == "127.0.0.1"
+                    || host_no_port == "[::1]"
+                {
+                    return false;
+                }
+            } else {
+                return false;
+            }
         }
-    } else if peer_addr.is_some_and(|a| a.ip().is_loopback()) {
-        return false;
+        None => {
+            if let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) {
+                let host_no_port = strip_host_header_port(host);
+                if host_no_port.eq_ignore_ascii_case("localhost")
+                    || host_no_port == "127.0.0.1"
+                    || host_no_port == "[::1]"
+                {
+                    return false;
+                }
+            }
+        }
+        Some(false) => {}
     }
 
     debug!("enforcing Secure flag on admin refresh cookie for non-localhost origin");
@@ -4787,7 +5116,7 @@ async fn auth_oidc_start(
     State(state): State<ApiState>,
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
-    LenientJson(req): LenientJson<StartOidcLoginRequest>,
+    Json(req): Json<StartOidcLoginRequest>,
 ) -> Result<Response, ApiError> {
     ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
     let public_web_url = require_public_web_url(&state)?;
@@ -4920,9 +5249,10 @@ async fn auth_oidc_link_start(
                 "current_password is required to link an OIDC identity".to_owned(),
             ));
         }
-        let ok = tokio::task::spawn_blocking(move || verify_password(&provided, &existing_hash))
-            .await
-            .map_err(|e| ApiError::Internal(format!("password verification task failed: {e}")))?;
+        let ok = state
+            .login_rate_limiter
+            .verify_password_guarded(provided, existing_hash)
+            .await?;
         if !ok {
             return Err(ApiError::Forbidden(
                 "Current password is incorrect".to_owned(),
@@ -5267,8 +5597,10 @@ async fn auth_oidc_callback(
             )
             .await
         {
-            Ok(_) => {
-                let cookie = build_refresh_cookie(
+            Ok(rotated) => {
+                emit_revoked_refresh_families(&state.hub, rotated.revoked_prev_families);
+                let cookie = build_refresh_cookie_for_base(
+                    state.config.public_web_url.as_deref(),
                     &raw_refresh,
                     ADMIN_REFRESH_TTL_DAYS * 86_400,
                     secure_cookie,
@@ -5305,7 +5637,7 @@ async fn unlink_my_identity(
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     let unlinked = state
         .store
-        .unlink_user_identity(
+        .unlink_user_identity_guarded(
             &auth.user.id,
             &identity_id,
             Some(SecurityAuditInput {
@@ -5317,6 +5649,7 @@ async fn unlink_my_identity(
                 target_id: Some(&identity_id),
                 metadata_json: None,
             }),
+            Some(auth.actor_guard(cinder_store::ActorAuthGuard::ANY_ROLE)),
         )
         .await?;
     if !unlinked {
@@ -5343,7 +5676,7 @@ async fn create_oidc_provider(
     headers: HeaderMap,
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
-    LenientJson(req): LenientJson<CreateOidcProviderRequest>,
+    Json(req): Json<CreateOidcProviderRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require(&state, AdminAction::ManageSettings)?;
 
@@ -5435,7 +5768,7 @@ async fn update_oidc_provider(
     MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     auth: AdminAuth,
     Path(provider_id): Path<String>,
-    LenientJson(req): LenientJson<UpdateOidcProviderRequest>,
+    Json(req): Json<UpdateOidcProviderRequest>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageSettings)?;
 
@@ -5472,6 +5805,11 @@ async fn update_oidc_provider(
         )
         .await?;
 
+    if !updated.is_enabled {
+        state
+            .hub
+            .emit_authz(AuthzEvent::OidcProviderDisabled { provider_id });
+    }
     for (user_id, identity_id) in revocations.revoked_identities {
         state.hub.emit_authz(AuthzEvent::IdentityRevoked {
             identity_id,
@@ -5512,6 +5850,9 @@ async fn delete_oidc_provider(
         return Err(ApiError::NotFound(format!("OIDC provider {provider_id}")));
     }
 
+    state
+        .hub
+        .emit_authz(AuthzEvent::OidcProviderDisabled { provider_id });
     for (user_id, identity_id) in revocations.revoked_identities {
         state.hub.emit_authz(AuthzEvent::IdentityRevoked {
             identity_id,
@@ -5522,10 +5863,19 @@ async fn delete_oidc_provider(
     Ok(Json(json!({ "deleted": true })))
 }
 
-fn build_refresh_cookie(value: &str, max_age_secs: i64, secure: bool) -> String {
+fn build_refresh_cookie_for_base(
+    public_web_url: Option<&str>,
+    value: &str,
+    max_age_secs: i64,
+    secure: bool,
+) -> String {
     let secure_attr = if secure { "; Secure" } else { "" };
+    let base_path = public_web_url
+        .and_then(|u| url::Url::parse(u).ok())
+        .map(|u| u.path().trim_end_matches('/').to_owned())
+        .unwrap_or_default();
     format!(
-        "{REFRESH_COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/admin/api/auth; Max-Age={max_age_secs}{secure_attr}"
+        "{REFRESH_COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path={base_path}/admin/api/auth; Max-Age={max_age_secs}{secure_attr}"
     )
 }
 

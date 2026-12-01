@@ -124,8 +124,9 @@ pub async fn run_doctor(cfg: DoctorConfig<'_>) -> Result<(), Box<dyn std::error:
     }
 
     // 3. Master key & permissions
+    let master_key_env = cfg.master_key_env.map(str::trim).filter(|s| !s.is_empty());
     let master_file = cfg.data_dir.join("master.key");
-    if cfg.master_key_env.is_none() && master_file.is_file() {
+    if master_key_env.is_none() && master_file.is_file() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -152,15 +153,14 @@ pub async fn run_doctor(cfg: DoctorConfig<'_>) -> Result<(), Box<dyn std::error:
         }
     }
 
-    let master_key_res =
-        MasterKey::load_or_generate_checked(cfg.master_key_env, cfg.data_dir, false);
+    let master_key_res = MasterKey::load_or_generate_checked(master_key_env, cfg.data_dir, false);
     let loaded_envelope = match &master_key_res {
         Ok((k, _)) => match k.db_envelope() {
             Ok(env) => {
                 checks.push(DoctorCheck {
                     name: "master_key",
                     status: "ok",
-                    detail: if cfg.master_key_env.is_some() {
+                    detail: if master_key_env.is_some() {
                         "loaded from CINDER_MASTER_KEY".to_owned()
                     } else {
                         format!("loaded from {}", master_file.display())

@@ -76,14 +76,14 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run full workspace tests (SQLite + Embedded SPA + Protocol + Live Sockets + PostgreSQL 16 Conformance & Failover Drill)
         env:
           CINDER_TEST_POSTGRES_URL: postgres://cinderdesk:cinderdesk_ci_password@127.0.0.1:5432/cinderdesk_test
-        run: cargo test --workspace -- --nocapture
+        run: cargo test --locked --workspace -- --nocapture
       - name: Verify benchmark CLI 3-subcommand isolation against external sentinel DB & non-empty dir
         run: |
-          cargo build -p cinderdesk
+          cargo build --locked -p cinderdesk
           node scripts/m2_fleet_bench.mjs --self-test --require-cli-isolation --bin target/debug/cinderdesk
 
   security-audit:
@@ -122,12 +122,43 @@ jobs:
           # N08: doctor on empty nonroot volume creates no files and reports healthy
           docker run --rm -v cinderdesk_ci_smoke:/data cinderdesk:ci-smoke doctor --skip-port-checks
           # First serve: auto-initializes keys + SQLite + canary in nonroot /data, serves embedded SPA
-          docker run -d --name cinderdesk_ci_run -v cinderdesk_ci_smoke:/data -p 127.0.0.1:21114:21114 cinderdesk:ci-smoke serve
+          # Also verifies P0-06 Docker bridge reverse-proxy HTTPS auth & WSS Origin check out of the box
+          docker run -d --name cinderdesk_ci_run -v cinderdesk_ci_smoke:/data -p 127.0.0.1:21114:21114 \
+            -e CINDER_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12 \
+            -e CINDER_BOOTSTRAP_ADMIN_USER=smokeadmin \
+            -e CINDER_BOOTSTRAP_ADMIN_PASSWORD=SmokeTestPassword123! \
+            cinderdesk:ci-smoke serve
           sleep 2
           curl -fsS http://127.0.0.1:21114/healthz
           ASSET=$(curl -fsS http://127.0.0.1:21114/ | grep -oE '/assets/index-[^"]+\.js' | head -n 1)
           test -n "$ASSET"
           curl -fsSI "http://127.0.0.1:21114${ASSET}"
+          # Verify proxied HTTPS login over Docker bridge succeeds (200, not 403) and sets Secure cookie
+          LOGIN_HEADERS=$(mktemp)
+          LOGIN_STATUS=$(curl -sS -D "$LOGIN_HEADERS" -o /dev/null -w '%{http_code}' \
+            -X POST http://127.0.0.1:21114/admin/api/auth/login \
+            -H 'Host: desk.example.com' \
+            -H 'X-Forwarded-Proto: https' \
+            -H 'X-Forwarded-For: 203.0.113.10' \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"smokeadmin","password":"SmokeTestPassword123!"}')
+          echo "Proxied HTTPS admin login status: ${LOGIN_STATUS}"
+          test "$LOGIN_STATUS" -eq 200
+          grep -qiE '^set-cookie:.*Secure' "$LOGIN_HEADERS"
+          rm -f "$LOGIN_HEADERS"
+          # Verify /ws/id recognizes X-Forwarded-Proto: https for Origin check (returns 401 invalid ticket, NOT 403 Origin/TLS)
+          WS_STATUS=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H 'Host: desk.example.com' \
+            -H 'Origin: https://desk.example.com' \
+            -H 'X-Forwarded-Proto: https' \
+            -H 'X-Forwarded-For: 203.0.113.10' \
+            -H 'Connection: Upgrade' \
+            -H 'Upgrade: websocket' \
+            -H 'Sec-WebSocket-Version: 13' \
+            -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+            'http://127.0.0.1:21114/ws/id?ticket=invalid')
+          echo "Proxied WSS /ws/id invalid-ticket status: ${WS_STATUS}"
+          test "$WS_STATUS" -eq 401
           docker stop cinderdesk_ci_run
           FIRST_EXIT=$(docker inspect -f '{{.State.ExitCode}}' cinderdesk_ci_run)
           echo "First SIGTERM shutdown exit code: ${FIRST_EXIT}"

@@ -130,6 +130,8 @@ async fn run_reaudit_suite(store: &Store) {
         user_id: &admin_a.id,
         expected_token_version: admin_a.token_version,
         allowed_roles: ActorAuthGuard::ADMIN_ONLY,
+        oidc_identity_id: None,
+        session_family_id: None,
     };
     store
         .update_system_settings_audited_guarded(
@@ -187,6 +189,8 @@ async fn run_reaudit_suite(store: &Store) {
         user_id: &admin_b.id,
         expected_token_version: admin_b.token_version,
         allowed_roles: ActorAuthGuard::ADMIN_ONLY,
+        oidc_identity_id: None,
+        session_family_id: None,
     };
     let demoted_a = store
         .update_user_admin_guarded(
@@ -337,6 +341,7 @@ async fn run_reaudit_suite(store: &Store) {
         force_relay: false,
         has_webrtc_offer: false,
         token: Some(raw_tok.to_owned()),
+        allowed_credential_kind: cinder_core::AllowedCredentialKind::NativeOnly,
     };
 
     // Valid before expiry -> Allow on both admit and revalidate_principal.
@@ -925,6 +930,8 @@ async fn run_reaudit_suite(store: &Store) {
         user_id: &a01_admin.id,
         expected_token_version: a01_admin.token_version,
         allowed_roles: ActorAuthGuard::ADMIN_ONLY,
+        oidc_identity_id: None,
+        session_family_id: None,
     };
 
     // Ordering B: Authorized group, ACL, and OIDC writes before demotion succeed.

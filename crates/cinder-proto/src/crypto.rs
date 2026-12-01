@@ -1,5 +1,8 @@
 use crate::ProtoError;
-use crate::pb::{IdPk, KeyExchange, KxParams, RendezvousMessage, rendezvous_message};
+use crate::pb::{
+    IdPk, KeyExchange, KxParams, Message as PeerMessage, PublicKey as PeerPublicKey,
+    RendezvousMessage, SignedId, message as peer_message, rendezvous_message,
+};
 use blake2::Blake2bMac;
 use blake2::digest::{Mac as _, consts::U32};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -13,6 +16,7 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use prost::Message as _;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 pub const KX_VERSION_LATEST: u32 = 1;
@@ -146,7 +150,10 @@ impl Encrypt {
     }
 
     pub fn encrypt_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, ProtoError> {
-        self.send_seq = self.send_seq.wrapping_add(1);
+        self.send_seq = self
+            .send_seq
+            .checked_add(1)
+            .ok_or(ProtoError::EncryptionFailed)?;
         let nonce = seq_nonce(self.send_seq);
         let cipher = XSalsa20Poly1305::new(SecretBoxKey::from_slice(&*self.send_key));
         cipher
@@ -160,7 +167,10 @@ impl Encrypt {
         if bytes.len() <= 1 {
             return Ok(());
         }
-        self.recv_seq = self.recv_seq.wrapping_add(1);
+        self.recv_seq = self
+            .recv_seq
+            .checked_add(1)
+            .ok_or(ProtoError::DecryptionFailed)?;
         let nonce = seq_nonce(self.recv_seq);
         let key_ref = self.recv_key.as_ref().unwrap_or(&self.send_key);
         let cipher = XSalsa20Poly1305::new(SecretBoxKey::from_slice(&**key_ref));
@@ -394,6 +404,161 @@ pub fn client_respond_key_exchange(
     Ok((reply, encrypt, picked))
 }
 
+/// Computes the official RustDesk peer authentication password digest:
+/// `SHA256(SHA256(password || salt) || challenge)`.
+///
+/// Note: when waiting for manual host approval without submitting a password, official RustDesk
+/// sends a **zero-length** `LoginRequest.password` rather than hashing an empty string.
+#[must_use]
+pub fn compute_login_password_hash(password: &str, salt: &str, challenge: &str) -> [u8; 32] {
+    let mut inner = Sha256::new();
+    inner.update(password.as_bytes());
+    inner.update(salt.as_bytes());
+    let first = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(first);
+    outer.update(challenge.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer.finalize());
+    out
+}
+
+/// Controlled-peer (host) ephemeral state for the end-to-end `SignedId` -> `PublicKey` handshake
+/// in `message.proto` (compatible with both RustDesk `1.4.1` v0 and `1.5.0+` v1).
+pub struct PeerSessionResponder {
+    ephemeral_sk: BoxSecretKey,
+    ephemeral_pk: [u8; BOX_PUBLIC_KEY_BYTES],
+    advertised_version: u32,
+}
+
+impl PeerSessionResponder {
+    #[must_use]
+    pub fn start(
+        host_peer_id: &str,
+        host_signing_key: &SigningKey,
+        advertised_version: u32,
+    ) -> (Self, PeerMessage) {
+        let ephemeral_sk = BoxSecretKey::generate(&mut OsRng);
+        let ephemeral_pk = *ephemeral_sk.public_key().as_bytes();
+        let id_pk = IdPk {
+            id: host_peer_id.to_owned(),
+            pk: Bytes::copy_from_slice(&ephemeral_pk),
+            dtls_fingerprint: String::new(),
+            kx_version: advertised_version,
+        };
+        let signed = ed25519_sign_attached(&id_pk.encode_to_vec(), host_signing_key);
+        let msg = PeerMessage {
+            union: Some(peer_message::Union::SignedId(SignedId {
+                id: Bytes::from(signed),
+            })),
+        };
+        (
+            Self {
+                ephemeral_sk,
+                ephemeral_pk,
+                advertised_version,
+            },
+            msg,
+        )
+    }
+
+    pub fn finish(&self, client_pk: &PeerPublicKey) -> Result<(Encrypt, u32), ProtoError> {
+        let initiator_pk: [u8; BOX_PUBLIC_KEY_BYTES] = client_pk
+            .asymmetric_value
+            .as_ref()
+            .try_into()
+            .map_err(|_| ProtoError::InvalidPublicKeyLength(client_pk.asymmetric_value.len()))?;
+        let salsa_box = SalsaBox::new(&BoxPublicKey::from(initiator_pk), &self.ephemeral_sk);
+        let zero_nonce = crypto_box::Nonce::from([0u8; 24]);
+        let sym_vec = Zeroizing::new(
+            salsa_box
+                .decrypt(&zero_nonce, client_pk.symmetric_value.as_ref())
+                .map_err(|_| ProtoError::KeyExchange("peer box decryption failed".to_owned()))?,
+        );
+        let sym_key: [u8; SECRETBOX_KEY_BYTES] = sym_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| ProtoError::InvalidSymmetricKeyLength(sym_vec.len()))?;
+
+        let picked = client_pk.kx_version;
+        if picked > self.advertised_version {
+            return Err(ProtoError::KeyExchange(format!(
+                "peer client picked kx_version {picked} above advertised {}",
+                self.advertised_version
+            )));
+        }
+        let enc = if picked == 0 {
+            Encrypt::new_v0(sym_key)
+        } else {
+            let transcript = KxTranscript {
+                initiator_pk: &initiator_pk,
+                responder_pk: &self.ephemeral_pk,
+                advertised: self.advertised_version,
+                picked,
+            };
+            Encrypt::new_v1_split(sym_key, false, &transcript)?
+        };
+        Ok((enc, picked))
+    }
+}
+
+/// Controller-side (browser/client) verification of `SignedId` and generation of `PublicKey`.
+///
+/// Strictly verifies BOTH the Ed25519 signature under `expected_host_pk` AND that the signed
+/// inner `IdPk.id` matches `expected_peer_id` before emitting any key material or credentials (R15).
+pub fn peer_respond_signed_id(
+    signed_id: &SignedId,
+    expected_peer_id: &str,
+    expected_host_pk: &VerifyingKey,
+    client_max_version: u32,
+) -> Result<(PeerMessage, Encrypt, u32), ProtoError> {
+    let id_pk = verify_id_pk(&signed_id.id, expected_host_pk)?;
+    if id_pk.id != expected_peer_id {
+        return Err(ProtoError::KeyExchange(format!(
+            "SignedId peer mismatch: expected '{expected_peer_id}', got '{}'",
+            id_pk.id
+        )));
+    }
+    let responder_pk: [u8; BOX_PUBLIC_KEY_BYTES] = id_pk
+        .pk
+        .as_ref()
+        .try_into()
+        .map_err(|_| ProtoError::InvalidPublicKeyLength(id_pk.pk.len()))?;
+
+    let our_sk = BoxSecretKey::generate(&mut OsRng);
+    let our_pk = *our_sk.public_key().as_bytes();
+    let mut sym_key = [0u8; SECRETBOX_KEY_BYTES];
+    OsRng.fill_bytes(&mut sym_key);
+
+    let salsa_box = SalsaBox::new(&BoxPublicKey::from(responder_pk), &our_sk);
+    let zero_nonce = crypto_box::Nonce::from([0u8; 24]);
+    let sealed = salsa_box
+        .encrypt(&zero_nonce, sym_key.as_slice())
+        .map_err(|_| ProtoError::EncryptionFailed)?;
+
+    let picked = id_pk.kx_version.min(client_max_version);
+    let reply = PeerMessage {
+        union: Some(peer_message::Union::PublicKey(PeerPublicKey {
+            asymmetric_value: Bytes::copy_from_slice(&our_pk),
+            symmetric_value: Bytes::from(sealed),
+            kx_version: picked,
+        })),
+    };
+    let enc = if picked == 0 {
+        Encrypt::new_v0(sym_key)
+    } else {
+        let transcript = KxTranscript {
+            initiator_pk: &our_pk,
+            responder_pk: &responder_pk,
+            advertised: id_pk.kx_version,
+            picked,
+        };
+        Encrypt::new_v1_split(sym_key, true, &transcript)?
+    };
+    Ok((reply, enc, picked))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,5 +659,283 @@ mod tests {
         let verified = verify_id_pk(&signed, &server_keys.verifying_key()).unwrap();
         assert_eq!(verified.id, "123456789");
         assert_eq!(verified.pk.as_ref(), &peer_pk);
+    }
+
+    #[test]
+    fn peer_session_signed_id_roundtrip_v0_and_v1_and_rejects_id_mismatch() {
+        let host_keys = ServerKeys::generate();
+
+        for (host_ver, client_ver, expected_picked) in [(0u32, 1u32, 0u32), (1u32, 1u32, 1u32)] {
+            let (responder, signed_msg) =
+                PeerSessionResponder::start("200000001", host_keys.signing_key(), host_ver);
+            let Some(peer_message::Union::SignedId(signed_id)) = signed_msg.union else {
+                panic!("expected SignedId");
+            };
+
+            // R15: Valid signature with mismatched inner ID MUST fail closed.
+            let mismatch = peer_respond_signed_id(
+                &signed_id,
+                "999999999",
+                &host_keys.verifying_key(),
+                client_ver,
+            );
+            assert!(mismatch.is_err());
+
+            // Valid target ID succeeds and negotiates expected v0/v1 cipher.
+            let (pub_msg, mut cli_enc, cli_picked) = peer_respond_signed_id(
+                &signed_id,
+                "200000001",
+                &host_keys.verifying_key(),
+                client_ver,
+            )
+            .unwrap();
+            assert_eq!(cli_picked, expected_picked);
+
+            let Some(peer_message::Union::PublicKey(pub_key)) = pub_msg.union else {
+                panic!("expected PublicKey");
+            };
+            let (mut host_enc, host_picked) = responder.finish(&pub_key).unwrap();
+            assert_eq!(host_picked, expected_picked);
+
+            // Encrypted Hash -> LoginRequest roundtrip with password digest
+            let digest = compute_login_password_hash("s3cr3t!", "salt-1", "chal-1");
+            assert_eq!(
+                hex(&digest),
+                "7bb0a30015a35a8c98cc2992cda8e9df7e5579a81f6d00b5cda5d4449e153ecf"
+            );
+            let wire_hash = host_enc.encrypt_frame(b"hash-frame").unwrap();
+            let mut buf = BytesMut::from(&wire_hash[..]);
+            cli_enc.decrypt_frame_in_place(&mut buf).unwrap();
+            assert_eq!(&buf[..], b"hash-frame");
+
+            let wire_login = cli_enc.encrypt_frame(&digest).unwrap();
+            let mut lbuf = BytesMut::from(&wire_login[..]);
+            host_enc.decrypt_frame_in_place(&mut lbuf).unwrap();
+            assert_eq!(&lbuf[..], &digest);
+        }
+    }
+
+    /// Deterministic Rust -> TypeScript cross-language wire vector lock (P3-3 §3.3.2).
+    /// Any drift in `web/src/webclient/{proto,crypto}.ts` fails the matching TS test immediately.
+    #[test]
+    fn rust_to_ts_cross_language_golden_vectors() {
+        use crate::pb::{
+            Clipboard, ClipboardFormat, ControlKey, EncodedVideoFrame, EncodedVideoFrames, Hash,
+            KeyEvent, KeyboardMode, MouseEvent, MultiClipboards, PermissionInfo, RelayResponse,
+            RequestRelay, SwitchDisplay, TestDelay, VideoFrame, misc, permission_info,
+            relay_response, video_frame,
+        };
+
+        let server_sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        let server_pk = server_sk.verifying_key();
+        let host_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+        let host_pk = host_sk.verifying_key();
+        assert_eq!(
+            hex(server_pk.as_bytes()),
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+        );
+        assert_eq!(
+            hex(host_pk.as_bytes()),
+            "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242"
+        );
+
+        // Deterministic Server KeyExchange v1 with bit 255 set + signed_params
+        let srv_eph_sk = BoxSecretKey::from([0x11u8; 32]);
+        let mut srv_adv_pk = *srv_eph_sk.public_key().as_bytes();
+        srv_adv_pk[31] |= 0x80;
+        let params = KxParams {
+            pk: Bytes::copy_from_slice(&srv_adv_pk),
+            version: 1,
+        };
+        let mut params_payload = Vec::from(KX_PARAMS_DOMAIN);
+        params_payload.extend_from_slice(&params.encode_to_vec());
+        let signed_params = Bytes::from(ed25519_sign_attached(&params_payload, &server_sk));
+        let signed_pk = Bytes::from(ed25519_sign_attached(&srv_adv_pk, &server_sk));
+        let srv_kx_msg = RendezvousMessage {
+            union: Some(rendezvous_message::Union::KeyExchange(KeyExchange {
+                keys: vec![signed_pk],
+                version: 1,
+                signed_params,
+            })),
+        };
+
+        // Deterministic Host SignedId v1
+        let host_eph_sk = BoxSecretKey::from([0x22u8; 32]);
+        let host_eph_pk = *host_eph_sk.public_key().as_bytes();
+        let host_id_pk = IdPk {
+            id: "185669937".to_owned(),
+            pk: Bytes::copy_from_slice(&host_eph_pk),
+            dtls_fingerprint: String::new(),
+            kx_version: 1,
+        };
+        let host_signed_id = PeerMessage {
+            union: Some(peer_message::Union::SignedId(SignedId {
+                id: Bytes::from(ed25519_sign_attached(&host_id_pk.encode_to_vec(), &host_sk)),
+            })),
+        };
+
+        // Signed RelayResponse Pk(IdPk) from server
+        let server_signed_host_pk = ed25519_sign_attached(
+            &IdPk {
+                id: "185669937".to_owned(),
+                pk: Bytes::copy_from_slice(host_pk.as_bytes()),
+                dtls_fingerprint: String::new(),
+                kx_version: 0,
+            }
+            .encode_to_vec(),
+            &server_sk,
+        );
+        let relay_resp = RendezvousMessage {
+            union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
+                uuid: String::new(),
+                relay_server: "127.0.0.1:21117".to_owned(),
+                version: "1.5.0".to_owned(),
+                union: Some(relay_response::Union::Pk(Bytes::from(
+                    server_signed_host_pk,
+                ))),
+                ..Default::default()
+            })),
+        };
+
+        let req_relay = RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                id: "185669937".to_owned(),
+                uuid: "01950000-0000-7000-8000-000000000001".to_owned(),
+                secure: true,
+                conn_type: 0,
+                token: "wc-tok-abc".to_owned(),
+                ..Default::default()
+            })),
+        };
+
+        let mouse = PeerMessage {
+            union: Some(peer_message::Union::MouseEvent(MouseEvent {
+                mask: (1 << 3) | 1,
+                x: -120,
+                y: 450,
+                modifiers: vec![ControlKey::Control as i32, ControlKey::Shift as i32],
+            })),
+        };
+        let key = PeerMessage {
+            union: Some(peer_message::Union::KeyEvent(KeyEvent {
+                down: true,
+                press: false,
+                union: Some(crate::pb::key_event::Union::Unicode('A' as u32)),
+                modifiers: vec![ControlKey::Shift as i32],
+                mode: KeyboardMode::Translate as i32,
+            })),
+        };
+        let vframe = PeerMessage {
+            union: Some(peer_message::Union::VideoFrame(VideoFrame {
+                union: Some(video_frame::Union::H264s(EncodedVideoFrames {
+                    frames: vec![EncodedVideoFrame {
+                        data: Bytes::from_static(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28]),
+                        key: true,
+                        pts: 12345,
+                    }],
+                })),
+                display: 2,
+            })),
+        };
+        let multi_clip = PeerMessage {
+            union: Some(peer_message::Union::MultiClipboards(MultiClipboards {
+                clipboards: vec![
+                    Clipboard {
+                        compress: false,
+                        content: Bytes::from_static(b"<b>ignored</b>"),
+                        format: ClipboardFormat::Html as i32,
+                        ..Default::default()
+                    },
+                    Clipboard {
+                        compress: false,
+                        content: Bytes::from_static("你好 CinderDesk".as_bytes()),
+                        format: ClipboardFormat::Text as i32,
+                        ..Default::default()
+                    },
+                ],
+            })),
+        };
+        let misc_sw = PeerMessage {
+            union: Some(peer_message::Union::Misc(crate::pb::Misc {
+                union: Some(misc::Union::SwitchDisplay(SwitchDisplay {
+                    display: 1,
+                    x: -1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    cursor_embedded: true,
+                    ..Default::default()
+                })),
+            })),
+        };
+        let misc_perm = PeerMessage {
+            union: Some(peer_message::Union::Misc(crate::pb::Misc {
+                union: Some(misc::Union::PermissionInfo(PermissionInfo {
+                    permission: permission_info::Permission::Clipboard as i32,
+                    enabled: false,
+                })),
+            })),
+        };
+        let td = PeerMessage {
+            union: Some(peer_message::Union::TestDelay(TestDelay {
+                time: 1_764_460_000_123,
+                from_client: true,
+                last_delay: 14,
+                target_bitrate: 0,
+            })),
+        };
+        let hash_msg = PeerMessage {
+            union: Some(peer_message::Union::Hash(Hash {
+                salt: "salt-1".to_owned(),
+                challenge: "chal-1".to_owned(),
+            })),
+        };
+
+        // Round-trip sanity inside Rust
+        assert_eq!(
+            RendezvousMessage::decode(srv_kx_msg.encode_to_vec().as_slice()).unwrap(),
+            srv_kx_msg
+        );
+        assert_eq!(
+            RendezvousMessage::decode(relay_resp.encode_to_vec().as_slice()).unwrap(),
+            relay_resp
+        );
+        assert_eq!(
+            RendezvousMessage::decode(req_relay.encode_to_vec().as_slice()).unwrap(),
+            req_relay
+        );
+        for m in [
+            &host_signed_id,
+            &mouse,
+            &key,
+            &vframe,
+            &multi_clip,
+            &misc_sw,
+            &misc_perm,
+            &td,
+            &hash_msg,
+        ] {
+            assert_eq!(
+                PeerMessage::decode(m.encode_to_vec().as_slice()).unwrap(),
+                *m
+            );
+        }
+
+        if std::env::var("PRINT_TS_VECTORS").is_ok() {
+            println!("SERVER_PK={}", hex(server_pk.as_bytes()));
+            println!("HOST_PK={}", hex(host_pk.as_bytes()));
+            println!("SRV_KX_V1={}", hex(&srv_kx_msg.encode_to_vec()));
+            println!("RELAY_RESP={}", hex(&relay_resp.encode_to_vec()));
+            println!("REQ_RELAY={}", hex(&req_relay.encode_to_vec()));
+            println!("HOST_SIGNED_ID={}", hex(&host_signed_id.encode_to_vec()));
+            println!("MOUSE={}", hex(&mouse.encode_to_vec()));
+            println!("KEY={}", hex(&key.encode_to_vec()));
+            println!("VFRAME={}", hex(&vframe.encode_to_vec()));
+            println!("MULTI_CLIP={}", hex(&multi_clip.encode_to_vec()));
+            println!("MISC_SW={}", hex(&misc_sw.encode_to_vec()));
+            println!("MISC_PERM={}", hex(&misc_perm.encode_to_vec()));
+            println!("TEST_DELAY={}", hex(&td.encode_to_vec()));
+            println!("HASH_MSG={}", hex(&hash_msg.encode_to_vec()));
+        }
     }
 }

@@ -614,7 +614,7 @@ export default function AddressBookView() {
                 required
                 value={peerId}
                 onChange={(e) => setPeerId(e.target.value)}
-                placeholder="Peer ID (e.g. 185669937)"
+                placeholder="Peer ID (e.g. 123456789)"
                 className="cinder-elevated rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
               />
               <input

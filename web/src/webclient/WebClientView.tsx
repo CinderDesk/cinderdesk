@@ -1,0 +1,1620 @@
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Clipboard as ClipboardIcon,
+  Copy,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  Power,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+} from "lucide-react";
+import { adminApi, type WebClientSessionResponse } from "../lib/api";
+import { useAuthStore } from "../store/auth";
+import { ClipboardSyncController } from "./clipboard";
+import {
+  InputSessionController,
+  type ScaleMode,
+  extractModifiers,
+  mapClientPointToDisplay,
+  mapDisplayPointToCanvasCss,
+} from "./input";
+import type {
+  CursorShapePayload,
+  MainToWorkerMessage,
+  RemoteDisplay,
+  RemotePeerSummary,
+  RemotePermissions,
+  SessionPhase,
+  SessionTelemetry,
+  WorkerToMainMessage,
+} from "./protocol";
+
+const MAX_CLIPBOARD_SEND_UTF8_BYTES = 1024 * 1024; // 1 MiB (matches worker ceiling, #16)
+const MAX_CACHED_CURSORS = 64;
+const MAX_CURSOR_DIMENSION = 256;
+const utf8Encoder = new TextEncoder();
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string" &&
+    (err as { message: string }).message.length > 0
+  ) {
+    return (err as { message: string }).message;
+  }
+  return fallback;
+}
+
+interface CachedCursorShape {
+  id: string;
+  colors: Uint8ClampedArray;
+  hotx: number;
+  hoty: number;
+  width: number;
+  height: number;
+}
+
+function makeCachedCursorShape(cursor: CursorShapePayload): CachedCursorShape | null {
+  const { width, height, colors } = cursor;
+  if (
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_CURSOR_DIMENSION ||
+    height > MAX_CURSOR_DIMENSION ||
+    colors.byteLength !== width * height * 4
+  ) {
+    return null;
+  }
+  return {
+    id: cursor.id,
+    colors: new Uint8ClampedArray(colors),
+    hotx: cursor.hotx,
+    hoty: cursor.hoty,
+    width,
+    height,
+  };
+}
+
+export interface BrowserWebCodecsSupport {
+  supported: boolean;
+  missing: string[];
+}
+
+export function checkWebClientBrowserSupport(): BrowserWebCodecsSupport {
+  const missing: string[] = [];
+  if (typeof VideoDecoder !== "function") {
+    missing.push("WebCodecs VideoDecoder");
+  }
+  if (typeof OffscreenCanvas !== "function") {
+    missing.push("OffscreenCanvas");
+  }
+  if (
+    typeof HTMLCanvasElement === "undefined" ||
+    typeof HTMLCanvasElement.prototype.transferControlToOffscreen !== "function"
+  ) {
+    missing.push("Canvas.transferControlToOffscreen");
+  }
+  return { supported: missing.length === 0, missing };
+}
+
+export interface WebClientWorkerLike {
+  onmessage: ((ev: MessageEvent<WorkerToMainMessage>) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+  postMessage(msg: MainToWorkerMessage, transfer?: Transferable[]): void;
+  terminate(): void;
+}
+
+export interface WebClientViewProps {
+  peerId: string;
+  onExit: () => void;
+  /** Test seam: override WebCodecs capability detection without mutating globals. */
+  browserSupportOverride?: BrowserWebCodecsSupport;
+  /** Test seam: provide a deterministic Worker mock. */
+  createWorker?: () => WebClientWorkerLike;
+  /** Test seam: override session issuance API call. */
+  issueSession?: (targetPeerId: string) => Promise<WebClientSessionResponse>;
+  /** Test seam: override OffscreenCanvas creation for jsdom tests. */
+  transferCanvas?: (canvas: HTMLCanvasElement) => OffscreenCanvas;
+}
+
+function defaultCreateWorker(): WebClientWorkerLike {
+  return new Worker(new URL("./session.worker.ts", import.meta.url), {
+    type: "module",
+  }) as unknown as WebClientWorkerLike;
+}
+
+function resolveWsBaseUrl(): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}`;
+}
+
+export default function WebClientView({
+  peerId,
+  onExit,
+  browserSupportOverride,
+  createWorker = defaultCreateWorker,
+  issueSession = adminApi.createWebClientSession,
+  transferCanvas,
+}: WebClientViewProps) {
+  const user = useAuthStore((s) => s.user);
+  const myNameRef = useRef(user?.display_name || user?.username || "CinderDesk Web");
+  useEffect(() => {
+    // #07: Keep operator display name in a ref so profile edits never restart an active desktop.
+    myNameRef.current = user?.display_name || user?.username || "CinderDesk Web";
+  }, [user?.display_name, user?.username]);
+
+  const support = useMemo(
+    () => browserSupportOverride ?? checkWebClientBrowserSupport(),
+    [browserSupportOverride],
+  );
+
+  const [sessionAttempt, setSessionAttempt] = useState(0);
+  const [phase, setPhase] = useState<SessionPhase>(
+    support.supported ? "connecting_signal" : "error",
+  );
+  const [phaseDetail, setPhaseDetail] = useState("Issuing secure session ticket...");
+  const [targetMeta, setTargetMeta] = useState<{
+    hostname: string | null;
+    platform: string | null;
+  }>({ hostname: null, platform: null });
+  const [peerInfo, setPeerInfo] = useState<RemotePeerSummary | null>(null);
+  const [activeDisplayIdx, setActiveDisplayIdx] = useState(0);
+  const [permissions, setPermissions] = useState<RemotePermissions>({
+    keyboard: true,
+    clipboard: true,
+  });
+  const [telemetry, setTelemetry] = useState<SessionTelemetry | null>(null);
+  const [viewOnly, setViewOnly] = useState(false);
+  const [scaleMode, setScaleMode] = useState<ScaleMode>("fit");
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  // Ephemeral in-memory password state (cleared on submit, disconnect, and unmount).
+  const [passwordInput, setPasswordInput] = useState("");
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [terminalMessage, setTerminalMessage] = useState<string | null>(null);
+
+  // Clipboard drawer & fallback state (reset on every new session, #08)
+  const [clipboardOpen, setClipboardOpen] = useState(false);
+  const [remoteClipboardText, setRemoteClipboardText] = useState("");
+  const [manualClipboardInput, setManualClipboardInput] = useState("");
+  const [clipboardPermissionFallback, setClipboardPermissionFallback] = useState(false);
+  const [clipboardFeedback, setClipboardFeedback] = useState<string | null>(null);
+  const [clipboardFeedbackIsError, setClipboardFeedbackIsError] = useState(false);
+
+  // Separate remote cursor overlay refs (#12 / PERF-09: imperative zero-rerender canvas + true LRU)
+  const cursorCacheRef = useRef<Map<string, CachedCursorShape>>(new Map());
+  const cursorCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeCursorRef = useRef<CachedCursorShape | null>(null);
+  const remoteCursorPosRef = useRef<{ x: number; y: number } | null>(null);
+  const canvasRectRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const [cursorOverlayReady, setCursorOverlayReady] = useState(false);
+
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingCompCommitRef = useRef("");
+  const pendingCompTimerRef = useRef<number | null>(null);
+  const lastCompEndAtRef = useRef(0);
+  const exitButtonRef = useRef<HTMLButtonElement | null>(null);
+  const workerRef = useRef<WebClientWorkerLike | null>(null);
+  const sessionGenRef = useRef(0);
+  const phaseRef = useRef<SessionPhase>(phase);
+  const viewOnlyRef = useRef(viewOnly);
+  const permissionsRef = useRef(permissions);
+  const clipboardCtrlRef = useRef(new ClipboardSyncController());
+
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
+  useEffect(() => {
+    viewOnlyRef.current = viewOnly;
+  }, [viewOnly]);
+  useEffect(() => {
+    permissionsRef.current = permissions;
+  }, [permissions]);
+
+  const inputCtrl = useMemo(
+    () =>
+      new InputSessionController({
+        sendMouse: (event) => {
+          if (
+            phaseRef.current !== "connected" ||
+            viewOnlyRef.current ||
+            !permissionsRef.current.keyboard
+          ) {
+            return;
+          }
+          workerRef.current?.postMessage({ type: "mouse_event", event });
+        },
+        sendKey: (event) => {
+          if (
+            phaseRef.current !== "connected" ||
+            viewOnlyRef.current ||
+            !permissionsRef.current.keyboard
+          ) {
+            return;
+          }
+          workerRef.current?.postMessage({ type: "key_event", event });
+        },
+      }),
+    [],
+  );
+
+  const activeDisplay: RemoteDisplay = useMemo(() => {
+    const found = peerInfo?.displays.find((d) => d.index === activeDisplayIdx);
+    if (found) return found;
+    return {
+      index: 0,
+      x: 0,
+      y: 0,
+      width: telemetry?.width || 1920,
+      height: telemetry?.height || 1080,
+      name: "Display 1",
+      online: true,
+      cursorEmbedded: true,
+      scale: 1,
+    };
+  }, [peerInfo, activeDisplayIdx, telemetry]);
+
+  const canWriteInput =
+    phase === "connected" && !viewOnly && permissions.keyboard;
+  const canWriteClipboard =
+    phase === "connected" && !viewOnly && permissions.clipboard;
+
+  const activeDisplayRef = useRef<RemoteDisplay>(activeDisplay);
+  const scaleModeRef = useRef<ScaleMode>(scaleMode);
+  useEffect(() => {
+    activeDisplayRef.current = activeDisplay;
+  }, [activeDisplay]);
+  useEffect(() => {
+    scaleModeRef.current = scaleMode;
+  }, [scaleMode]);
+
+  const paintCursorBitmap = useCallback((shape: CachedCursorShape) => {
+    const el = cursorCanvasRef.current;
+    if (!el) return;
+    if (el.width !== shape.width || el.height !== shape.height) {
+      el.width = shape.width;
+      el.height = shape.height;
+    }
+    try {
+      const ctx = el.getContext("2d");
+      if (ctx && typeof ctx.createImageData === "function") {
+        ctx.clearRect(0, 0, shape.width, shape.height);
+        const imgData = ctx.createImageData(shape.width, shape.height);
+        imgData.data.set(shape.colors);
+        ctx.putImageData(imgData, 0, 0);
+      }
+    } catch {
+      // Headless / jsdom without 2D canvas implementation
+    }
+  }, []);
+
+  const syncCursorTransform = useCallback(() => {
+    const el = cursorCanvasRef.current;
+    const shape = activeCursorRef.current;
+    const pos = remoteCursorPosRef.current;
+    const disp = activeDisplayRef.current;
+    if (!el || !shape || !pos || phaseRef.current !== "connected" || disp.cursorEmbedded) {
+      if (el) el.style.display = "none";
+      return;
+    }
+    // PERF-09: Hide separate cursor overlay when pointer moves outside the active monitor bounds
+    if (
+      pos.x < disp.x ||
+      pos.x >= disp.x + disp.width ||
+      pos.y < disp.y ||
+      pos.y >= disp.y + disp.height
+    ) {
+      el.style.display = "none";
+      return;
+    }
+    const rectW = canvasRectRef.current.width || disp.width;
+    const rectH = canvasRectRef.current.height || disp.height;
+    const mapped = mapDisplayPointToCanvasCss(
+      pos.x,
+      pos.y,
+      { left: 0, top: 0, width: rectW, height: rectH },
+      disp,
+      scaleModeRef.current,
+    );
+    if (!mapped) {
+      el.style.display = "none";
+      return;
+    }
+    const tx = Math.round(mapped.x - shape.hotx * mapped.scaleX);
+    const ty = Math.round(mapped.y - shape.hoty * mapped.scaleY);
+    el.style.display = "block";
+    el.style.width = `${Math.max(1, Math.round(shape.width * mapped.scaleX))}px`;
+    el.style.height = `${Math.max(1, Math.round(shape.height * mapped.scaleY))}px`;
+    el.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+  }, []);
+
+  // Paint & position the separate cursor canvas whenever it mounts or display/scale changes
+  useEffect(() => {
+    if (phase === "connected" && !activeDisplay.cursorEmbedded && cursorOverlayReady) {
+      if (activeCursorRef.current) {
+        paintCursorBitmap(activeCursorRef.current);
+      }
+      syncCursorTransform();
+    }
+  }, [phase, activeDisplay, scaleMode, cursorOverlayReady, paintCursorBitmap, syncCursorTransform]);
+
+  // P1-18 / R2-P1-11: Automatically hand focus to hidden IME input when entering interactive
+  // connected state, without stealing focus while the clipboard drawer is open.
+  useEffect(() => {
+    if (canWriteInput && !clipboardOpen) {
+      imeInputRef.current?.focus({ preventScroll: true });
+    }
+  }, [canWriteInput, clipboardOpen]);
+
+  // Clear pending IME deduplication timer on unmount
+  useEffect(() => {
+    return () => {
+      if (pendingCompTimerRef.current !== null) {
+        window.clearTimeout(pendingCompTimerRef.current);
+        pendingCompTimerRef.current = null;
+      }
+      pendingCompCommitRef.current = "";
+    };
+  }, []);
+
+  // P1-19: Mount native non-passive wheel listener so preventDefault() blocks page scroll & back-swipe
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (
+        phaseRef.current !== "connected" ||
+        viewOnlyRef.current ||
+        !permissionsRef.current.keyboard
+      ) {
+        return;
+      }
+      e.preventDefault();
+      inputCtrl.handleWheel(e.deltaX, e.deltaY, extractModifiers(e), e.deltaMode);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [peerId, sessionAttempt, inputCtrl]);
+
+  // Track canvas CSS size for separate cursor overlay mapping (#12 / PERF-09)
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const syncRect = () => {
+      const r = el.getBoundingClientRect();
+      canvasRectRef.current = { width: r.width, height: r.height };
+      syncCursorTransform();
+    };
+    syncRect();
+    window.addEventListener("resize", syncRect);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver === "function") {
+      ro = new ResizeObserver(syncRect);
+      ro.observe(el);
+    }
+    return () => {
+      window.removeEventListener("resize", syncRect);
+      ro?.disconnect();
+    };
+  }, [peerId, sessionAttempt, scaleMode, activeDisplayIdx, syncCursorTransform]);
+
+  // Main session lifecycle: issue ticket -> spawn Worker -> transfer fresh OffscreenCanvas
+  useEffect(() => {
+    if (!support.supported) return;
+
+    let cancelled = false;
+    let activeWorker: WebClientWorkerLike | null = null;
+    const myGen = ++sessionGenRef.current;
+    const clipCtrl = clipboardCtrlRef.current;
+
+    // #08 & #12: Cleanly reset per-session UI, permissions, clipboard, and cursor state
+    clipCtrl.reset();
+    cursorCacheRef.current.clear();
+    inputCtrl.releaseAll({ sendToRemote: false });
+
+    const startSession = async () => {
+      setPhase("connecting_signal");
+      setPhaseDetail("Authorizing browser remote desktop session...");
+      setPasswordError(null);
+      setTerminalMessage(null);
+      setPeerInfo(null);
+      setTelemetry(null);
+      setPermissions({ keyboard: true, clipboard: true });
+      setRemoteClipboardText("");
+      setManualClipboardInput("");
+      setClipboardPermissionFallback(false);
+      setClipboardFeedback(null);
+      setClipboardFeedbackIsError(false);
+      activeCursorRef.current = null;
+      remoteCursorPosRef.current = null;
+      setCursorOverlayReady(false);
+
+      let issued: WebClientSessionResponse;
+      try {
+        issued = await issueSession(peerId);
+      } catch (err) {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : "Failed to create Web Client session";
+        setPhase("error");
+        setTerminalMessage(msg);
+        return;
+      }
+
+      if (cancelled) return;
+      setTargetMeta({
+        hostname: issued.target_hostname,
+        platform: issued.target_platform,
+      });
+
+      const canvasEl = canvasRef.current;
+      if (!canvasEl) {
+        setPhase("error");
+        setTerminalMessage("Canvas surface unavailable");
+        return;
+      }
+
+      let offscreen: OffscreenCanvas;
+      try {
+        offscreen = transferCanvas
+          ? transferCanvas(canvasEl)
+          : canvasEl.transferControlToOffscreen();
+      } catch (err) {
+        setPhase("error");
+        setTerminalMessage(
+          err instanceof Error
+            ? err.message
+            : "Failed to initialize OffscreenCanvas for video decoding",
+        );
+        return;
+      }
+
+      let worker: WebClientWorkerLike;
+      try {
+        worker = createWorker();
+      } catch (err) {
+        if (cancelled || sessionGenRef.current !== myGen) return;
+        inputCtrl.releaseAll({ sendToRemote: false });
+        setPhase("error");
+        setTerminalMessage(
+          extractErrorMessage(err, "Failed to start Web Client protocol worker"),
+        );
+        return;
+      }
+      activeWorker = worker;
+      workerRef.current = worker;
+
+      worker.onerror = () => {
+        if (cancelled || sessionGenRef.current !== myGen) return;
+        inputCtrl.releaseAll({ sendToRemote: false });
+        setPhase("error");
+        setTerminalMessage("Web Client protocol worker encountered an unexpected error");
+      };
+
+      worker.onmessage = (ev: MessageEvent<WorkerToMainMessage>) => {
+        if (cancelled || sessionGenRef.current !== myGen) return;
+        const msg = ev.data;
+        switch (msg.type) {
+          case "phase":
+            setPhase(msg.phase);
+            if (msg.detail) setPhaseDetail(msg.detail);
+            if (msg.phase === "disconnected" || msg.phase === "error") {
+              inputCtrl.releaseAll({ sendToRemote: false });
+              setPasswordInput("");
+            }
+            break;
+          case "peer_info":
+            setPeerInfo(msg.peerInfo);
+            setActiveDisplayIdx(msg.peerInfo.currentDisplay);
+            setPasswordInput("");
+            setPasswordError(null);
+            break;
+          case "display_switched":
+            setActiveDisplayIdx(msg.display.display);
+            setPeerInfo((prev) => {
+              if (!prev) return prev;
+              const updatedDisplays = prev.displays.map((d) =>
+                d.index === msg.display.display
+                  ? {
+                      ...d,
+                      // Proto3 omits 0 / false on the wire; host SwitchDisplay carries full
+                      // geometry & cursor mode, so 0 / false must overwrite previous values.
+                      x: msg.display.x ?? 0,
+                      y: msg.display.y ?? 0,
+                      width:
+                        msg.display.width && msg.display.width > 0
+                          ? msg.display.width
+                          : d.width,
+                      height:
+                        msg.display.height && msg.display.height > 0
+                          ? msg.display.height
+                          : d.height,
+                      cursorEmbedded: msg.display.cursorEmbedded ?? false,
+                    }
+                  : d,
+              );
+              return {
+                ...prev,
+                currentDisplay: msg.display.display,
+                displays: updatedDisplays,
+              };
+            });
+            break;
+          case "permissions":
+            if (!msg.permissions.keyboard && phaseRef.current === "connected") {
+              inputCtrl.releaseAll({ sendToRemote: true });
+            }
+            setPermissions(msg.permissions);
+            break;
+          case "clipboard_text":
+            setRemoteClipboardText(msg.text);
+            void clipCtrl.applyRemoteText(msg.text).then((res) => {
+              if (cancelled || sessionGenRef.current !== myGen) return;
+              if (!res.writtenToSystem) {
+                setClipboardPermissionFallback(true);
+              }
+            });
+            break;
+          case "cursor_data": {
+            // #12 / PERF-09: Cache remote cursor bitmap in true LRU order (bounded to 64 entries)
+            // and paint directly onto the persistent cursor <canvas> with zero PNG/Base64 encoding.
+            const shape = makeCachedCursorShape(msg.cursor);
+            if (shape) {
+              const cache = cursorCacheRef.current;
+              if (cache.has(shape.id)) {
+                cache.delete(shape.id);
+              } else if (cache.size >= MAX_CACHED_CURSORS) {
+                const oldestKey = cache.keys().next().value;
+                if (oldestKey !== undefined) cache.delete(oldestKey);
+              }
+              cache.set(shape.id, shape);
+              activeCursorRef.current = shape;
+              paintCursorBitmap(shape);
+              syncCursorTransform();
+              if (remoteCursorPosRef.current) {
+                setCursorOverlayReady((prev) => (prev ? prev : true));
+              }
+            }
+            break;
+          }
+          case "cursor_id": {
+            const cache = cursorCacheRef.current;
+            const found = cache.get(msg.id);
+            if (found) {
+              cache.delete(msg.id);
+              cache.set(msg.id, found);
+              activeCursorRef.current = found;
+              paintCursorBitmap(found);
+              syncCursorTransform();
+              if (remoteCursorPosRef.current) {
+                setCursorOverlayReady((prev) => (prev ? prev : true));
+              }
+            }
+            break;
+          }
+          case "cursor_position":
+            remoteCursorPosRef.current = { x: msg.x, y: msg.y };
+            syncCursorTransform();
+            if (activeCursorRef.current) {
+              setCursorOverlayReady((prev) => (prev ? prev : true));
+            }
+            break;
+          case "telemetry":
+            setTelemetry(msg.telemetry);
+            break;
+          case "password_error":
+            setPasswordError(msg.message);
+            setPasswordInput("");
+            break;
+          case "error":
+            inputCtrl.releaseAll({ sendToRemote: false });
+            setPhase("error");
+            setTerminalMessage(msg.message);
+            setPasswordInput("");
+            break;
+          case "disconnected":
+            inputCtrl.releaseAll({ sendToRemote: false });
+            setPhase("disconnected");
+            setTerminalMessage(msg.reason);
+            setPasswordInput("");
+            break;
+          default:
+            break;
+        }
+      };
+
+      const startPayload: MainToWorkerMessage = {
+        type: "start",
+        params: {
+          wsBaseUrl: resolveWsBaseUrl(),
+          wsSignalPath: issued.ws_signal_path,
+          wsRelayPath: issued.ws_relay_path,
+          wsSignalTicket: issued.ws_signal_ticket,
+          wsRelayTicket: issued.ws_relay_ticket,
+          relayAuthToken: issued.relay_auth_token,
+          serverPublicKey: issued.server_public_key,
+          targetPeerId: issued.target_peer_id,
+          targetPublicKey: issued.target_public_key,
+          myName: myNameRef.current,
+        },
+        canvas: offscreen,
+      };
+      try {
+        worker.postMessage(
+          startPayload,
+          offscreen ? [offscreen as unknown as Transferable] : undefined,
+        );
+        // #08: Sync current View-Only preference immediately to the new Worker
+        if (viewOnlyRef.current) {
+          worker.postMessage({ type: "set_view_only", viewOnly: true });
+        }
+      } catch (err) {
+        if (cancelled || sessionGenRef.current !== myGen) return;
+        worker.onmessage = null;
+        worker.onerror = null;
+        try {
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        if (workerRef.current === worker) {
+          workerRef.current = null;
+        }
+        activeWorker = null;
+        inputCtrl.releaseAll({ sendToRemote: false });
+        setPhase("error");
+        setTerminalMessage(
+          extractErrorMessage(err, "Failed to initialize Web Client worker session"),
+        );
+      }
+    };
+
+    void startSession().catch((err) => {
+      if (cancelled || sessionGenRef.current !== myGen) return;
+      inputCtrl.releaseAll({ sendToRemote: false });
+      setPhase("error");
+      setTerminalMessage(
+        extractErrorMessage(err, "Unexpected error starting Web Client session"),
+      );
+    });
+
+    return () => {
+      cancelled = true;
+      sessionGenRef.current += 1;
+      inputCtrl.releaseAll({ sendToRemote: false });
+      setPasswordInput("");
+      if (activeWorker) {
+        try {
+          activeWorker.postMessage({ type: "disconnect" });
+        } catch {
+          // ignore
+        }
+        activeWorker.onmessage = null;
+        activeWorker.onerror = null;
+        activeWorker.terminate();
+      }
+      if (workerRef.current === activeWorker) {
+        workerRef.current = null;
+      }
+    };
+  }, [
+    peerId,
+    sessionAttempt,
+    support.supported,
+    createWorker,
+    issueSession,
+    transferCanvas,
+    inputCtrl,
+    paintCursorBitmap,
+    syncCursorTransform,
+  ]);
+
+  // Global window listeners: blur/visibility release, window mouseup drag release (#06),
+  // and session-bound focus clipboard sync (#08)
+  useEffect(() => {
+    const releaseIfOnline = () => {
+      const online = phaseRef.current === "connected" && !viewOnlyRef.current;
+      inputCtrl.releaseAll({ sendToRemote: online });
+    };
+
+    const onBlur = () => releaseIfOnline();
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        releaseIfOnline();
+      }
+    };
+    const onWindowMouseUp = (ev: MouseEvent) => {
+      // #06: Release any active drag even if pointer was released on toolbar or outside canvas
+      if (phaseRef.current === "connected" && !viewOnlyRef.current) {
+        inputCtrl.handleWindowMouseUp(ev.button);
+      } else {
+        inputCtrl.releaseAll({ sendToRemote: false });
+      }
+    };
+    const onFocus = () => {
+      if (phaseRef.current !== "connected") return;
+      // #08: Bind async clipboard read to initiating session generation & worker instance
+      const boundGen = sessionGenRef.current;
+      const boundWorker = workerRef.current;
+      if (!boundWorker) return;
+      void clipboardCtrlRef.current
+        .readAndPrepareOutbound({
+          viewOnly: viewOnlyRef.current,
+          remoteClipboardAllowed: permissionsRef.current.clipboard,
+        })
+        .then((res) => {
+          if (
+            sessionGenRef.current !== boundGen ||
+            workerRef.current !== boundWorker ||
+            phaseRef.current !== "connected"
+          ) {
+            return;
+          }
+          if (res.permissionDenied) {
+            setClipboardPermissionFallback(true);
+          } else if (
+            res.text !== null &&
+            clipboardCtrlRef.current.canSendLocalText(res.text, {
+              viewOnly: viewOnlyRef.current,
+              remoteClipboardAllowed: permissionsRef.current.clipboard,
+            }) &&
+            utf8Encoder.encode(res.text).byteLength <= MAX_CLIPBOARD_SEND_UTF8_BYTES
+          ) {
+            boundWorker.postMessage({ type: "clipboard_text", text: res.text });
+            clipboardCtrlRef.current.markSent(res.text);
+          }
+        });
+    };
+    const onFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("mouseup", onWindowMouseUp);
+    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("mouseup", onWindowMouseUp);
+      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+    };
+  }, [inputCtrl]);
+
+  const handleToggleViewOnly = useCallback(() => {
+    setViewOnly((prev) => {
+      const next = !prev;
+      if (next && phaseRef.current === "connected") {
+        inputCtrl.releaseAll({ sendToRemote: true });
+      }
+      workerRef.current?.postMessage({ type: "set_view_only", viewOnly: next });
+      return next;
+    });
+  }, [inputCtrl]);
+
+  const handleSwitchDisplay = useCallback(
+    (displayIndex: number) => {
+      if (phaseRef.current === "connected" && !viewOnlyRef.current) {
+        inputCtrl.releaseAll({ sendToRemote: true });
+      }
+      setActiveDisplayIdx(displayIndex);
+      workerRef.current?.postMessage({ type: "switch_display", display: displayIndex });
+    },
+    [inputCtrl],
+  );
+
+  const handlePasswordSubmit = useCallback(
+    (e: FormEvent) => {
+      e.preventDefault();
+      if (!passwordInput) {
+        setPasswordError("Please enter the host password or request manual approval.");
+        return;
+      }
+      setPasswordError(null);
+      const pw = passwordInput;
+      setPasswordInput("");
+      workerRef.current?.postMessage({
+        type: "submit_password",
+        password: pw,
+        manualApproval: false,
+      });
+    },
+    [passwordInput],
+  );
+
+  const handleRequestManualApproval = useCallback(() => {
+    setPasswordError(null);
+    setPasswordInput("");
+    workerRef.current?.postMessage({
+      type: "submit_password",
+      password: "",
+      manualApproval: true,
+    });
+  }, []);
+
+  const handleDisconnect = useCallback(() => {
+    inputCtrl.releaseAll({ sendToRemote: false });
+    setPasswordInput("");
+    workerRef.current?.postMessage({ type: "disconnect" });
+  }, [inputCtrl]);
+
+  const handleReconnect = useCallback(() => {
+    setSessionAttempt((n) => n + 1);
+  }, []);
+
+  const handleToggleFullscreen = useCallback(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen?.();
+    } else {
+      void el.requestFullscreen?.();
+    }
+  }, []);
+
+  const handleManualSendClipboard = useCallback(() => {
+    if (!canWriteClipboard || !manualClipboardInput) return;
+    // #16: Enforce exact 1 MiB UTF-8 byte ceiling BEFORE posting so oversized text never reports success
+    const byteLen = utf8Encoder.encode(manualClipboardInput).byteLength;
+    if (byteLen > MAX_CLIPBOARD_SEND_UTF8_BYTES) {
+      setClipboardFeedbackIsError(true);
+      setClipboardFeedback(
+        `Clipboard text is ${byteLen.toLocaleString()} bytes, exceeding the 1 MiB limit and was not sent.`,
+      );
+      return;
+    }
+    if (
+      clipboardCtrlRef.current.canSendLocalText(manualClipboardInput, {
+        viewOnly,
+        remoteClipboardAllowed: permissions.clipboard,
+        forceManual: true,
+      }) &&
+      workerRef.current
+    ) {
+      workerRef.current.postMessage({
+        type: "clipboard_text",
+        text: manualClipboardInput,
+      });
+      clipboardCtrlRef.current.markSent(manualClipboardInput);
+      setClipboardFeedbackIsError(false);
+      setClipboardFeedback("Sent to remote clipboard");
+      window.setTimeout(() => setClipboardFeedback(null), 1800);
+    }
+  }, [canWriteClipboard, manualClipboardInput, viewOnly, permissions.clipboard]);
+
+  const handleManualCopyRemote = useCallback(async () => {
+    if (!remoteClipboardText) return;
+    try {
+      await navigator.clipboard.writeText(remoteClipboardText);
+      setClipboardFeedbackIsError(false);
+      setClipboardFeedback("Copied to local clipboard");
+      setClipboardPermissionFallback(false);
+    } catch {
+      setClipboardPermissionFallback(true);
+      setClipboardFeedbackIsError(true);
+      setClipboardFeedback("Browser blocked clipboard write — select text manually below");
+    }
+    window.setTimeout(() => setClipboardFeedback(null), 2500);
+  }, [remoteClipboardText]);
+
+  const computePoint = useCallback(
+    (clientX: number, clientY: number) => {
+      const el = canvasRef.current;
+      if (!el) return null;
+      return mapClientPointToDisplay(
+        clientX,
+        clientY,
+        el.getBoundingClientRect(),
+        activeDisplay,
+        scaleMode,
+      );
+    },
+    [activeDisplay, scaleMode],
+  );
+
+  // Unsupported browser compatibility degradation view (P3-4)
+  if (!support.supported) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-neutral-950 p-6 text-neutral-100">
+        <div
+          role="alert"
+          className="w-full max-w-lg rounded-2xl border border-amber-500/30 bg-neutral-900 p-6 shadow-2xl"
+        >
+          <div className="flex items-center gap-3 text-amber-400">
+            <ShieldAlert className="h-6 w-6 shrink-0" />
+            <h1 className="text-lg font-semibold">
+              Browser Unsupported for Web Remote Desktop
+            </h1>
+          </div>
+          <p className="mt-3 text-sm text-neutral-300">
+            CinderDesk Web Client requires hardware-accelerated WebCodecs video decoding
+            and OffscreenCanvas rendering. Missing browser APIs:{" "}
+            <span className="font-mono text-amber-300">{support.missing.join(", ")}</span>.
+          </p>
+          <div className="mt-4 rounded-xl border border-neutral-800 bg-neutral-950/70 p-3.5 text-xs text-neutral-300">
+            <div className="font-semibold text-neutral-200">Supported Browsers</div>
+            <ul className="mt-1.5 list-disc space-y-1 pl-4">
+              <li>Chrome / Edge 120+</li>
+              <li>Firefox 130+</li>
+              <li>Safari 17.4+ (macOS 14+)</li>
+            </ul>
+          </div>
+          <div className="mt-5 flex justify-end">
+            <button
+              type="button"
+              onClick={onExit}
+              className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-neutral-950 hover:bg-amber-400"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back to Console
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const displayTitle =
+    peerInfo?.hostname || targetMeta.hostname || peerId;
+
+  return (
+    <div
+      ref={rootRef}
+      className="fixed inset-0 flex flex-col bg-neutral-950 text-neutral-100 select-none"
+    >
+      {/* Top Floating Control Bar */}
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-800 bg-neutral-900/95 px-3 py-2 text-xs backdrop-blur">
+        <div className="flex items-center gap-2.5">
+          <button
+            ref={exitButtonRef}
+            type="button"
+            onClick={onExit}
+            aria-label="Back to Console"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 font-medium text-neutral-200 hover:border-amber-500/50 hover:text-white"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Console</span>
+          </button>
+
+          <div className="flex items-center gap-2">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                phase === "connected"
+                  ? "bg-emerald-400"
+                  : phase === "error" || phase === "disconnected"
+                    ? "bg-rose-400"
+                    : "animate-pulse bg-amber-400"
+              }`}
+            />
+            <span className="font-semibold text-white">{displayTitle}</span>
+            <span className="font-mono text-[11px] text-neutral-400">{peerId}</span>
+            {peerInfo?.platform && (
+              <span className="hidden rounded bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-300 sm:inline">
+                {peerInfo.platform}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Display Switcher Pills */}
+        {peerInfo && peerInfo.displays.length > 1 && (
+          <div className="flex items-center gap-1" role="group" aria-label="Remote displays">
+            {peerInfo.displays.map((d) => (
+              <button
+                key={d.index}
+                type="button"
+                onClick={() => handleSwitchDisplay(d.index)}
+                aria-pressed={activeDisplayIdx === d.index}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                  activeDisplayIdx === d.index
+                    ? "bg-amber-500 text-neutral-950"
+                    : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                }`}
+              >
+                <Monitor className="h-3 w-3" />
+                <span>{d.name || `Display ${d.index + 1}`}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Right Controls & Telemetry */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {telemetry && phase === "connected" && (
+            <div
+              data-testid="webclient-telemetry"
+              className="hidden items-center gap-1.5 rounded-md border border-neutral-800 bg-neutral-950 px-2 py-1 font-mono text-[10px] text-neutral-300 lg:flex"
+            >
+              <span>{telemetry.codec || "—"}</span>
+              <span>·</span>
+              <span>
+                {telemetry.width}×{telemetry.height}
+              </span>
+              <span>·</span>
+              <span>{telemetry.fps} fps</span>
+              {telemetry.rttMs !== null && (
+                <>
+                  <span>·</span>
+                  <span>{telemetry.rttMs} ms</span>
+                </>
+              )}
+              <span>·</span>
+              <span>{telemetry.kbps} kbps</span>
+            </div>
+          )}
+
+          {canWriteInput && (
+            <span
+              data-testid="focus-escape-hint"
+              title="Press Ctrl+Shift+` (or Ctrl+Shift+Escape / Alt+Shift+Escape) to release remote keyboard focus back to the toolbar"
+              className="hidden rounded-md border border-neutral-800 bg-neutral-950 px-2 py-1 font-mono text-[10px] text-neutral-400 xl:inline-flex"
+            >
+              Exit focus: Ctrl+Shift+`
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setScaleMode((m) => (m === "fit" ? "actual" : "fit"))}
+            className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50"
+          >
+            {scaleMode === "fit" ? "Fit" : "1:1"}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleViewOnly}
+            aria-pressed={viewOnly}
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium ${
+              viewOnly
+                ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                : "border-neutral-700 bg-neutral-800 text-neutral-200 hover:border-amber-500/50"
+            }`}
+          >
+            {viewOnly ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+            <span>{viewOnly ? "View Only" : "Interactive"}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!canWriteInput}
+            onClick={() => inputCtrl.sendCtrlAltDel()}
+            className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Ctrl+Alt+Del
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setClipboardOpen((v) => !v)}
+            aria-expanded={clipboardOpen}
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium ${
+              clipboardOpen || clipboardPermissionFallback
+                ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                : "border-neutral-700 bg-neutral-800 text-neutral-200 hover:border-amber-500/50"
+            }`}
+          >
+            <ClipboardIcon className="h-3 w-3" />
+            <span>Clipboard</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleFullscreen}
+            aria-label={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
+            className="rounded-md border border-neutral-700 bg-neutral-800 p-1.5 text-neutral-200 hover:border-amber-500/50"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="h-3.5 w-3.5" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5" />
+            )}
+          </button>
+
+          {phase === "connected" && (
+            <button
+              type="button"
+              onClick={handleDisconnect}
+              className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/25"
+            >
+              <Power className="h-3 w-3" />
+              <span>Disconnect</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Permission Restriction Banner */}
+      {phase === "connected" && (!permissions.keyboard || !permissions.clipboard) && (
+        <div className="flex items-center gap-2 border-b border-amber-500/20 bg-amber-500/10 px-3 py-1 text-[11px] text-amber-200">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            Remote host disabled:{" "}
+            {[
+              !permissions.keyboard && "Keyboard/Mouse input",
+              !permissions.clipboard && "Clipboard sync",
+            ]
+              .filter(Boolean)
+              .join(", ")}
+            .
+          </span>
+        </div>
+      )}
+
+      {/* Clipboard Popover Drawer (Manual Copy / Send Fallback) */}
+      {clipboardOpen && (
+        <div
+          role="region"
+          aria-label="Clipboard synchronization"
+          className="border-b border-neutral-800 bg-neutral-900 px-4 py-3 text-xs"
+        >
+          <div className="mx-auto grid max-w-4xl gap-3 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-neutral-300">Remote Clipboard (Text)</span>
+                <button
+                  type="button"
+                  disabled={!remoteClipboardText}
+                  onClick={() => void handleManualCopyRemote()}
+                  className="inline-flex items-center gap-1 rounded border border-neutral-700 bg-neutral-800 px-2 py-0.5 text-[11px] hover:border-amber-500/50 disabled:opacity-40"
+                >
+                  <Copy className="h-3 w-3" />
+                  Copy Locally
+                </button>
+              </div>
+              <textarea
+                readOnly
+                rows={2}
+                value={remoteClipboardText}
+                placeholder="No remote text received yet"
+                className="w-full rounded-lg border border-neutral-700 bg-neutral-950 p-2 font-mono text-[11px] text-neutral-200 select-text"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-neutral-300">Send Text to Remote</span>
+                <button
+                  type="button"
+                  disabled={!canWriteClipboard || !manualClipboardInput}
+                  onClick={handleManualSendClipboard}
+                  className="inline-flex items-center gap-1 rounded bg-amber-500 px-2 py-0.5 text-[11px] font-semibold text-neutral-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Send className="h-3 w-3" />
+                  Send to Remote
+                </button>
+              </div>
+              <textarea
+                rows={2}
+                disabled={!canWriteClipboard}
+                value={manualClipboardInput}
+                onChange={(e) => setManualClipboardInput(e.target.value)}
+                placeholder={
+                  !permissions.clipboard
+                    ? "Clipboard disabled by remote host"
+                    : viewOnly
+                      ? "Disabled in View Only mode"
+                      : "Paste or type text to send to remote clipboard..."
+                }
+                className="w-full rounded-lg border border-neutral-700 bg-neutral-950 p-2 font-mono text-[11px] text-neutral-200 select-text disabled:opacity-50"
+              />
+            </div>
+          </div>
+          {(clipboardPermissionFallback || clipboardFeedback) && (
+            <div
+              role={clipboardFeedbackIsError ? "alert" : "status"}
+              className={`mx-auto mt-2 max-w-4xl text-[11px] ${
+                clipboardFeedbackIsError ? "text-rose-300" : "text-amber-300"
+              }`}
+            >
+              {clipboardFeedback ??
+                "Browser clipboard permission restricted; use the manual Copy / Send controls above."}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main Viewport Canvas Container */}
+      <main
+        className={`relative flex flex-1 items-center justify-center overflow-auto bg-black ${
+          scaleMode === "actual" ? "items-start justify-start" : ""
+        }`}
+      >
+        <div
+          className={`relative ${
+            scaleMode === "fit" ? "h-full w-full" : "inline-block"
+          }`}
+        >
+          {/* Hidden native editable IME & keyboard target so real browsers can start CJK/IME
+              composition while canvas renders the remote video surface (#1 & #5). */}
+          <textarea
+            ref={imeInputRef}
+            data-testid="remote-input-target"
+            aria-label={`Remote desktop keyboard and IME input for ${peerId}. Press Ctrl+Shift+\` (or Ctrl+Alt+Shift+Escape) to move focus back to the toolbar.`}
+            autoCapitalize="off"
+            autoComplete="off"
+            autoCorrect="off"
+            spellCheck={false}
+            tabIndex={0}
+            onBlur={(e) => {
+              // Cancel any in-flight local IME buffer and immediately release held remote keys
+              // whenever focus leaves the remote desktop (including clicking same-page toolbar buttons).
+              e.currentTarget.value = "";
+              if (pendingCompTimerRef.current !== null) {
+                window.clearTimeout(pendingCompTimerRef.current);
+                pendingCompTimerRef.current = null;
+              }
+              pendingCompCommitRef.current = "";
+              lastCompEndAtRef.current = 0;
+              const online =
+                phaseRef.current === "connected" &&
+                !viewOnlyRef.current &&
+                permissionsRef.current.keyboard;
+              inputCtrl.releaseAll({ sendToRemote: online });
+            }}
+            onCompositionStart={() => {
+              if (pendingCompTimerRef.current !== null) {
+                window.clearTimeout(pendingCompTimerRef.current);
+                pendingCompTimerRef.current = null;
+              }
+              pendingCompCommitRef.current = "";
+              if (!canWriteInput) return;
+              inputCtrl.handleCompositionStart();
+            }}
+            onCompositionEnd={(e) => {
+              // R2-P1-09: Deduplicate Safari/WebKit's trailing `input("insertText")` (which can
+              // fire in the next macrotask after microtasks flush) by prefix-stripping the committed
+              // string rather than dropping all input, and record timestamp for WebKit #165004.
+              const committed = e.data;
+              pendingCompCommitRef.current = committed;
+              lastCompEndAtRef.current = performance.now();
+              if (pendingCompTimerRef.current !== null) {
+                window.clearTimeout(pendingCompTimerRef.current);
+              }
+              pendingCompTimerRef.current = window.setTimeout(() => {
+                pendingCompTimerRef.current = null;
+                pendingCompCommitRef.current = "";
+                if (imeInputRef.current && !inputCtrl.isComposing()) {
+                  imeInputRef.current.value = "";
+                }
+              }, 0);
+              if (!canWriteInput) return;
+              inputCtrl.handleCompositionEnd(committed);
+            }}
+            onInput={(e) => {
+              const native = e.nativeEvent as InputEvent | undefined;
+              const isComposingEvent = Boolean(
+                native?.isComposing || inputCtrl.isComposing(),
+              );
+              if (isComposingEvent) {
+                return;
+              }
+              let val = e.currentTarget.value;
+              e.currentTarget.value = "";
+              const pendingCommit = pendingCompCommitRef.current;
+              if (pendingCommit) {
+                pendingCompCommitRef.current = "";
+                if (pendingCompTimerRef.current !== null) {
+                  window.clearTimeout(pendingCompTimerRef.current);
+                  pendingCompTimerRef.current = null;
+                }
+                if (val.startsWith(pendingCommit)) {
+                  val = val.slice(pendingCommit.length);
+                }
+              }
+              if (!canWriteInput || !val) return;
+              const inputType = native?.inputType ?? "";
+              if (
+                inputType === "insertCompositionText" ||
+                inputType === "insertFromComposition"
+              ) {
+                return;
+              }
+              inputCtrl.handleTextInput(val);
+            }}
+            onKeyDown={(e) => {
+              if (!canWriteInput) return;
+              const isComposingEvent = Boolean(
+                e.nativeEvent?.isComposing ||
+                  inputCtrl.isComposing() ||
+                  e.key === "Process" ||
+                  e.keyCode === 229,
+              );
+              if (isComposingEvent) {
+                // Allow browser / OS IME to process candidate keys natively without leaking to remote
+                return;
+              }
+              // R2-P1-09 (WebKit Bug #165004): Safari fires a stray non-composing `keydown("Enter")`
+              // immediately after `compositionend` when confirming IME candidates with Enter.
+              if (
+                e.key === "Enter" &&
+                lastCompEndAtRef.current > 0 &&
+                performance.now() - lastCompEndAtRef.current < 50
+              ) {
+                e.preventDefault();
+                lastCompEndAtRef.current = 0;
+                return;
+              }
+              lastCompEndAtRef.current = 0;
+              // P1-21: Cross-platform local keyboard escape out of remote capture back to toolbar.
+              // `Ctrl+Shift+Backquote` is never intercepted by Windows/macOS/Linux; `Escape` combos
+              // remain supported for muscle memory on platforms that pass them through.
+              const isFocusEscape =
+                (e.code === "Backquote" && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) ||
+                (e.key === "Escape" && e.shiftKey && (e.ctrlKey || e.altKey));
+              if (isFocusEscape) {
+                e.preventDefault();
+                inputCtrl.releaseAll({ sendToRemote: true });
+                exitButtonRef.current?.focus();
+                return;
+              }
+              e.preventDefault();
+              inputCtrl.handleKeyDown({
+                key: e.key,
+                code: e.code,
+                altKey: e.altKey,
+                ctrlKey: e.ctrlKey,
+                shiftKey: e.shiftKey,
+                metaKey: e.metaKey,
+                isComposing: false,
+                keyCode: e.keyCode,
+                getModifierState: (key) => e.nativeEvent.getModifierState(key),
+              });
+            }}
+            onKeyUp={(e) => {
+              if (!canWriteInput) return;
+              const isComposingEvent = Boolean(
+                e.nativeEvent?.isComposing ||
+                  inputCtrl.isComposing() ||
+                  e.key === "Process" ||
+                  e.keyCode === 229,
+              );
+              if (isComposingEvent) {
+                return;
+              }
+              e.preventDefault();
+              inputCtrl.handleKeyUp({
+                key: e.key,
+                code: e.code,
+                altKey: e.altKey,
+                ctrlKey: e.ctrlKey,
+                shiftKey: e.shiftKey,
+                metaKey: e.metaKey,
+                isComposing: false,
+                keyCode: e.keyCode,
+                getModifierState: (key) => e.nativeEvent.getModifierState(key),
+              });
+            }}
+            className="pointer-events-none absolute left-0 top-0 h-6 w-6 resize-none overflow-hidden border-0 bg-transparent p-0 text-transparent caret-transparent opacity-0 outline-none"
+          />
+
+          <canvas
+            key={`${peerId}:${sessionAttempt}`}
+            ref={canvasRef}
+            tabIndex={-1}
+            aria-label={`Remote desktop canvas for ${peerId}`}
+            onFocus={() => {
+              imeInputRef.current?.focus({ preventScroll: true });
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+            onMouseMove={(e) => {
+              if (!canWriteInput) return;
+              const pt = computePoint(e.clientX, e.clientY);
+              if (!pt) return;
+              inputCtrl.handleMouseMove(pt.x, pt.y, extractModifiers(e));
+            }}
+            onMouseDown={(e) => {
+              // Prevent default so clicking the canvas keeps focus on the hidden IME textarea
+              // (preserving held modifiers for Ctrl+Click / Shift+Click) and focuses it if blurred.
+              e.preventDefault();
+              imeInputRef.current?.focus({ preventScroll: true });
+              if (!canWriteInput) return;
+              const pt = computePoint(e.clientX, e.clientY);
+              if (!pt) return;
+              inputCtrl.handleMouseDown(e.button, pt.x, pt.y, extractModifiers(e));
+            }}
+            onMouseUp={(e) => {
+              if (!canWriteInput) return;
+              const pt = computePoint(e.clientX, e.clientY);
+              if (!pt) return;
+              inputCtrl.handleMouseUp(e.button, pt.x, pt.y, extractModifiers(e));
+            }}
+            className={`outline-none ${
+              scaleMode === "fit"
+                ? "h-full w-full object-contain"
+                : "max-w-none"
+            } ${canWriteInput ? "cursor-default" : "cursor-not-allowed"}`}
+          />
+
+          {/* Separate Remote Cursor Overlay (#12 / PERF-09: imperative zero-rerender canvas) */}
+          {phase === "connected" && !activeDisplay.cursorEmbedded && cursorOverlayReady && (
+            <canvas
+              ref={cursorCanvasRef}
+              data-testid="remote-cursor"
+              aria-hidden="true"
+              className="pointer-events-none absolute left-0 top-0 z-10 select-none"
+            />
+          )}
+        </div>
+
+        {/* Connecting / Handshaking Overlay */}
+        {(phase === "connecting_signal" ||
+          phase === "connecting_relay" ||
+          phase === "handshaking_peer") && (
+          <div className="absolute inset-0 flex items-center justify-center bg-neutral-950/85 backdrop-blur-sm">
+            <div className="w-full max-w-sm rounded-2xl border border-neutral-800 bg-neutral-900 p-6 text-center shadow-2xl">
+              <Loader2 className="mx-auto h-8 w-8 animate-spin text-amber-400" />
+              <h2 className="mt-3 text-base font-semibold text-white">
+                Connecting to {displayTitle}
+              </h2>
+              <p className="mt-1.5 text-xs text-neutral-400">{phaseDetail}</p>
+              <button
+                type="button"
+                onClick={onExit}
+                className="mt-5 rounded-lg border border-neutral-700 bg-neutral-800 px-4 py-1.5 text-xs font-medium text-neutral-200 hover:border-amber-500/50"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Password / Manual Approval Modal */}
+        {phase === "awaiting_password" && (
+          <div className="absolute inset-0 flex items-center justify-center bg-neutral-950/85 p-4 backdrop-blur-sm">
+            <form
+              onSubmit={handlePasswordSubmit}
+              className="w-full max-w-md rounded-2xl border border-neutral-800 bg-neutral-900 p-6 shadow-2xl"
+            >
+              <div className="flex items-center gap-2.5 text-amber-400">
+                <KeyRound className="h-5 w-5" />
+                <h2 className="text-base font-semibold text-white">
+                  Host Authentication Required
+                </h2>
+              </div>
+              <p className="mt-1.5 text-xs text-neutral-400">
+                Enter the RustDesk connection password for{" "}
+                <span className="font-mono text-neutral-200">{peerId}</span>, or request
+                manual approval from the remote user.
+              </p>
+
+              {passwordError && (
+                <div
+                  role="alert"
+                  className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+                >
+                  {passwordError}
+                </div>
+              )}
+
+              <label className="mt-4 block text-xs font-medium text-neutral-300">
+                Connection Password
+                <input
+                  type="password"
+                  autoFocus
+                  autoComplete="off"
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="Enter host password"
+                  className="mt-1.5 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-white outline-none focus:border-amber-500 select-text"
+                />
+              </label>
+
+              <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={handleRequestManualApproval}
+                  className="rounded-lg border border-neutral-700 bg-neutral-800 px-3 py-2 text-xs font-medium text-neutral-200 hover:border-amber-500/50"
+                >
+                  Request Host Approval
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onExit}
+                    className="rounded-lg border border-neutral-700 bg-neutral-800 px-3 py-2 text-xs font-medium text-neutral-300 hover:text-white"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-neutral-950 hover:bg-amber-400"
+                  >
+                    Connect
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {/* Waiting for Manual Host Approval */}
+        {phase === "awaiting_approval" && (
+          <div className="absolute inset-0 flex items-center justify-center bg-neutral-950/85 p-4 backdrop-blur-sm">
+            <div className="w-full max-w-sm rounded-2xl border border-neutral-800 bg-neutral-900 p-6 text-center shadow-2xl">
+              <Loader2 className="mx-auto h-8 w-8 animate-spin text-amber-400" />
+              <h2 className="mt-3 text-base font-semibold text-white">
+                Waiting for Host Approval
+              </h2>
+              <p className="mt-1.5 text-xs text-neutral-400">
+                A connection request (without password) was sent to{" "}
+                <span className="font-mono text-neutral-200">{peerId}</span>. Please accept
+                on the remote desktop.
+              </p>
+              <button
+                type="button"
+                onClick={onExit}
+                className="mt-5 rounded-lg border border-neutral-700 bg-neutral-800 px-4 py-1.5 text-xs font-medium text-neutral-200 hover:border-amber-500/50"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Disconnected / Error Overlay */}
+        {(phase === "error" || phase === "disconnected") && (
+          <div className="absolute inset-0 flex items-center justify-center bg-neutral-950/85 p-4 backdrop-blur-sm">
+            <div
+              role={phase === "error" ? "alert" : "status"}
+              className="w-full max-w-md rounded-2xl border border-neutral-800 bg-neutral-900 p-6 shadow-2xl"
+            >
+              <div
+                className={`flex items-center gap-2.5 ${
+                  phase === "error" ? "text-rose-400" : "text-neutral-300"
+                }`}
+              >
+                <AlertTriangle className="h-5 w-5 shrink-0" />
+                <h2 className="text-base font-semibold text-white">
+                  {phase === "error" ? "Connection Error" : "Session Disconnected"}
+                </h2>
+              </div>
+              <p className="mt-2 text-xs text-neutral-300">
+                {terminalMessage || phaseDetail}
+              </p>
+              <div className="mt-5 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={onExit}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-3.5 py-2 text-xs font-medium text-neutral-200 hover:border-amber-500/50"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  Back to Console
+                </button>
+                <button
+                  type="button"
+                  onClick={handleReconnect}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-neutral-950 hover:bg-amber-400"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Reconnect
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

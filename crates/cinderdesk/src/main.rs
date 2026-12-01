@@ -98,9 +98,14 @@ enum Command {
         #[arg(long, env = "CINDER_API_PORT", default_value_t = 21114)]
         api_port: u16,
 
-        /// Comma-separated reverse-proxy IPs trusted to supply X-Forwarded-For / X-Real-IP / X-Forwarded-Proto
-        #[arg(long, env = "CINDER_TRUSTED_PROXIES", value_delimiter = ',')]
-        trusted_proxies: Vec<IpAddr>,
+        /// Comma-separated reverse-proxy IPs or CIDRs trusted to supply X-Forwarded-For / X-Real-IP / X-Forwarded-Proto
+        #[arg(
+            long,
+            env = "CINDER_TRUSTED_PROXIES",
+            default_value = "127.0.0.1,::1",
+            value_delimiter = ','
+        )]
+        trusted_proxies: Vec<String>,
 
         /// Allow non-Secure admin refresh cookies over plain HTTP (LAN/dev only; never use on public internet)
         #[arg(long, env = "CINDER_ALLOW_INSECURE_COOKIES", default_value_t = false)]
@@ -169,6 +174,12 @@ enum Command {
 
     /// Run database schema migrations and exit
     Migrate {
+        #[command(flatten)]
+        storage: StorageArgs,
+    },
+
+    /// Convert any remaining legacy AEAD TOTP recovery codes into salted one-way Argon2id hashes
+    MigrateRecoveryCodes {
         #[command(flatten)]
         storage: StorageArgs,
     },
@@ -333,22 +344,46 @@ async fn open_and_migrate_store(
     storage: &StorageArgs,
 ) -> Result<(Store, MasterKey), Box<dyn std::error::Error>> {
     let db_url = storage.resolved_database_url();
-    // F06: For SQLite, refuse to silently generate a fresh master key if an existing non-empty DB exists.
-    // For PostgreSQL, allow auto-gen only if master.key is absent and DB has no existing canary (verified below).
-    let existing_sqlite_db = if storage.is_postgres() {
-        false
+    let master_key_env = storage
+        .master_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let master_file = storage.data_dir.join("master.key");
+
+    // F06: Refuse to silently generate a fresh master key if an existing DB already exists.
+    // For SQLite check file size (stripping `?mode=rwc` query suffixes); for PostgreSQL, when no
+    // key is supplied and `master.key` does not exist yet, run a read-only canary probe first.
+    let existing_db_has_state = if storage.is_postgres() {
+        if master_key_env.is_none() && !master_file.is_file() {
+            match Store::verify_master_key_canary_readonly(&db_url, None).await {
+                Ok(cinder_store::CanaryCheckStatus::Uninitialized) => false,
+                Ok(cinder_store::CanaryCheckStatus::MissingMasterKey)
+                | Ok(cinder_store::CanaryCheckStatus::Mismatch(_)) => true,
+                Ok(cinder_store::CanaryCheckStatus::Verified) => false,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to probe PostgreSQL master-key canary before auto-generating master.key: {err}"
+                    )
+                    .into());
+                }
+            }
+        } else {
+            false
+        }
     } else {
-        let p = db_url
+        let stripped = db_url
             .strip_prefix("sqlite://")
             .or_else(|| db_url.strip_prefix("sqlite:"))
             .unwrap_or(&db_url);
+        let p = stripped.split_once('?').map_or(stripped, |(path, _)| path);
         std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)
     };
 
     let (master_key, generated) = MasterKey::load_or_generate_checked(
-        storage.master_key.as_deref(),
+        master_key_env,
         &storage.data_dir,
-        !existing_sqlite_db,
+        !existing_db_has_state,
     )?;
     if generated {
         let key_path = storage.data_dir.join("master.key");
@@ -374,23 +409,25 @@ async fn flush_completed_sessions(hub: &RuntimeHub, store: &Store) -> Result<usi
     if pending.is_empty() {
         return Ok(0);
     }
+    const SESSION_FLUSH_CHUNK: usize = 500;
     let mut persisted = 0usize;
     let mut first_err: Option<String> = None;
-    for session in &pending {
-        match store.record_completed_relay_session(session).await {
+    for chunk in pending.chunks(SESSION_FLUSH_CHUNK) {
+        match store.record_completed_relay_sessions_batch(chunk).await {
             Ok(()) => {
-                hub.ack_completed_session(session.session_id);
-                persisted += 1;
+                let acked_ids: std::collections::HashSet<cinder_core::SessionId> =
+                    chunk.iter().map(|s| s.session_id).collect();
+                hub.ack_completed_sessions_batch(&acked_ids);
+                persisted += chunk.len();
             }
             Err(err) => {
                 warn!(
                     error = %err,
-                    session_id = %session.session_id,
-                    "failed to persist completed relay session audit (retaining in queue for retry)"
+                    chunk_len = chunk.len(),
+                    "failed to persist completed relay session audit batch (retaining in queue for retry)"
                 );
-                if first_err.is_none() {
-                    first_err = Some(err.to_string());
-                }
+                first_err = Some(err.to_string());
+                break;
             }
         }
     }
@@ -407,6 +444,49 @@ async fn flush_completed_sessions(hub: &RuntimeHub, store: &Store) -> Result<usi
 }
 
 /// Formats a `host:port` endpoint string, bracketing bare IPv6 literals (M2-12).
+struct LiveWsTransportBridge<P: cinder_core::PeerStore, A: cinder_core::AdmissionHook> {
+    signal_state: Arc<cinder_signal::SignalState<P, A>>,
+    relay_state: Arc<cinder_relay::RelayState>,
+}
+
+impl<P: cinder_core::PeerStore, A: cinder_core::AdmissionHook> cinder_core::WsTransportBridge
+    for LiveWsTransportBridge<P, A>
+{
+    fn handle_ws_signal<'a>(
+        &'a self,
+        stream: Box<dyn cinder_core::WsBoxedStream>,
+        ctx: cinder_core::WsSignalSessionContext,
+        shutdown: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), cinder_core::CoreError>> + Send + 'a>,
+    > {
+        let signal_state = Arc::clone(&self.signal_state);
+        Box::pin(async move {
+            cinder_signal::handle_ws_signal_stream(signal_state, stream, ctx, shutdown)
+                .await
+                .map_err(|e| cinder_core::CoreError::KeyIo(std::io::Error::other(e.to_string())))
+        })
+    }
+
+    fn handle_ws_relay<'a>(
+        &'a self,
+        stream: Box<dyn cinder_core::WsBoxedStream>,
+        ctx: cinder_core::WsRelaySessionContext,
+        frame_limit: cinder_core::WsFrameLimitSwitch,
+        shutdown: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), cinder_core::CoreError>> + Send + 'a>,
+    > {
+        let relay_state = Arc::clone(&self.relay_state);
+        Box::pin(async move {
+            relay_state
+                .handle_ws_stream(stream, ctx, frame_limit, shutdown)
+                .await
+                .map_err(|e| cinder_core::CoreError::KeyIo(std::io::Error::other(e.to_string())))
+        })
+    }
+}
+
 fn format_host_port(host: &str, port: u16) -> String {
     let trimmed = host.trim();
     if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -419,17 +499,24 @@ fn format_host_port(host: &str, port: u16) -> String {
 }
 
 /// Normalizes `--public-host` / `CINDER_PUBLIC_HOST` and `--relay-servers` / `CINDER_RELAY_SERVERS`
-/// so explicit empty strings (e.g. Compose `${CINDER_PUBLIC_HOST:-}`) never synthesize `:21117` (N12).
-fn resolve_public_host_and_relays(
+/// so explicit empty strings (e.g. Compose `${CINDER_PUBLIC_HOST:-}`) never synthesize `:21117` (N12),
+/// and falls back to the host component of `CINDER_PUBLIC_WEB_URL` when both are unset (R2-P0-01).
+fn resolve_public_host_and_relays_with_web_url(
     public_host: Option<String>,
     relay_servers: Vec<String>,
     relay_port: u16,
+    public_web_url: Option<&str>,
 ) -> (Option<String>, Vec<String>) {
     let normalized_public_host = public_host
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            public_web_url
+                .and_then(|u| url::Url::parse(u).ok())
+                .and_then(|parsed| parsed.host_str().map(ToOwned::to_owned))
+        });
     let normalized_relays: Vec<String> = relay_servers
         .into_iter()
         .map(|s| s.trim().to_owned())
@@ -443,6 +530,15 @@ fn resolve_public_host_and_relays(
         Vec::new()
     };
     (normalized_public_host, effective_relays)
+}
+
+#[cfg(test)]
+fn resolve_public_host_and_relays(
+    public_host: Option<String>,
+    relay_servers: Vec<String>,
+    relay_port: u16,
+) -> (Option<String>, Vec<String>) {
+    resolve_public_host_and_relays_with_web_url(public_host, relay_servers, relay_port, None)
 }
 
 async fn flush_runtime_state(hub: &RuntimeHub, store: &Store) -> Result<(), String> {
@@ -522,6 +618,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
+        Command::MigrateRecoveryCodes { storage } => {
+            let (store, _key) = open_and_migrate_store(&storage).await?;
+            let count = store.migrate_legacy_recovery_codes().await?;
+            println!(
+                "Migrated legacy TOTP recovery codes for {count} user(s) ({} engine).",
+                store.engine_name()
+            );
+            store.close().await;
+            Ok(())
+        }
+
         Command::Doctor {
             storage,
             bind_ip,
@@ -570,7 +677,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     display_name,
                 },
         } => {
-            let plain_password = read_cli_password(password, password_stdin, "Password")?;
+            let plain_password = read_cli_password(password, password_stdin, "Password").await?;
             let (store, _key) = open_and_migrate_store(&storage).await?;
             if must_change_password {
                 validate_temporary_password(&plain_password, Some(&username))?;
@@ -628,7 +735,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     must_change_password,
                 },
         } => {
-            let plain_password = read_cli_password(password, password_stdin, "New password")?;
+            let plain_password =
+                read_cli_password(password, password_stdin, "New password").await?;
             let (store, _key) = open_and_migrate_store(&storage).await?;
             let target = store
                 .get_user_by_username(&username)
@@ -827,8 +935,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            let (public_host, effective_relays) =
-                resolve_public_host_and_relays(public_host, relay_servers, relay_port);
+            let (public_host, effective_relays) = resolve_public_host_and_relays_with_web_url(
+                public_host,
+                relay_servers,
+                relay_port,
+                validated_public_web_url.as_deref(),
+            );
+            if effective_relays.is_empty() && !bind_ip.is_loopback() {
+                warn!(
+                    relay_port,
+                    "neither CINDER_PUBLIC_HOST, CINDER_RELAY_SERVERS, nor CINDER_PUBLIC_WEB_URL is configured; falling back to per-connection server socket IP for relay selection (set CINDER_PUBLIC_HOST when running behind NAT or Docker port-mapping)"
+                );
+            }
 
             let setup_info = ServerSetupInfo {
                 public_host: public_host.clone(),
@@ -845,6 +963,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 bind_ip,
                 nat_port,
                 rendezvous_port,
+                relay_port,
                 relay_servers: effective_relays,
                 always_use_relay,
                 ..SignalConfig::default()
@@ -856,6 +975,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 arrival_grace: Duration::from_millis(relay_arrival_grace_ms),
                 ..RelayConfig::default()
             };
+            // R2-P1-05: Ignore empty segments so `CINDER_TRUSTED_PROXIES=""` cleanly disables
+            // forwarded-header trust instead of failing CLI parsing on startup.
+            let trusted_proxies: Vec<cinder_core::TrustedProxyNet> = trusted_proxies
+                .into_iter()
+                .map(|raw| raw.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    s.parse::<cinder_core::TrustedProxyNet>().map_err(|e| {
+                        format!("invalid --trusted-proxies / CINDER_TRUSTED_PROXIES entry: {e}")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
             let api_cfg = ApiConfig {
                 bind_ip: api_bind_ip,
                 api_port,
@@ -896,6 +1028,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let peer_store = Arc::new(store.clone());
             let admission = Arc::new(cinder_store::PolicyAdmissionHook::new(store.clone()));
             let shutdown = CancellationToken::new();
+            // R2-P0-03: Dedicated token for PostgreSQL leader-lock loss, strictly separate from
+            // `shutdown` so `flush`/`pruner` cannot race ahead of lock-loss detection in `select!`.
+            let pg_lock_lost = CancellationToken::new();
             // N07: Separate planned lock-release token so graceful shutdown keeps the PG leader
             // lock until Phase A drain and Phase B final persistence flush complete.
             let pg_lock_release = CancellationToken::new();
@@ -907,7 +1042,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let pg_lock_handle = pg_leader_lock
-                .map(|lock| lock.spawn_monitor(shutdown.clone(), pg_lock_release.clone()));
+                .map(|lock| lock.spawn_monitor(pg_lock_lost.clone(), pg_lock_release.clone()));
 
             let metrics_handle = if let Some(handle) = prom_handle {
                 let metrics_server = MetricsServer::bind(&metrics_cfg, handle).await?;
@@ -924,9 +1059,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Arc::clone(&admission),
             )
             .await?;
-            let relay_server =
-                RelayServer::bind_with_admission(relay_cfg, keys, Arc::clone(&hub), admission)
-                    .await?;
+            let relay_admission: Arc<dyn cinder_core::RelayAdmissionGate> =
+                Arc::clone(&admission) as Arc<dyn cinder_core::RelayAdmissionGate>;
+            let relay_server = RelayServer::bind_with_admission(
+                relay_cfg,
+                keys,
+                Arc::clone(&hub),
+                relay_admission,
+            )
+            .await?;
+            let ws_bridge = Arc::new(LiveWsTransportBridge {
+                signal_state: Arc::clone(signal_server.state()),
+                relay_state: Arc::clone(relay_server.state()),
+            });
             let api_state = ApiState::new(
                 api_cfg,
                 store.clone(),
@@ -935,7 +1080,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 presence_ttl,
                 setup_info,
                 shutdown.clone(),
-            );
+            )
+            .with_ws_bridge(ws_bridge);
             let api_server = ApiServer::bind(api_state).await?;
 
             let sig_handle = tokio::spawn(signal_server.run(shutdown.clone()));
@@ -988,6 +1134,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
 
+            let flush_admission = Arc::clone(&admission);
             let flush_handle = tokio::spawn(async move {
                 let mut flush_ticker = tokio::time::interval(PRESENCE_FLUSH_INTERVAL);
                 flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -997,6 +1144,55 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ttl_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ttl_ticker.tick().await;
 
+                // P1-03 + R2-P0-04: Periodically revalidate ALL active relay sessions (both
+                // authenticated and anonymous) every 30s and on `policy_epoch` bumps. Uses
+                // `revalidate_active_session` which distinguishes definitive policy denials from
+                // transient DB errors so a brief DB hiccup never mass-disconnects the fleet.
+                let mut reval_ticker = tokio::time::interval(Duration::from_secs(30));
+                reval_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                reval_ticker.tick().await;
+                let mut last_reval_epoch = flush_hub.policy_epoch();
+
+                let revalidate_active =
+                    |hub_ref: Arc<RuntimeHub>,
+                     adm_ref: Arc<cinder_store::PolicyAdmissionHook>,
+                     stop_ref: CancellationToken| async move {
+                        if hub_ref.active_session_count() == 0 {
+                            return true;
+                        }
+                        for session in hub_ref.active_sessions() {
+                            if stop_ref.is_cancelled() {
+                                return false;
+                            }
+                            let req = cinder_core::RevalidationRequest {
+                                target_peer_id: session.target_peer_id.clone(),
+                                target_binding: session.target_binding.clone(),
+                                verified_caller: session.verified_caller.clone(),
+                            };
+                            match adm_ref.revalidate_active_session(&req).await {
+                                Ok(cinder_core::AdmissionDecision::Allow { .. }) => {}
+                                Ok(cinder_core::AdmissionDecision::Deny { reason }) => {
+                                    info!(
+                                        session_id = %session.session_id,
+                                        target_peer_id = %session.target_peer_id,
+                                        reason = %reason,
+                                        "disconnecting active relay session after policy/authz revalidation denial"
+                                    );
+                                    session.cancel.cancel();
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        error = %err,
+                                        target_peer_id = %session.target_peer_id,
+                                        "active session revalidation skipped due to transient store error; preserving active sessions and retrying on next tick"
+                                    );
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    };
+
                 loop {
                     tokio::select! {
                         () = flush_shutdown.cancelled() => break,
@@ -1005,6 +1201,29 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         _ = ttl_ticker.tick() => {
                             let _ = flush_hub.expire_stale_peers(presence_ttl);
+                            let cur_epoch = flush_hub.policy_epoch();
+                            if cur_epoch != last_reval_epoch
+                                && revalidate_active(
+                                    Arc::clone(&flush_hub),
+                                    Arc::clone(&flush_admission),
+                                    flush_shutdown.clone(),
+                                )
+                                .await
+                            {
+                                last_reval_epoch = cur_epoch;
+                            }
+                        }
+                        _ = reval_ticker.tick() => {
+                            let cur_epoch = flush_hub.policy_epoch();
+                            if revalidate_active(
+                                Arc::clone(&flush_hub),
+                                Arc::clone(&flush_admission),
+                                flush_shutdown.clone(),
+                            )
+                            .await
+                            {
+                                last_reval_epoch = cur_epoch;
+                            }
                         }
                         _ = flush_ticker.tick() => {
                             let _ = flush_runtime_state(&flush_hub, &flush_store).await;
@@ -1013,15 +1232,73 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
 
-            let triggered_by_lock_loss = tokio::select! {
+            // P1-01: Supervise ALL critical background task handles alongside SIGINT/SIGTERM
+            // so a listener or monitor crash triggers immediate fail-closed shutdown instead
+            // of leaving a zombie primary node holding the PostgreSQL leader lock.
+            async fn await_supervised_handle<T>(
+                slot: &mut Option<tokio::task::JoinHandle<T>>,
+            ) -> Result<T, tokio::task::JoinError> {
+                match slot.as_mut() {
+                    Some(h) => {
+                        let res = h.await;
+                        *slot = None;
+                        res
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+
+            let mut sig_slot = Some(sig_handle);
+            let mut rel_slot = Some(rel_handle);
+            let mut api_slot = Some(api_handle);
+            let mut flush_slot = Some(flush_handle);
+            let mut pruner_slot = Some(pruner_handle);
+            let mut metrics_slot = metrics_handle;
+            let mut pg_lock_slot = pg_lock_handle;
+            let mut early_exit_err: Option<String> = None;
+
+            let select_lock_loss = tokio::select! {
+                biased;
+                () = pg_lock_lost.cancelled() => true,
+                res = await_supervised_handle(&mut pg_lock_slot) => {
+                    early_exit_err = Some(format!("pg leader lock monitor exited unexpectedly: {res:?}"));
+                    true
+                }
                 () = wait_for_shutdown_signal() => false,
-                () = shutdown.cancelled() => true,
+                () = shutdown.cancelled() => false,
+                res = await_supervised_handle(&mut sig_slot) => {
+                    early_exit_err = Some(format!("signal server exited unexpectedly: {res:?}"));
+                    false
+                }
+                res = await_supervised_handle(&mut rel_slot) => {
+                    early_exit_err = Some(format!("relay server exited unexpectedly: {res:?}"));
+                    false
+                }
+                res = await_supervised_handle(&mut api_slot) => {
+                    early_exit_err = Some(format!("api server exited unexpectedly: {res:?}"));
+                    false
+                }
+                res = await_supervised_handle(&mut metrics_slot) => {
+                    early_exit_err = Some(format!("metrics server exited unexpectedly: {res:?}"));
+                    false
+                }
+                res = await_supervised_handle(&mut flush_slot) => {
+                    early_exit_err = Some(format!("runtime flush task exited unexpectedly: {res:?}"));
+                    false
+                }
+                res = await_supervised_handle(&mut pruner_slot) => {
+                    early_exit_err = Some(format!("pruner task exited unexpectedly: {res:?}"));
+                    false
+                }
             };
+            let triggered_by_lock_loss = select_lock_loss || pg_lock_lost.is_cancelled();
 
             if triggered_by_lock_loss {
                 error!(
                     "shutdown triggered fail-closed by PostgreSQL leader lock loss; stopping ingress and aborting relays immediately"
                 );
+            } else if let Some(ref reason) = early_exit_err {
+                error!(reason = %reason, "critical background task failed; initiating fail-closed shutdown");
             } else {
                 info!(
                     "shutdown signal received: Phase A stopping ingress and aborting active relays"
@@ -1030,20 +1307,21 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             shutdown.cancel();
 
             let checkpoint_budget = ShutdownBudgets::PRODUCTION.phase_b_checkpoint;
-            run_shutdown_sequence(
+            let shutdown_res = run_shutdown_sequence_with_lock_fence(
                 ShutdownTasks {
-                    signal: sig_handle,
-                    relay: rel_handle,
-                    api: api_handle,
-                    flush: flush_handle,
-                    pruner: pruner_handle,
-                    metrics: metrics_handle,
+                    signal: sig_slot.unwrap_or_else(|| tokio::spawn(async { Ok(()) })),
+                    relay: rel_slot.unwrap_or_else(|| tokio::spawn(async { Ok(()) })),
+                    api: api_slot.unwrap_or_else(|| tokio::spawn(async { Ok(()) })),
+                    flush: flush_slot.unwrap_or_else(|| tokio::spawn(async {})),
+                    pruner: pruner_slot.unwrap_or_else(|| tokio::spawn(async {})),
+                    metrics: metrics_slot,
                 },
                 ShutdownBudgets::PRODUCTION,
                 triggered_by_lock_loss,
+                Some(&pg_lock_lost),
                 Arc::clone(&hub),
                 pg_lock_release,
-                pg_lock_handle,
+                pg_lock_slot,
                 || flush_runtime_state(&hub, &store),
                 || async {
                     let mut report = StorageFinalizeReport::default();
@@ -1082,7 +1360,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     store.close().await;
                 },
             )
-            .await
+            .await;
+            shutdown_res?;
+            if let Some(reason) = early_exit_err {
+                return Err(reason.into());
+            }
+            Ok(())
         }
     }
 }
@@ -1138,6 +1421,7 @@ async fn await_handle_once<T>(
     Some(res)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_shutdown_sequence<
     E1,
@@ -1173,12 +1457,113 @@ where
     FClose: FnOnce() -> FutClose,
     FutClose: std::future::Future<Output = ()>,
 {
+    run_shutdown_sequence_with_lock_fence(
+        tasks,
+        budgets,
+        triggered_by_lock_loss,
+        None,
+        hub,
+        pg_lock_release,
+        pg_lock_handle,
+        flush_fn,
+        checkpoint_fn,
+        close_fn,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_shutdown_sequence_with_lock_fence<
+    E1,
+    E2,
+    E3,
+    E4,
+    FFlush,
+    FutFlush,
+    FCheckpoint,
+    FutCheckpoint,
+    FClose,
+    FutClose,
+>(
+    tasks: ShutdownTasks<E1, E2, E3, E4>,
+    budgets: ShutdownBudgets,
+    triggered_by_lock_loss: bool,
+    pg_lock_lost: Option<&CancellationToken>,
+    hub: Arc<RuntimeHub>,
+    pg_lock_release: CancellationToken,
+    pg_lock_handle: Option<tokio::task::JoinHandle<PgLockMonitorOutcome>>,
+    flush_fn: FFlush,
+    checkpoint_fn: FCheckpoint,
+    close_fn: FClose,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    E1: std::fmt::Debug,
+    E2: std::fmt::Debug,
+    E3: std::fmt::Debug,
+    E4: std::fmt::Debug,
+    FFlush: FnOnce() -> FutFlush,
+    FutFlush: std::future::Future<Output = Result<(), String>>,
+    FCheckpoint: FnOnce() -> FutCheckpoint,
+    FutCheckpoint: std::future::Future<Output = StorageFinalizeReport>,
+    FClose: FnOnce() -> FutClose,
+    FutClose: std::future::Future<Output = ()>,
+{
     let mut sig_slot = Some(tasks.signal);
     let mut rel_slot = Some(tasks.relay);
     let mut api_slot = Some(tasks.api);
     let mut flush_slot = Some(tasks.flush);
     let mut pruner_slot = Some(tasks.pruner);
     let mut metrics_slot = tasks.metrics;
+
+    // P0-04 + R2-P0-03 Fencing: When this node has already lost the PostgreSQL leader advisory lock,
+    // a promoted standby may already own writes. Immediately freeze in-memory presence writes,
+    // abort all Phase A tasks without waiting for slow drain, skip Phase B DB flushes and
+    // checkpoints entirely, close the pool promptly, and exit fail-closed (non-zero).
+    if triggered_by_lock_loss || pg_lock_lost.is_some_and(CancellationToken::is_cancelled) {
+        hub.freeze_presence_writes();
+        for slot in [
+            sig_slot.as_ref().map(|h| h.abort_handle()),
+            rel_slot.as_ref().map(|h| h.abort_handle()),
+            api_slot.as_ref().map(|h| h.abort_handle()),
+            flush_slot.as_ref().map(|h| h.abort_handle()),
+            pruner_slot.as_ref().map(|h| h.abort_handle()),
+            metrics_slot.as_ref().map(|h| h.abort_handle()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            slot.abort();
+        }
+        let _ = tokio::time::timeout(budgets.abort_grace, async {
+            let _ = tokio::join!(
+                await_handle_once(&mut sig_slot),
+                await_handle_once(&mut rel_slot),
+                await_handle_once(&mut api_slot),
+                await_handle_once(&mut flush_slot),
+                await_handle_once(&mut pruner_slot),
+                await_handle_once(&mut metrics_slot),
+            );
+        })
+        .await;
+        let dropped_audits = hub.pending_completed_sessions().len();
+        let dropped_presence = hub.dirty_presence_len();
+        warn!(
+            dropped_audits,
+            dropped_presence,
+            "P0-04 fencing: PostgreSQL leader lock lost; skipping Phase B DB flush/checkpoint and closing pool fail-closed"
+        );
+        let fence_close_budget = budgets.phase_b_finalize.min(Duration::from_millis(500));
+        if tokio::time::timeout(fence_close_budget, close_fn())
+            .await
+            .is_err()
+        {
+            warn!(
+                budget = ?fence_close_budget,
+                "storage pool close timed out during fail-closed lock-loss exit"
+            );
+        }
+        return Err("exiting fail-closed due to PostgreSQL leader lock loss".into());
+    }
 
     let mut phase_a_incomplete = false;
     match tokio::time::timeout(budgets.phase_a, async {
@@ -1263,6 +1648,29 @@ where
     // R05: Freeze RuntimeHub presence writes BEFORE Phase B final drain so no late in-flight
     // signaling handler can enqueue new dirty presence updates after final persistence starts.
     hub.freeze_presence_writes();
+
+    // R2-P0-03: Re-check PostgreSQL leader lock status AFTER Phase A drain and BEFORE executing
+    // Phase B `flush_fn()`. If leadership was lost during graceful drain, fence all DB writes.
+    if pg_lock_lost.is_some_and(CancellationToken::is_cancelled) {
+        let dropped_audits = hub.pending_completed_sessions().len();
+        let dropped_presence = hub.dirty_presence_len();
+        warn!(
+            dropped_audits,
+            dropped_presence,
+            "R2-P0-03 fencing: PostgreSQL leader lock lost during Phase A drain; skipping Phase B DB flush/checkpoint fail-closed"
+        );
+        let fence_close_budget = budgets.phase_b_finalize.min(Duration::from_millis(500));
+        if tokio::time::timeout(fence_close_budget, close_fn())
+            .await
+            .is_err()
+        {
+            warn!(
+                budget = ?fence_close_budget,
+                "storage pool close timed out during fail-closed lock-loss exit"
+            );
+        }
+        return Err("exiting fail-closed due to PostgreSQL leader lock loss".into());
+    }
 
     // Phase B (#8 / #8-B): Share a single overall `phase_b_total` deadline across final
     // persistence flush, bounded WAL checkpoint, DB pool close, and PG lock release so
@@ -1444,7 +1852,7 @@ where
     }
 }
 
-fn read_cli_password(
+async fn read_cli_password(
     flag: Option<String>,
     from_stdin: bool,
     prompt_label: &str,
@@ -1475,7 +1883,7 @@ fn read_cli_password(
     stderr.flush()?;
 
     // Disable TTY echo using standard POSIX `stty` (zero `unsafe` code, zero extra crates),
-    // ensuring echo is restored via RAII Drop guard even on error.
+    // ensuring echo is restored via RAII Drop guard even on error or Ctrl-C.
     #[cfg(unix)]
     struct EchoRestoreGuard {
         disabled: bool,
@@ -1502,8 +1910,20 @@ fn read_cli_password(
         EchoRestoreGuard { disabled: ok }
     };
 
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    let read_task = tokio::task::spawn_blocking(|| -> Result<String, std::io::Error> {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        Ok(line)
+    });
+    let mut line = tokio::select! {
+        res = read_task => res.map_err(|e| format!("password prompt task failed: {e}"))??,
+        _ = tokio::signal::ctrl_c() => {
+            #[cfg(unix)]
+            drop(_guard);
+            let _ = writeln!(stderr);
+            return Err("password prompt interrupted by Ctrl-C".into());
+        }
+    };
     #[cfg(unix)]
     drop(_guard);
     writeln!(stderr)?;
@@ -2524,5 +2944,90 @@ mod tests {
             err.to_string().contains("persistence flush timed out"),
             "#8-B: unexpected error attribution: {err}"
         );
+    }
+
+    /// P0-04: When shutdown is triggered by PostgreSQL leader lock loss, the fenced node MUST
+    /// immediately freeze writes, abort Phase A tasks without waiting for slow drain, NEVER run
+    /// Phase B DB flush or checkpoint, close the DB pool promptly, and return non-zero error.
+    #[tokio::test]
+    async fn p0_04_lock_loss_shutdown_skips_phase_b_writes_and_exits_fast() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let hub = Arc::new(RuntimeHub::new());
+        let pg_lock_release = CancellationToken::new();
+        let flush_called = Arc::new(AtomicBool::new(false));
+        let checkpoint_called = Arc::new(AtomicBool::new(false));
+        let close_called = Arc::new(AtomicBool::new(false));
+
+        let flush_flag = Arc::clone(&flush_called);
+        let cp_flag = Arc::clone(&checkpoint_called);
+        let close_flag = Arc::clone(&close_called);
+
+        let started = std::time::Instant::now();
+        let err = run_shutdown_sequence(
+            ShutdownTasks {
+                signal: tokio::spawn(async {
+                    std::future::pending::<Result<(), &'static str>>().await
+                }),
+                relay: tokio::spawn(async {
+                    std::future::pending::<Result<(), &'static str>>().await
+                }),
+                api: tokio::spawn(async {
+                    std::future::pending::<Result<(), &'static str>>().await
+                }),
+                flush: tokio::spawn(async { std::future::pending::<()>().await }),
+                pruner: tokio::spawn(async { std::future::pending::<()>().await }),
+                metrics: None::<tokio::task::JoinHandle<Result<(), &'static str>>>,
+            },
+            ShutdownBudgets {
+                phase_a: Duration::from_secs(5),
+                abort_grace: Duration::from_millis(200),
+                phase_b_total: Duration::from_secs(5),
+                phase_b_flush: Duration::from_secs(3),
+                phase_b_checkpoint: Duration::from_secs(1),
+                phase_b_finalize: Duration::from_secs(1),
+            },
+            true,
+            Arc::clone(&hub),
+            pg_lock_release.clone(),
+            None,
+            move || async move {
+                flush_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            move || async move {
+                cp_flag.store(true, Ordering::SeqCst);
+                StorageFinalizeReport::default()
+            },
+            move || async move {
+                close_flag.store(true, Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect_err("P0-04: lock loss must exit non-zero");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "P0-04: lock-loss shutdown must skip slow Phase A/B waits (elapsed={elapsed:?})"
+        );
+        assert!(hub.is_presence_writes_frozen());
+        assert!(
+            !flush_called.load(Ordering::SeqCst),
+            "P0-04: fenced node MUST NOT execute Phase B DB flush after lock loss"
+        );
+        assert!(
+            !checkpoint_called.load(Ordering::SeqCst),
+            "P0-04: fenced node MUST NOT execute Phase B checkpoint after lock loss"
+        );
+        assert!(
+            close_called.load(Ordering::SeqCst),
+            "P0-04: fenced node MUST close DB pool before exiting"
+        );
+        assert!(
+            !pg_lock_release.is_cancelled(),
+            "P0-04: lock-loss exit must not signal voluntary unlock"
+        );
+        assert!(err.to_string().contains("leader lock loss"));
     }
 }

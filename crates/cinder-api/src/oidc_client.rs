@@ -182,10 +182,10 @@ impl SecureHttpOidcTransport {
         Ok(addrs[0])
     }
 
-    async fn resolve_and_validate(
+    async fn resolve_and_validate_all(
         &self,
         url: &Url,
-    ) -> Result<(String, SocketAddr), OidcTransportError> {
+    ) -> Result<(String, Vec<SocketAddr>), OidcTransportError> {
         let host = url
             .host_str()
             .ok_or_else(|| OidcTransportError::InvalidUrl("URL missing host".to_owned()))?
@@ -198,8 +198,8 @@ impl SecureHttpOidcTransport {
             .parse::<std::net::IpAddr>()
         {
             let addr = SocketAddr::new(ip, port);
-            let chosen = Self::validate_resolved_addrs(&host, &[addr], &self.allow_private_hosts)?;
-            return Ok((host, chosen));
+            let _ = Self::validate_resolved_addrs(&host, &[addr], &self.allow_private_hosts)?;
+            return Ok((host, vec![addr]));
         }
 
         let resolved: Vec<SocketAddr> = tokio::time::timeout(
@@ -211,8 +211,8 @@ impl SecureHttpOidcTransport {
         .map_err(|e| OidcTransportError::Network(format!("DNS lookup failed for '{host}': {e}")))?
         .collect();
 
-        let chosen = Self::validate_resolved_addrs(&host, &resolved, &self.allow_private_hosts)?;
-        Ok((host, chosen))
+        let _ = Self::validate_resolved_addrs(&host, &resolved, &self.allow_private_hosts)?;
+        Ok((host, resolved))
     }
 
     async fn execute_https_request(
@@ -226,13 +226,36 @@ impl SecureHttpOidcTransport {
             .map_err(|e| OidcTransportError::InvalidUrl(e.to_string()))?;
 
         let fut = async move {
-            let (host, addr) = self.resolve_and_validate(&parsed).await?;
+            let (host, addrs) = self.resolve_and_validate_all(&parsed).await?;
 
-            // Connect directly to the validated SocketAddr to prevent DNS rebinding.
-            let tcp = tokio::time::timeout(self.connect_timeout, TcpStream::connect(addr))
-                .await
-                .map_err(|_| OidcTransportError::Timeout)?
-                .map_err(|e| OidcTransportError::Network(format!("TCP connect failed: {e}")))?;
+            // Connect directly to validated SocketAddrs in order (multi-address DNS fallback)
+            // while still preventing DNS rebinding.
+            let mut tcp_opt = None;
+            let mut last_err = None;
+            for addr in addrs {
+                match tokio::time::timeout(self.connect_timeout, TcpStream::connect(addr)).await {
+                    Ok(Ok(stream)) => {
+                        tcp_opt = Some(stream);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(OidcTransportError::Network(format!(
+                            "TCP connect to {addr} failed: {e}"
+                        )));
+                    }
+                    Err(_) => {
+                        last_err = Some(OidcTransportError::Timeout);
+                    }
+                }
+            }
+            let tcp = match tcp_opt {
+                Some(s) => s,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        OidcTransportError::Network("TCP connect failed".to_owned())
+                    }));
+                }
+            };
 
             let sni_host = host.trim_matches(|c| c == '[' || c == ']').to_owned();
             let server_name = ServerName::try_from(sni_host).map_err(|e| {
@@ -591,6 +614,8 @@ struct CachedJwks {
 pub struct OidcClient {
     transport: Arc<dyn OidcTransport>,
     discovery_cache: DashMap<String, CachedDiscovery>,
+    discovery_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    discovery_last_failure: DashMap<String, (Instant, String)>,
     jwks_cache: DashMap<String, CachedJwks>,
     /// Per-`jwks_uri` singleflight mutexes coalescing concurrent JWKS fetches (F15).
     jwks_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
@@ -654,6 +679,8 @@ impl OidcClient {
         Self {
             transport,
             discovery_cache: DashMap::new(),
+            discovery_locks: DashMap::new(),
+            discovery_last_failure: DashMap::new(),
             jwks_cache: DashMap::new(),
             jwks_locks: DashMap::new(),
             jwks_last_forced_at: DashMap::new(),
@@ -713,6 +740,18 @@ impl OidcClient {
         Ok(doc)
     }
 
+    fn try_recent_discovery_failure(&self, issuer_url: &str) -> Option<OidcClientError> {
+        let now = Instant::now();
+        let entry = self.discovery_last_failure.get(issuer_url)?;
+        let (failed_at, ref msg) = *entry;
+        if now.saturating_duration_since(failed_at) < self.jwks_force_refresh_cooldown {
+            return Some(OidcClientError::Transport(OidcTransportError::Network(
+                msg.clone(),
+            )));
+        }
+        None
+    }
+
     pub async fn get_discovery(
         &self,
         issuer_url: &str,
@@ -722,7 +761,35 @@ impl OidcClient {
         {
             return Ok(entry.doc.clone());
         }
-        self.fetch_fresh_discovery(issuer_url).await
+        if let Some(err) = self.try_recent_discovery_failure(issuer_url) {
+            return Err(err);
+        }
+        // Singleflight + negative failure cooldown matching `get_jwks`.
+        let lock = self
+            .discovery_locks
+            .entry(issuer_url.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+        if let Some(entry) = self.discovery_cache.get(issuer_url)
+            && entry.fetched_at.elapsed() < self.discovery_ttl
+        {
+            return Ok(entry.doc.clone());
+        }
+        if let Some(err) = self.try_recent_discovery_failure(issuer_url) {
+            return Err(err);
+        }
+        match self.fetch_fresh_discovery(issuer_url).await {
+            Ok(doc) => {
+                self.discovery_last_failure.remove(issuer_url);
+                Ok(doc)
+            }
+            Err(err) => {
+                self.discovery_last_failure
+                    .insert(issuer_url.to_owned(), (Instant::now(), err.to_string()));
+                Err(err)
+            }
+        }
     }
 
     fn try_cached_jwks(&self, jwks_uri: &str, force_refresh: bool) -> Option<JwkSet> {
@@ -1112,7 +1179,6 @@ impl AsyncRead for AsyncRustlsStream {
                     return Poll::Ready(Ok(()));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Poll::Ready(Ok(())),
                 Err(e) => return Poll::Ready(Err(e)),
             }
 
@@ -1130,11 +1196,11 @@ impl AsyncRead for AsyncRustlsStream {
                             buf.advance(n);
                             return Poll::Ready(Ok(()));
                         }
-                        Err(e)
-                            if e.kind() == io::ErrorKind::WouldBlock
-                                || e.kind() == io::ErrorKind::UnexpectedEof =>
-                        {
-                            return Poll::Ready(Ok(()));
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "TLS peer closed TCP connection without close_notify",
+                            )));
                         }
                         Err(e) => return Poll::Ready(Err(e)),
                     }

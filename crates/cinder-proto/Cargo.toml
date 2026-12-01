@@ -18,8 +18,9 @@ ed25519-dalek.workspace = true
 futures-util.workspace = true
 prost.workspace = true
 rand.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["io-util", "time"] }
+tokio = { version = "1", features = ["io-util", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 zeroize.workspace = true
 

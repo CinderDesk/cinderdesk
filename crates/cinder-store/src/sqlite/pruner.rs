@@ -5,6 +5,7 @@ use crate::models::{
 use crate::sqlite::{SqliteStore, dt_to_ms};
 use time::{Duration, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 impl SqliteStore {
     async fn begin_prune_batch_tx(
@@ -49,46 +50,76 @@ impl SqliteStore {
         Ok(days as u32)
     }
 
-    /// Runs one complete pruning cycle across audit tables (respecting `audit.retention_days`,
-    /// re-read at the start of every batch transaction) and housekeeping tables (`access_tokens`,
-    /// `auth_challenges`, `oidc_auth_sessions`, which always run regardless of `retention_days=0`).
-    pub async fn run_prune_cycle(
+    async fn prune_connection_audits_stage(
         &self,
         now: OffsetDateTime,
-        batch_size: i64,
+        batch: i64,
         cancel: &CancellationToken,
-    ) -> Result<PruneSummary, StoreError> {
-        let batch = batch_size.clamp(1, AUDIT_PRUNE_BATCH_SIZE);
-        let mut summary = PruneSummary::default();
-
-        // 1. Connection audits (closed < retention_days; unclosed < max(retention_days, 30)d)
+        summary: &mut PruneSummary,
+    ) -> Result<(), StoreError> {
+        // Pass 1a: closed connection_audits (uses partial index `idx_conn_audits_closed_at`)
         loop {
             let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
-                return Ok(summary);
+                return Ok(());
             };
             let retention_days = Self::read_retention_days_tx(&mut tx).await?;
             summary.retention_days = retention_days;
             if retention_days == 0 {
                 summary.stopped_by_retention_zero = true;
                 tx.rollback().await?;
-                break;
+                return Ok(());
             }
             if cancel.is_cancelled() {
                 tx.rollback().await?;
-                return Ok(summary);
+                return Ok(());
             }
             let closed_cutoff = dt_to_ms(now - Duration::days(i64::from(retention_days)));
+            let res = sqlx::query(
+                "DELETE FROM connection_audits
+                 WHERE id IN (
+                     SELECT id FROM connection_audits
+                     WHERE closed_at IS NOT NULL AND closed_at < ?
+                     LIMIT ?
+                 )",
+            )
+            .bind(closed_cutoff)
+            .bind(batch)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let n = res.rows_affected();
+            summary.connection_audits_deleted += n;
+            if (n as i64) < batch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // Pass 1b: unclosed connection_audits (uses partial index `idx_conn_audits_unclosed_opened`)
+        loop {
+            let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
+                return Ok(());
+            };
+            let retention_days = Self::read_retention_days_tx(&mut tx).await?;
+            summary.retention_days = retention_days;
+            if retention_days == 0 {
+                summary.stopped_by_retention_zero = true;
+                tx.rollback().await?;
+                return Ok(());
+            }
+            if cancel.is_cancelled() {
+                tx.rollback().await?;
+                return Ok(());
+            }
             let unclosed_cutoff = dt_to_ms(now - Duration::days(i64::from(retention_days.max(30))));
             let res = sqlx::query(
                 "DELETE FROM connection_audits
                  WHERE id IN (
                      SELECT id FROM connection_audits
-                     WHERE (closed_at IS NOT NULL AND closed_at < ?)
-                        OR (closed_at IS NULL AND opened_at < ?)
+                     WHERE closed_at IS NULL AND opened_at < ?
                      LIMIT ?
                  )",
             )
-            .bind(closed_cutoff)
             .bind(unclosed_cutoff)
             .bind(batch)
             .execute(&mut *tx)
@@ -102,107 +133,219 @@ impl SqliteStore {
             tokio::task::yield_now().await;
         }
 
-        // 2. File audits (only if not stopped by retention_days == 0)
-        if !summary.stopped_by_retention_zero {
-            loop {
-                let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
-                    return Ok(summary);
-                };
-                let retention_days = Self::read_retention_days_tx(&mut tx).await?;
-                summary.retention_days = retention_days;
-                if retention_days == 0 {
-                    summary.stopped_by_retention_zero = true;
-                    tx.rollback().await?;
-                    break;
-                }
-                if cancel.is_cancelled() {
-                    tx.rollback().await?;
-                    return Ok(summary);
-                }
-                let cutoff = dt_to_ms(now - Duration::days(i64::from(retention_days)));
-                let res = sqlx::query(
-                    "DELETE FROM file_audits
-                     WHERE id IN (
-                         SELECT id FROM file_audits
-                         WHERE created_at < ?
-                         LIMIT ?
-                     )",
-                )
-                .bind(cutoff)
-                .bind(batch)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                let n = res.rows_affected();
-                summary.file_audits_deleted += n;
-                if (n as i64) < batch {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        }
+        Ok(())
+    }
 
-        // 3. Security audit logs (only if not stopped by retention_days == 0)
-        if !summary.stopped_by_retention_zero {
-            loop {
-                let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
-                    return Ok(summary);
-                };
-                let retention_days = Self::read_retention_days_tx(&mut tx).await?;
-                summary.retention_days = retention_days;
-                if retention_days == 0 {
-                    summary.stopped_by_retention_zero = true;
-                    tx.rollback().await?;
-                    break;
-                }
-                if cancel.is_cancelled() {
-                    tx.rollback().await?;
-                    return Ok(summary);
-                }
-                let cutoff = dt_to_ms(now - Duration::days(i64::from(retention_days)));
-                let res = sqlx::query(
-                    "DELETE FROM security_audit_logs
-                     WHERE id IN (
-                         SELECT id FROM security_audit_logs
-                         WHERE created_at < ?
-                         LIMIT ?
-                     )",
-                )
-                .bind(cutoff)
-                .bind(batch)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                let n = res.rows_affected();
-                summary.security_audits_deleted += n;
-                if (n as i64) < batch {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        }
-
-        // 4. Housekeeping (ALWAYS runs even when audit.retention_days == 0)
-        let now_ms_val = dt_to_ms(now);
-        let cutoff_24h = dt_to_ms(now - Duration::hours(24));
-        let cutoff_7d = dt_to_ms(now - Duration::days(7));
-        let cutoff_30d = dt_to_ms(now - Duration::days(30));
-
-        // 4a. Non-refresh access_tokens (`client`, `admin_pat`)
+    async fn prune_file_audits_stage(
+        &self,
+        now: OffsetDateTime,
+        batch: i64,
+        cancel: &CancellationToken,
+        summary: &mut PruneSummary,
+    ) -> Result<(), StoreError> {
         loop {
             let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
-                return Ok(summary);
+                return Ok(());
+            };
+            let retention_days = Self::read_retention_days_tx(&mut tx).await?;
+            summary.retention_days = retention_days;
+            if retention_days == 0 {
+                summary.stopped_by_retention_zero = true;
+                tx.rollback().await?;
+                break;
+            }
+            if cancel.is_cancelled() {
+                tx.rollback().await?;
+                return Ok(());
+            }
+            let cutoff = dt_to_ms(now - Duration::days(i64::from(retention_days)));
+            let res = sqlx::query(
+                "DELETE FROM file_audits
+                 WHERE id IN (
+                     SELECT id FROM file_audits
+                     WHERE created_at < ?
+                     LIMIT ?
+                 )",
+            )
+            .bind(cutoff)
+            .bind(batch)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let n = res.rows_affected();
+            summary.file_audits_deleted += n;
+            if (n as i64) < batch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    async fn prune_security_audits_stage(
+        &self,
+        now: OffsetDateTime,
+        batch: i64,
+        cancel: &CancellationToken,
+        summary: &mut PruneSummary,
+    ) -> Result<(), StoreError> {
+        loop {
+            let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
+                return Ok(());
+            };
+            let retention_days = Self::read_retention_days_tx(&mut tx).await?;
+            summary.retention_days = retention_days;
+            if retention_days == 0 {
+                summary.stopped_by_retention_zero = true;
+                tx.rollback().await?;
+                break;
+            }
+            if cancel.is_cancelled() {
+                tx.rollback().await?;
+                return Ok(());
+            }
+            let cutoff = dt_to_ms(now - Duration::days(i64::from(retention_days)));
+            let res = sqlx::query(
+                "DELETE FROM security_audit_logs
+                 WHERE id IN (
+                     SELECT id FROM security_audit_logs
+                     WHERE created_at < ?
+                     LIMIT ?
+                 )",
+            )
+            .bind(cutoff)
+            .bind(batch)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let n = res.rows_affected();
+            summary.security_audits_deleted += n;
+            if (n as i64) < batch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    async fn prune_oidc_auth_sessions_stage(
+        &self,
+        cutoff_24h: i64,
+        batch: i64,
+        cancel: &CancellationToken,
+        summary: &mut PruneSummary,
+    ) -> Result<(), StoreError> {
+        loop {
+            let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
+                return Ok(());
+            };
+            let res = sqlx::query(
+                "DELETE FROM oidc_auth_sessions
+                 WHERE code_hash IN (
+                     SELECT code_hash FROM oidc_auth_sessions
+                     WHERE expires_at < ?
+                     LIMIT ?
+                 )",
+            )
+            .bind(cutoff_24h)
+            .bind(batch)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let n = res.rows_affected();
+            summary.oidc_auth_sessions_deleted += n;
+            if (n as i64) < batch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    async fn prune_auth_challenges_stage(
+        &self,
+        cutoff_24h: i64,
+        batch: i64,
+        cancel: &CancellationToken,
+        summary: &mut PruneSummary,
+    ) -> Result<(), StoreError> {
+        loop {
+            let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
+                return Ok(());
+            };
+            let res = sqlx::query(
+                "DELETE FROM auth_challenges
+                 WHERE id IN (
+                     SELECT id FROM auth_challenges
+                     WHERE expires_at < ?
+                     LIMIT ?
+                 )",
+            )
+            .bind(cutoff_24h)
+            .bind(batch)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let n = res.rows_affected();
+            summary.auth_challenges_deleted += n;
+            if (n as i64) < batch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    async fn prune_non_refresh_tokens_stage(
+        &self,
+        cutoff_24h: i64,
+        cutoff_7d: i64,
+        batch: i64,
+        cancel: &CancellationToken,
+        summary: &mut PruneSummary,
+    ) -> Result<(), StoreError> {
+        // Pass A: expired non-refresh tokens (uses `idx_access_tokens_scope_exp`)
+        loop {
+            let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
+                return Ok(());
             };
             let res = sqlx::query(
                 "DELETE FROM access_tokens
                  WHERE id IN (
                      SELECT id FROM access_tokens
                      WHERE scope IN ('client', 'admin_pat')
-                       AND (expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?))
+                       AND expires_at < ?
                      LIMIT ?
                  )",
             )
             .bind(cutoff_24h)
+            .bind(batch)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let n = res.rows_affected();
+            summary.access_tokens_deleted += n;
+            if (n as i64) < batch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // Pass B: revoked non-refresh tokens (uses partial index `idx_access_tokens_scope_revoked`)
+        loop {
+            let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
+                return Ok(());
+            };
+            let res = sqlx::query(
+                "DELETE FROM access_tokens
+                 WHERE id IN (
+                     SELECT id FROM access_tokens
+                     WHERE scope IN ('client', 'admin_pat')
+                       AND revoked_at IS NOT NULL
+                       AND revoked_at < ?
+                     LIMIT ?
+                 )",
+            )
             .bind(cutoff_7d)
             .bind(batch)
             .execute(&mut *tx)
@@ -216,14 +359,25 @@ impl SqliteStore {
             tokio::task::yield_now().await;
         }
 
-        // 4b. Unified `admin_refresh` family & legacy chain pruning (F08):
+        Ok(())
+    }
+
+    async fn prune_admin_refresh_tokens_stage(
+        &self,
+        now_ms_val: i64,
+        cutoff_30d: i64,
+        batch: i64,
+        cancel: &CancellationToken,
+        summary: &mut PruneSummary,
+    ) -> Result<(), StoreError> {
+        // Unified `admin_refresh` family & legacy chain pruning (F08):
         // Computes connected components across BOTH `family_id` (via linear star-hub edges)
         // AND bidirectional `replaced_by_id` links, so half-promoted legacy NULL-family rows
         // connected to a still-active or <30d named family are ALWAYS protected until the
         // entire connected component is dead for >= 30 days.
         loop {
             let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
-                return Ok(summary);
+                return Ok(());
             };
             let res = sqlx::query(
                 "WITH RECURSIVE
@@ -283,59 +437,108 @@ impl SqliteStore {
             }
             tokio::task::yield_now().await;
         }
+        Ok(())
+    }
 
-        // 4c. Expired `auth_challenges` (> 24h past expires_at)
-        loop {
-            let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
-                return Ok(summary);
+    /// Runs one complete pruning cycle across audit tables (respecting `audit.retention_days`,
+    /// re-read at the start of every batch transaction) and housekeeping tables (`oidc_auth_sessions`,
+    /// `auth_challenges`, `access_tokens`, which always run regardless of `retention_days=0`) with
+    /// split index-friendly predicates and per-stage error isolation (PERF-01).
+    pub async fn run_prune_cycle(
+        &self,
+        now: OffsetDateTime,
+        batch_size: i64,
+        cancel: &CancellationToken,
+    ) -> Result<PruneSummary, StoreError> {
+        let batch = batch_size.clamp(1, AUDIT_PRUNE_BATCH_SIZE);
+        let mut summary = PruneSummary::default();
+        let mut stage_successes = 0usize;
+        let mut first_err: Option<StoreError> = None;
+
+        macro_rules! run_stage {
+            ($name:literal, $fut:expr) => {
+                if cancel.is_cancelled() {
+                    return Ok(summary);
+                }
+                match $fut.await {
+                    Ok(()) => stage_successes += 1,
+                    Err(err) => {
+                        warn!(
+                            stage = $name,
+                            error = %err,
+                            "sqlite prune stage failed; continuing remaining stages"
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
             };
-            let res = sqlx::query(
-                "DELETE FROM auth_challenges
-                 WHERE id IN (
-                     SELECT id FROM auth_challenges
-                     WHERE expires_at < ?
-                     LIMIT ?
-                 )",
-            )
-            .bind(cutoff_24h)
-            .bind(batch)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            let n = res.rows_affected();
-            summary.auth_challenges_deleted += n;
-            if (n as i64) < batch {
-                break;
-            }
-            tokio::task::yield_now().await;
         }
 
-        // 4d. Expired `oidc_auth_sessions` (> 24h past expires_at, keyed by PK `code_hash`)
-        loop {
-            let Some(mut tx) = self.begin_prune_batch_tx(cancel).await? else {
-                return Ok(summary);
-            };
-            let res = sqlx::query(
-                "DELETE FROM oidc_auth_sessions
-                 WHERE code_hash IN (
-                     SELECT code_hash FROM oidc_auth_sessions
-                     WHERE expires_at < ?
-                     LIMIT ?
-                 )",
-            )
-            .bind(cutoff_24h)
-            .bind(batch)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            let n = res.rows_affected();
-            summary.oidc_auth_sessions_deleted += n;
-            if (n as i64) < batch {
-                break;
-            }
-            tokio::task::yield_now().await;
+        // 1. Connection audits (closed < retention_days; unclosed < max(retention_days, 30)d)
+        run_stage!(
+            "connection_audits",
+            self.prune_connection_audits_stage(now, batch, cancel, &mut summary)
+        );
+
+        // 2. File audits (only if not stopped by retention_days == 0)
+        if !summary.stopped_by_retention_zero {
+            run_stage!(
+                "file_audits",
+                self.prune_file_audits_stage(now, batch, cancel, &mut summary)
+            );
         }
 
+        // 3. Security audit logs (only if not stopped by retention_days == 0)
+        if !summary.stopped_by_retention_zero {
+            run_stage!(
+                "security_audit_logs",
+                self.prune_security_audits_stage(now, batch, cancel, &mut summary)
+            );
+        }
+
+        // 4. Housekeeping (ALWAYS runs even when audit.retention_days == 0)
+        let now_ms_val = dt_to_ms(now);
+        let cutoff_24h = dt_to_ms(now - Duration::hours(24));
+        let cutoff_7d = dt_to_ms(now - Duration::days(7));
+        let cutoff_30d = dt_to_ms(now - Duration::days(30));
+
+        // 4a. Expired `oidc_auth_sessions` FIRST (PERF-01)
+        run_stage!(
+            "oidc_auth_sessions",
+            self.prune_oidc_auth_sessions_stage(cutoff_24h, batch, cancel, &mut summary)
+        );
+
+        // 4b. Expired `auth_challenges` (> 24h past expires_at)
+        run_stage!(
+            "auth_challenges",
+            self.prune_auth_challenges_stage(cutoff_24h, batch, cancel, &mut summary)
+        );
+
+        // 4c. Non-refresh access_tokens (`client`, `admin_pat`)
+        run_stage!(
+            "access_tokens_non_refresh",
+            self.prune_non_refresh_tokens_stage(cutoff_24h, cutoff_7d, batch, cancel, &mut summary)
+        );
+
+        // 4d. Unified `admin_refresh` family & legacy chain pruning (F08)
+        run_stage!(
+            "access_tokens_admin_refresh",
+            self.prune_admin_refresh_tokens_stage(
+                now_ms_val,
+                cutoff_30d,
+                batch,
+                cancel,
+                &mut summary
+            )
+        );
+
+        if stage_successes == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
         Ok(summary)
     }
 }

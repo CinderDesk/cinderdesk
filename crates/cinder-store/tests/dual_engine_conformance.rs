@@ -493,6 +493,8 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
         bytes_tx: 4096,
         bytes_rx: 8192,
         kicked: false,
+        session_correlation_id: None,
+        actor_user_id: None,
     };
     store.record_completed_relay_session(&sess).await.unwrap();
     store.record_completed_relay_session(&sess).await.unwrap(); // idempotent retry
@@ -1584,6 +1586,8 @@ async fn run_dual_engine_conformance(store: &Store, master_key: &MasterKey) {
                     bytes_tx: 100,
                     bytes_rx: 200,
                     kicked: false,
+                    session_correlation_id: None,
+                    actor_user_id: None,
                 })
                 .await
                 .unwrap();

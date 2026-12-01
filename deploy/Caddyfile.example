@@ -1,0 +1,13 @@
+# CinderDesk production reverse-proxy configuration for Caddy (automatic HTTPS + WebSockets + SSE)
+#
+# Ensure CinderDesk is configured with:
+#   CINDER_PUBLIC_WEB_URL=https://rd.example.com
+#   CINDER_TRUSTED_PROXIES=127.0.0.1,::1   # (or your Docker/proxy CIDR, e.g. 172.16.0.0/12)
+
+rd.example.com {
+    reverse_proxy 127.0.0.1:21114 {
+        # Flush immediately for SSE (/admin/api/events) and WebSocket frames (/ws/id, /ws/relay)
+        flush_interval -1
+        header_up X-Forwarded-Proto https
+    }
+}

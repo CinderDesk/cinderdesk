@@ -1,7 +1,133 @@
 use crate::CoreError;
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use ring::hmac;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+const RECOVERY_HASH_VERSION: u8 = 1;
+const RECOVERY_SALT_BYTES: usize = 16;
+const RECOVERY_HASH_OUTPUT_BYTES: usize = 32;
+const RECOVERY_ARGON2_M_COST_KIB: u32 = 4096;
+const RECOVERY_ARGON2_T_COST: u32 = 2;
+const RECOVERY_ARGON2_P_COST: u32 = 1;
+
+/// One-way salted Argon2id hash of a single-use TOTP recovery code (P3-1 / N15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HashedRecoveryCode {
+    pub v: u8,
+    pub s: String,
+    pub h: String,
+}
+
+fn recovery_argon2() -> Result<Argon2<'static>, CoreError> {
+    let params = Params::new(
+        RECOVERY_ARGON2_M_COST_KIB,
+        RECOVERY_ARGON2_T_COST,
+        RECOVERY_ARGON2_P_COST,
+        Some(RECOVERY_HASH_OUTPUT_BYTES),
+    )
+    .map_err(|e| CoreError::Crypto(format!("recovery argon2 params: {e}")))?;
+    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+}
+
+fn derive_recovery_domain_salt(user_id: &str, raw_salt: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"cinderdesk/v1/totp-recovery:");
+    hasher.update(user_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(raw_salt);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+/// Hashes a single plaintext recovery code with a fresh 16-byte CSPRNG salt bound to `user_id`.
+pub fn hash_recovery_code(user_id: &str, raw_code: &str) -> Result<HashedRecoveryCode, CoreError> {
+    let normalized = normalize_recovery_code(raw_code);
+    if normalized.len() != 8 || !normalized.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(CoreError::Validation(
+            "invalid recovery code format".to_owned(),
+        ));
+    }
+    let mut raw_salt = [0u8; RECOVERY_SALT_BYTES];
+    OsRng.fill_bytes(&mut raw_salt);
+    let domain_salt = derive_recovery_domain_salt(user_id, &raw_salt);
+    let mut digest = [0u8; RECOVERY_HASH_OUTPUT_BYTES];
+    recovery_argon2()?
+        .hash_password_into(normalized.as_bytes(), &domain_salt, &mut digest)
+        .map_err(|e| CoreError::Crypto(format!("recovery code argon2 hash failed: {e}")))?;
+    Ok(HashedRecoveryCode {
+        v: RECOVERY_HASH_VERSION,
+        s: STANDARD.encode(raw_salt),
+        h: STANDARD.encode(digest),
+    })
+}
+
+/// Hashes a batch of plaintext recovery codes into one-way salted [`HashedRecoveryCode`] entries.
+pub fn hash_recovery_codes(
+    user_id: &str,
+    codes: &[String],
+) -> Result<Vec<HashedRecoveryCode>, CoreError> {
+    let mut out = Vec::with_capacity(codes.len());
+    for code in codes {
+        out.push(hash_recovery_code(user_id, code)?);
+    }
+    Ok(out)
+}
+
+/// Verifies `raw_input` against all `stored_hashes` without short-circuiting (constant-iteration
+/// across the list to avoid leaking matched index via timing) and returns the remaining unused
+/// hashes if a match was found.
+pub fn verify_and_consume_hashed_recovery_code(
+    user_id: &str,
+    stored_hashes: &[HashedRecoveryCode],
+    raw_input: &str,
+) -> Result<Option<Vec<HashedRecoveryCode>>, CoreError> {
+    let normalized = normalize_recovery_code(raw_input);
+    if normalized.len() != 8 || !normalized.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Ok(None);
+    }
+    let argon2 = recovery_argon2()?;
+    let mut matched_idx: Option<usize> = None;
+
+    for (idx, entry) in stored_hashes.iter().enumerate() {
+        if entry.v != RECOVERY_HASH_VERSION {
+            return Err(CoreError::Crypto(format!(
+                "unsupported recovery code hash version: {}",
+                entry.v
+            )));
+        }
+        let raw_salt = STANDARD
+            .decode(&entry.s)
+            .map_err(|e| CoreError::Crypto(format!("invalid recovery salt base64: {e}")))?;
+        let expected_hash = STANDARD
+            .decode(&entry.h)
+            .map_err(|e| CoreError::Crypto(format!("invalid recovery hash base64: {e}")))?;
+        let domain_salt = derive_recovery_domain_salt(user_id, &raw_salt);
+        let mut computed = [0u8; RECOVERY_HASH_OUTPUT_BYTES];
+        argon2
+            .hash_password_into(normalized.as_bytes(), &domain_salt, &mut computed)
+            .map_err(|e| CoreError::Crypto(format!("recovery code argon2 verify failed: {e}")))?;
+        if ct_eq(&computed, &expected_hash) && matched_idx.is_none() {
+            matched_idx = Some(idx);
+        }
+    }
+
+    let Some(idx) = matched_idx else {
+        return Ok(None);
+    };
+    let mut remaining = Vec::with_capacity(stored_hashes.len().saturating_sub(1));
+    for (i, entry) in stored_hashes.iter().enumerate() {
+        if i != idx {
+            remaining.push(entry.clone());
+        }
+    }
+    Ok(Some(remaining))
+}
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -328,5 +454,24 @@ mod tests {
         let remaining = verify_and_consume_recovery_code(&codes, &target).expect("matched");
         assert_eq!(remaining.len(), RECOVERY_CODE_COUNT - 1);
         assert!(verify_and_consume_recovery_code(&remaining, &codes[3]).is_none());
+
+        // P3-1 / N15: Salted one-way Argon2id recovery hashes bind to user_id and consume single-use
+        let hashes = hash_recovery_codes("user-alpha", &codes).expect("hash codes");
+        assert_eq!(hashes.len(), RECOVERY_CODE_COUNT);
+        // Cross-user domain separation: valid code for user-alpha MUST NOT verify for user-beta
+        assert!(
+            verify_and_consume_hashed_recovery_code("user-beta", &hashes, &target)
+                .unwrap()
+                .is_none()
+        );
+        let rem_hashes = verify_and_consume_hashed_recovery_code("user-alpha", &hashes, &target)
+            .unwrap()
+            .expect("matched hashed recovery code");
+        assert_eq!(rem_hashes.len(), RECOVERY_CODE_COUNT - 1);
+        assert!(
+            verify_and_consume_hashed_recovery_code("user-alpha", &rem_hashes, &codes[3])
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -325,7 +325,47 @@ async fn client_auth_ab_101_pagination_sysinfo_and_audit_restart_persistence() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_empty());
 
-    // 5. Unattended sysinfo & ownership protection + plain text "SYSINFO_UPDATED"
+    // 5. Unattended sysinfo & ownership protection + plain text "SYSINFO_UPDATED" (R2-P1-06: requires signaling-registered hw_uuid)
+    let (status, body) = send_req(
+        &router,
+        Method::POST,
+        "/api/sysinfo",
+        None,
+        Some("application/json"),
+        json!({
+            "id": "999888777",
+            "uuid": "aG9zdC11dWlk",
+            "hostname": "ghost-before-register"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body, "ID_NOT_FOUND",
+        "R2-P1-06: /api/sysinfo must reject unregistered peer without creating a ghost device"
+    );
+    assert!(
+        store
+            .get_device_by_peer_id("999888777")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Simulate `:21116` RegisterPk binding hw_uuid = b"host-uuid" (base64: "aG9zdC11dWlk")
+    store
+        .register_peer_pk_atomic(cinder_core::PeerRecord {
+            peer_id: "999888777".to_owned(),
+            binding: None,
+            hw_uuid: b"host-uuid".to_vec(),
+            pk: vec![7u8; 32],
+            last_ip: "127.0.0.1".to_owned(),
+            updated_at: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+
     let (status, body) = send_req(
         &router,
         Method::POST,
@@ -361,7 +401,7 @@ async fn client_auth_ab_101_pagination_sysinfo_and_audit_restart_persistence() {
         .await
         .expect("assign metadata");
 
-    // Subsequent unauthenticated sysinfo updates telemetry ONLY
+    // Subsequent sysinfo with mismatched/missing uuid MUST NOT overwrite telemetry
     let (status, body) = send_req(
         &router,
         Method::POST,
@@ -370,6 +410,24 @@ async fn client_auth_ab_101_pagination_sysinfo_and_audit_restart_persistence() {
         Some("application/json"),
         json!({
             "id": "999888777",
+            "hostname": "spoofed-host"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "ID_NOT_FOUND");
+
+    // Subsequent sysinfo with matching uuid updates telemetry ONLY
+    let (status, body) = send_req(
+        &router,
+        Method::POST,
+        "/api/sysinfo",
+        None,
+        Some("application/json"),
+        json!({
+            "id": "999888777",
+            "uuid": "aG9zdC11dWlk",
             "hostname": "renamed-host",
             "version": "1.5.4"
         })
@@ -574,6 +632,21 @@ async fn f02_f12_f15_sysinfo_secret_scrub_peers_status_filter_and_file_audit_ip(
         .unwrap()
         .to_owned();
 
+    // Register signaling identities before POST /api/sysinfo (R2-P1-06)
+    for (pid, hw) in [("910000001", b"hw-910-1"), ("910000002", b"hw-910-2")] {
+        store
+            .register_peer_pk_atomic(cinder_core::PeerRecord {
+                peer_id: pid.to_owned(),
+                binding: None,
+                hw_uuid: hw.to_vec(),
+                pk: vec![8u8; 32],
+                last_ip: "127.0.0.1".to_owned(),
+                updated_at: time::OffsetDateTime::now_utc(),
+            })
+            .await
+            .unwrap();
+    }
+
     // F02: POST /api/sysinfo with preset-address-book-password MUST NOT store the secret in info_json
     let (status, body) = send_req(
         &router,
@@ -583,6 +656,7 @@ async fn f02_f12_f15_sysinfo_secret_scrub_peers_status_filter_and_file_audit_ip(
         Some("application/json"),
         json!({
             "id": "910000001",
+            "uuid": "aHctOTEwLTE=",
             "hostname": "prod-node-1",
             "username": "ops",
             "os": "Linux / Debian 13",
@@ -614,7 +688,7 @@ async fn f02_f12_f15_sysinfo_secret_scrub_peers_status_filter_and_file_audit_ip(
         "/api/sysinfo",
         None,
         Some("application/json"),
-        json!({"id": "910000002", "hostname": "blocked-node"}).to_string(),
+        json!({"id": "910000002", "uuid": "aHctOTEwLTI=", "hostname": "blocked-node"}).to_string(),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

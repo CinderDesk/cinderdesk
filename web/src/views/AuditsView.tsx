@@ -19,7 +19,6 @@ import {
   RefreshCw,
   Search,
   Server,
-  Sparkles,
   Terminal,
   Wifi,
   X,
@@ -47,23 +46,11 @@ import {
   formatSessionKindLabel,
   formatTransportLabel,
 } from "../lib/connectionSessions";
-import {
-  DEMO_CONNECTION_SESSIONS,
-  DEMO_RAW_AUDIT_ROWS,
-} from "../lib/connectionSessionsDemo";
 import { formatBytes, formatDurationMs } from "../lib/format";
 import { useAuthStore } from "../store/auth";
 
 type AuditTab = "connections" | "files" | "security";
 type ConnectionViewMode = "sessions" | "raw";
-
-function isDevDemoMode(): boolean {
-  return (
-    import.meta.env.DEV &&
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("demo") === "1"
-  );
-}
 
 function toUtcIso(localVal: string): string | undefined {
   if (!localVal.trim()) return undefined;
@@ -551,7 +538,6 @@ function ConnectionDetailDrawer({
 }
 
 export default function AuditsView() {
-  const demoMode = isDevDemoMode();
   const user = useAuthStore((s) => s.user);
   const userId = user?.id ?? "anon";
   const canRead = user?.role === "admin" || user?.role === "operator";
@@ -604,7 +590,7 @@ export default function AuditsView() {
         pageSize,
         cursor: activeCursor,
       }),
-    enabled: !demoMode && canRead && tab === "connections",
+    enabled: canRead && tab === "connections",
   });
 
   const fileQuery = useQuery({
@@ -626,7 +612,7 @@ export default function AuditsView() {
         pageSize,
         cursor: activeCursor,
       }),
-    enabled: !demoMode && canRead && tab === "files",
+    enabled: canRead && tab === "files",
   });
 
   const secQuery = useQuery({
@@ -648,22 +634,16 @@ export default function AuditsView() {
         pageSize,
         cursor: activeCursor,
       }),
-    enabled: !demoMode && canRead && tab === "security",
+    enabled: canRead && tab === "security",
   });
 
   const baseSessions = useMemo<ConnectionSessionRecord[]>(() => {
-    if (demoMode) {
-      return DEMO_CONNECTION_SESSIONS;
-    }
     return aggregateConnAuditsToSessions(connQuery.data?.data ?? []);
-  }, [demoMode, connQuery.data?.data]);
+  }, [connQuery.data?.data]);
 
   const rawRows = useMemo<ConnectionAuditItem[]>(() => {
-    if (demoMode) {
-      return DEMO_RAW_AUDIT_ROWS;
-    }
     return connQuery.data?.data ?? [];
-  }, [demoMode, connQuery.data?.data]);
+  }, [connQuery.data?.data]);
 
   const filteredSessions = useMemo(() => {
     const q = peerId.trim().toLowerCase();
@@ -702,25 +682,7 @@ export default function AuditsView() {
     });
   }, [baseSessions, peerId, transportFilter, statusFilter, fromIso, toIso]);
 
-  const filteredRawRows = useMemo(() => {
-    if (!demoMode) return rawRows;
-    const q = peerId.trim().toLowerCase();
-    return rawRows.filter((row) => {
-      if (!q) return true;
-      const hay = [
-        row.target_peer_id,
-        row.source_peer_id,
-        row.source_ip,
-        row.relay_mode,
-        row.observed_signaling,
-        row.source,
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-      return hay.includes(q);
-    });
-  }, [demoMode, rawRows, peerId]);
+  const filteredRawRows = rawRows;
 
   const stats = useMemo(
     () => computeSessionStats(filteredSessions),
@@ -741,13 +703,8 @@ export default function AuditsView() {
       : tab === "files"
         ? fileQuery
         : secQuery;
-  const total =
-    demoMode && tab === "connections"
-      ? viewMode === "sessions"
-        ? filteredSessions.length
-        : filteredRawRows.length
-      : (activeQuery.data?.total ?? 0);
-  const nextCursor = demoMode ? null : (activeQuery.data?.next_cursor ?? null);
+  const total = activeQuery.data?.total ?? 0;
+  const nextCursor = activeQuery.data?.next_cursor ?? null;
 
   const handleNext = () => {
     if (!nextCursor) return;
@@ -761,43 +718,6 @@ export default function AuditsView() {
   };
 
   const handleExport = async (format: "csv" | "json") => {
-    if (demoMode) {
-      const payload =
-        format === "json"
-          ? JSON.stringify(filteredSessions, null, 2)
-          : [
-              "opened_at,closed_at,status,transport_mode,session_kind,source_peer_id,source_ip,target_peer_id,duration_ms,bytes_tx,bytes_rx,actor",
-              ...filteredSessions.map((s) =>
-                [
-                  s.openedAt,
-                  s.closedAt ?? "",
-                  s.status,
-                  s.transportMode,
-                  s.sessionKind,
-                  s.sourcePeerId ?? "",
-                  s.sourceIp ?? "",
-                  s.targetPeerId,
-                  s.durationMs ?? "",
-                  s.bytesTx ?? "",
-                  s.bytesRx ?? "",
-                  s.actorDisplay,
-                ].join(","),
-              ),
-            ].join("\n");
-      const blob = new Blob([payload], {
-        type: format === "json" ? "application/json" : "text/csv",
-      });
-      const href = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = href;
-      a.download = `cinderdesk-connections-demo.${format}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(href);
-      return;
-    }
-
     setExportError(null);
     setExportBusy(format);
     try {
@@ -867,64 +787,16 @@ export default function AuditsView() {
             <Download className="h-3.5 w-3.5 text-amber-500" />
             {exportBusy === "json" ? "Exporting JSON..." : "Export JSON"}
           </button>
-          {!demoMode && (
-            <button
-              type="button"
-              onClick={() => void activeQuery.refetch()}
-              className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:border-amber-500/60"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Refresh
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => void activeQuery.refetch()}
+            className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:border-amber-500/60"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
         </div>
       </div>
-
-      {/* Interactive Demo Banner */}
-      {demoMode && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs">
-          <div className="flex items-start gap-2.5">
-            <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-            <div>
-              <div className="font-semibold text-amber-700 dark:text-amber-300">
-                Interactive Connection-Centric Redesign Preview
-              </div>
-              <p className="cinder-muted mt-0.5 text-[11px]">
-                Populated with real session shapes from{" "}
-                <span className="font-mono">cudev.ztoy.me</span> (
-                <span className="font-mono">niedemac-mini</span>,{" "}
-                <span className="font-mono">niedemacbook-pro</span>,{" "}
-                <span className="font-mono">desktop-p0av5jj</span>). Click any row to
-                inspect its signaling timeline, folded race probes, and merged raw rows.
-              </p>
-            </div>
-          </div>
-          <div className="inline-flex rounded-lg border border-amber-500/30 bg-[var(--surface)] p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => setViewMode("sessions")}
-              className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                viewMode === "sessions"
-                  ? "bg-amber-500 text-slate-950 font-semibold"
-                  : "cinder-muted hover:text-[var(--text-primary)]"
-              }`}
-            >
-              By Connection (New)
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("raw")}
-              className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                viewMode === "raw"
-                  ? "bg-amber-500 text-slate-950 font-semibold"
-                  : "cinder-muted hover:text-[var(--text-primary)]"
-              }`}
-            >
-              Raw Rows (Old)
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Tabs + View Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -954,7 +826,7 @@ export default function AuditsView() {
           ))}
         </div>
 
-        {tab === "connections" && !demoMode && (
+        {tab === "connections" && (
           <div className="cinder-surface inline-flex rounded-lg p-0.5 text-[11px]">
             <button
               type="button"
@@ -1007,6 +879,13 @@ export default function AuditsView() {
             </div>
             <div className="cinder-muted mt-1 text-[11px]">
               Merged from {stats.rawRowsCollapsed} raw audit events
+              {stats.webclientCount > 0 && (
+                <span>
+                  {" "}
+                  · +{stats.webclientCount} Web Client relay
+                  {stats.webclientCount === 1 ? "" : "s"}
+                </span>
+              )}
               {stats.unattributedRelayCount > 0 && (
                 <span>
                   {" "}
@@ -1187,17 +1066,13 @@ export default function AuditsView() {
                 setPeerId(e.target.value);
                 resetPagination();
               }}
-              placeholder={
-                demoMode
-                  ? "Search device, Peer ID, IP, or actor..."
-                  : "Filter by exact target Peer ID..."
-              }
+              placeholder="Filter by exact target Peer ID..."
               className="cinder-elevated w-full rounded-lg py-2 pr-3 pl-8 font-mono text-xs outline-none focus:border-amber-500"
             />
           </div>
         )}
 
-        {tab === "connections" && viewMode === "sessions" ? (
+        {tab === "connections" && viewMode === "sessions" && (
           <>
             <select
               value={transportFilter}
@@ -1211,9 +1086,6 @@ export default function AuditsView() {
               <option value="all">All Transports</option>
               <option value="p2p">Direct P2P</option>
               <option value="webrtc">WebRTC Direct</option>
-              {demoMode && <option value="udp_direct">UDP Direct</option>}
-              {demoMode && <option value="tcp_direct">TCP Direct</option>}
-              {demoMode && <option value="lan_direct">LAN Direct</option>}
               <option value="relay">Relay (:21117)</option>
               <option value="unknown">Unknown</option>
             </select>
@@ -1230,34 +1102,31 @@ export default function AuditsView() {
               <option value="all">All Status</option>
               <option value="active">Active</option>
               <option value="closed">Closed</option>
-              <option value="failed">Failed</option>
             </select>
           </>
-        ) : (
-          <>
-            <input
-              type="datetime-local"
-              value={fromLocal}
-              onChange={(e) => {
-                setFromLocal(e.target.value);
-                resetPagination();
-              }}
-              aria-label="From timestamp"
-              className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
-            />
-
-            <input
-              type="datetime-local"
-              value={toLocal}
-              onChange={(e) => {
-                setToLocal(e.target.value);
-                resetPagination();
-              }}
-              aria-label="To timestamp"
-              className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
-            />
-          </>
         )}
+
+        <input
+          type="datetime-local"
+          value={fromLocal}
+          onChange={(e) => {
+            setFromLocal(e.target.value);
+            resetPagination();
+          }}
+          aria-label="From timestamp"
+          className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
+        />
+
+        <input
+          type="datetime-local"
+          value={toLocal}
+          onChange={(e) => {
+            setToLocal(e.target.value);
+            resetPagination();
+          }}
+          aria-label="To timestamp"
+          className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
+        />
 
         <select
           value={pageSize}
@@ -1299,7 +1168,7 @@ export default function AuditsView() {
         </div>
       )}
 
-      {!demoMode && activeQuery.error && (
+      {activeQuery.error && (
         <div
           role="alert"
           className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
@@ -1342,7 +1211,9 @@ export default function AuditsView() {
                     sess.targetHostname ? sess.targetPeerId : null,
                     sess.recordOrigin === "unattributed_relay"
                       ? "Unattributed Relay"
-                      : shortSessionKindLabel(sess.sessionKind),
+                      : sess.recordOrigin === "webclient_session"
+                        ? "Web Client Relay"
+                        : shortSessionKindLabel(sess.sessionKind),
                   ]
                     .filter(Boolean)
                     .join(" · ");
@@ -1520,33 +1391,69 @@ export default function AuditsView() {
                   <th className="px-4 py-2.5">Actor</th>
                   <th className="px-4 py-2.5">IP</th>
                   <th className="px-4 py-2.5">Target</th>
+                  <th className="px-4 py-2.5">Metadata / Correlation</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
-                {(secQuery.data?.data ?? []).map((row) => (
-                  <tr key={row.id}>
-                    <td className="cinder-muted whitespace-nowrap px-4 py-2.5 font-mono text-[11px]">
-                      {row.created_at}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono font-medium">
-                      {row.event_type}
-                    </td>
-                    <td className="px-4 py-2.5">
-                      {row.actor_display ?? row.actor_username ?? "Anonymous"}
-                    </td>
-                    <td className="cinder-muted px-4 py-2.5 font-mono">
-                      {row.actor_ip ?? "—"}
-                    </td>
-                    <td className="cinder-muted px-4 py-2.5 font-mono text-[11px]">
-                      {row.target_type
-                        ? `${row.target_type}${row.target_id ? `:${row.target_id}` : ""}`
-                        : "—"}
-                    </td>
-                  </tr>
-                ))}
+                {(secQuery.data?.data ?? []).map((row) => {
+                  const metaObj =
+                    row.metadata_json &&
+                    typeof row.metadata_json === "object" &&
+                    !Array.isArray(row.metadata_json)
+                      ? (row.metadata_json as Record<string, unknown>)
+                      : null;
+                  const correlationId =
+                    metaObj && typeof metaObj.session_correlation_id === "string"
+                      ? metaObj.session_correlation_id
+                      : null;
+                  const serializedMeta =
+                    row.metadata_json != null
+                      ? typeof row.metadata_json === "string"
+                        ? row.metadata_json
+                        : JSON.stringify(row.metadata_json)
+                      : null;
+                  return (
+                    <tr key={row.id}>
+                      <td className="cinder-muted whitespace-nowrap px-4 py-2.5 font-mono text-[11px]">
+                        {row.created_at}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono font-medium">
+                        {row.event_type}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        {row.actor_display ?? row.actor_username ?? "Anonymous"}
+                      </td>
+                      <td className="cinder-muted px-4 py-2.5 font-mono">
+                        {row.actor_ip ?? "—"}
+                      </td>
+                      <td className="cinder-muted px-4 py-2.5 font-mono text-[11px]">
+                        {row.target_type
+                          ? `${row.target_type}${row.target_id ? `:${row.target_id}` : ""}`
+                          : "—"}
+                      </td>
+                      <td
+                        className="max-w-[280px] px-4 py-2.5 font-mono text-[11px]"
+                        title={serializedMeta ?? undefined}
+                      >
+                        {correlationId && (
+                          <div className="mb-0.5 inline-flex max-w-full items-center rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-300">
+                            <span className="truncate">corr:{correlationId}</span>
+                          </div>
+                        )}
+                        {serializedMeta ? (
+                          <div className="cinder-muted truncate">
+                            {serializedMeta}
+                          </div>
+                        ) : (
+                          <span className="cinder-muted">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
                 {!secQuery.isLoading && (secQuery.data?.data.length ?? 0) === 0 && (
                   <tr>
-                    <td colSpan={5} className="cinder-muted px-4 py-8 text-center">
+                    <td colSpan={6} className="cinder-muted px-4 py-8 text-center">
                       No security audit records match the current filter.
                     </td>
                   </tr>
@@ -1559,10 +1466,10 @@ export default function AuditsView() {
         {/* Cursor Pagination Footer */}
         <div className="cinder-border flex items-center justify-between border-t px-4 py-2.5 text-xs">
           <span className="cinder-muted">
-            Page {pageIdx + 1} · {total.toLocaleString()}{" "}
+            Page {pageIdx + 1} ·{" "}
             {tab === "connections" && viewMode === "sessions"
-              ? "connections"
-              : "matching records"}
+              ? `${filteredSessions.length.toLocaleString()} sessions on page (${total.toLocaleString()} raw audit events)`
+              : `${total.toLocaleString()} matching records`}
           </span>
           <div className="flex items-center gap-2">
             <button

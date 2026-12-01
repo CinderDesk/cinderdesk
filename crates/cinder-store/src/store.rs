@@ -9,12 +9,13 @@ use crate::models::{
     CreateOidcAuthSessionInput, CreateOidcProviderInput, CreateTokenInput, CreateUserInput, Device,
     DeviceGroupAclRecord, DeviceGroupItem, DeviceGroupRecord, DeviceSummaryCounts,
     DisableTotpInput, ExpectedDeviceBinding, FileAuditInput, FileAuditRecord, ImportHbbsSummary,
-    MfaVerifyOutcome, OidcAuthSessionRecord, OidcProviderRecord, OidcProviderRevocationResult,
-    OidcProviderWithSecret, Page, PruneSummary, RefreshCookieLinkInfo, RotatedAdminSession,
-    SecurityAuditInput, SecurityAuditRecord, SharedAbRuleRecord, SharedAbSummary, SysinfoTelemetry,
-    UpdateAbPeerInput, UpdateDeviceAdminInput, UpdateOidcProviderInput, UpdateUserAdminInput, User,
-    UserGroupMemberRecord, UserGroupRecord, UserIdentityRecord, VerifyMfaChallengeInput,
-    WalCheckpointReport,
+    IssueWebClientSessionInput, IssuedWebClientSession, MfaVerifyOutcome, OidcAuthSessionRecord,
+    OidcProviderRecord, OidcProviderRevocationResult, OidcProviderWithSecret, Page, PruneSummary,
+    RefreshCookieLinkInfo, RegenerateTotpRecoveryCodesInput, RevokedRefreshFamilies,
+    RotatedAdminSession, SecurityAuditInput, SecurityAuditRecord, SharedAbRuleRecord,
+    SharedAbSummary, SysinfoTelemetry, UpdateAbPeerInput, UpdateDeviceAdminInput,
+    UpdateOidcProviderInput, UpdateUserAdminInput, User, UserGroupMemberRecord, UserGroupRecord,
+    UserIdentityRecord, VerifyMfaChallengeInput, WalCheckpointReport, WriteAuthGuard,
 };
 use crate::postgres::{PgLeaderLock, PgStore};
 use crate::sqlite::SqliteStore;
@@ -46,6 +47,16 @@ macro_rules! delegate_store {
     };
 }
 
+fn sqlite_path_from_url(trimmed: &str) -> &str {
+    let without_scheme = trimmed
+        .strip_prefix("sqlite://")
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+        .unwrap_or(trimmed);
+    without_scheme
+        .split_once('?')
+        .map_or(without_scheme, |(path, _)| path)
+}
+
 impl Store {
     /// Connects to either PostgreSQL (`postgres://` or `postgresql://`) or a local SQLite file
     /// (`sqlite://...` or filesystem path).
@@ -55,10 +66,7 @@ impl Store {
             let pg = PgStore::connect(trimmed, envelope).await?;
             Ok(Self::Postgres(pg))
         } else {
-            let path_str = trimmed
-                .strip_prefix("sqlite://")
-                .or_else(|| trimmed.strip_prefix("sqlite:"))
-                .unwrap_or(trimmed);
+            let path_str = sqlite_path_from_url(trimmed);
             let sq = SqliteStore::connect_file(Path::new(path_str), envelope).await?;
             Ok(Self::Sqlite(sq))
         }
@@ -143,10 +151,7 @@ impl Store {
         if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
             PgStore::verify_master_key_canary_readonly(trimmed, envelope).await
         } else {
-            let path_str = trimmed
-                .strip_prefix("sqlite://")
-                .or_else(|| trimmed.strip_prefix("sqlite:"))
-                .unwrap_or(trimmed);
+            let path_str = sqlite_path_from_url(trimmed);
             SqliteStore::verify_master_key_canary_readonly(Path::new(path_str), envelope).await
         }
     }
@@ -303,12 +308,32 @@ impl Store {
         delegate_store!(self, update_sysinfo_telemetry(t))
     }
 
+    pub async fn update_sysinfo_telemetry_verified(
+        &self,
+        t: SysinfoTelemetry,
+        hw_uuid: &[u8],
+    ) -> Result<bool, StoreError> {
+        delegate_store!(self, update_sysinfo_telemetry_verified(t, hw_uuid))
+    }
+
     pub async fn update_heartbeat_telemetry(
         &self,
         peer_id: &str,
         http_last_ip: Option<&str>,
     ) -> Result<(), StoreError> {
         delegate_store!(self, update_heartbeat_telemetry(peer_id, http_last_ip))
+    }
+
+    pub async fn update_heartbeat_telemetry_verified(
+        &self,
+        peer_id: &str,
+        hw_uuid: &[u8],
+        http_last_ip: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        delegate_store!(
+            self,
+            update_heartbeat_telemetry_verified(peer_id, hw_uuid, http_last_ip)
+        )
     }
 
     pub async fn flush_presence_batch(
@@ -381,6 +406,22 @@ impl Store {
         delegate_store!(self, get_or_create_personal_ab(user))
     }
 
+    pub async fn get_or_create_personal_ab_guarded(
+        &self,
+        user: &User,
+        actor_guard: Option<ActorAuthGuard<'_>>,
+    ) -> Result<String, StoreError> {
+        delegate_store!(self, get_or_create_personal_ab_guarded(user, actor_guard))
+    }
+
+    pub async fn get_or_create_personal_ab_with_guard(
+        &self,
+        user: &User,
+        guard: Option<WriteAuthGuard<'_>>,
+    ) -> Result<String, StoreError> {
+        delegate_store!(self, get_or_create_personal_ab_with_guard(user, guard))
+    }
+
     pub async fn list_shared_ab_profiles(
         &self,
         user: &User,
@@ -413,6 +454,16 @@ impl Store {
         delegate_store!(self, add_ab_peer(user, ab_guid, input))
     }
 
+    pub async fn add_ab_peer_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        input: AddAbPeerInput,
+        guard: Option<WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
+        delegate_store!(self, add_ab_peer_guarded(user, ab_guid, input, guard))
+    }
+
     pub async fn update_ab_peer(
         &self,
         user: &User,
@@ -422,6 +473,16 @@ impl Store {
         delegate_store!(self, update_ab_peer(user, ab_guid, input))
     }
 
+    pub async fn update_ab_peer_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        input: UpdateAbPeerInput,
+        guard: Option<WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
+        delegate_store!(self, update_ab_peer_guarded(user, ab_guid, input, guard))
+    }
+
     pub async fn delete_ab_peers(
         &self,
         user: &User,
@@ -429,6 +490,19 @@ impl Store {
         peer_ids: &[String],
     ) -> Result<(), StoreError> {
         delegate_store!(self, delete_ab_peers(user, ab_guid, peer_ids))
+    }
+
+    pub async fn delete_ab_peers_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        peer_ids: &[String],
+        guard: Option<WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
+        delegate_store!(
+            self,
+            delete_ab_peers_guarded(user, ab_guid, peer_ids, guard)
+        )
     }
 
     pub async fn list_ab_tags(
@@ -449,6 +523,17 @@ impl Store {
         delegate_store!(self, add_ab_tag(user, ab_guid, name, color))
     }
 
+    pub async fn add_ab_tag_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        name: &str,
+        color: i64,
+        guard: Option<WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
+        delegate_store!(self, add_ab_tag_guarded(user, ab_guid, name, color, guard))
+    }
+
     pub async fn rename_ab_tag(
         &self,
         user: &User,
@@ -457,6 +542,20 @@ impl Store {
         new_name: &str,
     ) -> Result<(), StoreError> {
         delegate_store!(self, rename_ab_tag(user, ab_guid, old_name, new_name))
+    }
+
+    pub async fn rename_ab_tag_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        old_name: &str,
+        new_name: &str,
+        guard: Option<WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
+        delegate_store!(
+            self,
+            rename_ab_tag_guarded(user, ab_guid, old_name, new_name, guard)
+        )
     }
 
     pub async fn update_ab_tag_color(
@@ -469,6 +568,20 @@ impl Store {
         delegate_store!(self, update_ab_tag_color(user, ab_guid, name, color))
     }
 
+    pub async fn update_ab_tag_color_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        name: &str,
+        color: i64,
+        guard: Option<WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
+        delegate_store!(
+            self,
+            update_ab_tag_color_guarded(user, ab_guid, name, color, guard)
+        )
+    }
+
     pub async fn delete_ab_tags(
         &self,
         user: &User,
@@ -476,6 +589,16 @@ impl Store {
         names: &[String],
     ) -> Result<(), StoreError> {
         delegate_store!(self, delete_ab_tags(user, ab_guid, names))
+    }
+
+    pub async fn delete_ab_tags_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        names: &[String],
+        guard: Option<WriteAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
+        delegate_store!(self, delete_ab_tags_guarded(user, ab_guid, names, guard))
     }
 
     // -----------------------------------------------------------------------
@@ -499,6 +622,13 @@ impl Store {
         session: &CompletedSession,
     ) -> Result<(), StoreError> {
         delegate_store!(self, record_completed_relay_session(session))
+    }
+
+    pub async fn record_completed_relay_sessions_batch(
+        &self,
+        sessions: &[CompletedSession],
+    ) -> Result<(), StoreError> {
+        delegate_store!(self, record_completed_relay_sessions_batch(sessions))
     }
 
     pub async fn record_file_audit(&self, input: FileAuditInput) -> Result<bool, StoreError> {
@@ -613,6 +743,17 @@ impl Store {
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<(String, String), StoreError> {
         delegate_store!(self, create_admin_refresh_session(input, audit))
+    }
+
+    pub async fn create_admin_refresh_session_with_revocations(
+        &self,
+        input: CreateAdminRefreshInput,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<(String, String, Option<RevokedRefreshFamilies>), StoreError> {
+        delegate_store!(
+            self,
+            create_admin_refresh_session_with_revocations(input, audit)
+        )
     }
 
     pub async fn rotate_admin_refresh_token(
@@ -769,6 +910,20 @@ impl Store {
         delegate_store!(
             self,
             update_device_with_principal(principal, peer_id, input, audit)
+        )
+    }
+
+    pub async fn update_device_with_principal_guarded(
+        &self,
+        principal: Option<&Principal>,
+        actor_guard: Option<ActorAuthGuard<'_>>,
+        peer_id: &str,
+        input: UpdateDeviceAdminInput,
+        audit: Option<SecurityAuditInput<'_>>,
+    ) -> Result<(Device, Option<String>, Option<String>), StoreError> {
+        delegate_store!(
+            self,
+            update_device_with_principal_guarded(principal, actor_guard, peer_id, input, audit)
         )
     }
 
@@ -983,6 +1138,24 @@ impl Store {
         token_hash: &str,
     ) -> Result<Option<(String, String)>, StoreError> {
         delegate_store!(self, revoke_token_by_hash_returning(token_hash))
+    }
+
+    pub async fn issue_webclient_session_guarded(
+        &self,
+        guard: &ActorAuthGuard<'_>,
+        input: IssueWebClientSessionInput,
+    ) -> Result<IssuedWebClientSession, StoreError> {
+        delegate_store!(self, issue_webclient_session_guarded(guard, input))
+    }
+
+    pub async fn revoke_admin_refresh_family_by_hash_with_info(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(String, Vec<String>)>, StoreError> {
+        delegate_store!(
+            self,
+            revoke_admin_refresh_family_by_hash_with_info(token_hash)
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -1286,6 +1459,20 @@ impl Store {
         delegate_store!(self, create_shared_ab(user, name, note, audit))
     }
 
+    pub async fn create_shared_ab_guarded(
+        &self,
+        user: &User,
+        name: &str,
+        note: Option<&str>,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<SharedAbSummary, StoreError> {
+        delegate_store!(
+            self,
+            create_shared_ab_guarded(user, name, note, audit, actor_guard)
+        )
+    }
+
     pub async fn update_shared_ab_meta(
         &self,
         user: &User,
@@ -1300,6 +1487,21 @@ impl Store {
         )
     }
 
+    pub async fn update_shared_ab_meta_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        name: Option<&str>,
+        note: Option<Option<&str>>,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<SharedAbSummary, StoreError> {
+        delegate_store!(
+            self,
+            update_shared_ab_meta_guarded(user, ab_guid, name, note, audit, actor_guard)
+        )
+    }
+
     pub async fn delete_shared_ab(
         &self,
         user: &User,
@@ -1307,6 +1509,19 @@ impl Store {
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<bool, StoreError> {
         delegate_store!(self, delete_shared_ab(user, ab_guid, audit))
+    }
+
+    pub async fn delete_shared_ab_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<bool, StoreError> {
+        delegate_store!(
+            self,
+            delete_shared_ab_guarded(user, ab_guid, audit, actor_guard)
+        )
     }
 
     pub async fn list_shared_ab_rules(
@@ -1332,6 +1547,31 @@ impl Store {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_shared_ab_rule_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        principal_type: &str,
+        principal_id: Option<&str>,
+        rule: i32,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<SharedAbRuleRecord, StoreError> {
+        delegate_store!(
+            self,
+            upsert_shared_ab_rule_guarded(
+                user,
+                ab_guid,
+                principal_type,
+                principal_id,
+                rule,
+                audit,
+                actor_guard
+            )
+        )
+    }
+
     pub async fn delete_shared_ab_rule(
         &self,
         user: &User,
@@ -1340,6 +1580,20 @@ impl Store {
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<bool, StoreError> {
         delegate_store!(self, delete_shared_ab_rule(user, ab_guid, rule_id, audit))
+    }
+
+    pub async fn delete_shared_ab_rule_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        rule_id: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<crate::models::ActorAuthGuard<'_>>,
+    ) -> Result<bool, StoreError> {
+        delegate_store!(
+            self,
+            delete_shared_ab_rule_guarded(user, ab_guid, rule_id, audit, actor_guard)
+        )
     }
 
     pub async fn update_ab_tag(
@@ -1353,6 +1607,21 @@ impl Store {
         delegate_store!(
             self,
             update_ab_tag(user, ab_guid, old_name, new_name, color)
+        )
+    }
+
+    pub async fn update_ab_tag_guarded(
+        &self,
+        user: &User,
+        ab_guid: &str,
+        old_name: &str,
+        new_name: Option<&str>,
+        color: Option<i64>,
+        guard: Option<WriteAuthGuard<'_>>,
+    ) -> Result<AddressBookTag, StoreError> {
+        delegate_store!(
+            self,
+            update_ab_tag_guarded(user, ab_guid, old_name, new_name, color, guard)
         )
     }
 
@@ -1380,6 +1649,28 @@ impl Store {
         )
     }
 
+    pub async fn begin_totp_setup_guarded(
+        &self,
+        user_id: &str,
+        expected_token_version: i64,
+        setup_id: &str,
+        secret_base32: &str,
+        expires_at: OffsetDateTime,
+        actor_guard: Option<ActorAuthGuard<'_>>,
+    ) -> Result<(), StoreError> {
+        delegate_store!(
+            self,
+            begin_totp_setup_guarded(
+                user_id,
+                expected_token_version,
+                setup_id,
+                secret_base32,
+                expires_at,
+                actor_guard
+            )
+        )
+    }
+
     pub async fn confirm_totp_setup(
         &self,
         input: ConfirmTotpSetupInput,
@@ -1392,6 +1683,13 @@ impl Store {
         input: DisableTotpInput,
     ) -> Result<RotatedAdminSession, StoreError> {
         delegate_store!(self, disable_totp(input))
+    }
+
+    pub async fn regenerate_totp_recovery_codes(
+        &self,
+        input: RegenerateTotpRecoveryCodesInput,
+    ) -> Result<Vec<String>, StoreError> {
+        delegate_store!(self, regenerate_totp_recovery_codes(input))
     }
 
     pub async fn reset_user_totp_admin(
@@ -1419,6 +1717,10 @@ impl Store {
         input: VerifyMfaChallengeInput,
     ) -> Result<MfaVerifyOutcome, StoreError> {
         delegate_store!(self, verify_mfa_challenge(input))
+    }
+
+    pub async fn migrate_legacy_recovery_codes(&self) -> Result<u64, StoreError> {
+        delegate_store!(self, migrate_legacy_recovery_codes())
     }
 
     // -----------------------------------------------------------------------
@@ -1523,6 +1825,19 @@ impl Store {
         audit: Option<SecurityAuditInput<'_>>,
     ) -> Result<bool, StoreError> {
         delegate_store!(self, unlink_user_identity(user_id, identity_id, audit))
+    }
+
+    pub async fn unlink_user_identity_guarded(
+        &self,
+        user_id: &str,
+        identity_id: &str,
+        audit: Option<SecurityAuditInput<'_>>,
+        actor_guard: Option<ActorAuthGuard<'_>>,
+    ) -> Result<bool, StoreError> {
+        delegate_store!(
+            self,
+            unlink_user_identity_guarded(user_id, identity_id, audit, actor_guard)
+        )
     }
 
     pub async fn verify_refresh_cookie_for_link(

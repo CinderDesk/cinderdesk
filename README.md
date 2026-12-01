@@ -71,16 +71,41 @@ mkdir -p ./data
 
 For systemd deployments, see [deploy/cinderdesk.service](./deploy/cinderdesk.service).
 
-## Network Ports
+## Network Ports & Browser WebClient (HTTPS / WSS)
 
 | Port | Protocol | Purpose |
 |---|---|---|
-| `21114` | TCP | HTTP API + embedded Web Console (front with TLS reverse proxy; set `CINDER_TRUSTED_PROXIES`). |
+| `21114` | TCP | HTTP API, embedded Web Console, Admin SSE (`/admin/api/events`), and Browser WebClient WebSockets (`/ws/id`, `/ws/relay`). Front with a TLS reverse proxy and configure `CINDER_TRUSTED_PROXIES`. |
 | `21115` | TCP | RustDesk NAT type test & online status bitmap. |
 | `21116` | TCP / UDP | RustDesk rendezvous signaling (`hbbs`), registration, punch-hole, and WebRTC ICE mediation. |
 | `21117` | TCP | RustDesk relay (`hbbr`). |
 
 Health checks: `GET /healthz` (process liveness) and `GET /readyz` (storage readiness).
+
+### Browser WebClient Remote Desktop
+
+CinderDesk embeds a zero-plugin Browser WebClient (React + Web Worker + WebCodecs `VideoDecoder` + `OffscreenCanvas`) that connects directly to approved, online RustDesk hosts over encrypted `/ws/id` (signaling) and `/ws/relay` (data plane) WebSocket bridges:
+
+- **TLS Requirement**: Production logins and WebClient WebSocket upgrades require HTTPS/WSS (`X-Forwarded-Proto: https` from a peer matching `CINDER_TRUSTED_PROXIES`, or loopback `127.0.0.1`/`::1` for local evaluation).
+- **Reverse Proxy Configuration**: Ready-to-use templates with WebSocket Upgrade headers, unbuffered SSE streaming, and 1-hour idle timeouts are provided in [deploy/nginx.conf.example](./deploy/nginx.conf.example) and [deploy/Caddyfile.example](./deploy/Caddyfile.example).
+- **Browser Requirements**: Chrome/Edge 120+, Safari 17.4+, or Firefox 130+ with WebCodecs `VideoDecoder` and `OffscreenCanvas` enabled.
+
+### Environment Variables Reference
+
+| Variable | Default | Description |
+|---|---|---|
+| `CINDER_DATA_DIR` | `./data` | Directory holding `id_ed25519`, `master.key`, and default SQLite database. |
+| `CINDER_DATABASE_URL` | `sqlite://<data-dir>/cinderdesk.sqlite3` | SQLite file URL or PostgreSQL connection URI (`postgres://...`). |
+| `CINDER_PUBLIC_HOST` | *(unset)* | Public hostname/IP advertised for relay endpoints (`<host>:21117`) and client setup guide. |
+| `CINDER_PUBLIC_WEB_URL` | *(unset)* | Public `https://` base URL of the Web Console (**required for OIDC SSO callbacks** and WebClient origin checks). |
+| `CINDER_RELAY_SERVERS` | `<public-host>:21117` | Comma-separated allowlisted relay `host:port` endpoints. |
+| `CINDER_TRUSTED_PROXIES` | `127.0.0.1,::1` | Comma-separated reverse-proxy IPs or CIDRs (e.g. `127.0.0.1,::1,172.16.0.0/12`, or empty `""` to disable) trusted for rightmost-untrusted `X-Forwarded-For` and `X-Forwarded-Proto`. |
+| `CINDER_BIND_IP` | `0.0.0.0` | Bind address for RustDesk native ports (`21115`/`21116`/`21117`). |
+| `CINDER_API_BIND_IP` | `127.0.0.1` | Bind address for HTTP/WS API (`21114`). |
+| `CINDER_MASTER_KEY` | *(auto-generated file)* | Hex/base64 32-byte master encryption key overriding `<data-dir>/master.key`. |
+| `CINDER_METRICS_BIND_IP` / `CINDER_METRICS_PORT` | `127.0.0.1` / `9090` | Internal Prometheus `/metrics` listener (set `CINDER_DISABLE_METRICS=true` to disable; pair with `CINDER_METRICS_TOKEN`). |
+| `CINDER_BOOTSTRAP_ADMIN_USER` / `_PASSWORD` | *(unset)* | One-time bootstrap admin credentials applied only on an empty `users` table. |
+| `CINDER_ALLOW_INSECURE_COOKIES` | `false` | Emergency LAN/dev-only escape hatch allowing non-`Secure` admin refresh cookies over plain HTTP (never enable on public internet). |
 
 ## Operations, Migration & Disaster Recovery
 
@@ -116,22 +141,31 @@ cinderdesk doctor --data-dir /data --database-url "$CINDER_DATABASE_URL" --skip-
 
 In PostgreSQL mode, CinderDesk acquires a session-scoped PostgreSQL advisory leader lock (`PG_LEADER_LOCK_KEY`) on startup. If the primary loses its lock session, it enters fail-closed shutdown within a bounded drain budget while a standby sharing the same `CINDER_DATABASE_URL`, `id_ed25519`, and `master.key` acquires the lock and takes over seamlessly without re-keying clients or losing encrypted secrets.
 
+### Upgrading from `v0.5.0` to `v1.0.0` & Rollback
+
+1. **Back up before upgrading**: snapshot the database (SQLite file or `pg_dump`) together with `id_ed25519` and `master.key`.
+2. **PostgreSQL HA upgrade order**: stop or upgrade all **standby** nodes to `v1.0.0` **first**, then upgrade and start the **primary** node so migrations `0005`–`0006` execute cleanly without an older `v0.5.0` standby taking over an upgraded schema.
+3. **Optional offline TOTP recovery-code migration**: existing AEAD recovery codes migrate lazily on next redemption, or can be batch-migrated immediately via `cinderdesk migrate-recovery-codes --data-dir /data`.
+4. **Supported rollback**: because SQLx validates applied migration history (`0008` SQLite / `0006` PostgreSQL), rolling back to `v0.5.0` requires restoring the pre-upgrade database backup together with `id_ed25519` and `master.key` (and replaying any high-risk password resets or revocations issued after the backup point before reopening traffic).
+
 ## Development & Verification
 
 ```bash
-# Frontend lint, unit tests, and production bundle
+# Frontend typecheck, lint, unit/component tests, production bundle, and budget gate
+pnpm --dir web typecheck
 pnpm --dir web lint
 pnpm --dir web test
 pnpm --dir web build
+node scripts/check_web_bundle_budget.mjs
 
 # Rust formatting, strict clippy, and full test suite (SQLite)
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 
 # Optional: include real PostgreSQL 16 dual-engine conformance, ACL, signaling & HA failover suites
 CINDER_TEST_POSTGRES_URL="postgres://cinderdesk:password@127.0.0.1:5432/cinderdesk_test" \
-cargo test --workspace -- --nocapture
+cargo test --locked --workspace -- --nocapture
 ```
 
 ## License

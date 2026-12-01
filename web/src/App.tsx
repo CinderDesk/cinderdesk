@@ -4,18 +4,9 @@ import { useEventStream } from "./hooks/useEventStream";
 import { refreshSession } from "./lib/api";
 import { safeDecodeUriComponent } from "./lib/route";
 import { useAuthStore } from "./store/auth";
-import { usePresenceStore } from "./store/presence";
 import { FleetView } from "./views/FleetView";
 import DeviceDetailView from "./views/DeviceDetailView";
 import { LoginView } from "./views/LoginView";
-
-function isDevDemoMode(): boolean {
-  return (
-    import.meta.env.DEV &&
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("demo") === "1"
-  );
-}
 
 const AddressBookView = lazy(() => import("./views/AddressBookView"));
 const GroupsView = lazy(() => import("./views/GroupsView"));
@@ -25,6 +16,7 @@ const AccountView = lazy(() => import("./views/AccountView"));
 const SessionsView = lazy(() => import("./views/SessionsView"));
 const AuditsView = lazy(() => import("./views/AuditsView"));
 const SettingsView = lazy(() => import("./views/SettingsView"));
+const WebClientView = lazy(() => import("./webclient/WebClientView"));
 
 function RouteSpinner() {
   return (
@@ -56,45 +48,6 @@ export function App() {
   // Silent session bootstrap via HttpOnly rotating refresh cookie
   useEffect(() => {
     if (!bootstrapped) {
-      if (isDevDemoMode()) {
-        useAuthStore.getState().setSession("dev-demo-token", {
-          id: "dev-demo-admin",
-          username: "admin",
-          display_name: "Administrator",
-          email: "admin@cudev.ztoy.me",
-          role: "admin",
-          is_active: true,
-          totp_enabled: true,
-          must_change_password: false,
-          has_password: true,
-          password_changed_at: null,
-          note: null,
-          last_login_at: new Date().toISOString(),
-          created_at: "2026-11-20T06:00:00Z",
-        });
-        const nowIso = new Date().toISOString();
-        usePresenceStore.getState().hydrateSnapshotAndReplay("dev-demo", 1, [
-          {
-            peer_id: "185669937",
-            online: true,
-            last_ip: "119.180.16.85",
-            last_seen_utc: nowIso,
-          },
-          {
-            peer_id: "271429826",
-            online: true,
-            last_ip: "221.0.76.231",
-            last_seen_utc: nowIso,
-          },
-          {
-            peer_id: "270697900",
-            online: true,
-            last_ip: "221.0.76.231",
-            last_seen_utc: nowIso,
-          },
-        ]);
-        return;
-      }
       void refreshSession();
     }
   }, [bootstrapped]);
@@ -113,6 +66,19 @@ export function App() {
     return <LoginView onAuthenticated={() => navigate("/devices")} />;
   }
 
+  const webClientMatch = /^\/webclient\/([^/]+)$/.exec(path);
+  if (webClientMatch && webClientMatch[1]) {
+    const targetPeer = safeDecodeUriComponent(webClientMatch[1]);
+    return (
+      <Suspense key={userId ?? "anon"} fallback={<RouteSpinner />}>
+        <WebClientView
+          peerId={targetPeer}
+          onExit={() => navigate(`/devices/${encodeURIComponent(targetPeer)}`)}
+        />
+      </Suspense>
+    );
+  }
+
   const deviceMatch = /^\/devices\/([^/]+)$/.exec(path);
 
   // M2-03: Key the entire authenticated layout subtree by `userId` so cross-tab identity
@@ -124,6 +90,9 @@ export function App() {
           <DeviceDetailView
             peerId={safeDecodeUriComponent(deviceMatch[1])}
             onBack={() => navigate("/devices")}
+            onConnectBrowser={(pid) =>
+              navigate(`/webclient/${encodeURIComponent(pid)}`)
+            }
           />
         ) : path === "/address-book" ? (
           <AddressBookView />
@@ -145,6 +114,9 @@ export function App() {
           <FleetView
             onSelectDevice={(peerId) =>
               navigate(`/devices/${encodeURIComponent(peerId)}`)
+            }
+            onConnectBrowser={(peerId) =>
+              navigate(`/webclient/${encodeURIComponent(peerId)}`)
             }
           />
         )}

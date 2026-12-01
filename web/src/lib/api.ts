@@ -290,6 +290,8 @@ export interface ActiveSessionItem {
   bytes_tx: number;
   bytes_rx: number;
   can_kick: boolean;
+  session_correlation_id?: string | null;
+  actor_user_id?: string | null;
 }
 
 export interface AuditCursor {
@@ -319,6 +321,7 @@ export interface ConnectionAuditItem {
   target_platform?: string | null;
   actor_user_id?: string | null;
   actor_display?: string | null;
+  webclient_correlation_id?: string | null;
   relay_mode: string | null;
   observed_signaling?: string | null;
   bytes_tx: number | null;
@@ -1087,6 +1090,23 @@ async function apiFetch<T>(
 
   if (!text) return undefined as T;
   return JSON.parse(text) as T;
+}
+
+export interface WebClientSessionResponse {
+  session_correlation_id: string;
+  ws_signal_path: string;
+  ws_relay_path: string;
+  ws_signal_ticket: string;
+  ws_relay_ticket: string;
+  relay_auth_token: string;
+  server_public_key: string;
+  target_peer_id: string;
+  target_public_key: string;
+  target_hostname: string | null;
+  target_platform: string | null;
+  target_online: boolean;
+  ticket_expires_in_secs: number;
+  token_expires_in_secs: number;
 }
 
 export const adminApi = {
@@ -1861,6 +1881,8 @@ export const adminApi = {
     if (params.to) qs.set("to", params.to);
     const url = `/admin/api/audits/${kind}/export?${qs.toString()}`;
 
+    const originUserId = useAuthStore.getState().user?.id ?? null;
+
     const doFetch = async () => {
       const token = useAuthStore.getState().accessToken;
       const headers = new Headers();
@@ -1872,11 +1894,19 @@ export const adminApi = {
     if (res.status === 401) {
       const ok = await refreshSession();
       if (ok) {
+        // P1-22: Never retry an audit export under a DIFFERENT authenticated identity!
+        const nextUserId = useAuthStore.getState().user?.id ?? null;
+        if (originUserId !== null && nextUserId !== originUserId) {
+          throw new ApiError(
+            401,
+            "Session identity changed during refresh; audit export aborted",
+          );
+        }
         res = await doFetch();
       }
     }
     if (!res.ok) {
-      let message = res.statusText;
+      let message = res.statusText || `HTTP ${res.status}`;
       try {
         const body = (await res.json()) as { error?: string };
         if (body.error) message = body.error;
@@ -1892,4 +1922,9 @@ export const adminApi = {
     apiFetch<AuditPageResponse<SecurityAuditItem>>(
       `/admin/api/audits/security?limit=${limit}`,
     ),
+  createWebClientSession: (targetPeerId: string) =>
+    apiFetch<WebClientSessionResponse>("/admin/api/webclient/sessions", {
+      method: "POST",
+      body: JSON.stringify({ target_peer_id: targetPeerId }),
+    }),
 };

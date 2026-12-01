@@ -6,7 +6,8 @@ use crate::models::{
     AuditCursor, AuditExportFormat, AuditExportResult, AuditKind, AuditPage, AuditQueryFilter,
     ConnAuditInput, ConnectionAuditRecord, FileAuditInput, FileAuditRecord, SecurityAuditInput,
     SecurityAuditRecord, dt_to_us, encode_conn_audit_info_postgres, format_audit_actor_display,
-    sanitize_observed_signaling, split_conn_audit_relay_mode, us_to_dt,
+    sanitize_observed_signaling, split_conn_audit_relay_mode, us_to_dt, validate_opt_peer_id,
+    validate_peer_id,
 };
 use crate::postgres::admin::PgSecurityAuditRow;
 use crate::postgres::{PgStore, is_pg_unique_violation};
@@ -39,6 +40,7 @@ struct PgConnAuditRow {
     resolved_actor_username: Option<String>,
     relay_mode: Option<String>,
     observed_signaling: Option<String>,
+    webclient_correlation_id: Option<String>,
     bytes_tx: Option<i64>,
     bytes_rx: Option<i64>,
     opened_at: OffsetDateTime,
@@ -68,6 +70,7 @@ impl<'r> FromRow<'r, PgRow> for PgConnAuditRow {
             resolved_actor_username: row.try_get("resolved_actor_username").ok().flatten(),
             relay_mode: row.try_get("relay_mode")?,
             observed_signaling: row.try_get("observed_signaling").ok().flatten(),
+            webclient_correlation_id: row.try_get("webclient_correlation_id").ok().flatten(),
             bytes_tx: row.try_get("bytes_tx")?,
             bytes_rx: row.try_get("bytes_rx")?,
             opened_at: row.try_get("opened_at")?,
@@ -104,6 +107,7 @@ impl From<PgConnAuditRow> for ConnectionAuditRecord {
             actor_display: Some(actor_display),
             relay_mode: r.relay_mode,
             observed_signaling: sanitize_observed_signaling(r.observed_signaling),
+            webclient_correlation_id: r.webclient_correlation_id,
             bytes_tx: r.bytes_tx,
             bytes_rx: r.bytes_rx,
             opened_at: r.opened_at,
@@ -182,6 +186,8 @@ impl PgStore {
         input: ConnAuditInput,
         relay_mode: Option<&str>,
     ) -> Result<bool, StoreError> {
+        validate_peer_id(&input.target_peer_id)?;
+        validate_opt_peer_id(input.source_peer_id.as_deref())?;
         let (effective_relay_mode, observed_signaling) = split_conn_audit_relay_mode(relay_mode);
         let id = Uuid::now_v7();
         let now = OffsetDateTime::now_utc();
@@ -214,14 +220,13 @@ impl PgStore {
         if close_sid.is_none()
             && let Some(cid) = input.conn_id.as_deref()
         {
-            let lock_key = format!(
-                "cinderdesk:audit_sessionless:{}:{}",
-                input.target_peer_id, cid
-            );
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(&lock_key)
-                .execute(&mut *tx)
-                .await?;
+            let lock_key = format!("{}:{}", input.target_peer_id, cid);
+            crate::postgres::pg_xact_lock_tx(
+                &mut tx,
+                crate::postgres::PgXactLockNamespace::AuditSessionless,
+                &lock_key,
+            )
+            .await?;
         }
 
         if is_close && let Some(cid) = input.conn_id.as_deref() {
@@ -398,12 +403,18 @@ impl PgStore {
         .unwrap_or(i64::MAX);
         let source_ip = session.source_remote_addr.ip().to_string();
 
+        let info_val: Option<Value> = session.session_correlation_id.map(|cid| {
+            serde_json::json!({
+                cinder_core::WEBCLIENT_CORRELATION_META_KEY: cid.to_string()
+            })
+        });
+
         let res = sqlx::query(
             "INSERT INTO connection_audits (
                 id, session_id, relay_uuid, source, conn_type, action,
                 source_peer_id, source_ip, target_peer_id, actor_user_id,
-                relay_mode, bytes_tx, bytes_rx, opened_at, closed_at, duration_ms
-             ) VALUES ($1, $2, $3, 'server_relay', NULL, 'close', $4, $5, $6, NULL, 'relay', $7, $8, $9, $10, $11)",
+                relay_mode, bytes_tx, bytes_rx, info_json, opened_at, closed_at, duration_ms
+             ) VALUES ($1, $2, $3, 'server_relay', NULL, 'close', $4, $5, $6, $7, 'relay', $8, $9, $10, $11, $12, $13)",
         )
         .bind(id)
         .bind(session.session_id.to_string())
@@ -411,8 +422,10 @@ impl PgStore {
         .bind(&session.source_peer_id)
         .bind(&source_ip)
         .bind(&session.target_peer_id)
+        .bind(&session.actor_user_id)
         .bind(session.bytes_tx as i64)
         .bind(session.bytes_rx as i64)
+        .bind(&info_val)
         .bind(session.started_at)
         .bind(session.closed_at)
         .bind(duration_ms)
@@ -426,7 +439,103 @@ impl PgStore {
         }
     }
 
+    /// Persists a batch of completed relay sessions using chunked PostgreSQL `UNNEST`
+    /// with idempotent `ON CONFLICT (session_id)` deduplication (PERF-05).
+    pub async fn record_completed_relay_sessions_batch(
+        &self,
+        sessions: &[CompletedSession],
+    ) -> Result<(), StoreError> {
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        const BATCH_CHUNK: usize = 500;
+        for chunk in sessions.chunks(BATCH_CHUNK) {
+            let mut ids: Vec<Uuid> = Vec::with_capacity(chunk.len());
+            let mut session_ids: Vec<String> = Vec::with_capacity(chunk.len());
+            let mut relay_uuids: Vec<String> = Vec::with_capacity(chunk.len());
+            let mut source_peer_ids: Vec<Option<String>> = Vec::with_capacity(chunk.len());
+            let mut source_ips: Vec<String> = Vec::with_capacity(chunk.len());
+            let mut target_peer_ids: Vec<String> = Vec::with_capacity(chunk.len());
+            let mut actor_user_ids: Vec<Option<String>> = Vec::with_capacity(chunk.len());
+            let mut bytes_txs: Vec<i64> = Vec::with_capacity(chunk.len());
+            let mut bytes_rxs: Vec<i64> = Vec::with_capacity(chunk.len());
+            let mut info_jsons: Vec<Option<String>> = Vec::with_capacity(chunk.len());
+            let mut opened_ats: Vec<OffsetDateTime> = Vec::with_capacity(chunk.len());
+            let mut closed_ats: Vec<OffsetDateTime> = Vec::with_capacity(chunk.len());
+            let mut duration_mss: Vec<i64> = Vec::with_capacity(chunk.len());
+
+            for session in chunk {
+                let duration_ms = i64::try_from(
+                    (session.closed_at - session.started_at)
+                        .whole_milliseconds()
+                        .max(0),
+                )
+                .unwrap_or(i64::MAX);
+                let info_str = session.session_correlation_id.map(|cid| {
+                    serde_json::json!({
+                        cinder_core::WEBCLIENT_CORRELATION_META_KEY: cid.to_string()
+                    })
+                    .to_string()
+                });
+                ids.push(Uuid::now_v7());
+                session_ids.push(session.session_id.to_string());
+                relay_uuids.push(session.relay_uuid.clone());
+                source_peer_ids.push(session.source_peer_id.clone());
+                source_ips.push(session.source_remote_addr.ip().to_string());
+                target_peer_ids.push(session.target_peer_id.clone());
+                actor_user_ids.push(session.actor_user_id.clone());
+                bytes_txs.push(session.bytes_tx as i64);
+                bytes_rxs.push(session.bytes_rx as i64);
+                info_jsons.push(info_str);
+                opened_ats.push(session.started_at);
+                closed_ats.push(session.closed_at);
+                duration_mss.push(duration_ms);
+            }
+
+            sqlx::query(
+                "INSERT INTO connection_audits (
+                    id, session_id, relay_uuid, source, conn_type, action,
+                    source_peer_id, source_ip, target_peer_id, actor_user_id,
+                    relay_mode, bytes_tx, bytes_rx, info_json, opened_at, closed_at, duration_ms
+                 )
+                 SELECT
+                    u.id, u.session_id, u.relay_uuid, 'server_relay', NULL, 'close',
+                    u.source_peer_id, u.source_ip, u.target_peer_id, u.actor_user_id,
+                    'relay', u.bytes_tx, u.bytes_rx, u.info_json::jsonb,
+                    u.opened_at, u.closed_at, u.duration_ms
+                 FROM UNNEST(
+                    $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
+                    $6::text[], $7::text[], $8::bigint[], $9::bigint[],
+                    $10::text[], $11::timestamptz[], $12::timestamptz[], $13::bigint[]
+                 ) AS u(
+                    id, session_id, relay_uuid, source_peer_id, source_ip,
+                    target_peer_id, actor_user_id, bytes_tx, bytes_rx,
+                    info_json, opened_at, closed_at, duration_ms
+                 )
+                 ON CONFLICT (session_id) WHERE source = 'server_relay' AND session_id IS NOT NULL DO NOTHING",
+            )
+            .bind(&ids)
+            .bind(&session_ids)
+            .bind(&relay_uuids)
+            .bind(&source_peer_ids)
+            .bind(&source_ips)
+            .bind(&target_peer_ids)
+            .bind(&actor_user_ids)
+            .bind(&bytes_txs)
+            .bind(&bytes_rxs)
+            .bind(&info_jsons)
+            .bind(&opened_ats)
+            .bind(&closed_ats)
+            .bind(&duration_mss)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn record_file_audit(&self, input: FileAuditInput) -> Result<bool, StoreError> {
+        validate_peer_id(&input.target_peer_id)?;
+        validate_opt_peer_id(input.source_peer_id.as_deref())?;
         let id = Uuid::now_v7();
         let now = OffsetDateTime::now_utc();
         let direction: i16 = if input.direction == 1 { 1 } else { 0 };
@@ -509,19 +618,21 @@ impl PgStore {
         let rows: Vec<PgConnAuditRow> = match target_peer_id {
             Some(pid) => {
                 sqlx::query_as(
-                    "SELECT id, conn_id, session_id, relay_uuid, client_nonce, source,
-                            conn_type, action, source_peer_id, source_name, source_ip,
-                            target_peer_id, actor_user_id, relay_mode,
+                    "SELECT a.id, a.conn_id, a.session_id, a.relay_uuid, a.client_nonce, a.source,
+                            a.conn_type, a.action, a.source_peer_id, a.source_name, a.source_ip,
+                            a.target_peer_id, a.actor_user_id, u.username AS resolved_actor_username,
+                            a.relay_mode,
                             CASE
-                                WHEN jsonb_typeof(info_json) = 'object'
-                                     AND jsonb_typeof(info_json->'_cinder_observed_signaling') = 'string'
-                                THEN NULLIF(left(info_json->>'_cinder_observed_signaling', 32), '')
+                                WHEN jsonb_typeof(a.info_json) = 'object'
+                                     AND jsonb_typeof(a.info_json->'_cinder_observed_signaling') = 'string'
+                                THEN NULLIF(left(a.info_json->>'_cinder_observed_signaling', 32), '')
                                 ELSE NULL
                             END AS observed_signaling,
-                            bytes_tx, bytes_rx, opened_at, closed_at, duration_ms
-                     FROM connection_audits
-                     WHERE target_peer_id = $1
-                     ORDER BY opened_at DESC
+                            a.bytes_tx, a.bytes_rx, a.opened_at, a.closed_at, a.duration_ms
+                     FROM connection_audits a
+                     LEFT JOIN users u ON u.id::text = a.actor_user_id
+                     WHERE a.target_peer_id = $1
+                     ORDER BY a.opened_at DESC, a.id DESC
                      LIMIT $2",
                 )
                 .bind(pid)
@@ -531,18 +642,20 @@ impl PgStore {
             }
             None => {
                 sqlx::query_as(
-                    "SELECT id, conn_id, session_id, relay_uuid, client_nonce, source,
-                            conn_type, action, source_peer_id, source_name, source_ip,
-                            target_peer_id, actor_user_id, relay_mode,
+                    "SELECT a.id, a.conn_id, a.session_id, a.relay_uuid, a.client_nonce, a.source,
+                            a.conn_type, a.action, a.source_peer_id, a.source_name, a.source_ip,
+                            a.target_peer_id, a.actor_user_id, u.username AS resolved_actor_username,
+                            a.relay_mode,
                             CASE
-                                WHEN jsonb_typeof(info_json) = 'object'
-                                     AND jsonb_typeof(info_json->'_cinder_observed_signaling') = 'string'
-                                THEN NULLIF(left(info_json->>'_cinder_observed_signaling', 32), '')
+                                WHEN jsonb_typeof(a.info_json) = 'object'
+                                     AND jsonb_typeof(a.info_json->'_cinder_observed_signaling') = 'string'
+                                THEN NULLIF(left(a.info_json->>'_cinder_observed_signaling', 32), '')
                                 ELSE NULL
                             END AS observed_signaling,
-                            bytes_tx, bytes_rx, opened_at, closed_at, duration_ms
-                     FROM connection_audits
-                     ORDER BY opened_at DESC
+                            a.bytes_tx, a.bytes_rx, a.opened_at, a.closed_at, a.duration_ms
+                     FROM connection_audits a
+                     LEFT JOIN users u ON u.id::text = a.actor_user_id
+                     ORDER BY a.opened_at DESC, a.id DESC
                      LIMIT $1",
                 )
                 .bind(limit)
@@ -562,11 +675,13 @@ impl PgStore {
         let rows: Vec<PgFileAuditRow> = match target_peer_id {
             Some(pid) => {
                 sqlx::query_as(
-                    "SELECT id, conn_id, client_nonce, source_peer_id, source_ip,
-                            target_peer_id, direction, is_file, path, created_at
-                     FROM file_audits
-                     WHERE target_peer_id = $1
-                     ORDER BY created_at DESC
+                    "SELECT a.id, a.conn_id, a.client_nonce, a.source_peer_id, a.source_ip,
+                            a.target_peer_id, a.actor_user_id, u.username AS resolved_actor_username,
+                            a.direction, a.is_file, a.path, a.created_at
+                     FROM file_audits a
+                     LEFT JOIN users u ON u.id::text = a.actor_user_id
+                     WHERE a.target_peer_id = $1
+                     ORDER BY a.created_at DESC, a.id DESC
                      LIMIT $2",
                 )
                 .bind(pid)
@@ -576,10 +691,12 @@ impl PgStore {
             }
             None => {
                 sqlx::query_as(
-                    "SELECT id, conn_id, client_nonce, source_peer_id, source_ip,
-                            target_peer_id, direction, is_file, path, created_at
-                     FROM file_audits
-                     ORDER BY created_at DESC
+                    "SELECT a.id, a.conn_id, a.client_nonce, a.source_peer_id, a.source_ip,
+                            a.target_peer_id, a.actor_user_id, u.username AS resolved_actor_username,
+                            a.direction, a.is_file, a.path, a.created_at
+                     FROM file_audits a
+                     LEFT JOIN users u ON u.id::text = a.actor_user_id
+                     ORDER BY a.created_at DESC, a.id DESC
                      LIMIT $1",
                 )
                 .bind(limit)
@@ -696,6 +813,12 @@ impl PgStore {
                         THEN NULLIF(left(a.info_json->>'_cinder_observed_signaling', 32), '')
                         ELSE NULL
                     END AS observed_signaling,
+                    CASE
+                        WHEN jsonb_typeof(a.info_json) = 'object'
+                             AND jsonb_typeof(a.info_json->'_cinder_webclient_correlation_id') = 'string'
+                        THEN NULLIF(left(a.info_json->>'_cinder_webclient_correlation_id', 64), '')
+                        ELSE NULL
+                    END AS webclient_correlation_id,
                     a.bytes_tx, a.bytes_rx, a.opened_at, a.closed_at, a.duration_ms
              FROM connection_audits a
              LEFT JOIN users u ON u.id::text = a.actor_user_id
@@ -894,10 +1017,15 @@ impl PgStore {
 
         let max_rows_probe = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
         let max_bytes_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
-        // JSONB `::text` inserts at most one space after `:` and `,` (<= 1.5x compact JSON).
-        // Using 2x headroom guarantees exact-boundary legal exports (`== max_bytes`) never false-positive
-        // while rejecting oversized historical JSONB rows in SQL before driver decoding (R09).
-        let max_jsonb_bytes_i64 = max_bytes_i64.saturating_mul(2);
+        // P1-06: PostgreSQL `jsonb::text` expands scientific notation (e.g. `1e-100` -> 100+ digits),
+        // so `octet_length(metadata_json::text)` is NOT a valid lower bound on compact `serde_json`
+        // output. Enforce the exact `max_bytes` lower bound strictly on non-JSONB UTF-8 text columns,
+        // delegate final JSON/CSV byte quota adjudication to `BoundedAuditWriter`, and keep a separate
+        // raw-JSONB driver-decode OOM safety ceiling (`>= 64 MiB`).
+        const RAW_JSONB_DECODE_SAFETY_FLOOR: i64 = 64 * 1024 * 1024;
+        let max_jsonb_decode_safety_i64 = max_bytes_i64
+            .saturating_mul(2)
+            .max(RAW_JSONB_DECODE_SAFETY_FLOOR);
 
         let res: Result<(), StoreError> = match kind {
             AuditKind::Connections => {
@@ -978,8 +1106,9 @@ impl PgStore {
                     ),
                     AuditExportFormat::Json => QueryBuilder::<Postgres>::new(
                         "SELECT a.id, a.conn_id, a.session_id, a.relay_uuid, a.client_nonce, a.source,
-                                a.conn_type, a.action, a.source_peer_id, a.source_name, a.source_ip,
-                                a.target_peer_id, a.actor_user_id, u.username AS resolved_actor_username,
+                                a.conn_type, a.action, a.source_peer_id, sd.hostname AS source_hostname,
+                                a.source_name, a.source_ip, a.target_peer_id, td.hostname AS target_hostname,
+                                td.platform AS target_platform, a.actor_user_id, u.username AS resolved_actor_username,
                                 a.relay_mode,
                                 CASE
                                     WHEN jsonb_typeof(a.info_json) = 'object'
@@ -987,9 +1116,17 @@ impl PgStore {
                                     THEN NULLIF(left(a.info_json->>'_cinder_observed_signaling', 32), '')
                                     ELSE NULL
                                 END AS observed_signaling,
+                                CASE
+                                    WHEN jsonb_typeof(a.info_json) = 'object'
+                                         AND jsonb_typeof(a.info_json->'_cinder_webclient_correlation_id') = 'string'
+                                    THEN NULLIF(left(a.info_json->>'_cinder_webclient_correlation_id', 64), '')
+                                    ELSE NULL
+                                END AS webclient_correlation_id,
                                 a.bytes_tx, a.bytes_rx, a.opened_at, a.closed_at, a.duration_ms
                          FROM connection_audits a
-                         LEFT JOIN users u ON u.id::text = a.actor_user_id",
+                         LEFT JOIN users u ON u.id::text = a.actor_user_id
+                         LEFT JOIN devices sd ON sd.peer_id = a.source_peer_id
+                         LEFT JOIN devices td ON td.peer_id = a.target_peer_id",
                     ),
                 };
                 Self::push_pg_audit_filters(
@@ -1000,7 +1137,8 @@ impl PgStore {
                     None,
                     false,
                 )?;
-                qb.push(" ORDER BY a.opened_at DESC, a.id DESC");
+                qb.push(" ORDER BY a.opened_at DESC, a.id DESC LIMIT ");
+                qb.push_bind(max_rows_probe);
                 let mut stream = qb.build_query_as::<PgConnAuditRow>().fetch(&mut *tx);
                 let mut loop_res = Ok(());
                 while let Some(row) = stream.try_next().await? {
@@ -1092,7 +1230,8 @@ impl PgStore {
                     None,
                     false,
                 )?;
-                qb.push(" ORDER BY a.created_at DESC, a.id DESC");
+                qb.push(" ORDER BY a.created_at DESC, a.id DESC LIMIT ");
+                qb.push_bind(max_rows_probe);
                 let mut stream = qb.build_query_as::<PgFileAuditRow>().fetch(&mut *tx);
                 let mut loop_res = Ok(());
                 while let Some(row) = stream.try_next().await? {
@@ -1109,10 +1248,14 @@ impl PgStore {
                 // R09 / A05 / A06: Cover ALL exported text columns (`event_type`, `actor_ip`,
                 // `target_type`, `target_id`, plus format-specific `actor_username`/`actor_user_id`)
                 // matching the requested output format and bound `metadata_json::text`.
-                let mut pre_qb = match format {
-                    AuditExportFormat::Csv => QueryBuilder::<Postgres>::new(
-                        "SELECT 1 FROM (
-                             SELECT (
+                let mut pre_qb =
+                    QueryBuilder::<Postgres>::new("SELECT CASE WHEN sub.text_bytes > ");
+                pre_qb.push_bind(max_bytes_i64);
+                pre_qb.push(" THEN 1 ELSE 2 END FROM (");
+                match format {
+                    AuditExportFormat::Csv => {
+                        pre_qb.push(
+                            "SELECT (
                                  octet_length(a.event_type)
                                  + CASE
                                      WHEN NULLIF(u.username, '') IS NULL AND NULLIF(a.actor_user_id, '') IS NULL
@@ -1126,10 +1269,11 @@ impl PgStore {
                              octet_length(COALESCE(a.metadata_json::text, ''))::bigint AS meta_bytes
                              FROM security_audit_logs a
                              LEFT JOIN users u ON u.id::text = a.actor_user_id",
-                    ),
-                    AuditExportFormat::Json => QueryBuilder::<Postgres>::new(
-                        "SELECT 1 FROM (
-                             SELECT (
+                        );
+                    }
+                    AuditExportFormat::Json => {
+                        pre_qb.push(
+                            "SELECT (
                                  octet_length(a.event_type)
                                  + octet_length(COALESCE(a.actor_user_id, ''))
                                  + octet_length(COALESCE(a.actor_username, ''))
@@ -1139,7 +1283,8 @@ impl PgStore {
                              )::bigint AS text_bytes,
                              octet_length(COALESCE(a.metadata_json::text, ''))::bigint AS meta_bytes
                              FROM security_audit_logs a",
-                    ),
+                        );
+                    }
                 };
                 Self::push_pg_audit_filters(
                     &mut pre_qb,
@@ -1154,18 +1299,22 @@ impl PgStore {
                 pre_qb.push(") sub WHERE sub.text_bytes > ");
                 pre_qb.push_bind(max_bytes_i64);
                 pre_qb.push(" OR sub.meta_bytes > ");
-                pre_qb.push_bind(max_jsonb_bytes_i64);
+                pre_qb.push_bind(max_jsonb_decode_safety_i64);
                 pre_qb.push(" LIMIT 1");
-                if pre_qb
+                if let Some(reason_code) = pre_qb
                     .build_query_scalar::<i32>()
                     .fetch_optional(&mut *tx)
                     .await?
-                    .is_some()
                 {
                     let _ = tx.rollback().await;
-                    return Err(StoreError::PayloadTooLarge(format!(
-                        "audit export exceeded maximum size limit ({max_bytes} bytes)"
-                    )));
+                    let msg = if reason_code == 2 {
+                        format!(
+                            "audit row raw JSONB decode size exceeded safety limit ({max_jsonb_decode_safety_i64} bytes)"
+                        )
+                    } else {
+                        format!("audit export exceeded maximum size limit ({max_bytes} bytes)")
+                    };
+                    return Err(StoreError::PayloadTooLarge(msg));
                 }
 
                 let mut qb = match format {
@@ -1202,7 +1351,8 @@ impl PgStore {
                     Some("a.event_type"),
                     false,
                 )?;
-                qb.push(" ORDER BY a.created_at DESC, a.id DESC");
+                qb.push(" ORDER BY a.created_at DESC, a.id DESC LIMIT ");
+                qb.push_bind(max_rows_probe);
                 let mut stream = qb.build_query_as::<PgSecurityAuditRow>().fetch(&mut *tx);
                 let mut loop_res = Ok(());
                 while let Some(row) = stream.try_next().await? {

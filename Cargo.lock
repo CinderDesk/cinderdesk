@@ -123,6 +123,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64",
  "bytes",
  "form_urlencoded",
  "futures-util",
@@ -141,8 +142,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
+ "sha1 0.10.7",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -287,11 +290,13 @@ dependencies = [
 
 [[package]]
 name = "cinder-api"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64",
+ "bytes",
  "cinder-core",
+ "cinder-proto",
  "cinder-store",
  "dashmap",
  "futures-util",
@@ -311,6 +316,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "tower",
  "tower-http",
@@ -323,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-core"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "argon2",
  "base64",
@@ -343,6 +349,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "unicode-normalization",
  "url",
  "uuid",
  "zeroize",
@@ -350,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-proto"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "blake2",
@@ -363,6 +370,7 @@ dependencies = [
  "prost",
  "prost-build",
  "rand 0.8.8",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -371,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-relay"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "cinder-core",
@@ -379,15 +387,17 @@ dependencies = [
  "dashmap",
  "metrics",
  "prost",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
 name = "cinder-signal"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "cinder-core",
@@ -396,6 +406,7 @@ dependencies = [
  "dashmap",
  "metrics",
  "prost",
+ "socket2",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -405,13 +416,14 @@ dependencies = [
 
 [[package]]
 name = "cinder-store"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "cinder-core",
  "futures-util",
  "metrics",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -424,8 +436,10 @@ dependencies = [
 
 [[package]]
 name = "cinderdesk"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
+ "axum",
+ "base64",
  "bytes",
  "cinder-api",
  "cinder-core",
@@ -434,6 +448,8 @@ dependencies = [
  "cinder-signal",
  "cinder-store",
  "clap",
+ "futures-util",
+ "http",
  "metrics",
  "prost",
  "serde_json",
@@ -441,9 +457,12 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
+ "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
@@ -677,6 +696,12 @@ dependencies = [
  "once_cell",
  "parking_lot_core",
 ]
+
+[[package]]
+name = "data-encoding"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "der"
@@ -2167,6 +2192,17 @@ dependencies = [
 
 [[package]]
 name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
@@ -2399,7 +2435,7 @@ dependencies = [
  "log",
  "percent-encoding",
  "serde",
- "sha1",
+ "sha1 0.11.0",
  "sha2 0.11.1",
  "sqlx-core",
  "thiserror 2.0.21",
@@ -2686,6 +2722,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2805,6 +2853,22 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.9.5",
+ "sha1 0.10.7",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

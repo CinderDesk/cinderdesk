@@ -336,6 +336,14 @@ pub fn generate_opaque_token() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Generates a cryptographically random 64-bit unsigned integer via `OsRng`.
+#[must_use]
+pub fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    u64::from_le_bytes(bytes)
+}
+
 /// Hashes an opaque bearer token using SHA-256 (lowercase hex) for database storage.
 #[must_use]
 pub fn hash_token_sha256(token: &str) -> String {
@@ -344,29 +352,61 @@ pub fn hash_token_sha256(token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Uniform cross-engine identifier normalization (Unicode lowercase + trim) so SQLite
+/// Uniform cross-engine identifier normalization (Unicode NFC + lowercase + trim) so SQLite
 /// and PostgreSQL enforce identical byte-exact uniqueness for ASCII (`I`/`i`) and
-/// non-ASCII (`Ä`/`ä`) identifiers.
+/// non-ASCII (`Ä`/`ä`, composed vs decomposed) identifiers.
 #[must_use]
 pub fn normalize_identifier(value: &str) -> String {
-    value.trim().to_lowercase()
+    use unicode_normalization::UnicodeNormalization as _;
+    value.trim().nfc().collect::<String>().to_lowercase()
 }
 
-/// Validates and trims a username (1..=64 chars, no whitespace or control characters).
+/// Returns `true` if `c` is an invisible Unicode Format (`Cf`) or zero-width/BiDi character.
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{070F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// Validates, trims, and NFC-normalizes a username (1..=64 chars, no whitespace, control,
+/// or invisible BiDi/zero-width/Unicode Format characters).
 pub fn validate_username(raw: &str) -> Result<String, CoreError> {
-    let trimmed = raw.trim();
-    let char_len = trimmed.chars().count();
+    use unicode_normalization::UnicodeNormalization as _;
+
+    let normalized: String = raw.trim().nfc().collect();
+    let char_len = normalized.chars().count();
     if char_len == 0 || char_len > 64 {
         return Err(CoreError::Validation(
             "username must be between 1 and 64 characters".to_owned(),
         ));
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if normalized
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || is_invisible_format_char(c))
+    {
         return Err(CoreError::Validation(
-            "username cannot contain whitespace or control characters".to_owned(),
+            "username cannot contain whitespace, control, or invisible format characters"
+                .to_owned(),
         ));
     }
-    Ok(trimmed.to_owned())
+    Ok(normalized)
 }
 
 /// Atomically publishes a secret file with `0600` permissions using a temp file + `hard_link`.

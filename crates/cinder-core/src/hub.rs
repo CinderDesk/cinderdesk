@@ -46,12 +46,67 @@ impl TransportHintKind {
             Self::TcpDirect => "observed_tcp",
         }
     }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::LanDirect => 0,
+            Self::WebRtc => 1,
+            Self::UdpDirect => 2,
+            Self::TcpDirect => 3,
+        }
+    }
+
+    const ALL: [Self; 4] = [
+        Self::LanDirect,
+        Self::WebRtc,
+        Self::UdpDirect,
+        Self::TcpDirect,
+    ];
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct RecentTransportHint {
-    kind: TransportHintKind,
-    updated_at: Instant,
+    seen_at: [Option<Instant>; 4],
+}
+
+impl RecentTransportHint {
+    fn record(&mut self, kind: TransportHintKind, now: Instant) {
+        self.seen_at[kind.index()] = Some(now);
+    }
+
+    fn has_any_fresh(&self, now: Instant) -> bool {
+        self.seen_at
+            .iter()
+            .flatten()
+            .any(|t| now.saturating_duration_since(*t) <= TRANSPORT_HINT_TTL)
+    }
+
+    /// Returns `Some(kind)` ONLY when exactly one distinct transport hint kind is fresh within
+    /// `TRANSPORT_HINT_TTL` (multiple concurrent kinds on the same `(target, ip)` return `None`).
+    fn unique_fresh_kind(&self, now: Instant) -> Option<TransportHintKind> {
+        let mut found: Option<TransportHintKind> = None;
+        for kind in TransportHintKind::ALL {
+            if let Some(ts) = self.seen_at[kind.index()]
+                && now.saturating_duration_since(ts) <= TRANSPORT_HINT_TTL
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(kind);
+            }
+        }
+        found
+    }
+
+    fn fresh_kinds_into(&self, now: Instant, out: &mut [bool; 4]) {
+        for kind in TransportHintKind::ALL {
+            if let Some(ts) = self.seen_at[kind.index()]
+                && now.saturating_duration_since(ts) <= TRANSPORT_HINT_TTL
+            {
+                out[kind.index()] = true;
+            }
+        }
+    }
 }
 
 /// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 so cross-socket
@@ -147,6 +202,13 @@ pub enum AuthzEvent {
     IdentityRevoked {
         identity_id: String,
         user_id: String,
+    },
+    FamilyRevoked {
+        user_id: String,
+        family_id: String,
+    },
+    OidcProviderDisabled {
+        provider_id: String,
     },
 }
 
@@ -387,8 +449,10 @@ struct HandoverQuarantine {
     in_flight_webrtc_offer_count: u32,
     superseded_relay_uuids: Vec<String>,
     relay_uuid_counts: HashMap<String, (u32, u32)>,
+    relay_uuid_overflow: bool,
     superseded_ice_session_keys: Vec<String>,
     ice_key_counts: HashMap<String, (u32, u32)>,
+    ice_key_overflow: bool,
     superseded_had_webrtc: bool,
 }
 
@@ -406,7 +470,9 @@ impl HandoverQuarantine {
         self.ambiguous_punch_until.is_none_or(|t| t <= now)
             && self.ambiguous_empty_relay_until.is_none_or(|t| t <= now)
             && self.superseded_relay_uuids.is_empty()
+            && !self.relay_uuid_overflow
             && self.superseded_ice_session_keys.is_empty()
+            && !self.ice_key_overflow
             && !self.superseded_had_webrtc
             && self.in_flight_punch_count == 0
             && self.in_flight_relay_count == 0
@@ -461,13 +527,15 @@ impl HandoverQuarantine {
             if inf == 0 && conf == 0 {
                 continue;
             }
-            let entry = self.relay_uuid_counts.entry(uuid.clone()).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(inf);
-            entry.1 = entry.1.saturating_add(conf);
-            if !self.superseded_relay_uuids.contains(uuid)
-                && self.superseded_relay_uuids.len() < MAX_QUARANTINE_CORRELATION_ITEMS
-            {
+            if let Some(entry) = self.relay_uuid_counts.get_mut(uuid) {
+                entry.0 = entry.0.saturating_add(inf);
+                entry.1 = entry.1.saturating_add(conf);
+            } else if self.superseded_relay_uuids.len() < MAX_QUARANTINE_CORRELATION_ITEMS {
+                self.relay_uuid_counts.insert(uuid.clone(), (inf, conf));
                 self.superseded_relay_uuids.push(uuid.clone());
+            } else {
+                // Fail closed when superseded UUID correlation history overflows 128 items.
+                self.relay_uuid_overflow = true;
             }
         }
         for (key, &(inf, conf)) in &intent.ice_key_counts {
@@ -475,13 +543,14 @@ impl HandoverQuarantine {
                 continue;
             }
             let norm = key.trim().to_ascii_lowercase();
-            let entry = self.ice_key_counts.entry(norm.clone()).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(inf);
-            entry.1 = entry.1.saturating_add(conf);
-            if !self.superseded_ice_session_keys.contains(&norm)
-                && self.superseded_ice_session_keys.len() < MAX_QUARANTINE_CORRELATION_ITEMS
-            {
+            if let Some(entry) = self.ice_key_counts.get_mut(&norm) {
+                entry.0 = entry.0.saturating_add(inf);
+                entry.1 = entry.1.saturating_add(conf);
+            } else if self.superseded_ice_session_keys.len() < MAX_QUARANTINE_CORRELATION_ITEMS {
+                self.ice_key_counts.insert(norm.clone(), (inf, conf));
                 self.superseded_ice_session_keys.push(norm);
+            } else {
+                self.ice_key_overflow = true;
             }
         }
         for (fp, &(inf, conf)) in &intent.offer_ice_key_counts {
@@ -489,13 +558,14 @@ impl HandoverQuarantine {
                 continue;
             }
             let norm = fp.trim().to_ascii_lowercase();
-            let entry = self.ice_key_counts.entry(norm.clone()).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(inf);
-            entry.1 = entry.1.saturating_add(conf);
-            if !self.superseded_ice_session_keys.contains(&norm)
-                && self.superseded_ice_session_keys.len() < MAX_QUARANTINE_CORRELATION_ITEMS
-            {
+            if let Some(entry) = self.ice_key_counts.get_mut(&norm) {
+                entry.0 = entry.0.saturating_add(inf);
+                entry.1 = entry.1.saturating_add(conf);
+            } else if self.superseded_ice_session_keys.len() < MAX_QUARANTINE_CORRELATION_ITEMS {
+                self.ice_key_counts.insert(norm.clone(), (inf, conf));
                 self.superseded_ice_session_keys.push(norm);
+            } else {
+                self.ice_key_overflow = true;
             }
         }
         if intent.has_webrtc_offer
@@ -614,10 +684,14 @@ impl HandoverQuarantine {
     }
 }
 
+const HIGH_WATER_TOMBSTONE_TTL: Duration = Duration::from_secs(30);
+const MAX_CONTROLLER_STATES: usize = 65_536;
+
 #[derive(Debug, Default)]
 struct ControllerAddrState {
     active_tcp_conn_id: Option<u64>,
     high_water_tcp_conn_id: u64,
+    high_water_tombstone_until: Option<Instant>,
     intent: Option<PendingConnectionIntent>,
     quarantines: HashMap<String, HandoverQuarantine>,
 }
@@ -628,6 +702,9 @@ impl ControllerAddrState {
             && intent.expires_at <= now
         {
             self.intent = None;
+        }
+        if self.high_water_tombstone_until.is_some_and(|t| t <= now) {
+            self.high_water_tombstone_until = None;
         }
         self.quarantines.retain(|_, q| {
             q.prune_windows(now);
@@ -668,16 +745,41 @@ impl ControllerAddrState {
                 in_flight_webrtc_offer_count: 0,
                 superseded_relay_uuids: Vec::new(),
                 relay_uuid_counts: HashMap::new(),
+                relay_uuid_overflow: false,
                 superseded_ice_session_keys: Vec::new(),
                 ice_key_counts: HashMap::new(),
+                ice_key_overflow: false,
                 superseded_had_webrtc: false,
             });
         entry.merge_from_intent(intent);
     }
 
     fn is_reclaimable(&self) -> bool {
-        self.active_tcp_conn_id.is_none() && self.intent.is_none() && self.quarantines.is_empty()
+        self.active_tcp_conn_id.is_none()
+            && self.intent.is_none()
+            && self.quarantines.is_empty()
+            && self.high_water_tombstone_until.is_none()
     }
+}
+
+/// Expected leg transport composition for a minted [`RelayTicket`] (P3-2 R04).
+///
+/// Enforced atomically inside [`RuntimeHub::try_claim_relay_ticket_for`] under a single
+/// `DashMap::get_mut` lock so a mismatched leg claimer can NEVER consume a legitimate leg slot.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RelayLegMode {
+    #[default]
+    NativeBoth,
+    WebAndNative {
+        session_correlation_id: Uuid,
+    },
+}
+
+/// Transport role of the incoming relay leg attempting to claim a [`RelayTicket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayLegClaimer {
+    Native,
+    WebClient { session_correlation_id: Uuid },
 }
 
 #[derive(Debug, Clone)]
@@ -693,12 +795,19 @@ pub struct RelayTicket {
     pub cancel: CancellationToken,
     pub created_at: Instant,
     pub expires_at: Instant,
+    pub leg_mode: RelayLegMode,
+    pub session_correlation_id: Option<Uuid>,
+    pub actor_user_id: Option<String>,
+    pub session_family_id: Option<String>,
+    pub oidc_identity_id: Option<String>,
+    pub oidc_provider_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct RelayTicketEntry {
     ticket: RelayTicket,
-    claimed_legs: u8,
+    native_claimed: u8,
+    web_claimed: bool,
     in_flight_deliveries: u32,
     ever_delivered: bool,
 }
@@ -721,6 +830,8 @@ pub struct KickedSessionSnapshot {
     pub source_peer_id: Option<String>,
     pub source_remote_addr: SocketAddr,
     pub target_peer_id: String,
+    pub session_correlation_id: Option<Uuid>,
+    pub actor_user_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -737,6 +848,15 @@ pub struct ActiveSession {
     pub cancel: CancellationToken,
     pub terminal_state: Arc<Mutex<SessionTerminalState>>,
     pub can_kick: bool,
+    pub session_correlation_id: Option<Uuid>,
+    pub actor_user_id: Option<String>,
+    pub session_family_id: Option<String>,
+    pub oidc_identity_id: Option<String>,
+    pub oidc_provider_id: Option<String>,
+    pub token_id: Option<String>,
+    pub token_version: Option<i64>,
+    pub target_binding: Option<PeerBinding>,
+    pub verified_caller: Option<VerifiedUserToken>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -754,6 +874,10 @@ pub struct CompletedSession {
     pub bytes_tx: u64,
     pub bytes_rx: u64,
     pub kicked: bool,
+    #[serde(default)]
+    pub session_correlation_id: Option<Uuid>,
+    #[serde(default)]
+    pub actor_user_id: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -774,6 +898,7 @@ pub struct RuntimeHub {
     policy_epoch: AtomicU64,
     next_intent_gen: AtomicU64,
     controller_states: DashMap<SocketAddr, ControllerAddrState>,
+    ws_controller_states: DashMap<SocketAddr, ControllerAddrState>,
     relay_tickets: DashMap<String, RelayTicketEntry>,
     ticket_waiters: DashMap<String, Arc<Notify>>,
     recent_transport_hints: DashMap<(String, Option<IpAddr>), RecentTransportHint>,
@@ -813,6 +938,7 @@ impl RuntimeHub {
             policy_epoch: AtomicU64::new(1),
             next_intent_gen: AtomicU64::new(1),
             controller_states: DashMap::new(),
+            ws_controller_states: DashMap::new(),
             relay_tickets: DashMap::new(),
             ticket_waiters: DashMap::new(),
             recent_transport_hints: DashMap::new(),
@@ -857,24 +983,40 @@ impl RuntimeHub {
         let now = Instant::now();
         match &event {
             AuthzEvent::DevicePolicyChanged { peer_id, status } if status != "approved" => {
-                let mut to_cancel = Vec::new();
+                // Dekker ordering: cancel matching relay tickets BEFORE scanning active_sessions
+                // so a concurrent `register_relay_session` (which inserts into active_sessions
+                // then checks `ticket.cancel.is_cancelled()`) cannot slip through both checks.
+                let mut ticket_cancels = Vec::new();
                 self.relay_tickets.retain(|_, entry| {
                     if entry.ticket.target_peer_id == *peer_id {
-                        to_cancel.push(entry.ticket.cancel.clone());
+                        ticket_cancels.push(entry.ticket.cancel.clone());
                         false
                     } else {
                         true
                     }
                 });
-                for c in to_cancel {
+                for c in ticket_cancels {
                     c.cancel();
                 }
-                for mut state in self.controller_states.iter_mut() {
-                    if let Some(intent) = state.intent.as_mut()
-                        && intent.target_peer_id == *peer_id
-                    {
-                        intent.terminated = true;
-                        intent.expires_at = intent.expires_at.min(now + Duration::from_secs(30));
+                let mut session_cancels = Vec::new();
+                for entry in self.active_sessions.iter() {
+                    // P1-03: Disconnect BOTH WebClient and native relay sessions targeting a blocked device.
+                    if entry.target_peer_id == *peer_id {
+                        session_cancels.push(entry.cancel.clone());
+                    }
+                }
+                for c in session_cancels {
+                    c.cancel();
+                }
+                for map in [&self.controller_states, &self.ws_controller_states] {
+                    for mut state in map.iter_mut() {
+                        if let Some(intent) = state.intent.as_mut()
+                            && intent.target_peer_id == *peer_id
+                        {
+                            intent.terminated = true;
+                            intent.expires_at =
+                                intent.expires_at.min(now + Duration::from_secs(30));
+                        }
                     }
                 }
             }
@@ -884,35 +1026,53 @@ impl RuntimeHub {
                 is_active,
                 ..
             } => {
-                let mut to_cancel = Vec::new();
+                let mut ticket_cancels = Vec::new();
                 self.relay_tickets.retain(|_, entry| {
                     let hit = entry.ticket.verified_caller.as_ref().is_some_and(|c| {
                         c.user_id == *user_id && (!*is_active || c.token_version != *token_version)
-                    });
+                    }) || (entry.ticket.actor_user_id.as_deref()
+                        == Some(user_id.as_str())
+                        && !*is_active);
                     if hit {
-                        to_cancel.push(entry.ticket.cancel.clone());
+                        ticket_cancels.push(entry.ticket.cancel.clone());
                         false
                     } else {
                         true
                     }
                 });
-                for c in to_cancel {
+                for c in ticket_cancels {
                     c.cancel();
                 }
-                for mut state in self.controller_states.iter_mut() {
-                    if let Some(intent) = state.intent.as_mut()
-                        && intent.verified_caller.as_ref().is_some_and(|c| {
-                            c.user_id == *user_id
-                                && (!*is_active || c.token_version != *token_version)
-                        })
+                let mut session_cancels = Vec::new();
+                for entry in self.active_sessions.iter() {
+                    // P1-03: Disconnect BOTH WebClient and native authenticated sessions when the
+                    // account is disabled or its token_version changes (including missing version).
+                    if entry.actor_user_id.as_deref() == Some(user_id.as_str())
+                        && (!*is_active || entry.token_version != Some(*token_version))
                     {
-                        intent.terminated = true;
-                        intent.expires_at = intent.expires_at.min(now + Duration::from_secs(30));
+                        session_cancels.push(entry.cancel.clone());
+                    }
+                }
+                for c in session_cancels {
+                    c.cancel();
+                }
+                for map in [&self.controller_states, &self.ws_controller_states] {
+                    for mut state in map.iter_mut() {
+                        if let Some(intent) = state.intent.as_mut()
+                            && intent.verified_caller.as_ref().is_some_and(|c| {
+                                c.user_id == *user_id
+                                    && (!*is_active || c.token_version != *token_version)
+                            })
+                        {
+                            intent.terminated = true;
+                            intent.expires_at =
+                                intent.expires_at.min(now + Duration::from_secs(30));
+                        }
                     }
                 }
             }
             AuthzEvent::TokenRevoked { token_id, .. } => {
-                let mut to_cancel = Vec::new();
+                let mut ticket_cancels = Vec::new();
                 self.relay_tickets.retain(|_, entry| {
                     let hit = entry
                         .ticket
@@ -920,51 +1080,158 @@ impl RuntimeHub {
                         .as_ref()
                         .is_some_and(|c| c.token_id == *token_id);
                     if hit {
-                        to_cancel.push(entry.ticket.cancel.clone());
+                        ticket_cancels.push(entry.ticket.cancel.clone());
                         false
                     } else {
                         true
                     }
                 });
-                for c in to_cancel {
+                for c in ticket_cancels {
                     c.cancel();
                 }
-                for mut state in self.controller_states.iter_mut() {
-                    if let Some(intent) = state.intent.as_mut()
-                        && intent
-                            .verified_caller
-                            .as_ref()
-                            .is_some_and(|c| c.token_id == *token_id)
-                    {
-                        intent.terminated = true;
-                        intent.expires_at = intent.expires_at.min(now + Duration::from_secs(30));
+                let mut session_cancels = Vec::new();
+                for entry in self.active_sessions.iter() {
+                    if entry.token_id.as_deref() == Some(token_id.as_str()) {
+                        session_cancels.push(entry.cancel.clone());
+                    }
+                }
+                for c in session_cancels {
+                    c.cancel();
+                }
+                for map in [&self.controller_states, &self.ws_controller_states] {
+                    for mut state in map.iter_mut() {
+                        if let Some(intent) = state.intent.as_mut()
+                            && intent
+                                .verified_caller
+                                .as_ref()
+                                .is_some_and(|c| c.token_id == *token_id)
+                        {
+                            intent.terminated = true;
+                            intent.expires_at =
+                                intent.expires_at.min(now + Duration::from_secs(30));
+                        }
                     }
                 }
             }
             AuthzEvent::IdentityRevoked { identity_id, .. } => {
-                let mut to_cancel = Vec::new();
+                let mut ticket_cancels = Vec::new();
                 self.relay_tickets.retain(|_, entry| {
                     let hit = entry.ticket.verified_caller.as_ref().is_some_and(|c| {
                         c.oidc_identity_id.as_deref() == Some(identity_id.as_str())
-                    });
+                    }) || entry.ticket.oidc_identity_id.as_deref()
+                        == Some(identity_id.as_str());
                     if hit {
-                        to_cancel.push(entry.ticket.cancel.clone());
+                        ticket_cancels.push(entry.ticket.cancel.clone());
                         false
                     } else {
                         true
                     }
                 });
-                for c in to_cancel {
+                for c in ticket_cancels {
                     c.cancel();
                 }
-                for mut state in self.controller_states.iter_mut() {
-                    if let Some(intent) = state.intent.as_mut()
-                        && intent.verified_caller.as_ref().is_some_and(|c| {
-                            c.oidc_identity_id.as_deref() == Some(identity_id.as_str())
-                        })
+                let mut session_cancels = Vec::new();
+                for entry in self.active_sessions.iter() {
+                    if entry.oidc_identity_id.as_deref() == Some(identity_id.as_str()) {
+                        session_cancels.push(entry.cancel.clone());
+                    }
+                }
+                for c in session_cancels {
+                    c.cancel();
+                }
+                for map in [&self.controller_states, &self.ws_controller_states] {
+                    for mut state in map.iter_mut() {
+                        if let Some(intent) = state.intent.as_mut()
+                            && intent.verified_caller.as_ref().is_some_and(|c| {
+                                c.oidc_identity_id.as_deref() == Some(identity_id.as_str())
+                            })
+                        {
+                            intent.terminated = true;
+                            intent.expires_at =
+                                intent.expires_at.min(now + Duration::from_secs(30));
+                        }
+                    }
+                }
+            }
+            AuthzEvent::FamilyRevoked { user_id, family_id } => {
+                let mut ticket_cancels = Vec::new();
+                self.relay_tickets.retain(|_, entry| {
+                    let hit = entry.ticket.actor_user_id.as_deref() == Some(user_id.as_str())
+                        && entry.ticket.session_family_id.as_deref() == Some(family_id.as_str());
+                    if hit {
+                        ticket_cancels.push(entry.ticket.cancel.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for c in ticket_cancels {
+                    c.cancel();
+                }
+                let mut session_cancels = Vec::new();
+                for entry in self.active_sessions.iter() {
+                    if entry.actor_user_id.as_deref() == Some(user_id.as_str())
+                        && entry.session_family_id.as_deref() == Some(family_id.as_str())
                     {
-                        intent.terminated = true;
-                        intent.expires_at = intent.expires_at.min(now + Duration::from_secs(30));
+                        session_cancels.push(entry.cancel.clone());
+                    }
+                }
+                for c in session_cancels {
+                    c.cancel();
+                }
+                for map in [&self.controller_states, &self.ws_controller_states] {
+                    for mut state in map.iter_mut() {
+                        if let Some(intent) = state.intent.as_mut()
+                            && intent.verified_caller.as_ref().is_some_and(|c| {
+                                c.user_id == *user_id
+                                    && c.session_family_id.as_deref() == Some(family_id.as_str())
+                            })
+                        {
+                            intent.terminated = true;
+                            intent.expires_at =
+                                intent.expires_at.min(now + Duration::from_secs(30));
+                        }
+                    }
+                }
+            }
+            AuthzEvent::OidcProviderDisabled { provider_id } => {
+                let mut ticket_cancels = Vec::new();
+                self.relay_tickets.retain(|_, entry| {
+                    let hit = entry.ticket.oidc_provider_id.as_deref()
+                        == Some(provider_id.as_str())
+                        || entry.ticket.verified_caller.as_ref().is_some_and(|c| {
+                            c.oidc_provider_id.as_deref() == Some(provider_id.as_str())
+                        });
+                    if hit {
+                        ticket_cancels.push(entry.ticket.cancel.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for c in ticket_cancels {
+                    c.cancel();
+                }
+                let mut session_cancels = Vec::new();
+                for entry in self.active_sessions.iter() {
+                    if entry.oidc_provider_id.as_deref() == Some(provider_id.as_str()) {
+                        session_cancels.push(entry.cancel.clone());
+                    }
+                }
+                for c in session_cancels {
+                    c.cancel();
+                }
+                for map in [&self.controller_states, &self.ws_controller_states] {
+                    for mut state in map.iter_mut() {
+                        if let Some(intent) = state.intent.as_mut()
+                            && intent.verified_caller.as_ref().is_some_and(|c| {
+                                c.oidc_provider_id.as_deref() == Some(provider_id.as_str())
+                            })
+                        {
+                            intent.terminated = true;
+                            intent.expires_at =
+                                intent.expires_at.min(now + Duration::from_secs(30));
+                        }
                     }
                 }
             }
@@ -1011,6 +1278,20 @@ impl RuntimeHub {
         if guard.writes_frozen {
             return None;
         }
+        const MAX_PEERS: usize = 200_000;
+        if guard.peers.len() >= MAX_PEERS && !guard.peers.contains_key(peer_id) {
+            let dirty_peer_ids: std::collections::HashSet<String> = guard
+                .dirty_peers
+                .keys()
+                .map(|(pid, _)| pid.clone())
+                .collect();
+            guard
+                .peers
+                .retain(|pid, p| p.online || dirty_peer_ids.contains(pid));
+            if guard.peers.len() >= MAX_PEERS {
+                return None;
+            }
+        }
         let (was_online, was_online_same_binding) =
             guard.peers.get(peer_id).map_or((false, false), |p| {
                 (p.online, p.online && p.binding == binding)
@@ -1030,15 +1311,19 @@ impl RuntimeHub {
         if !was_online {
             guard.online_count = guard.online_count.saturating_add(1);
         }
-        guard.dirty_peers.insert(
-            (peer_id.to_owned(), binding.clone()),
-            DirtyPresence {
-                peer_id: peer_id.to_owned(),
-                binding: binding.clone(),
-                last_ip: ip_str.clone(),
-                last_seen_utc: now_utc,
-            },
-        );
+        const MAX_DIRTY_PEERS: usize = 100_000;
+        let dirty_key = (peer_id.to_owned(), binding.clone());
+        if guard.dirty_peers.len() < MAX_DIRTY_PEERS || guard.dirty_peers.contains_key(&dirty_key) {
+            guard.dirty_peers.insert(
+                dirty_key,
+                DirtyPresence {
+                    peer_id: peer_id.to_owned(),
+                    binding: binding.clone(),
+                    last_ip: ip_str.clone(),
+                    last_seen_utc: now_utc,
+                },
+            );
+        }
         if !was_online_same_binding {
             guard.seq = guard.seq.saturating_add(1);
             let seq = guard.seq;
@@ -1087,15 +1372,64 @@ impl RuntimeHub {
         entry.last_seen_mono = now_mono;
         entry.last_seen_utc = now_utc;
         let binding = entry.binding.clone();
-        guard.dirty_peers.insert(
-            (peer_id.to_owned(), binding.clone()),
-            DirtyPresence {
-                peer_id: peer_id.to_owned(),
-                binding,
-                last_ip: ip_str,
-                last_seen_utc: now_utc,
-            },
-        );
+        const MAX_DIRTY_PEERS: usize = 100_000;
+        let dirty_key = (peer_id.to_owned(), binding.clone());
+        if guard.dirty_peers.len() < MAX_DIRTY_PEERS || guard.dirty_peers.contains_key(&dirty_key) {
+            guard.dirty_peers.insert(
+                dirty_key,
+                DirtyPresence {
+                    peer_id: peer_id.to_owned(),
+                    binding,
+                    last_ip: ip_str,
+                    last_seen_utc: now_utc,
+                },
+            );
+        }
+        Some(guard.seq)
+    }
+
+    /// Atomically refreshes an already-online UDP presence entry ONLY IF it is still
+    /// currently tracked as UDP (`via_tcp == false`) at the exact same `socket_addr` and
+    /// `PeerBinding` (R2-P1-01 / PERF-06). Prevents an out-of-order UDP `RegisterPeer` from
+    /// clobbering a newer TCP registration or new `RegisterPk` IP.
+    pub fn try_refresh_udp_heartbeat_bound(
+        &self,
+        peer_id: &str,
+        expected_binding: Option<&PeerBinding>,
+        socket_addr: SocketAddr,
+    ) -> Option<u64> {
+        let now_mono = Instant::now();
+        let now_utc = OffsetDateTime::now_utc();
+        let norm_addr = normalize_socket_addr(socket_addr);
+        let ip_str = norm_addr.ip().to_string();
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if guard.writes_frozen {
+            return None;
+        }
+        let entry = guard.peers.get_mut(peer_id)?;
+        if !entry.online
+            || entry.via_tcp
+            || entry.socket_addr != norm_addr
+            || (expected_binding.is_some() && entry.binding.as_ref() != expected_binding)
+        {
+            return None;
+        }
+        entry.last_seen_mono = now_mono;
+        entry.last_seen_utc = now_utc;
+        let binding = entry.binding.clone();
+        const MAX_DIRTY_PEERS: usize = 100_000;
+        let dirty_key = (peer_id.to_owned(), binding.clone());
+        if guard.dirty_peers.len() < MAX_DIRTY_PEERS || guard.dirty_peers.contains_key(&dirty_key) {
+            guard.dirty_peers.insert(
+                dirty_key,
+                DirtyPresence {
+                    peer_id: peer_id.to_owned(),
+                    binding,
+                    last_ip: ip_str,
+                    last_seen_utc: now_utc,
+                },
+            );
+        }
         Some(guard.seq)
     }
 
@@ -1308,6 +1642,34 @@ impl RuntimeHub {
 
     #[must_use]
     pub fn presence_snapshot(&self, ttl: Duration) -> PresenceSnapshot {
+        // PERF-07: Fast-path read lock when no online peer has expired (99.9% steady-state),
+        // avoiding global write-lock contention with concurrent heartbeats.
+        let now_mono = Instant::now();
+        {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let any_expired = guard
+                .peers
+                .values()
+                .any(|p| p.online && now_mono.saturating_duration_since(p.last_seen_mono) >= ttl);
+            if !any_expired {
+                let items = guard
+                    .peers
+                    .values()
+                    .map(|p| PeerPresenceView {
+                        peer_id: p.peer_id.clone(),
+                        binding: p.binding.clone(),
+                        last_ip: p.socket_addr.ip().to_string(),
+                        online: p.online,
+                        last_seen_utc: p.last_seen_utc,
+                    })
+                    .collect();
+                return PresenceSnapshot {
+                    boot_id: self.boot_id.clone(),
+                    snapshot_seq: guard.seq,
+                    items,
+                };
+            }
+        }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let _ = self.expire_stale_peers_locked(&mut guard, ttl);
         let items = guard
@@ -1328,18 +1690,53 @@ impl RuntimeHub {
         }
     }
 
+    fn controller_map(&self, is_ws: bool) -> &DashMap<SocketAddr, ControllerAddrState> {
+        if is_ws {
+            &self.ws_controller_states
+        } else {
+            &self.controller_states
+        }
+    }
+
     /// Atomically installs `conn_id` as the active TCP owner for `controller_addr` (monotonic CAS)
     /// and transfers any unexpired unanswered negotiation state from a superseded connection into
     /// the per-target handover quarantine before clearing the stale intent.
     pub fn on_tcp_session_registered(&self, controller_addr: SocketAddr, conn_id: u64) -> bool {
+        self.on_session_registered_in(controller_addr, conn_id, false)
+    }
+
+    /// Separate-table WebSocket `/ws/id` equivalent of [`Self::on_tcp_session_registered`] so
+    /// native TCP and WS signaling sessions sharing a NAT `(ip, port)` never evict or quarantine
+    /// each other regardless of arrival order (audit #09).
+    pub fn on_ws_session_registered(&self, controller_addr: SocketAddr, conn_id: u64) -> bool {
+        self.on_session_registered_in(controller_addr, conn_id, true)
+    }
+
+    fn on_session_registered_in(
+        &self,
+        controller_addr: SocketAddr,
+        conn_id: u64,
+        is_ws: bool,
+    ) -> bool {
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let mut entry = self.controller_states.entry(key).or_default();
+        let map = self.controller_map(is_ws);
+        if map.len() >= MAX_CONTROLLER_STATES && !map.contains_key(&key) {
+            map.retain(|_, s| {
+                s.prune_expired(now);
+                !s.is_reclaimable()
+            });
+            if map.len() >= MAX_CONTROLLER_STATES {
+                return false;
+            }
+        }
+        let mut entry = map.entry(key).or_default();
         entry.prune_expired(now);
         if conn_id <= entry.high_water_tcp_conn_id {
             return false;
         }
         entry.high_water_tcp_conn_id = conn_id;
+        entry.high_water_tombstone_until = None;
         entry.active_tcp_conn_id = Some(conn_id);
         // Quarantine ANY unexpired superseded intent on this address, covering both
         // TCP -> TCP takeover (old < conn_id) AND UDP -> TCP takeover (controller_conn_id == None).
@@ -1358,17 +1755,38 @@ impl RuntimeHub {
     /// the owner. Unanswered outbound state on an unexpired exiting intent is quarantined so an
     /// immediate port reuse on the same `SocketAddr` cannot inherit stale replies.
     pub fn on_tcp_session_unregistered(&self, controller_addr: SocketAddr, conn_id: u64) -> bool {
+        self.on_session_unregistered_in(controller_addr, conn_id, false)
+    }
+
+    pub fn on_ws_session_unregistered(&self, controller_addr: SocketAddr, conn_id: u64) -> bool {
+        self.on_session_unregistered_in(controller_addr, conn_id, true)
+    }
+
+    fn on_session_unregistered_in(
+        &self,
+        controller_addr: SocketAddr,
+        conn_id: u64,
+        is_ws: bool,
+    ) -> bool {
         use dashmap::mapref::entry::Entry;
 
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+        let Entry::Occupied(mut occ) = self.controller_map(is_ws).entry(key) else {
             return false;
         };
         let state = occ.get_mut();
         state.prune_expired(now);
         if state.active_tcp_conn_id == Some(conn_id) {
             state.active_tcp_conn_id = None;
+        }
+        if state.high_water_tcp_conn_id > 0 {
+            let tombstone_until = now + HIGH_WATER_TOMBSTONE_TTL;
+            state.high_water_tombstone_until = Some(
+                state
+                    .high_water_tombstone_until
+                    .map_or(tombstone_until, |prev| prev.max(tombstone_until)),
+            );
         }
         let mut removed_intent = false;
         if state
@@ -1384,6 +1802,72 @@ impl RuntimeHub {
             occ.remove();
         }
         removed_intent
+    }
+
+    /// Checks whether `relay_uuid` belongs to an unexpired quarantined WebSocket signaling intent
+    /// on `controller_addr`, ensuring late host `RelayResponse` frames from a closed WS session
+    /// are dropped even if a native TCP session later opens on the exact same `(ip, port)` (audit #09).
+    #[must_use]
+    pub fn is_ws_relay_uuid_quarantined(
+        &self,
+        controller_addr: SocketAddr,
+        relay_uuid: &str,
+    ) -> bool {
+        if relay_uuid.is_empty() {
+            return false;
+        }
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        self.ws_controller_states.get(&key).is_some_and(|state| {
+            state.quarantines.values().any(|q| {
+                q.expires_at > now
+                    && (q.relay_uuid_overflow
+                        || q.superseded_relay_uuids.iter().any(|u| u == relay_uuid))
+            })
+        })
+    }
+
+    /// Returns `true` if a recently closed or superseded WS signaling session on `controller_addr`
+    /// has an active empty-UUID `RelayResponse` ambiguity quarantine window (reaudit #01).
+    #[must_use]
+    pub fn is_ws_empty_relay_quarantined(
+        &self,
+        controller_addr: SocketAddr,
+        host_id: Option<&str>,
+    ) -> bool {
+        self.is_empty_relay_quarantined_in(controller_addr, host_id, true)
+    }
+
+    #[must_use]
+    pub fn is_native_empty_relay_quarantined(
+        &self,
+        controller_addr: SocketAddr,
+        host_id: Option<&str>,
+    ) -> bool {
+        self.is_empty_relay_quarantined_in(controller_addr, host_id, false)
+    }
+
+    fn is_empty_relay_quarantined_in(
+        &self,
+        controller_addr: SocketAddr,
+        host_id: Option<&str>,
+        is_ws: bool,
+    ) -> bool {
+        let key = normalize_socket_addr(controller_addr);
+        let now = Instant::now();
+        self.controller_map(is_ws).get(&key).is_some_and(|state| {
+            if let Some(hid) = host_id {
+                state
+                    .quarantines
+                    .get(hid)
+                    .is_some_and(|q| q.ambiguous_empty_relay_until.is_some_and(|t| t > now))
+            } else {
+                state
+                    .quarantines
+                    .values()
+                    .any(|q| q.ambiguous_empty_relay_until.is_some_and(|t| t > now))
+            }
+        })
     }
 
     /// Returns the currently active TCP connection instance ID for `controller_addr`, if any.
@@ -1405,11 +1889,36 @@ impl RuntimeHub {
     ///   binding, or public key, marks it terminated in-place and returns `None`.
     pub fn upsert_intent_checked(
         &self,
+        req: IntentUpsertRequest,
+    ) -> Option<PendingConnectionIntent> {
+        self.upsert_intent_checked_in(req, false)
+    }
+
+    pub fn upsert_ws_intent_checked(
+        &self,
+        req: IntentUpsertRequest,
+    ) -> Option<PendingConnectionIntent> {
+        self.upsert_intent_checked_in(req, true)
+    }
+
+    fn upsert_intent_checked_in(
+        &self,
         mut req: IntentUpsertRequest,
+        is_ws: bool,
     ) -> Option<PendingConnectionIntent> {
         req.controller_addr = normalize_socket_addr(req.controller_addr);
         let key = req.controller_addr;
-        let mut entry = self.controller_states.entry(key).or_default();
+        let map = self.controller_map(is_ws);
+        if map.len() >= MAX_CONTROLLER_STATES && !map.contains_key(&key) {
+            map.retain(|_, s| {
+                s.prune_expired(req.now);
+                !s.is_reclaimable()
+            });
+            if map.len() >= MAX_CONTROLLER_STATES {
+                return None;
+            }
+        }
+        let mut entry = map.entry(key).or_default();
         entry.prune_expired(req.now);
 
         if let Some(conn_id) = req.controller_conn_id {
@@ -1546,11 +2055,28 @@ impl RuntimeHub {
         controller_addr: SocketAddr,
         expected_target: Option<&str>,
     ) -> Option<PendingConnectionIntent> {
+        self.match_intent_in(controller_addr, expected_target, false)
+    }
+
+    pub fn match_ws_intent(
+        &self,
+        controller_addr: SocketAddr,
+        expected_target: Option<&str>,
+    ) -> Option<PendingConnectionIntent> {
+        self.match_intent_in(controller_addr, expected_target, true)
+    }
+
+    fn match_intent_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_target: Option<&str>,
+        is_ws: bool,
+    ) -> Option<PendingConnectionIntent> {
         use dashmap::mapref::entry::Entry;
 
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+        let Entry::Occupied(mut occ) = self.controller_map(is_ws).entry(key) else {
             return None;
         };
         let state = occ.get_mut();
@@ -1580,9 +2106,29 @@ impl RuntimeHub {
         expected_conn_id: Option<u64>,
         expected_gen: u64,
     ) -> bool {
+        self.is_intent_current_in(controller_addr, expected_conn_id, expected_gen, false)
+    }
+
+    #[must_use]
+    pub fn is_ws_intent_current(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+    ) -> bool {
+        self.is_intent_current_in(controller_addr, expected_conn_id, expected_gen, true)
+    }
+
+    fn is_intent_current_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        is_ws: bool,
+    ) -> bool {
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let Some(state) = self.controller_states.get(&key) else {
+        let Some(state) = self.controller_map(is_ws).get(&key) else {
             return false;
         };
         if let Some(cid) = expected_conn_id
@@ -1606,8 +2152,27 @@ impl RuntimeHub {
         expected_conn_id: Option<u64>,
         new_expires_at: Instant,
     ) {
+        self.terminate_intent_if_conn_in(controller_addr, expected_conn_id, new_expires_at, false);
+    }
+
+    pub fn terminate_ws_intent_if_conn(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        new_expires_at: Instant,
+    ) {
+        self.terminate_intent_if_conn_in(controller_addr, expected_conn_id, new_expires_at, true);
+    }
+
+    fn terminate_intent_if_conn_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        new_expires_at: Instant,
+        is_ws: bool,
+    ) {
         let key = normalize_socket_addr(controller_addr);
-        if let Some(mut state) = self.controller_states.get_mut(&key) {
+        if let Some(mut state) = self.controller_map(is_ws).get_mut(&key) {
             if let Some(cid) = expected_conn_id
                 && state.active_tcp_conn_id != Some(cid)
             {
@@ -1629,8 +2194,27 @@ impl RuntimeHub {
         expected_conn_id: Option<u64>,
         expected_gen: u64,
     ) {
+        self.terminate_intent_by_gen_in(controller_addr, expected_conn_id, expected_gen, false);
+    }
+
+    pub fn terminate_ws_intent_by_gen(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+    ) {
+        self.terminate_intent_by_gen_in(controller_addr, expected_conn_id, expected_gen, true);
+    }
+
+    fn terminate_intent_by_gen_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        is_ws: bool,
+    ) {
         let key = normalize_socket_addr(controller_addr);
-        if let Some(mut state) = self.controller_states.get_mut(&key)
+        if let Some(mut state) = self.controller_map(is_ws).get_mut(&key)
             && let Some(intent) = state.intent.as_mut()
             && intent.controller_conn_id == expected_conn_id
             && intent.intent_gen == expected_gen
@@ -1648,8 +2232,45 @@ impl RuntimeHub {
         new_epoch: u64,
         refreshed_caller: Option<VerifiedUserToken>,
     ) {
+        self.refresh_intent_revalidation_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            new_epoch,
+            refreshed_caller,
+            false,
+        );
+    }
+
+    pub fn refresh_ws_intent_revalidation(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        new_epoch: u64,
+        refreshed_caller: Option<VerifiedUserToken>,
+    ) {
+        self.refresh_intent_revalidation_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            new_epoch,
+            refreshed_caller,
+            true,
+        );
+    }
+
+    fn refresh_intent_revalidation_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        new_epoch: u64,
+        refreshed_caller: Option<VerifiedUserToken>,
+        is_ws: bool,
+    ) {
         let key = normalize_socket_addr(controller_addr);
-        if let Some(mut state) = self.controller_states.get_mut(&key)
+        if let Some(mut state) = self.controller_map(is_ws).get_mut(&key)
             && let Some(intent) = state.intent.as_mut()
             && !intent.terminated
             && intent.controller_conn_id == expected_conn_id
@@ -1830,9 +2451,42 @@ impl RuntimeHub {
         expected_gen: u64,
         relay_uuid: &str,
     ) -> Option<OutboundRelayToken> {
+        self.record_outbound_relay_request_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            relay_uuid,
+            false,
+        )
+    }
+
+    pub fn record_ws_outbound_relay_request(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        relay_uuid: &str,
+    ) -> Option<OutboundRelayToken> {
+        self.record_outbound_relay_request_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            relay_uuid,
+            true,
+        )
+    }
+
+    fn record_outbound_relay_request_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        relay_uuid: &str,
+        is_ws: bool,
+    ) -> Option<OutboundRelayToken> {
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let mut state = self.controller_states.get_mut(&key)?;
+        let mut state = self.controller_map(is_ws).get_mut(&key)?;
         if let Some(cid) = expected_conn_id
             && state.active_tcp_conn_id != Some(cid)
         {
@@ -1877,11 +2531,48 @@ impl RuntimeHub {
         token: OutboundRelayToken,
         succeeded: bool,
     ) {
+        self.settle_outbound_relay_request_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            token,
+            succeeded,
+            false,
+        );
+    }
+
+    pub fn settle_ws_outbound_relay_request(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        token: OutboundRelayToken,
+        succeeded: bool,
+    ) {
+        self.settle_outbound_relay_request_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            token,
+            succeeded,
+            true,
+        );
+    }
+
+    fn settle_outbound_relay_request_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        token: OutboundRelayToken,
+        succeeded: bool,
+        is_ws: bool,
+    ) {
         use dashmap::mapref::entry::Entry;
 
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+        let Entry::Occupied(mut occ) = self.controller_map(is_ws).entry(key) else {
             return;
         };
         let state = occ.get_mut();
@@ -2059,11 +2750,44 @@ impl RuntimeHub {
         expected_gen: u64,
         reply_kind: ReverseReplyKind<'_>,
     ) -> ReverseReplyAction {
+        self.accept_or_quarantine_reverse_reply_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            reply_kind,
+            false,
+        )
+    }
+
+    pub fn accept_or_quarantine_ws_reverse_reply(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        reply_kind: ReverseReplyKind<'_>,
+    ) -> ReverseReplyAction {
+        self.accept_or_quarantine_reverse_reply_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            reply_kind,
+            true,
+        )
+    }
+
+    fn accept_or_quarantine_reverse_reply_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        reply_kind: ReverseReplyKind<'_>,
+        is_ws: bool,
+    ) -> ReverseReplyAction {
         use dashmap::mapref::entry::Entry;
 
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+        let Entry::Occupied(mut occ) = self.controller_map(is_ws).entry(key) else {
             return ReverseReplyAction::DropInvalid;
         };
         let state = occ.get_mut();
@@ -2152,6 +2876,8 @@ impl RuntimeHub {
                         .quarantines
                         .values()
                         .any(|q| q.superseded_relay_uuids.iter().any(|u| u == uuid));
+                    let any_relay_uuid_overflow =
+                        state.quarantines.values().any(|q| q.relay_uuid_overflow);
                     if is_superseded_uuid {
                         ReverseReplyAction::DropQuarantined
                     } else if let Some(intent) = state.intent.as_mut()
@@ -2162,9 +2888,9 @@ impl RuntimeHub {
                         intent.outstanding_relay_replies =
                             intent.outstanding_relay_replies.saturating_sub(1);
                         ReverseReplyAction::Accept
-                    } else if is_punch_ambiguous(has_host_id) {
+                    } else if any_relay_uuid_overflow || is_punch_ambiguous(has_host_id) {
                         // Path 2 host-initiated fresh-UUID relay fallback cannot be distinguished
-                        // from a superseded PunchHole during the ambiguity window; never mint a ticket.
+                        // from a superseded PunchHole/overflowed quarantine; never mint a ticket.
                         ReverseReplyAction::DropQuarantined
                     } else if let Some(intent) = state.intent.as_mut() {
                         // S2a: Path 2 host-initiated relay fallback is ONLY eligible if the intent
@@ -2209,8 +2935,10 @@ impl RuntimeHub {
                             .iter()
                             .any(|k| k.eq_ignore_ascii_case(&key_norm))
                     });
-                let any_superseded_webrtc =
-                    state.quarantines.values().any(|q| q.superseded_had_webrtc);
+                let any_superseded_webrtc = state
+                    .quarantines
+                    .values()
+                    .any(|q| q.superseded_had_webrtc || q.ice_key_overflow);
                 // Reverse IceCandidate omits `host_id`, so empty session_key is checked address-wide.
                 let addr_punch_ambiguous = is_punch_ambiguous(false);
                 if is_superseded_key {
@@ -2281,7 +3009,8 @@ impl RuntimeHub {
         self.relay_tickets
             .remove_if(relay_uuid, |_, entry| {
                 entry.ticket.attempt_id == attempt_id
-                    && entry.claimed_legs == 0
+                    && entry.native_claimed == 0
+                    && !entry.web_claimed
                     && !entry.ever_delivered
                     && entry.in_flight_deliveries == 0
             })
@@ -2311,7 +3040,11 @@ impl RuntimeHub {
             entry.ever_delivered = true;
             return false;
         }
-        if !entry.ever_delivered && entry.in_flight_deliveries == 0 && entry.claimed_legs == 0 {
+        if !entry.ever_delivered
+            && entry.in_flight_deliveries == 0
+            && entry.native_claimed == 0
+            && !entry.web_claimed
+        {
             entry.ticket.cancel.cancel();
             occ.remove();
             return true;
@@ -2347,13 +3080,23 @@ impl RuntimeHub {
     pub fn mint_relay_ticket_checked(&self, ticket: RelayTicket) -> MintTicketOutcome {
         use dashmap::mapref::entry::Entry;
 
+        const MAX_RELAY_TICKETS: usize = 65_536;
         let now = Instant::now();
         let relay_uuid = ticket.relay_uuid.clone();
+        if self.relay_tickets.len() >= MAX_RELAY_TICKETS
+            && !self.relay_tickets.contains_key(&relay_uuid)
+        {
+            self.prune_expired();
+            if self.relay_tickets.len() >= MAX_RELAY_TICKETS {
+                return MintTicketOutcome::RejectedConflict;
+            }
+        }
         let outcome = match self.relay_tickets.entry(relay_uuid.clone()) {
             Entry::Vacant(vac) => {
                 vac.insert(RelayTicketEntry {
                     ticket,
-                    claimed_legs: 0,
+                    native_claimed: 0,
+                    web_claimed: false,
                     in_flight_deliveries: 1,
                     ever_delivered: false,
                 });
@@ -2362,15 +3105,19 @@ impl RuntimeHub {
             Entry::Occupied(mut occ) => {
                 let existing = occ.get_mut();
                 if existing.ticket.expires_at <= now {
+                    // P1-02: Cancel overwritten expired ticket so any in-flight registration
+                    // referencing it observes revocation immediately.
+                    existing.ticket.cancel.cancel();
                     occ.insert(RelayTicketEntry {
                         ticket,
-                        claimed_legs: 0,
+                        native_claimed: 0,
+                        web_claimed: false,
                         in_flight_deliveries: 1,
                         ever_delivered: false,
                     });
                     MintTicketOutcome::MintedNew
                 } else if existing.ticket.attempt_id == ticket.attempt_id {
-                    // Same attempt idempotent re-mint: preserve existing claimed_legs & ever_delivered,
+                    // Same attempt idempotent re-mint: preserve existing claimed slots & ever_delivered,
                     // and track this additional in-flight delivery.
                     existing.in_flight_deliveries = existing.in_flight_deliveries.saturating_add(1);
                     MintTicketOutcome::ReusedExisting
@@ -2412,20 +3159,65 @@ impl RuntimeHub {
         }
     }
 
+    /// Atomically validates leg role (`Native` vs `WebClient { session_correlation_id }`) and
+    /// claims one slot under a single `DashMap::get_mut` lock (P3-2 R04).
+    ///
+    /// A mismatched claimer NEVER consumes a legitimate leg slot.
     #[must_use]
-    pub fn try_claim_relay_ticket(&self, relay_uuid: &str) -> Option<RelayTicket> {
+    pub fn try_claim_relay_ticket_for(
+        &self,
+        relay_uuid: &str,
+        claimer: RelayLegClaimer,
+    ) -> Option<RelayTicket> {
         let now = Instant::now();
         let mut entry = self.relay_tickets.get_mut(relay_uuid)?;
         if entry.ticket.expires_at <= now || entry.ticket.cancel.is_cancelled() {
+            let stale_attempt = entry.ticket.attempt_id;
+            entry.ticket.cancel.cancel();
             drop(entry);
-            self.relay_tickets.remove(relay_uuid);
+            // P2-06: Conditional remove_if prevents evicting a concurrently re-minted ticket.
+            let _ = self.relay_tickets.remove_if(relay_uuid, |_, e| {
+                e.ticket.attempt_id == stale_attempt
+                    && (e.ticket.expires_at <= now || e.ticket.cancel.is_cancelled())
+            });
             return None;
         }
-        if entry.claimed_legs >= 2 {
-            return None;
+        match (&entry.ticket.leg_mode, claimer) {
+            (RelayLegMode::NativeBoth, RelayLegClaimer::Native) => {
+                if entry.native_claimed >= 2 {
+                    return None;
+                }
+                entry.native_claimed += 1;
+                Some(entry.ticket.clone())
+            }
+            (RelayLegMode::NativeBoth, RelayLegClaimer::WebClient { .. }) => None,
+            (
+                RelayLegMode::WebAndNative {
+                    session_correlation_id: expected,
+                },
+                RelayLegClaimer::WebClient {
+                    session_correlation_id: got,
+                },
+            ) => {
+                if *expected != got || entry.web_claimed {
+                    return None;
+                }
+                entry.web_claimed = true;
+                Some(entry.ticket.clone())
+            }
+            (RelayLegMode::WebAndNative { .. }, RelayLegClaimer::Native) => {
+                if entry.native_claimed >= 1 {
+                    return None;
+                }
+                entry.native_claimed += 1;
+                Some(entry.ticket.clone())
+            }
         }
-        entry.claimed_legs += 1;
-        Some(entry.ticket.clone())
+    }
+
+    #[must_use]
+    pub fn try_claim_relay_ticket(&self, relay_uuid: &str) -> Option<RelayTicket> {
+        self.try_claim_relay_ticket_for(relay_uuid, RelayLegClaimer::Native)
     }
 
     /// Waits up to `grace` for a `RelayTicket` to be minted for `relay_uuid`, absorbing
@@ -2436,7 +3228,7 @@ impl RuntimeHub {
         grace: Duration,
     ) -> Option<RelayTicket> {
         let never = CancellationToken::new();
-        self.claim_relay_ticket_with_grace_cancel(relay_uuid, grace, &never)
+        self.claim_relay_ticket_with_grace_for(relay_uuid, RelayLegClaimer::Native, grace, &never)
             .await
     }
 
@@ -2449,14 +3241,55 @@ impl RuntimeHub {
         grace: Duration,
         cancel: &CancellationToken,
     ) -> Option<RelayTicket> {
+        self.claim_relay_ticket_with_grace_for(relay_uuid, RelayLegClaimer::Native, grace, cancel)
+            .await
+    }
+
+    /// Leg-role-enforced cancellable variant of [`Self::claim_relay_ticket_with_grace_cancel`].
+    pub async fn claim_relay_ticket_with_grace_for(
+        &self,
+        relay_uuid: &str,
+        claimer: RelayLegClaimer,
+        grace: Duration,
+        cancel: &CancellationToken,
+    ) -> Option<RelayTicket> {
         if cancel.is_cancelled() {
             return None;
         }
-        if let Some(ticket) = self.try_claim_relay_ticket(relay_uuid) {
+        if let Some(ticket) = self.try_claim_relay_ticket_for(relay_uuid, claimer) {
             return Some(ticket);
         }
         if grace.is_zero() {
             return None;
+        }
+
+        const MAX_TICKET_WAITERS: usize = 16_384;
+        if self.ticket_waiters.len() >= MAX_TICKET_WAITERS
+            && !self.ticket_waiters.contains_key(relay_uuid)
+        {
+            self.ticket_waiters.retain(|_, v| Arc::strong_count(v) > 1);
+            if self.ticket_waiters.len() >= MAX_TICKET_WAITERS {
+                return None;
+            }
+        }
+
+        // P1-05: RAII guard drops the local `Arc<Notify>` BEFORE checking `strong_count == 1`,
+        // eliminating both dual-leg wakeup zombies and task-abort memory leaks.
+        struct TicketWaiterGuard<'a> {
+            hub: &'a RuntimeHub,
+            relay_uuid: String,
+            notify: Option<Arc<Notify>>,
+        }
+        impl Drop for TicketWaiterGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(arc) = self.notify.take() {
+                    let ptr = Arc::as_ptr(&arc);
+                    drop(arc);
+                    let _ = self.hub.ticket_waiters.remove_if(&self.relay_uuid, |_, v| {
+                        Arc::as_ptr(v) == ptr && Arc::strong_count(v) == 1
+                    });
+                }
+            }
         }
 
         let notify = self
@@ -2464,50 +3297,43 @@ impl RuntimeHub {
             .entry(relay_uuid.to_owned())
             .or_insert_with(|| Arc::new(Notify::new()))
             .clone();
+        let waiter_guard = TicketWaiterGuard {
+            hub: self,
+            relay_uuid: relay_uuid.to_owned(),
+            notify: Some(notify),
+        };
+        let notify_ref = waiter_guard.notify.as_deref()?;
 
         let deadline = tokio::time::Instant::now() + grace;
         loop {
-            let notified = notify.notified();
+            let notified = notify_ref.notified();
             tokio::pin!(notified);
             // Register in Notify waiter list BEFORE re-checking the map so no wakeup can be lost.
             notified.as_mut().enable();
 
             if cancel.is_cancelled() {
-                self.cleanup_ticket_waiter(relay_uuid, &notify);
                 return None;
             }
 
-            if let Some(ticket) = self.try_claim_relay_ticket(relay_uuid) {
-                self.cleanup_ticket_waiter(relay_uuid, &notify);
+            if let Some(ticket) = self.try_claim_relay_ticket_for(relay_uuid, claimer) {
                 return Some(ticket);
             }
 
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                self.cleanup_ticket_waiter(relay_uuid, &notify);
                 return None;
             }
             let wait_res = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
-                    self.cleanup_ticket_waiter(relay_uuid, &notify);
                     return None;
                 }
                 res = tokio::time::timeout(deadline - now, notified) => res,
             };
             if wait_res.is_err() {
-                let res = self.try_claim_relay_ticket(relay_uuid);
-                self.cleanup_ticket_waiter(relay_uuid, &notify);
-                return res;
+                return self.try_claim_relay_ticket_for(relay_uuid, claimer);
             }
         }
-    }
-
-    fn cleanup_ticket_waiter(&self, relay_uuid: &str, notify: &Arc<Notify>) {
-        // Remove waiter only if no other task holds a clone besides the map and `notify`.
-        let _ = self.ticket_waiters.remove_if(relay_uuid, |_, v| {
-            Arc::ptr_eq(v, notify) && Arc::strong_count(v) <= 2
-        });
     }
 
     /// Records a bounded, short-lived signaling observation hint keyed by `(target_peer_id, caller_ip)`
@@ -2524,82 +3350,98 @@ impl RuntimeHub {
             return;
         }
         let now = Instant::now();
-        let key = (target_peer_id.to_owned(), caller_ip);
+        // P3-06: Canonicalize IPv4-mapped IPv6 so transport hints match IPv4 audit rows.
+        let key = (
+            target_peer_id.to_owned(),
+            caller_ip.map(|ip| ip.to_canonical()),
+        );
         if self.recent_transport_hints.len() >= MAX_TRANSPORT_HINTS
             && !self.recent_transport_hints.contains_key(&key)
         {
             self.recent_transport_hints
-                .retain(|_, h| now.saturating_duration_since(h.updated_at) <= TRANSPORT_HINT_TTL);
+                .retain(|_, h| h.has_any_fresh(now));
             if self.recent_transport_hints.len() >= MAX_TRANSPORT_HINTS {
                 return;
             }
         }
-        self.recent_transport_hints.insert(
-            key,
-            RecentTransportHint {
-                kind,
-                updated_at: now,
-            },
-        );
+        self.recent_transport_hints
+            .entry(key)
+            .or_default()
+            .record(kind, now);
     }
 
     /// Infers the transport mode or observed signaling hint for an incoming `/api/audit/conn`
-    /// report (A07):
-    /// - Returns `Some("relay")` ONLY when a server-confirmed active relay session with
-    ///   substantive traffic (> 1 KiB, excluding sub-1 KiB race probes) matches.
+    /// report (A07 + P3-1 R10):
+    /// - Returns `Some("relay")` ONLY when `source_peer_id` is non-empty AND uniquely matches
+    ///   a single server-confirmed active relay session (`total_bytes > 1024`; also matching
+    ///   `source_ip` when present). Anonymous / missing-source reports are never falsely
+    ///   attributed to a concurrent NAT-sharing relay session.
     /// - Otherwise returns `Some("observed_webrtc" | "observed_udp" | "observed_tcp" | "observed_lan")`
-    ///   strictly when an unambiguous non-expired signaling observation matches `(target_peer_id, caller_ip)`.
-    ///   Observed hints are never treated as confirmed direct data-plane transport.
+    ///   strictly when a single unambiguous non-expired signaling observation exists for
+    ///   `(target_peer_id, caller_ip)`. Observed hints are never treated as confirmed direct transport.
     #[must_use]
     pub fn infer_recent_transport_mode(
         &self,
         target_peer_id: &str,
         source_ip: Option<&str>,
+        source_peer_id: Option<&str>,
     ) -> Option<&'static str> {
-        let parsed_ip = source_ip.and_then(|s| s.trim().parse::<IpAddr>().ok());
-        for entry in self.active_sessions.iter() {
-            let s = entry.value();
-            if s.target_peer_id != target_peer_id {
-                continue;
+        let parsed_ip = source_ip
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical());
+        let norm_source_peer = source_peer_id.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(src_peer) = norm_source_peer {
+            let mut matched_relay_count = 0usize;
+            for entry in self.active_sessions.iter() {
+                let s = entry.value();
+                if s.target_peer_id != target_peer_id {
+                    continue;
+                }
+                if s.source_peer_id.as_deref() != Some(src_peer) {
+                    continue;
+                }
+                if let Some(ip) = parsed_ip
+                    && s.source_remote_addr.ip() != ip
+                {
+                    continue;
+                }
+                let total_bytes =
+                    s.bytes_tx.load(Ordering::Acquire) + s.bytes_rx.load(Ordering::Acquire);
+                if total_bytes > 1024 {
+                    matched_relay_count += 1;
+                }
             }
-            if let Some(ip) = parsed_ip
-                && s.source_remote_addr.ip() != ip
-            {
-                continue;
-            }
-            let total_bytes =
-                s.bytes_tx.load(Ordering::Acquire) + s.bytes_rx.load(Ordering::Acquire);
-            if total_bytes > 1024 {
+            if matched_relay_count == 1 {
                 return Some("relay");
             }
         }
+
         let now = Instant::now();
         if let Some(ip) = parsed_ip {
-            if let Some(hint) = self
+            return self
                 .recent_transport_hints
                 .get(&(target_peer_id.to_owned(), Some(ip)))
-                && now.saturating_duration_since(hint.updated_at) <= TRANSPORT_HINT_TTL
-            {
-                return Some(hint.kind.as_str());
-            }
-            return None;
+                .and_then(|hint| hint.unique_fresh_kind(now))
+                .map(TransportHintKind::as_str);
         }
         // When `source_ip` is absent on the audit row, only attach an observed hint if all
         // active non-expired hints for `target_peer_id` agree unambiguously on a single kind.
-        let mut unique_kind: Option<TransportHintKind> = None;
+        let mut seen = [false; 4];
         for entry in self.recent_transport_hints.iter() {
             let (pid, _) = entry.key();
             if pid != target_peer_id {
                 continue;
             }
-            let hint = entry.value();
-            if now.saturating_duration_since(hint.updated_at) > TRANSPORT_HINT_TTL {
-                continue;
-            }
-            match unique_kind {
-                None => unique_kind = Some(hint.kind),
-                Some(prev) if prev == hint.kind => {}
-                Some(_) => return None,
+            entry.value().fresh_kinds_into(now, &mut seen);
+        }
+        let mut unique_kind: Option<TransportHintKind> = None;
+        for kind in TransportHintKind::ALL {
+            if seen[kind.index()] {
+                if unique_kind.is_some() {
+                    return None;
+                }
+                unique_kind = Some(kind);
             }
         }
         unique_kind.map(TransportHintKind::as_str)
@@ -2611,13 +3453,33 @@ impl RuntimeHub {
             state.prune_expired(now);
             !state.is_reclaimable()
         });
-        self.relay_tickets.retain(|_, v| v.ticket.expires_at > now);
+        self.ws_controller_states.retain(|_, state| {
+            state.prune_expired(now);
+            !state.is_reclaimable()
+        });
+        // P1-02: Cancel expired tickets upon eviction so any in-flight registration observes it,
+        // safe because ActiveSession.cancel is decoupled onto parent_cancel.child_token().
+        self.relay_tickets.retain(|_, v| {
+            if v.ticket.expires_at > now {
+                true
+            } else {
+                v.ticket.cancel.cancel();
+                false
+            }
+        });
+        // P1-05: Belt-and-suspenders sweep for any orphaned ticket waiters.
+        self.ticket_waiters.retain(|_, v| Arc::strong_count(v) > 1);
         self.recent_transport_hints
-            .retain(|_, h| now.saturating_duration_since(h.updated_at) <= TRANSPORT_HINT_TTL);
+            .retain(|_, h| h.has_any_fresh(now));
     }
 
     /// Registers an active relay session and returns an RAII `SessionGuard` that
     /// guarantees deregistration, final byte-count capture, and `SessionClosed` emission on drop.
+    ///
+    /// P1-02 / R02: Decouples `ActiveSession.cancel` onto `parent_cancel.child_token()` (so
+    /// ticket expiration never tears down an already-established session) while unconditionally
+    /// re-checking BOTH `ticket.cancel` and `parent_cancel` immediately AFTER inserting into
+    /// `active_sessions` for both WebClient and native sessions.
     #[must_use]
     pub fn register_relay_session(
         self: &Arc<Self>,
@@ -2629,7 +3491,33 @@ impl RuntimeHub {
         let bytes_tx = Arc::new(AtomicU64::new(0));
         let bytes_rx = Arc::new(AtomicU64::new(0));
         let cancel = parent_cancel.child_token();
+        let shutdown = parent_cancel.clone();
         let terminal_state = Arc::new(Mutex::new(SessionTerminalState::Active));
+
+        let actor_user_id = ticket
+            .actor_user_id
+            .clone()
+            .or_else(|| ticket.verified_caller.as_ref().map(|c| c.user_id.clone()));
+        let session_family_id = ticket.session_family_id.clone().or_else(|| {
+            ticket
+                .verified_caller
+                .as_ref()
+                .and_then(|c| c.session_family_id.clone())
+        });
+        let oidc_identity_id = ticket.oidc_identity_id.clone().or_else(|| {
+            ticket
+                .verified_caller
+                .as_ref()
+                .and_then(|c| c.oidc_identity_id.clone())
+        });
+        let oidc_provider_id = ticket.oidc_provider_id.clone().or_else(|| {
+            ticket
+                .verified_caller
+                .as_ref()
+                .and_then(|c| c.oidc_provider_id.clone())
+        });
+        let token_id = ticket.verified_caller.as_ref().map(|c| c.token_id.clone());
+        let token_version = ticket.verified_caller.as_ref().map(|c| c.token_version);
 
         let session = ActiveSession {
             session_id,
@@ -2644,8 +3532,20 @@ impl RuntimeHub {
             cancel: cancel.clone(),
             terminal_state: Arc::clone(&terminal_state),
             can_kick: true,
+            session_correlation_id: ticket.session_correlation_id,
+            actor_user_id: actor_user_id.clone(),
+            session_family_id,
+            oidc_identity_id,
+            oidc_provider_id,
+            token_id,
+            token_version,
+            target_binding: ticket.target_binding.clone(),
+            verified_caller: ticket.verified_caller.clone(),
         };
         self.active_sessions.insert(session_id, session);
+        if ticket.cancel.is_cancelled() || parent_cancel.is_cancelled() {
+            cancel.cancel();
+        }
         metrics::counter!("cinder_relay_sessions_total").increment(1);
         metrics::gauge!("cinder_relay_sessions_active").set(self.active_sessions.len() as f64);
 
@@ -2672,7 +3572,10 @@ impl RuntimeHub {
             bytes_tx,
             bytes_rx,
             cancel,
+            shutdown,
             terminal_state,
+            session_correlation_id: ticket.session_correlation_id,
+            actor_user_id,
         }
     }
 
@@ -2705,9 +3608,17 @@ impl RuntimeHub {
             source_peer_id: session.source_peer_id.clone(),
             source_remote_addr: session.source_remote_addr,
             target_peer_id: session.target_peer_id.clone(),
+            session_correlation_id: session.session_correlation_id,
+            actor_user_id: session.actor_user_id.clone(),
         };
         session.cancel.cancel();
         Some(snapshot)
+    }
+
+    /// Returns the number of currently active relay sessions in O(1) without cloning (PERF-07).
+    #[must_use]
+    pub fn active_session_count(&self) -> usize {
+        self.active_sessions.len()
     }
 
     #[must_use]
@@ -2733,18 +3644,17 @@ impl RuntimeHub {
         if entries.is_empty() {
             return;
         }
+        const MAX_DIRTY_PEERS: usize = 100_000;
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         for entry in entries {
             let key = (entry.peer_id.clone(), entry.binding.clone());
-            guard
-                .dirty_peers
-                .entry(key)
-                .and_modify(|existing| {
-                    if entry.last_seen_utc > existing.last_seen_utc {
-                        *existing = entry.clone();
-                    }
-                })
-                .or_insert_with(|| entry.clone());
+            if let Some(existing) = guard.dirty_peers.get_mut(&key) {
+                if entry.last_seen_utc > existing.last_seen_utc {
+                    *existing = entry.clone();
+                }
+            } else if guard.dirty_peers.len() < MAX_DIRTY_PEERS {
+                guard.dirty_peers.insert(key, entry.clone());
+            }
         }
     }
 
@@ -2793,6 +3703,26 @@ impl RuntimeHub {
         } else {
             false
         };
+        metrics::gauge!("cinder_hub_pending_audits").set(guard.len() as f64);
+        removed
+    }
+
+    /// Removes a batch of completed sessions from the unpersisted audit queue in a single O(N)
+    /// pass ONLY after durable DB commit (PERF-05).
+    pub fn ack_completed_sessions_batch(
+        &self,
+        session_ids: &std::collections::HashSet<SessionId>,
+    ) -> usize {
+        if session_ids.is_empty() {
+            return 0;
+        }
+        let mut guard = self
+            .pending_audits
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|s| !session_ids.contains(&s.session_id));
+        let removed = before.saturating_sub(guard.len());
         metrics::gauge!("cinder_hub_pending_audits").set(guard.len() as f64);
         removed
     }
@@ -2878,7 +3808,10 @@ pub struct SessionGuard {
     bytes_tx: Arc<AtomicU64>,
     bytes_rx: Arc<AtomicU64>,
     cancel: CancellationToken,
+    shutdown: CancellationToken,
     terminal_state: Arc<Mutex<SessionTerminalState>>,
+    session_correlation_id: Option<Uuid>,
+    actor_user_id: Option<String>,
 }
 
 impl SessionGuard {
@@ -2895,6 +3828,24 @@ impl SessionGuard {
     #[must_use]
     pub fn cancel_token(&self) -> &CancellationToken {
         &self.cancel
+    }
+
+    #[must_use]
+    pub fn shutdown_token(&self) -> &CancellationToken {
+        &self.shutdown
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled() || self.shutdown.is_cancelled()
+    }
+
+    pub async fn cancelled(&self) {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {}
+            () = self.shutdown.cancelled() => {}
+        }
     }
 
     #[must_use]
@@ -2940,10 +3891,12 @@ impl Drop for SessionGuard {
             source_remote_addr: self.source_remote_addr,
             target_peer_id: self.target_peer_id.clone(),
             started_at: self.started_at,
-            closed_at: OffsetDateTime::now_utc(),
+            closed_at: OffsetDateTime::now_utc().max(self.started_at),
             bytes_tx: self.bytes_tx.load(Ordering::Acquire),
             bytes_rx: self.bytes_rx.load(Ordering::Acquire),
             kicked,
+            session_correlation_id: self.session_correlation_id,
+            actor_user_id: self.actor_user_id.clone(),
         };
         self.hub.finish_session(completed);
     }
@@ -2980,6 +3933,12 @@ mod tests {
                 cancel: CancellationToken::new(),
                 created_at: now,
                 expires_at: now + Duration::from_secs(30),
+                leg_mode: RelayLegMode::NativeBoth,
+                session_correlation_id: None,
+                actor_user_id: None,
+                session_family_id: None,
+                oidc_identity_id: None,
+                oidc_provider_id: None,
             });
         });
 
@@ -3041,6 +4000,12 @@ mod tests {
             cancel: CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
+            leg_mode: RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            actor_user_id: None,
+            session_family_id: None,
+            oidc_identity_id: None,
+            oidc_provider_id: None,
         };
         let sid = {
             let guard = hub.register_relay_session(&ticket, &parent);
@@ -3093,13 +4058,24 @@ mod tests {
                 token_version: 1,
                 role: crate::Role::User,
                 oidc_identity_id: None,
+                oidc_provider_id: None,
                 token_expires_at: None,
                 reported_peer_id: None,
+                client_kind: "native".to_owned(),
+                session_family_id: None,
+                bound_target_device_id: None,
+                bound_target_binding_version: None,
             }),
             checked_epoch: hub.policy_epoch(),
             cancel: CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
+            leg_mode: RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            actor_user_id: None,
+            session_family_id: None,
+            oidc_identity_id: None,
+            oidc_provider_id: None,
         };
 
         let t_a1 = mk_ticket("t-a1", "user-a", "tok-a1", "peer-1");
@@ -3311,21 +4287,21 @@ mod tests {
     fn transport_hint_and_active_relay_precedence() {
         let hub = Arc::new(RuntimeHub::new());
         let parent = CancellationToken::new();
-        let caller_ip = IpAddr::V4(Ipv4Addr::new(119, 180, 16, 85));
+        let caller_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 85));
 
         assert_eq!(
-            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.85"), None),
             None
         );
 
         hub.record_transport_hint("185669937", Some(caller_ip), TransportHintKind::WebRtc);
         assert_eq!(
-            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.85"), None),
             Some("observed_webrtc")
         );
         // Mismatched caller IP must not inherit another caller's hint.
         assert_eq!(
-            hub.infer_recent_transport_mode("185669937", Some("203.0.113.99")),
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.99"), None),
             None
         );
 
@@ -3334,21 +4310,24 @@ mod tests {
         let other_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
         hub.record_transport_hint("185669937", Some(other_ip), TransportHintKind::UdpDirect);
         assert_eq!(
-            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.85"), None),
             Some("observed_webrtc")
         );
         assert_eq!(
-            hub.infer_recent_transport_mode("185669937", Some("203.0.113.99")),
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.99"), None),
             Some("observed_udp")
         );
-        assert_eq!(hub.infer_recent_transport_mode("185669937", None), None);
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", None, None),
+            None
+        );
 
         // A sub-1 KiB race-probe relay session must NOT override an observed signaling hint.
         let now = Instant::now();
         let ticket = RelayTicket {
             relay_uuid: "probe-relay-1".to_owned(),
             attempt_id: AttemptId::new(),
-            source_peer_id: None,
+            source_peer_id: Some("900000001".to_owned()),
             source_remote_addr: SocketAddr::new(caller_ip, 51000),
             target_peer_id: "185669937".to_owned(),
             target_binding: None,
@@ -3357,28 +4336,44 @@ mod tests {
             cancel: CancellationToken::new(),
             created_at: now,
             expires_at: now + Duration::from_secs(30),
+            leg_mode: RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            actor_user_id: None,
+            session_family_id: None,
+            oidc_identity_id: None,
+            oidc_provider_id: None,
         };
         let guard = hub.register_relay_session(&ticket, &parent);
         guard.add_tx(240);
         guard.add_rx(120);
         assert_eq!(
-            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.85"), Some("900000001")),
             Some("observed_webrtc")
         );
 
-        // Once relay traffic exceeds 1 KiB, confirmed active relay takes precedence.
+        // Once relay traffic exceeds 1 KiB, confirmed active relay matches ONLY when source_peer_id matches!
         guard.add_tx(2048);
         assert_eq!(
-            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.85"), Some("900000001")),
             Some("relay")
+        );
+        // R10: Same-NAT caller with missing or different source_peer_id MUST NOT be misattributed to "relay".
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.85"), None),
+            Some("observed_webrtc")
+        );
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.85"), Some("900000002")),
+            Some("observed_webrtc")
         );
         drop(guard);
 
-        // After relay ends, subsequent UDP signaling observation is returned as `observed_udp`.
+        // P2-02: Recording a second distinct hint on the same (target, ip) does NOT overwrite
+        // the prior hint; conflicting fresh hints conservatively yield `None`.
         hub.record_transport_hint("185669937", Some(caller_ip), TransportHintKind::UdpDirect);
         assert_eq!(
-            hub.infer_recent_transport_mode("185669937", Some("119.180.16.85")),
-            Some("observed_udp")
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.85"), None),
+            None
         );
     }
 
@@ -3403,6 +4398,12 @@ mod tests {
                 cancel: CancellationToken::new(),
                 created_at: now,
                 expires_at: now + Duration::from_secs(30),
+                leg_mode: RelayLegMode::NativeBoth,
+                session_correlation_id: None,
+                actor_user_id: None,
+                session_family_id: None,
+                oidc_identity_id: None,
+                oidc_provider_id: None,
             };
             let guard = hub.register_relay_session(&ticket, &parent);
             drop(guard);
@@ -3414,6 +4415,115 @@ mod tests {
         assert_eq!(
             pending.last().unwrap().relay_uuid,
             format!("n16-relay-{}", total - 1)
+        );
+    }
+
+    #[test]
+    fn p3_2_atomic_leg_role_claim_and_active_web_revocation() {
+        let hub = Arc::new(RuntimeHub::new());
+        let parent = CancellationToken::new();
+        let now = Instant::now();
+        let corr_ok = Uuid::now_v7();
+        let corr_wrong = Uuid::now_v7();
+
+        // 1. WebAndNative ticket rejects wrong correlation ID without consuming either slot
+        let web_ticket = RelayTicket {
+            relay_uuid: "web-uuid-1".to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: None,
+            source_remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55000)),
+            target_peer_id: "200000001".to_owned(),
+            target_binding: None,
+            verified_caller: None,
+            checked_epoch: 1,
+            cancel: CancellationToken::new(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(30),
+            leg_mode: RelayLegMode::WebAndNative {
+                session_correlation_id: corr_ok,
+            },
+            session_correlation_id: Some(corr_ok),
+            actor_user_id: Some("u1".to_owned()),
+            session_family_id: Some("fam1".to_owned()),
+            oidc_identity_id: None,
+            oidc_provider_id: None,
+        };
+        assert!(hub.mint_relay_ticket(web_ticket.clone()));
+
+        assert!(
+            hub.try_claim_relay_ticket_for(
+                "web-uuid-1",
+                RelayLegClaimer::WebClient {
+                    session_correlation_id: corr_wrong
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            hub.try_claim_relay_ticket_for(
+                "web-uuid-1",
+                RelayLegClaimer::WebClient {
+                    session_correlation_id: corr_ok
+                }
+            )
+            .is_some()
+        );
+        assert!(
+            hub.try_claim_relay_ticket_for(
+                "web-uuid-1",
+                RelayLegClaimer::WebClient {
+                    session_correlation_id: corr_ok
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            hub.try_claim_relay_ticket_for("web-uuid-1", RelayLegClaimer::Native)
+                .is_some()
+        );
+        assert!(
+            hub.try_claim_relay_ticket_for("web-uuid-1", RelayLegClaimer::Native)
+                .is_none()
+        );
+
+        // 2. NativeBoth ticket rejects WebClient claim without consuming either native slot
+        let native_ticket = RelayTicket {
+            relay_uuid: "native-uuid-1".to_owned(),
+            leg_mode: RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            ..web_ticket.clone()
+        };
+        assert!(hub.mint_relay_ticket(native_ticket));
+        assert!(
+            hub.try_claim_relay_ticket_for(
+                "native-uuid-1",
+                RelayLegClaimer::WebClient {
+                    session_correlation_id: corr_ok
+                }
+            )
+            .is_none()
+        );
+        assert!(hub.try_claim_relay_ticket("native-uuid-1").is_some());
+        assert!(hub.try_claim_relay_ticket("native-uuid-1").is_some());
+        assert!(hub.try_claim_relay_ticket("native-uuid-1").is_none());
+
+        // 3. FamilyRevoked immediately cancels active WebClient session & R02 ticket.cancel child
+        let guard = hub.register_relay_session(&web_ticket, &parent);
+        assert!(!guard.is_cancelled());
+        hub.emit_authz(AuthzEvent::FamilyRevoked {
+            user_id: "u1".to_owned(),
+            family_id: "fam1".to_owned(),
+        });
+        assert!(guard.is_cancelled());
+        drop(guard);
+        let completed = hub.completed_sessions();
+        assert_eq!(
+            completed.last().unwrap().session_correlation_id,
+            Some(corr_ok)
+        );
+        assert_eq!(
+            completed.last().unwrap().actor_user_id.as_deref(),
+            Some("u1")
         );
     }
 
@@ -3480,6 +4590,175 @@ mod tests {
         assert!(
             guard.peers.contains_key("peer-4"),
             "freshest offline peer kept"
+        );
+    }
+
+    #[test]
+    fn perf_05_ack_completed_sessions_batch_removes_only_committed_ids() {
+        let hub = RuntimeHub::new();
+        let now = OffsetDateTime::now_utc();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 21117);
+        let mut sids = Vec::new();
+        for i in 0..5u64 {
+            let sid = SessionId::new();
+            sids.push(sid);
+            hub.finish_session(CompletedSession {
+                session_id: sid,
+                attempt_id: AttemptId::new(),
+                relay_uuid: format!("relay-{i}"),
+                source_peer_id: Some(format!("src-{i}")),
+                source_remote_addr: addr,
+                target_peer_id: format!("dst-{i}"),
+                started_at: now - time::Duration::seconds(10),
+                closed_at: now,
+                bytes_tx: 100 * i,
+                bytes_rx: 200 * i,
+                kicked: false,
+                session_correlation_id: None,
+                actor_user_id: None,
+            });
+        }
+        assert_eq!(hub.pending_completed_sessions().len(), 5);
+
+        let batch: std::collections::HashSet<SessionId> =
+            [sids[0], sids[2], sids[4]].into_iter().collect();
+        let removed = hub.ack_completed_sessions_batch(&batch);
+        assert_eq!(removed, 3);
+
+        let remaining: Vec<SessionId> = hub
+            .pending_completed_sessions()
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        assert_eq!(remaining, vec![sids[1], sids[3]]);
+    }
+
+    #[tokio::test]
+    async fn wave4_p1_03_p1_05_native_session_revocation_and_waiter_cleanup() {
+        let hub = Arc::new(RuntimeHub::new());
+        let parent = CancellationToken::new();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)), 21117);
+        let now = Instant::now();
+
+        // P1-03: Native relay session (no session_correlation_id) must be cancelled immediately on
+        // DevicePolicyChanged(blocked) and on OidcProviderDisabled.
+        let native_ticket = RelayTicket {
+            relay_uuid: "native-rev-1".to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: Some("src-native".to_owned()),
+            source_remote_addr: addr,
+            target_peer_id: "dst-native".to_owned(),
+            target_binding: None,
+            verified_caller: None,
+            checked_epoch: 1,
+            cancel: CancellationToken::new(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(60),
+            leg_mode: RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            actor_user_id: None,
+            session_family_id: None,
+            oidc_identity_id: None,
+            oidc_provider_id: None,
+        };
+        assert!(hub.mint_relay_ticket(native_ticket.clone()));
+        let guard_dev = hub.register_relay_session(&native_ticket, &parent);
+        assert_eq!(hub.active_session_count(), 1);
+        assert!(!guard_dev.is_cancelled());
+        hub.emit_authz(AuthzEvent::DevicePolicyChanged {
+            peer_id: "dst-native".to_owned(),
+            status: "blocked".to_owned(),
+        });
+        assert!(
+            guard_dev.is_cancelled(),
+            "P1-03: native relay session must be cancelled when target device is blocked"
+        );
+        drop(guard_dev);
+        assert_eq!(hub.active_session_count(), 0);
+
+        let oidc_ticket = RelayTicket {
+            relay_uuid: "native-oidc-1".to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: Some("src-oidc".to_owned()),
+            source_remote_addr: addr,
+            target_peer_id: "dst-oidc".to_owned(),
+            target_binding: None,
+            verified_caller: Some(VerifiedUserToken {
+                user_id: "u-oidc".to_owned(),
+                role: crate::Role::User,
+                token_id: "tok-1".to_owned(),
+                token_version: 1,
+                token_expires_at: None,
+                reported_peer_id: None,
+                client_kind: "native".to_owned(),
+                oidc_identity_id: Some("oid-1".to_owned()),
+                oidc_provider_id: Some("prov-1".to_owned()),
+                session_family_id: None,
+                bound_target_device_id: None,
+                bound_target_binding_version: None,
+            }),
+            checked_epoch: 1,
+            cancel: CancellationToken::new(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(60),
+            leg_mode: RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            actor_user_id: Some("u-oidc".to_owned()),
+            session_family_id: None,
+            oidc_identity_id: Some("oid-1".to_owned()),
+            oidc_provider_id: Some("prov-1".to_owned()),
+        };
+        assert!(hub.mint_relay_ticket(oidc_ticket.clone()));
+        let guard_oidc = hub.register_relay_session(&oidc_ticket, &parent);
+        hub.emit_authz(AuthzEvent::OidcProviderDisabled {
+            provider_id: "prov-1".to_owned(),
+        });
+        assert!(
+            guard_oidc.is_cancelled(),
+            "P1-03: active session with disabled OIDC provider must be cancelled"
+        );
+        drop(guard_oidc);
+
+        // P1-05: Dual concurrent waiters where one is aborted must leave zero leaked waiters.
+        let hub_a = Arc::clone(&hub);
+        let hub_b = Arc::clone(&hub);
+        let waiter_a = tokio::spawn(async move {
+            hub_a
+                .claim_relay_ticket_with_grace("wait-uuid-1", Duration::from_secs(5))
+                .await
+        });
+        let waiter_b = tokio::spawn(async move {
+            hub_b
+                .claim_relay_ticket_with_grace("wait-uuid-1", Duration::from_secs(5))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waiter_a.abort();
+        let _ = waiter_a.await;
+        let wait_ticket = RelayTicket {
+            relay_uuid: "wait-uuid-1".to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: None,
+            source_remote_addr: addr,
+            target_peer_id: "dst-w".to_owned(),
+            target_binding: None,
+            verified_caller: None,
+            checked_epoch: 1,
+            cancel: CancellationToken::new(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(60),
+            leg_mode: RelayLegMode::NativeBoth,
+            session_correlation_id: None,
+            actor_user_id: None,
+            session_family_id: None,
+            oidc_identity_id: None,
+            oidc_provider_id: None,
+        };
+        assert!(hub.mint_relay_ticket(wait_ticket));
+        assert!(waiter_b.await.unwrap().is_some());
+        assert!(
+            hub.ticket_waiters.is_empty(),
+            "P1-05: ticket_waiters map must have zero leaked entries after abort + claim"
         );
     }
 }
