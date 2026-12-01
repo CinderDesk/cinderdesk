@@ -7,8 +7,7 @@ use blake2::Blake2bMac;
 use blake2::digest::{Mac as _, consts::U32};
 use bytes::{BufMut, Bytes, BytesMut};
 use cinder_core::ServerKeys;
-use crypto_box::aead::Aead as _;
-use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
+use crypto_secretbox::aead::Aead as _;
 use crypto_secretbox::{
     Key as SecretBoxKey, KeyInit as _, Nonce as SecretBoxNonce, XSalsa20Poly1305,
 };
@@ -16,7 +15,9 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use prost::Message as _;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
+use salsa20::cipher::consts::U10;
 use sha2::{Digest as _, Sha256};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519SecretKey};
 use zeroize::Zeroizing;
 
 pub const KX_VERSION_LATEST: u32 = 1;
@@ -223,13 +224,68 @@ fn derive_subkey(
     Ok(out)
 }
 
+fn generate_box_secret_key() -> X25519SecretKey {
+    let mut raw = Zeroizing::new([0u8; BOX_PUBLIC_KEY_BYTES]);
+    OsRng.fill_bytes(&mut *raw);
+    X25519SecretKey::from(*raw)
+}
+
+/// Derives the NaCl `crypto_box_beforenm` shared symmetric key:
+/// `HSalsa20(X25519(our_sk, their_pk), 0^16)`.
+/// Bit-for-bit identical to libsodium `crypto_box_beforenm`, TweetNaCl `nacl.box.before`,
+/// and RustCrypto `SalsaBox::new`, while running on `curve25519-dalek >= 5.1.0`.
+fn derive_nacl_box_key(
+    their_pk: &[u8; BOX_PUBLIC_KEY_BYTES],
+    our_sk: &X25519SecretKey,
+) -> Result<Zeroizing<[u8; SECRETBOX_KEY_BYTES]>, ProtoError> {
+    let shared = our_sk.diffie_hellman(&X25519PublicKey::from(*their_pk));
+    if !shared.was_contributory() {
+        return Err(ProtoError::KeyExchange(
+            "non-contributory X25519 public key".to_owned(),
+        ));
+    }
+    let shared_bytes = Zeroizing::new(shared.to_bytes());
+    let hsalsa_out = salsa20::hsalsa::<U10>(shared_bytes.as_slice().into(), &[0u8; 16].into());
+    let mut out = Zeroizing::new([0u8; SECRETBOX_KEY_BYTES]);
+    out.copy_from_slice(&hsalsa_out);
+    Ok(out)
+}
+
+fn nacl_box_seal(
+    their_pk: &[u8; BOX_PUBLIC_KEY_BYTES],
+    our_sk: &X25519SecretKey,
+    nonce: &[u8; SECRETBOX_NONCE_BYTES],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, ProtoError> {
+    let box_key = derive_nacl_box_key(their_pk, our_sk)?;
+    let cipher = XSalsa20Poly1305::new(SecretBoxKey::from_slice(&*box_key));
+    cipher
+        .encrypt(SecretBoxNonce::from_slice(nonce), plaintext)
+        .map_err(|_| ProtoError::EncryptionFailed)
+}
+
+fn nacl_box_open(
+    their_pk: &[u8; BOX_PUBLIC_KEY_BYTES],
+    our_sk: &X25519SecretKey,
+    nonce: &[u8; SECRETBOX_NONCE_BYTES],
+    ciphertext: &[u8],
+    err_msg: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, ProtoError> {
+    let box_key = derive_nacl_box_key(their_pk, our_sk)?;
+    let cipher = XSalsa20Poly1305::new(SecretBoxKey::from_slice(&*box_key));
+    let plain = cipher
+        .decrypt(SecretBoxNonce::from_slice(nonce), ciphertext)
+        .map_err(|_| ProtoError::KeyExchange(err_msg.to_owned()))?;
+    Ok(Zeroizing::new(plain))
+}
+
 /// Server-side ephemeral state for a TCP `:21116` `KeyExchange` handshake.
 ///
 /// Advertises `KX_VERSION_LATEST = 1` with Bit 255 set on the signed ephemeral X25519
 /// public key and a domain-separated Ed25519 signature over `KxParams`, remaining
 /// seamlessly compatible with both RustDesk `1.4.1` (v0) and `1.5.0+` (v1) clients.
 pub struct ServerKeyExchange {
-    ephemeral_sk: BoxSecretKey,
+    ephemeral_sk: X25519SecretKey,
     advertised_pk: [u8; BOX_PUBLIC_KEY_BYTES],
     advertised_version: u32,
 }
@@ -247,8 +303,8 @@ impl ServerKeyExchange {
         server_keys: &ServerKeys,
         advertised_version: u32,
     ) -> (Self, RendezvousMessage) {
-        let ephemeral_sk = BoxSecretKey::generate(&mut OsRng);
-        let mut advertised_pk = *ephemeral_sk.public_key().as_bytes();
+        let ephemeral_sk = generate_box_secret_key();
+        let mut advertised_pk = *X25519PublicKey::from(&ephemeral_sk).as_bytes();
         let signed_params = if advertised_version > 0 {
             // Bit 255 marks a server that signs `KxParams` (X25519 ignores bit 255).
             advertised_pk[31] |= 0x80;
@@ -300,14 +356,13 @@ impl ServerKeyExchange {
             .map_err(|_| ProtoError::InvalidPublicKeyLength(client_kx.keys[0].len()))?;
         let sealed_sym_key = client_kx.keys[1].as_ref();
 
-        let their_pk = BoxPublicKey::from(client_pk_bytes);
-        let salsa_box = SalsaBox::new(&their_pk, &self.ephemeral_sk);
-        let zero_nonce = crypto_box::Nonce::from([0u8; 24]);
-        let sym_vec = Zeroizing::new(
-            salsa_box
-                .decrypt(&zero_nonce, sealed_sym_key)
-                .map_err(|_| ProtoError::KeyExchange("box decryption failed".to_owned()))?,
-        );
+        let sym_vec = nacl_box_open(
+            &client_pk_bytes,
+            &self.ephemeral_sk,
+            &[0u8; SECRETBOX_NONCE_BYTES],
+            sealed_sym_key,
+            "box decryption failed",
+        )?;
         let sym_key: [u8; SECRETBOX_KEY_BYTES] = sym_vec
             .as_slice()
             .try_into()
@@ -370,16 +425,17 @@ pub fn client_respond_key_exchange(
         }
     }
 
-    let our_sk = BoxSecretKey::generate(&mut OsRng);
-    let our_pk = *our_sk.public_key().as_bytes();
+    let our_sk = generate_box_secret_key();
+    let our_pk = *X25519PublicKey::from(&our_sk).as_bytes();
     let mut sym_key = [0u8; SECRETBOX_KEY_BYTES];
     OsRng.fill_bytes(&mut sym_key);
 
-    let salsa_box = SalsaBox::new(&BoxPublicKey::from(their_pk_bytes), &our_sk);
-    let zero_nonce = crypto_box::Nonce::from([0u8; 24]);
-    let sealed = salsa_box
-        .encrypt(&zero_nonce, sym_key.as_slice())
-        .map_err(|_| ProtoError::EncryptionFailed)?;
+    let sealed = nacl_box_seal(
+        &their_pk_bytes,
+        &our_sk,
+        &[0u8; SECRETBOX_NONCE_BYTES],
+        sym_key.as_slice(),
+    )?;
 
     let picked = server_kx.version.min(client_max_version);
     let reply = RendezvousMessage {
@@ -427,7 +483,7 @@ pub fn compute_login_password_hash(password: &str, salt: &str, challenge: &str) 
 /// Controlled-peer (host) ephemeral state for the end-to-end `SignedId` -> `PublicKey` handshake
 /// in `message.proto` (compatible with both RustDesk `1.4.1` v0 and `1.5.0+` v1).
 pub struct PeerSessionResponder {
-    ephemeral_sk: BoxSecretKey,
+    ephemeral_sk: X25519SecretKey,
     ephemeral_pk: [u8; BOX_PUBLIC_KEY_BYTES],
     advertised_version: u32,
 }
@@ -439,8 +495,8 @@ impl PeerSessionResponder {
         host_signing_key: &SigningKey,
         advertised_version: u32,
     ) -> (Self, PeerMessage) {
-        let ephemeral_sk = BoxSecretKey::generate(&mut OsRng);
-        let ephemeral_pk = *ephemeral_sk.public_key().as_bytes();
+        let ephemeral_sk = generate_box_secret_key();
+        let ephemeral_pk = *X25519PublicKey::from(&ephemeral_sk).as_bytes();
         let id_pk = IdPk {
             id: host_peer_id.to_owned(),
             pk: Bytes::copy_from_slice(&ephemeral_pk),
@@ -469,13 +525,13 @@ impl PeerSessionResponder {
             .as_ref()
             .try_into()
             .map_err(|_| ProtoError::InvalidPublicKeyLength(client_pk.asymmetric_value.len()))?;
-        let salsa_box = SalsaBox::new(&BoxPublicKey::from(initiator_pk), &self.ephemeral_sk);
-        let zero_nonce = crypto_box::Nonce::from([0u8; 24]);
-        let sym_vec = Zeroizing::new(
-            salsa_box
-                .decrypt(&zero_nonce, client_pk.symmetric_value.as_ref())
-                .map_err(|_| ProtoError::KeyExchange("peer box decryption failed".to_owned()))?,
-        );
+        let sym_vec = nacl_box_open(
+            &initiator_pk,
+            &self.ephemeral_sk,
+            &[0u8; SECRETBOX_NONCE_BYTES],
+            client_pk.symmetric_value.as_ref(),
+            "peer box decryption failed",
+        )?;
         let sym_key: [u8; SECRETBOX_KEY_BYTES] = sym_vec
             .as_slice()
             .try_into()
@@ -526,16 +582,17 @@ pub fn peer_respond_signed_id(
         .try_into()
         .map_err(|_| ProtoError::InvalidPublicKeyLength(id_pk.pk.len()))?;
 
-    let our_sk = BoxSecretKey::generate(&mut OsRng);
-    let our_pk = *our_sk.public_key().as_bytes();
+    let our_sk = generate_box_secret_key();
+    let our_pk = *X25519PublicKey::from(&our_sk).as_bytes();
     let mut sym_key = [0u8; SECRETBOX_KEY_BYTES];
     OsRng.fill_bytes(&mut sym_key);
 
-    let salsa_box = SalsaBox::new(&BoxPublicKey::from(responder_pk), &our_sk);
-    let zero_nonce = crypto_box::Nonce::from([0u8; 24]);
-    let sealed = salsa_box
-        .encrypt(&zero_nonce, sym_key.as_slice())
-        .map_err(|_| ProtoError::EncryptionFailed)?;
+    let sealed = nacl_box_seal(
+        &responder_pk,
+        &our_sk,
+        &[0u8; SECRETBOX_NONCE_BYTES],
+        sym_key.as_slice(),
+    )?;
 
     let picked = id_pk.kx_version.min(client_max_version);
     let reply = PeerMessage {
@@ -740,8 +797,8 @@ mod tests {
         );
 
         // Deterministic Server KeyExchange v1 with bit 255 set + signed_params
-        let srv_eph_sk = BoxSecretKey::from([0x11u8; 32]);
-        let mut srv_adv_pk = *srv_eph_sk.public_key().as_bytes();
+        let srv_eph_sk = X25519SecretKey::from([0x11u8; 32]);
+        let mut srv_adv_pk = *X25519PublicKey::from(&srv_eph_sk).as_bytes();
         srv_adv_pk[31] |= 0x80;
         let params = KxParams {
             pk: Bytes::copy_from_slice(&srv_adv_pk),
@@ -760,8 +817,8 @@ mod tests {
         };
 
         // Deterministic Host SignedId v1
-        let host_eph_sk = BoxSecretKey::from([0x22u8; 32]);
-        let host_eph_pk = *host_eph_sk.public_key().as_bytes();
+        let host_eph_sk = X25519SecretKey::from([0x22u8; 32]);
+        let host_eph_pk = *X25519PublicKey::from(&host_eph_sk).as_bytes();
         let host_id_pk = IdPk {
             id: "185669937".to_owned(),
             pk: Bytes::copy_from_slice(&host_eph_pk),
@@ -921,6 +978,16 @@ mod tests {
             );
         }
 
+        // Lock Rust -> TS cross-language wire bytes so any crypto crate upgrade cannot drift!
+        assert_eq!(
+            hex(&srv_kx_msg.encode_to_vec()),
+            "ca01d5010a60358876426b87b42aa69b783634d6d889a3ad78f8bc3d2fc7a8fc83192829325ba98bace471ab12fc69092aecbe5f7dcfed4aad2c9547bea58c1eb364584db50c7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f9310011a6f3b5ce9628e6d26a76fcb0fc961089afe9b32abe7a598a05a256e3f231de6ee3a5b913854f20e4db1e80ea8130ca96a793b1359baf8407ed95f8dc30552044f0572646b782d706172616d730a207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f931001"
+        );
+        assert_eq!(
+            hex(&host_signed_id.encode_to_vec()),
+            "1a710a6f1e9cc5f36f527867b802f7d470f9645c64230bfa26d90afacb95d9251273093e1e37ba02c2479f6af9a9a6a4d466dd772a5f5797807a1d3101939ce5d6eb40020a0931383536363939333712200faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f202001"
+        );
+
         if std::env::var("PRINT_TS_VECTORS").is_ok() {
             println!("SERVER_PK={}", hex(server_pk.as_bytes()));
             println!("HOST_PK={}", hex(host_pk.as_bytes()));
@@ -937,5 +1004,47 @@ mod tests {
             println!("TEST_DELAY={}", hex(&td.encode_to_vec()));
             println!("HASH_MSG={}", hex(&hash_msg.encode_to_vec()));
         }
+    }
+
+    /// Official DJB NaCl / libsodium `crypto_box_curve25519xsalsa20poly1305` canonical test vector
+    /// plus non-contributory low-order public key rejection.
+    #[test]
+    fn nacl_box_matches_canonical_libsodium_vector_and_rejects_low_order_pk() {
+        let alice_sk = X25519SecretKey::from([
+            0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2,
+            0x66, 0x45, 0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5,
+            0x1d, 0xb9, 0x2c, 0x2a,
+        ]);
+        let bob_pk: [u8; 32] = [
+            0xde, 0x9e, 0xdb, 0x7d, 0x7b, 0x7d, 0xc1, 0xb4, 0xd3, 0x5b, 0x61, 0xc2, 0xec, 0xe4,
+            0x35, 0x37, 0x3f, 0x83, 0x43, 0xc8, 0x5b, 0x78, 0x67, 0x4d, 0xad, 0xfc, 0x7e, 0x14,
+            0x6f, 0x88, 0x2b, 0x4f,
+        ];
+        let nonce: [u8; 24] = [
+            0x69, 0x69, 0x6e, 0xe9, 0x55, 0xb6, 0x2b, 0x73, 0xcd, 0x62, 0xbd, 0xa8, 0x75, 0xfc,
+            0x73, 0xd6, 0x82, 0x19, 0xe0, 0x03, 0x6b, 0x7a, 0x0b, 0x37,
+        ];
+        let plaintext: &[u8] = &[
+            0xbe, 0x07, 0x5f, 0xc5, 0x3c, 0x81, 0xf2, 0xd5, 0xcf, 0x14, 0x13, 0x16, 0xeb, 0xeb,
+            0x0c, 0x7b, 0x52, 0x28, 0xc5, 0x2a, 0x4c, 0x62, 0xcb, 0xd4, 0x4b, 0x66, 0x84, 0x9b,
+            0x64, 0x24, 0x4f, 0xfc, 0xe5, 0xec, 0xba, 0xaf, 0x33, 0xbd, 0x75, 0x1a, 0x1a, 0xc7,
+            0x28, 0xd4, 0x5e, 0x6c, 0x61, 0x29, 0x6c, 0xdc, 0x3c, 0x01, 0x23, 0x35, 0x61, 0xf4,
+            0x1d, 0xb6, 0x6c, 0xce, 0x31, 0x4a, 0xdb, 0x31, 0x0e, 0x3b, 0xe8, 0x25, 0x0c, 0x46,
+            0xf0, 0x6d, 0xce, 0xea, 0x3a, 0x7f, 0xa1, 0x34, 0x80, 0x57, 0xe2, 0xf6, 0x55, 0x6a,
+            0xd6, 0xb1, 0x31, 0x8a, 0x02, 0x4a, 0x83, 0x8f, 0x21, 0xaf, 0x1f, 0xde, 0x04, 0x89,
+            0x77, 0xeb, 0x48, 0xf5, 0x9f, 0xfd, 0x49, 0x24, 0xca, 0x1c, 0x60, 0x90, 0x2e, 0x52,
+            0xf0, 0xa0, 0x89, 0xbc, 0x76, 0x89, 0x70, 0x40, 0xe0, 0x82, 0xf9, 0x37, 0x76, 0x38,
+            0x48, 0x64, 0x5e, 0x07, 0x05,
+        ];
+        let expected_ct = "f3ffc7703f9400e52a7dfb4b3d3305d98e993b9f48681273c29650ba32fc76ce48332ea7164d96a4476fb8c531a1186ac0dfc17c98dce87b4da7f011ec48c97271d2c20f9b928fe2270d6fb863d51738b48eeee314a7cc8ab932164548e526ae90224368517acfeabd6bb3732bc0e9da99832b61ca01b6de56244a9e88d5f9b37973f622a43d14a6599b1f654cb45a74e355a5";
+
+        let sealed = nacl_box_seal(&bob_pk, &alice_sk, &nonce, plaintext).unwrap();
+        assert_eq!(hex(&sealed), expected_ct);
+
+        let opened = nacl_box_open(&bob_pk, &alice_sk, &nonce, &sealed, "open failed").unwrap();
+        assert_eq!(opened.as_slice(), plaintext);
+
+        // Low-order all-zero public key must be rejected as non-contributory
+        assert!(nacl_box_seal(&[0u8; 32], &alice_sk, &nonce, b"test").is_err());
     }
 }

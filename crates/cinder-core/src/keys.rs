@@ -1,6 +1,7 @@
 use crate::CoreError;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use rand::RngCore as _;
 use rand::rngs::OsRng;
 use std::fs;
 use std::path::Path;
@@ -39,17 +40,23 @@ pub enum PublicKeyFileStatus {
 }
 
 impl ServerKeys {
+    fn generate_signing_key() -> SigningKey {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *seed);
+        SigningKey::from_bytes(&seed)
+    }
+
     /// Generates a new Ed25519 keypair, retrying up to 300 times so the base64
     /// public key avoids `'/'` and `':'` (matching upstream `rustdesk-server`).
     #[must_use]
     pub fn generate() -> Self {
-        let mut signing_key = SigningKey::generate(&mut OsRng);
+        let mut signing_key = Self::generate_signing_key();
         let mut public_key_b64 = STANDARD.encode(signing_key.verifying_key().to_bytes());
         for _ in 0..300 {
             if !public_key_b64.contains('/') && !public_key_b64.contains(':') {
                 break;
             }
-            signing_key = SigningKey::generate(&mut OsRng);
+            signing_key = Self::generate_signing_key();
             public_key_b64 = STANDARD.encode(signing_key.verifying_key().to_bytes());
         }
         Self {

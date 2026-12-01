@@ -30,10 +30,9 @@ blake2 = "0.10"
 bytes = "1"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
-crypto_box = { version = "0.9", features = ["salsa20", "std"] }
 crypto_secretbox = { version = "0.1", features = ["std"] }
 dashmap = "6"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3.0"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hex = "0.4"
 hkdf = "0.12"
@@ -50,6 +49,7 @@ ring = "0.17"
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
+salsa20 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -67,6 +67,7 @@ unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 webpki-roots = "1"
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]
