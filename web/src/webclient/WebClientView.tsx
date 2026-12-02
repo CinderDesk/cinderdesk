@@ -26,6 +26,7 @@ import {
   Send,
   ShieldAlert,
   SlidersHorizontal,
+  X,
 } from "lucide-react";
 import { adminApi, type WebClientSessionResponse } from "../lib/api";
 import { useAuthStore } from "../store/auth";
@@ -1421,400 +1422,446 @@ export default function WebClientView({
         </div>
       )}
 
-      {/* Options Popover Drawer (Input, Display, Host & Session Actions) */}
-      {optionsOpen && (
-        <div
-          role="region"
-          aria-label="Session options"
-          className="border-b border-neutral-800 bg-neutral-900 px-4 py-3 text-xs"
-        >
-          <div className="mx-auto max-w-5xl space-y-3">
-            <div className="grid gap-4 md:grid-cols-3">
-              {/* Column 1: Input & Mouse */}
-              <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
-                  Input &amp; Mouse
-                </div>
-
-                <label className="flex cursor-pointer items-center justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-neutral-200">Invert Mouse Wheel</div>
-                    <div className="text-[10px] text-neutral-400">
-                      Reverse scroll direction (Natural scroll)
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    aria-label="Invert Mouse Wheel"
-                    checked={prefs.invertWheel}
-                    onChange={(e) => updatePref("invertWheel", e.target.checked)}
-                    className="h-4 w-4 accent-amber-500"
-                  />
-                </label>
-
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-neutral-300">
-                    <span className="font-medium">Wheel Scroll Speed</span>
-                    <span className="font-mono text-[10px] text-neutral-400">
-                      {prefs.wheelSpeed}×
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-4 gap-1" role="group" aria-label="Wheel scroll speed">
-                    {WHEEL_SPEED_OPTIONS.map((spd) => (
-                      <button
-                        key={spd}
-                        type="button"
-                        aria-pressed={prefs.wheelSpeed === spd}
-                        onClick={() => updatePref("wheelSpeed", spd)}
-                        className={`rounded-md px-2 py-1 text-[11px] font-medium ${
-                          prefs.wheelSpeed === spd
-                            ? "bg-amber-500 text-neutral-950"
-                            : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
-                        }`}
-                      >
-                        {spd}×
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <label className="flex cursor-pointer items-center justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-neutral-200">Swap Ctrl / Cmd</div>
-                    <div className="text-[10px] text-neutral-400">
-                      Map macOS Cmd to remote Ctrl and vice versa
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    aria-label="Swap Ctrl and Cmd"
-                    checked={prefs.swapCtrlMeta}
-                    onChange={(e) => updatePref("swapCtrlMeta", e.target.checked)}
-                    className="h-4 w-4 accent-amber-500"
-                  />
-                </label>
-
-                <label className="flex cursor-pointer items-center justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-neutral-200">Show Remote Cursor</div>
-                    <div className="text-[10px] text-neutral-400">
-                      Display remote mouse cursor on canvas
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    aria-label="Show Remote Cursor"
-                    checked={prefs.showRemoteCursor}
-                    onChange={(e) => updatePref("showRemoteCursor", e.target.checked)}
-                    className="h-4 w-4 accent-amber-500"
-                  />
-                </label>
+      {/* Viewport Wrapper (keeps floating popovers pinned without compressing remote canvas) */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {/* Options Floating Popover (Input, Display, Host & Session Actions) */}
+        {optionsOpen && (
+          <div
+            role="region"
+            aria-label="Session options"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setOptionsOpen(false);
+              }
+            }}
+            className="absolute right-3 top-3 z-30 max-h-[calc(100%-1.5rem)] w-[min(48rem,calc(100%-1.5rem))] overflow-y-auto rounded-2xl border border-neutral-700/80 bg-neutral-900/95 p-4 text-xs shadow-2xl backdrop-blur-md"
+          >
+            <div className="mb-3 flex items-center justify-between gap-2 border-b border-neutral-800 pb-2.5">
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal className="h-3.5 w-3.5 text-amber-400" />
+                <span className="font-semibold text-white">Session Options</span>
+                <span className="hidden text-[10px] text-neutral-400 sm:inline">
+                  Applies immediately without resizing viewport
+                </span>
               </div>
-
-              {/* Column 2: Display & Video */}
-              <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
-                  Display &amp; Video
-                </div>
-
-                <div className="space-y-1">
-                  <div className="font-medium text-neutral-300">Image Quality</div>
-                  <div className="grid grid-cols-3 gap-1" role="group" aria-label="Image quality">
-                    {IMAGE_QUALITY_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        aria-pressed={prefs.imageQuality === opt.value}
-                        onClick={() => updatePref("imageQuality", opt.value)}
-                        className={`rounded-md px-2 py-1 text-[11px] font-medium ${
-                          prefs.imageQuality === opt.value
-                            ? "bg-amber-500 text-neutral-950"
-                            : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <div className="font-medium text-neutral-300">Max Frame Rate</div>
-                  <div className="grid grid-cols-3 gap-1" role="group" aria-label="Max frame rate">
-                    {FPS_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        aria-pressed={prefs.customFps === opt.value}
-                        onClick={() => updatePref("customFps", opt.value)}
-                        className={`rounded-md px-2 py-1 text-[11px] font-medium ${
-                          prefs.customFps === opt.value
-                            ? "bg-amber-500 text-neutral-950"
-                            : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <label className="block space-y-1">
-                  <span className="font-medium text-neutral-300">Preferred Video Codec</span>
-                  <select
-                    aria-label="Preferred Video Codec"
-                    value={prefs.preferCodec}
-                    onChange={(e) =>
-                      updatePref("preferCodec", e.target.value as CodecPreference)
-                    }
-                    className="w-full rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-[11px] text-neutral-200 outline-none focus:border-amber-500"
-                  >
-                    <option value="auto">{CODEC_LABELS.auto}</option>
-                    {(supportedCodecs.length > 0
-                      ? supportedCodecs
-                      : (["vp9", "h264", "av1", "vp8", "h265"] as const)
-                    ).map((codec) => (
-                      <option key={codec} value={codec}>
-                        {CODEC_LABELS[codec]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              {/* Column 3: Host Session & Security */}
-              <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
-                  Host &amp; Security
-                </div>
-
-                <label className="flex cursor-pointer items-center justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-neutral-200">Clipboard Auto-Sync</div>
-                    <div className="text-[10px] text-neutral-400">
-                      Sync clipboard text automatically with host
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    aria-label="Clipboard Auto-Sync"
-                    checked={prefs.clipboardSync}
-                    onChange={(e) => updatePref("clipboardSync", e.target.checked)}
-                    className="h-4 w-4 accent-amber-500"
-                  />
-                </label>
-
-                <label className="flex cursor-pointer items-center justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-neutral-200">Lock on Disconnect</div>
-                    <div className="text-[10px] text-neutral-400">
-                      Lock remote OS session after disconnecting
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    aria-label="Lock on Disconnect"
-                    checked={prefs.lockAfterSessionEnd}
-                    onChange={(e) => updatePref("lockAfterSessionEnd", e.target.checked)}
-                    className="h-4 w-4 accent-amber-500"
-                  />
-                </label>
-
-                <label
-                  className={`flex items-center justify-between gap-2 ${
-                    phase === "connected" && permissions.blockInput !== false
-                      ? "cursor-pointer"
-                      : "cursor-not-allowed opacity-50"
-                  }`}
-                >
-                  <div>
-                    <div className="font-medium text-neutral-200">Block Remote Input</div>
-                    <div className="text-[10px] text-neutral-400">
-                      {permissions.blockInput === false
-                        ? "Disabled by remote host policy"
-                        : "Disable local keyboard/mouse on host"}
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    aria-label="Block Remote Input"
-                    disabled={phase !== "connected" || permissions.blockInput === false}
-                    checked={blockInput}
-                    onChange={handleToggleBlockInput}
-                    className="h-4 w-4 accent-amber-500"
-                  />
-                </label>
-
-                <label
-                  className={`flex items-center justify-between gap-2 ${
-                    phase === "connected" &&
-                    permissions.privacyMode !== false &&
-                    peerInfo?.privacyModeSupported !== false
-                      ? "cursor-pointer"
-                      : "cursor-not-allowed opacity-50"
-                  }`}
-                >
-                  <div>
-                    <div className="font-medium text-neutral-200">Privacy Mode</div>
-                    <div className="text-[10px] text-neutral-400">
-                      {permissions.privacyMode === false
-                        ? "Disabled by remote host policy"
-                        : peerInfo?.privacyModeSupported === false
-                          ? "Not supported by remote host"
-                          : "Blank remote screen (OS dependent)"}
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    aria-label="Privacy Mode"
-                    disabled={
-                      phase !== "connected" ||
-                      permissions.privacyMode === false ||
-                      peerInfo?.privacyModeSupported === false
-                    }
-                    checked={privacyMode}
-                    onChange={handleTogglePrivacyMode}
-                    className="h-4 w-4 accent-amber-500"
-                  />
-                </label>
-              </div>
-            </div>
-
-            {/* Session Actions & Feedback Strip */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-neutral-800 pt-2.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={phase !== "connected"}
-                  onClick={handleRefreshVideo}
-                  className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  <span>Refresh Screen</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!canWriteInput}
-                  onClick={handleLockRemoteScreen}
-                  className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Lock className="h-3 w-3" />
-                  <span>Lock Remote Screen</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!canWriteInput}
-                  onClick={handleReleaseStuckKeys}
-                  className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Keyboard className="h-3 w-3" />
-                  <span>Release Stuck Keys</span>
-                </button>
-              </div>
-
               <button
                 type="button"
-                onClick={handleResetOptions}
-                className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-300 hover:border-amber-500/50 hover:text-white"
+                aria-label="Close options"
+                onClick={() => setOptionsOpen(false)}
+                className="rounded-md border border-neutral-700 bg-neutral-800 p-1 text-neutral-300 hover:border-amber-500/50 hover:text-white"
               >
-                <RotateCcw className="h-3 w-3" />
-                <span>Reset Defaults</span>
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
 
-            {optionFeedback && (
+            <div className="space-y-3">
+              <div className="grid gap-3 md:grid-cols-3">
+                {/* Column 1: Input & Mouse */}
+                <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
+                    Input &amp; Mouse
+                  </div>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-neutral-200">Invert Mouse Wheel</div>
+                      <div className="text-[10px] text-neutral-400">
+                        Reverse scroll direction (Natural scroll)
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      aria-label="Invert Mouse Wheel"
+                      checked={prefs.invertWheel}
+                      onChange={(e) => updatePref("invertWheel", e.target.checked)}
+                      className="h-4 w-4 accent-amber-500"
+                    />
+                  </label>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-neutral-300">
+                      <span className="font-medium">Wheel Scroll Speed</span>
+                      <span className="font-mono text-[10px] text-neutral-400">
+                        {prefs.wheelSpeed}×
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1" role="group" aria-label="Wheel scroll speed">
+                      {WHEEL_SPEED_OPTIONS.map((spd) => (
+                        <button
+                          key={spd}
+                          type="button"
+                          aria-pressed={prefs.wheelSpeed === spd}
+                          onClick={() => updatePref("wheelSpeed", spd)}
+                          className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                            prefs.wheelSpeed === spd
+                              ? "bg-amber-500 text-neutral-950"
+                              : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                          }`}
+                        >
+                          {spd}×
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-neutral-200">Swap Ctrl / Cmd</div>
+                      <div className="text-[10px] text-neutral-400">
+                        Map macOS Cmd to remote Ctrl and vice versa
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      aria-label="Swap Ctrl and Cmd"
+                      checked={prefs.swapCtrlMeta}
+                      onChange={(e) => updatePref("swapCtrlMeta", e.target.checked)}
+                      className="h-4 w-4 accent-amber-500"
+                    />
+                  </label>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-neutral-200">Show Remote Cursor</div>
+                      <div className="text-[10px] text-neutral-400">
+                        Display remote mouse cursor on canvas
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      aria-label="Show Remote Cursor"
+                      checked={prefs.showRemoteCursor}
+                      onChange={(e) => updatePref("showRemoteCursor", e.target.checked)}
+                      className="h-4 w-4 accent-amber-500"
+                    />
+                  </label>
+                </div>
+
+                {/* Column 2: Display & Video */}
+                <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
+                    Display &amp; Video
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="font-medium text-neutral-300">Image Quality</div>
+                    <div className="grid grid-cols-3 gap-1" role="group" aria-label="Image quality">
+                      {IMAGE_QUALITY_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={prefs.imageQuality === opt.value}
+                          onClick={() => updatePref("imageQuality", opt.value)}
+                          className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                            prefs.imageQuality === opt.value
+                              ? "bg-amber-500 text-neutral-950"
+                              : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="font-medium text-neutral-300">Max Frame Rate</div>
+                    <div className="grid grid-cols-3 gap-1" role="group" aria-label="Max frame rate">
+                      {FPS_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={prefs.customFps === opt.value}
+                          onClick={() => updatePref("customFps", opt.value)}
+                          className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                            prefs.customFps === opt.value
+                              ? "bg-amber-500 text-neutral-950"
+                              : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="font-medium text-neutral-300">Preferred Video Codec</span>
+                    <select
+                      aria-label="Preferred Video Codec"
+                      value={prefs.preferCodec}
+                      onChange={(e) =>
+                        updatePref("preferCodec", e.target.value as CodecPreference)
+                      }
+                      className="w-full rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-[11px] text-neutral-200 outline-none focus:border-amber-500"
+                    >
+                      <option value="auto">{CODEC_LABELS.auto}</option>
+                      {(supportedCodecs.length > 0
+                        ? supportedCodecs
+                        : (["vp9", "h264", "av1", "vp8", "h265"] as const)
+                      ).map((codec) => (
+                        <option key={codec} value={codec}>
+                          {CODEC_LABELS[codec]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                {/* Column 3: Host Session & Security */}
+                <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
+                    Host &amp; Security
+                  </div>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-neutral-200">Clipboard Auto-Sync</div>
+                      <div className="text-[10px] text-neutral-400">
+                        Sync clipboard text automatically with host
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      aria-label="Clipboard Auto-Sync"
+                      checked={prefs.clipboardSync}
+                      onChange={(e) => updatePref("clipboardSync", e.target.checked)}
+                      className="h-4 w-4 accent-amber-500"
+                    />
+                  </label>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-neutral-200">Lock on Disconnect</div>
+                      <div className="text-[10px] text-neutral-400">
+                        Lock remote OS session after disconnecting
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      aria-label="Lock on Disconnect"
+                      checked={prefs.lockAfterSessionEnd}
+                      onChange={(e) => updatePref("lockAfterSessionEnd", e.target.checked)}
+                      className="h-4 w-4 accent-amber-500"
+                    />
+                  </label>
+
+                  <label
+                    className={`flex items-center justify-between gap-2 ${
+                      phase === "connected" && permissions.blockInput !== false
+                        ? "cursor-pointer"
+                        : "cursor-not-allowed opacity-50"
+                    }`}
+                  >
+                    <div>
+                      <div className="font-medium text-neutral-200">Block Remote Input</div>
+                      <div className="text-[10px] text-neutral-400">
+                        {permissions.blockInput === false
+                          ? "Disabled by remote host policy"
+                          : "Disable local keyboard/mouse on host"}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      aria-label="Block Remote Input"
+                      disabled={phase !== "connected" || permissions.blockInput === false}
+                      checked={blockInput}
+                      onChange={handleToggleBlockInput}
+                      className="h-4 w-4 accent-amber-500"
+                    />
+                  </label>
+
+                  <label
+                    className={`flex items-center justify-between gap-2 ${
+                      phase === "connected" &&
+                      permissions.privacyMode !== false &&
+                      peerInfo?.privacyModeSupported !== false
+                        ? "cursor-pointer"
+                        : "cursor-not-allowed opacity-50"
+                    }`}
+                  >
+                    <div>
+                      <div className="font-medium text-neutral-200">Privacy Mode</div>
+                      <div className="text-[10px] text-neutral-400">
+                        {permissions.privacyMode === false
+                          ? "Disabled by remote host policy"
+                          : peerInfo?.privacyModeSupported === false
+                            ? "Not supported by remote host"
+                            : "Blank remote screen (OS dependent)"}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      aria-label="Privacy Mode"
+                      disabled={
+                        phase !== "connected" ||
+                        permissions.privacyMode === false ||
+                        peerInfo?.privacyModeSupported === false
+                      }
+                      checked={privacyMode}
+                      onChange={handleTogglePrivacyMode}
+                      className="h-4 w-4 accent-amber-500"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* Session Actions & Feedback Strip */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-neutral-800 pt-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={phase !== "connected"}
+                    onClick={handleRefreshVideo}
+                    className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Refresh Screen</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canWriteInput}
+                    onClick={handleLockRemoteScreen}
+                    className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Lock className="h-3 w-3" />
+                    <span>Lock Remote Screen</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canWriteInput}
+                    onClick={handleReleaseStuckKeys}
+                    className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Keyboard className="h-3 w-3" />
+                    <span>Release Stuck Keys</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleResetOptions}
+                  className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-300 hover:border-amber-500/50 hover:text-white"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Reset Defaults</span>
+                </button>
+              </div>
+
+              {optionFeedback && (
+                <div
+                  role={optionFeedback.isError ? "alert" : "status"}
+                  className={`text-[11px] ${
+                    optionFeedback.isError ? "text-rose-300" : "text-amber-300"
+                  }`}
+                >
+                  {optionFeedback.message}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Clipboard Floating Popover (Manual Copy / Send Fallback) */}
+        {clipboardOpen && (
+          <div
+            role="region"
+            aria-label="Clipboard synchronization"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setClipboardOpen(false);
+              }
+            }}
+            className="absolute right-3 top-3 z-30 max-h-[calc(100%-1.5rem)] w-[min(38rem,calc(100%-1.5rem))] overflow-y-auto rounded-2xl border border-neutral-700/80 bg-neutral-900/95 p-4 text-xs shadow-2xl backdrop-blur-md"
+          >
+            <div className="mb-3 flex items-center justify-between gap-2 border-b border-neutral-800 pb-2">
+              <div className="flex items-center gap-2">
+                <ClipboardIcon className="h-3.5 w-3.5 text-amber-400" />
+                <span className="font-semibold text-white">Clipboard Sync</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Close clipboard"
+                onClick={() => setClipboardOpen(false)}
+                className="rounded-md border border-neutral-700 bg-neutral-800 p-1 text-neutral-300 hover:border-amber-500/50 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-neutral-300">Remote Clipboard (Text)</span>
+                  <button
+                    type="button"
+                    disabled={!remoteClipboardText}
+                    onClick={() => void handleManualCopyRemote()}
+                    className="inline-flex items-center gap-1 rounded border border-neutral-700 bg-neutral-800 px-2 py-0.5 text-[11px] hover:border-amber-500/50 disabled:opacity-40"
+                  >
+                    <Copy className="h-3 w-3" />
+                    Copy Locally
+                  </button>
+                </div>
+                <textarea
+                  readOnly
+                  rows={3}
+                  value={remoteClipboardText}
+                  placeholder="No remote text received yet"
+                  className="w-full rounded-lg border border-neutral-700 bg-neutral-950 p-2 font-mono text-[11px] text-neutral-200 select-text"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-neutral-300">Send Text to Remote</span>
+                  <button
+                    type="button"
+                    disabled={!canWriteClipboard || !manualClipboardInput}
+                    onClick={handleManualSendClipboard}
+                    className="inline-flex items-center gap-1 rounded bg-amber-500 px-2 py-0.5 text-[11px] font-semibold text-neutral-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Send className="h-3 w-3" />
+                    Send to Remote
+                  </button>
+                </div>
+                <textarea
+                  rows={3}
+                  disabled={!canWriteClipboard}
+                  value={manualClipboardInput}
+                  onChange={(e) => setManualClipboardInput(e.target.value)}
+                  placeholder={
+                    !permissions.clipboard
+                      ? "Clipboard disabled by remote host"
+                      : viewOnly
+                        ? "Disabled in View Only mode"
+                        : "Paste or type text to send to remote clipboard..."
+                  }
+                  className="w-full rounded-lg border border-neutral-700 bg-neutral-950 p-2 font-mono text-[11px] text-neutral-200 select-text disabled:opacity-50"
+                />
+              </div>
+            </div>
+            {(clipboardPermissionFallback || clipboardFeedback) && (
               <div
-                role={optionFeedback.isError ? "alert" : "status"}
-                className={`text-[11px] ${
-                  optionFeedback.isError ? "text-rose-300" : "text-amber-300"
+                role={clipboardFeedbackIsError ? "alert" : "status"}
+                className={`mt-2 text-[11px] ${
+                  clipboardFeedbackIsError ? "text-rose-300" : "text-amber-300"
                 }`}
               >
-                {optionFeedback.message}
+                {clipboardFeedback ??
+                  "Browser clipboard permission restricted; use the manual Copy / Send controls above."}
               </div>
             )}
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Clipboard Popover Drawer (Manual Copy / Send Fallback) */}
-      {clipboardOpen && (
-        <div
-          role="region"
-          aria-label="Clipboard synchronization"
-          className="border-b border-neutral-800 bg-neutral-900 px-4 py-3 text-xs"
+        {/* Main Viewport Canvas Container */}
+        <main
+          className={`relative flex flex-1 items-center justify-center overflow-auto bg-black ${
+            scaleMode === "actual" ? "items-start justify-start" : ""
+          }`}
         >
-          <div className="mx-auto grid max-w-4xl gap-3 md:grid-cols-2">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-neutral-300">Remote Clipboard (Text)</span>
-                <button
-                  type="button"
-                  disabled={!remoteClipboardText}
-                  onClick={() => void handleManualCopyRemote()}
-                  className="inline-flex items-center gap-1 rounded border border-neutral-700 bg-neutral-800 px-2 py-0.5 text-[11px] hover:border-amber-500/50 disabled:opacity-40"
-                >
-                  <Copy className="h-3 w-3" />
-                  Copy Locally
-                </button>
-              </div>
-              <textarea
-                readOnly
-                rows={2}
-                value={remoteClipboardText}
-                placeholder="No remote text received yet"
-                className="w-full rounded-lg border border-neutral-700 bg-neutral-950 p-2 font-mono text-[11px] text-neutral-200 select-text"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-neutral-300">Send Text to Remote</span>
-                <button
-                  type="button"
-                  disabled={!canWriteClipboard || !manualClipboardInput}
-                  onClick={handleManualSendClipboard}
-                  className="inline-flex items-center gap-1 rounded bg-amber-500 px-2 py-0.5 text-[11px] font-semibold text-neutral-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Send className="h-3 w-3" />
-                  Send to Remote
-                </button>
-              </div>
-              <textarea
-                rows={2}
-                disabled={!canWriteClipboard}
-                value={manualClipboardInput}
-                onChange={(e) => setManualClipboardInput(e.target.value)}
-                placeholder={
-                  !permissions.clipboard
-                    ? "Clipboard disabled by remote host"
-                    : viewOnly
-                      ? "Disabled in View Only mode"
-                      : "Paste or type text to send to remote clipboard..."
-                }
-                className="w-full rounded-lg border border-neutral-700 bg-neutral-950 p-2 font-mono text-[11px] text-neutral-200 select-text disabled:opacity-50"
-              />
-            </div>
-          </div>
-          {(clipboardPermissionFallback || clipboardFeedback) && (
-            <div
-              role={clipboardFeedbackIsError ? "alert" : "status"}
-              className={`mx-auto mt-2 max-w-4xl text-[11px] ${
-                clipboardFeedbackIsError ? "text-rose-300" : "text-amber-300"
-              }`}
-            >
-              {clipboardFeedback ??
-                "Browser clipboard permission restricted; use the manual Copy / Send controls above."}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Main Viewport Canvas Container */}
-      <main
-        className={`relative flex flex-1 items-center justify-center overflow-auto bg-black ${
-          scaleMode === "actual" ? "items-start justify-start" : ""
-        }`}
-      >
         <div
           className={`relative ${
             scaleMode === "fit" ? "h-full w-full" : "inline-block"
@@ -2006,6 +2053,8 @@ export default function WebClientView({
               // Prevent default so clicking the canvas keeps focus on the hidden IME textarea
               // (preserving held modifiers for Ctrl+Click / Shift+Click) and focuses it if blurred.
               e.preventDefault();
+              if (optionsOpen) setOptionsOpen(false);
+              if (clipboardOpen) setClipboardOpen(false);
               imeInputRef.current?.focus({ preventScroll: true });
               if (!canWriteInput) return;
               const pt = computePoint(e.clientX, e.clientY);
@@ -2053,7 +2102,7 @@ export default function WebClientView({
         {(phase === "connecting_signal" ||
           phase === "connecting_relay" ||
           phase === "handshaking_peer") && (
-          <div className="absolute inset-0 flex items-center justify-center bg-neutral-950/85 backdrop-blur-sm">
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-neutral-950/85 backdrop-blur-sm">
             <div className="w-full max-w-sm rounded-2xl border border-neutral-800 bg-neutral-900 p-6 text-center shadow-2xl">
               <Loader2 className="mx-auto h-8 w-8 animate-spin text-amber-400" />
               <h2 className="mt-3 text-base font-semibold text-white">
@@ -2073,7 +2122,7 @@ export default function WebClientView({
 
         {/* Password / Manual Approval Modal */}
         {phase === "awaiting_password" && (
-          <div className="absolute inset-0 flex items-center justify-center bg-neutral-950/85 p-4 backdrop-blur-sm">
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-neutral-950/85 p-4 backdrop-blur-sm">
             <form
               onSubmit={handlePasswordSubmit}
               className="w-full max-w-md rounded-2xl border border-neutral-800 bg-neutral-900 p-6 shadow-2xl"
@@ -2169,7 +2218,7 @@ export default function WebClientView({
 
         {/* Waiting for Manual Host Approval */}
         {phase === "awaiting_approval" && (
-          <div className="absolute inset-0 flex items-center justify-center bg-neutral-950/85 p-4 backdrop-blur-sm">
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-neutral-950/85 p-4 backdrop-blur-sm">
             <div className="w-full max-w-sm rounded-2xl border border-neutral-800 bg-neutral-900 p-6 text-center shadow-2xl">
               <Loader2 className="mx-auto h-8 w-8 animate-spin text-amber-400" />
               <h2 className="mt-3 text-base font-semibold text-white">
@@ -2193,7 +2242,7 @@ export default function WebClientView({
 
         {/* Disconnected / Error Overlay */}
         {(phase === "error" || phase === "disconnected") && (
-          <div className="absolute inset-0 flex items-center justify-center bg-neutral-950/85 p-4 backdrop-blur-sm">
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-neutral-950/85 p-4 backdrop-blur-sm">
             <div
               role={phase === "error" ? "alert" : "status"}
               className="w-full max-w-md rounded-2xl border border-neutral-800 bg-neutral-900 p-6 shadow-2xl"
@@ -2233,6 +2282,7 @@ export default function WebClientView({
           </div>
         )}
       </main>
+      </div>
     </div>
   );
 }

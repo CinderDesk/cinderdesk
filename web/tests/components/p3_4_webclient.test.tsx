@@ -842,9 +842,11 @@ describe("P3-4 real DOM mount tests (WebClientView & Console integration)", () =
       event: { mask: 3, x: 0, y: -1, modifiers: [] },
     });
 
-    // Open Options drawer -> toggle Invert Mouse Wheel -> wheel down (+100px) becomes stepY = +1!
+    // Open Options floating panel -> verify absolute floating overlay (never compresses remote <main>)
     await user.click(screen.getByRole("button", { name: /Options/i }));
-    expect(screen.getByRole("region", { name: /Session options/i })).toBeTruthy();
+    const optionsPanel = screen.getByRole("region", { name: /Session options/i });
+    expect(optionsPanel.className).toContain("absolute");
+    expect(optionsPanel.className).toContain("z-30");
 
     const invertCheckbox = screen.getByLabelText(/Invert Mouse Wheel/i) as HTMLInputElement;
     expect(invertCheckbox.checked).toBe(false);
@@ -899,6 +901,14 @@ describe("P3-4 real DOM mount tests (WebClientView & Console integration)", () =
       type: "key_event",
       event: { press: true, controlKey: ControlKey.LockScreen, mode: 0 },
     });
+
+    // Close button & canvas click dismiss floating overlay cleanly
+    await user.click(screen.getByRole("button", { name: /Close options/i }));
+    expect(screen.queryByRole("region", { name: /Session options/i })).toBeNull();
+    await user.click(screen.getByRole("button", { name: /Options/i }));
+    expect(screen.getByRole("region", { name: /Session options/i })).toBeTruthy();
+    fireEvent.mouseDown(canvas, { button: 0, clientX: 100, clientY: 100 });
+    expect(screen.queryByRole("region", { name: /Session options/i })).toBeNull();
 
     // Unmount & remount -> persisted Invert Wheel & Best Quality survive via localStorage!
     unmount();
