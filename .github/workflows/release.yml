@@ -186,7 +186,7 @@ jobs:
   build-macos:
     name: Build macOS (aarch64-apple-darwin) Binary
     needs: resolve-tag
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
         with:
