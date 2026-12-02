@@ -10,7 +10,9 @@ import {
   Sun,
   User,
 } from "lucide-react";
+import { LanguageSelector } from "../components/LanguageSelector";
 import { PasswordStrengthMeter } from "../components/PasswordStrengthMeter";
+import { type TranslationKey, translate, useI18n } from "../i18n";
 import { ApiError, type PublicOidcProvider, adminApi } from "../lib/api";
 import type { PasswordPolicy } from "../lib/passwordPolicy";
 import { useAuthStore } from "../store/auth";
@@ -26,16 +28,14 @@ interface MfaChallenge {
   username: string;
 }
 
-const OIDC_ERROR_MESSAGES: Record<string, string> = {
-  account_not_found:
-    "No linked CinderDesk account was found and automatic registration is disabled for this provider.",
-  email_conflict:
-    "An existing local account uses this email. Sign in with your password and link the provider in Account settings.",
-  account_disabled: "This account has been disabled.",
-  csrf_mismatch: "OIDC session check failed. Please try signing in again.",
-  session_expired: "Your OIDC sign-in session expired. Please try again.",
-  provider_disabled: "This OIDC provider is currently disabled.",
-  idp_denied: "The identity provider denied the sign-in request.",
+const OIDC_ERROR_KEYS: Record<string, TranslationKey> = {
+  account_not_found: "login.oidc.account_not_found",
+  email_conflict: "login.oidc.email_conflict",
+  account_disabled: "login.oidc.account_disabled",
+  csrf_mismatch: "login.oidc.csrf_mismatch",
+  session_expired: "login.oidc.session_expired",
+  provider_disabled: "login.oidc.provider_disabled",
+  idp_denied: "login.oidc.idp_denied",
 };
 
 export function LoginView({
@@ -43,6 +43,7 @@ export function LoginView({
 }: {
   onAuthenticated: () => void;
 }) {
+  const { t } = useI18n();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -68,10 +69,8 @@ export function LoginView({
     const params = new URLSearchParams(window.location.search);
     const oidcErr = params.get("oidc_error");
     if (oidcErr) {
-      setError(
-        OIDC_ERROR_MESSAGES[oidcErr] ??
-          "Single Sign-On failed. Please try again.",
-      );
+      const errKey = OIDC_ERROR_KEYS[oidcErr];
+      setError(errKey ? translate(errKey) : translate("login.errSsoGeneric"));
       params.delete("oidc_error");
       const nextSearch = params.toString();
       window.history.replaceState(
@@ -127,7 +126,7 @@ export function LoginView({
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
-        setError("Network error while signing in.");
+        setError(t("login.errNetwork"));
       }
     } finally {
       setSubmitting(false);
@@ -162,7 +161,7 @@ export function LoginView({
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
-        setError("Network error while verifying 2FA code.");
+        setError(t("login.errMfaNetwork"));
       }
     } finally {
       setSubmitting(false);
@@ -177,9 +176,7 @@ export function LoginView({
       window.location.assign(authorization_url);
     } catch (err) {
       setError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to start Single Sign-On.",
+        err instanceof ApiError ? err.message : t("login.errSsoStart"),
       );
       setOidcBusyId(null);
     }
@@ -194,11 +191,11 @@ export function LoginView({
     setError(null);
 
     if (!newPassword) {
-      setError("Please enter a new password.");
+      setError(t("login.errEnterNewPw"));
       return;
     }
     if (!confirmMatches) {
-      setError("New password and confirmation do not match.");
+      setError(t("login.errConfirmMismatch"));
       return;
     }
 
@@ -216,7 +213,7 @@ export function LoginView({
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
-        setError("Network error while updating password.");
+        setError(t("login.errUpdatePwNetwork"));
       }
     } finally {
       setSubmitting(false);
@@ -225,18 +222,21 @@ export function LoginView({
 
   return (
     <div className="relative flex min-h-screen items-center justify-center p-4">
-      <button
-        type="button"
-        onClick={toggleTheme}
-        className="cinder-elevated absolute top-4 right-4 rounded-lg p-2"
-        aria-label="Toggle theme"
-      >
-        {theme === "dark" ? (
-          <Sun className="h-4 w-4 text-amber-400" />
-        ) : (
-          <Moon className="h-4 w-4 text-slate-700" />
-        )}
-      </button>
+      <div className="absolute top-4 right-4 flex items-center gap-2">
+        <LanguageSelector />
+        <button
+          type="button"
+          onClick={toggleTheme}
+          className="cinder-elevated rounded-lg p-2"
+          aria-label={t("nav.toggleTheme")}
+        >
+          {theme === "dark" ? (
+            <Sun className="h-4 w-4 text-amber-400" />
+          ) : (
+            <Moon className="h-4 w-4 text-slate-700" />
+          )}
+        </button>
+      </div>
 
       <div className="cinder-surface w-full max-w-sm rounded-2xl p-6 shadow-xl">
         <div className="mb-6 flex items-center gap-3">
@@ -245,9 +245,7 @@ export function LoginView({
           </div>
           <div>
             <h1 className="text-lg font-semibold tracking-tight">CinderDesk</h1>
-            <p className="cinder-muted text-xs">
-              RustDesk Server & Control Plane
-            </p>
+            <p className="cinder-muted text-xs">{t("login.subtitle")}</p>
           </div>
         </div>
 
@@ -257,14 +255,9 @@ export function LoginView({
             className="space-y-4"
           >
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-700 dark:text-amber-300">
-              <div className="font-semibold">Two-Factor Authentication</div>
+              <div className="font-semibold">{t("login.mfaTitle")}</div>
               <p className="mt-0.5 opacity-90">
-                Enter the 6-digit authenticator code or a single-use recovery
-                code for{" "}
-                <span className="font-mono font-semibold">
-                  @{mfaChallenge.username}
-                </span>
-                .
+                {t("login.mfaDesc", { username: mfaChallenge.username })}
               </p>
             </div>
 
@@ -273,7 +266,7 @@ export function LoginView({
                 htmlFor="login-mfa-code"
                 className="mb-1.5 block text-xs font-medium"
               >
-                Verification or Recovery Code
+                {t("login.mfaLabel")}
               </label>
               <div className="cinder-elevated flex items-center gap-2 rounded-lg px-3 py-2 focus-within:border-amber-500">
                 <ShieldCheck className="cinder-muted h-4 w-4 shrink-0" />
@@ -284,7 +277,7 @@ export function LoginView({
                   required
                   value={mfaCode}
                   onChange={(e) => setMfaCode(e.target.value)}
-                  placeholder="123456 or XXXX-XXXX"
+                  placeholder={t("login.mfaPlaceholder")}
                   className="w-full bg-transparent font-mono text-sm outline-none"
                 />
               </div>
@@ -304,7 +297,7 @@ export function LoginView({
               disabled={submitting || !mfaCode.trim()}
               className="w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
             >
-              {submitting ? "Verifying..." : "Verify & Sign in"}
+              {submitting ? t("login.verifying") : t("login.verifySignIn")}
             </button>
 
             <button
@@ -318,7 +311,7 @@ export function LoginView({
               className="cinder-muted flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs hover:text-[var(--text-primary)]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
-              Back to sign in
+              {t("login.backToSignIn")}
             </button>
           </form>
         ) : challenge ? (
@@ -327,13 +320,9 @@ export function LoginView({
             className="space-y-4"
           >
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-700 dark:text-amber-300">
-              <div className="font-semibold">Password Change Required</div>
+              <div className="font-semibold">{t("login.pwChangeTitle")}</div>
               <p className="mt-0.5 opacity-90">
-                Set a new long-term password for{" "}
-                <span className="font-mono font-semibold">
-                  @{challenge.username}
-                </span>{" "}
-                before signing in.
+                {t("login.pwChangeDesc", { username: challenge.username })}
               </p>
             </div>
 
@@ -342,7 +331,7 @@ export function LoginView({
                 htmlFor="login-new-password"
                 className="mb-1.5 block text-xs font-medium"
               >
-                New Password
+                {t("login.newPassword")}
               </label>
               <div className="cinder-elevated flex items-center gap-2 rounded-lg px-3 py-2 focus-within:border-amber-500">
                 <KeyRound className="cinder-muted h-4 w-4 shrink-0" />
@@ -353,7 +342,7 @@ export function LoginView({
                   required
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Enter a strong password"
+                  placeholder={t("login.newPasswordPlaceholder")}
                   className="w-full bg-transparent text-sm outline-none"
                 />
               </div>
@@ -371,7 +360,7 @@ export function LoginView({
                 htmlFor="login-confirm-password"
                 className="mb-1.5 block text-xs font-medium"
               >
-                Confirm New Password
+                {t("login.confirmNewPassword")}
               </label>
               <div className="cinder-elevated flex items-center gap-2 rounded-lg px-3 py-2 focus-within:border-amber-500">
                 <Lock className="cinder-muted h-4 w-4 shrink-0" />
@@ -382,13 +371,13 @@ export function LoginView({
                   required
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Repeat new password"
+                  placeholder={t("login.confirmPlaceholder")}
                   className="w-full bg-transparent text-sm outline-none"
                 />
               </div>
               {confirmPassword.length > 0 && !confirmMatches && (
                 <p className="mt-1 text-[11px] text-rose-500">
-                  Passwords do not match.
+                  {t("login.passwordsMismatch")}
                 </p>
               )}
             </div>
@@ -407,7 +396,9 @@ export function LoginView({
               disabled={submitting || !confirmMatches}
               className="w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
             >
-              {submitting ? "Updating password..." : "Set Password & Sign in"}
+              {submitting
+                ? t("login.updatingPassword")
+                : t("login.setPasswordSignIn")}
             </button>
 
             <button
@@ -422,7 +413,7 @@ export function LoginView({
               className="cinder-muted flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs hover:text-[var(--text-primary)]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
-              Back to sign in
+              {t("login.backToSignIn")}
             </button>
           </form>
         ) : (
@@ -433,7 +424,7 @@ export function LoginView({
                   htmlFor="login-username"
                   className="mb-1.5 block text-xs font-medium"
                 >
-                  Username
+                  {t("login.username")}
                 </label>
                 <div className="cinder-elevated flex items-center gap-2 rounded-lg px-3 py-2 focus-within:border-amber-500">
                   <User className="cinder-muted h-4 w-4 shrink-0" />
@@ -455,7 +446,7 @@ export function LoginView({
                   htmlFor="login-password"
                   className="mb-1.5 block text-xs font-medium"
                 >
-                  Password
+                  {t("login.password")}
                 </label>
                 <div className="cinder-elevated flex items-center gap-2 rounded-lg px-3 py-2 focus-within:border-amber-500">
                   <Lock className="cinder-muted h-4 w-4 shrink-0" />
@@ -486,14 +477,14 @@ export function LoginView({
                 disabled={submitting}
                 className="w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-60"
               >
-                {submitting ? "Signing in..." : "Sign in"}
+                {submitting ? t("login.signingIn") : t("login.signIn")}
               </button>
             </form>
 
             {oidcProviders.length > 0 && (
               <div className="cinder-border space-y-2 border-t pt-4">
                 <div className="cinder-muted text-center text-[11px] font-medium uppercase tracking-wide">
-                  Or continue with SSO
+                  {t("login.orSso")}
                 </div>
                 {oidcProviders.map((p) => (
                   <button
@@ -505,8 +496,8 @@ export function LoginView({
                   >
                     <LogIn className="h-3.5 w-3.5 text-amber-500" />
                     {oidcBusyId === p.id
-                      ? `Redirecting to ${p.name}...`
-                      : `Sign in with ${p.name}`}
+                      ? t("login.redirectingTo", { name: p.name })
+                      : t("login.signInWith", { name: p.name })}
                   </button>
                 ))}
               </div>

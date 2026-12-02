@@ -12,19 +12,21 @@ import {
   Trash2,
 } from "lucide-react";
 import UserSearchSelect from "../components/UserSearchSelect";
+import { useI18n } from "../i18n";
 import { adminApi, type SharedAbSummaryItem } from "../lib/api";
 import { useAuthStore } from "../store/auth";
 
 const AB_PAGE_SIZE = 200;
 
-function ruleLabel(rule: number): string {
-  if (rule >= 3) return "Full (3)";
-  if (rule === 2) return "Read/Write (2)";
-  return "Read-Only (1)";
-}
-
 export default function AddressBookView() {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
+
+  const ruleLabel = (rule: number): string => {
+    if (rule >= 3) return t("ab.ruleFull");
+    if (rule === 2) return t("ab.ruleRw");
+    return t("ab.ruleRo");
+  };
   const user = useAuthStore((s) => s.user);
   const userId = user?.id ?? "anon";
   const isAdmin = user?.role === "admin";
@@ -146,7 +148,7 @@ export default function AddressBookView() {
         note: note.trim() || undefined,
         tags: tagsInput
           .split(",")
-          .map((t) => t.trim())
+          .map((tag) => tag.trim())
           .filter(Boolean),
       };
       return mode === "personal"
@@ -289,12 +291,9 @@ export default function AddressBookView() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">
-            Address Books
+            {t("ab.title")}
           </h1>
-          <p className="cinder-muted text-xs">
-            Manage personal and shared address books synced with RustDesk 1.4.1+
-            / 1.5.x clients
-          </p>
+          <p className="cinder-muted text-xs">{t("ab.subtitle")}</p>
         </div>
 
         <div className="cinder-surface inline-flex rounded-lg p-1 text-xs">
@@ -311,7 +310,7 @@ export default function AddressBookView() {
             }`}
           >
             <BookUser className="h-3.5 w-3.5" />
-            Personal
+            {t("ab.personal")}
           </button>
           <button
             type="button"
@@ -326,7 +325,7 @@ export default function AddressBookView() {
             }`}
           >
             <Share2 className="h-3.5 w-3.5" />
-            Shared ({sharedListQuery.data?.total ?? 0})
+            {t("ab.sharedCount", { count: sharedListQuery.data?.total ?? 0 })}
           </button>
         </div>
       </div>
@@ -341,20 +340,22 @@ export default function AddressBookView() {
             }}
             className="cinder-surface space-y-2.5 rounded-xl p-4"
           >
-            <h2 className="text-xs font-semibold">Create Shared Book</h2>
+            <h2 className="text-xs font-semibold">
+              {t("ab.createSharedTitle")}
+            </h2>
             <input
               type="text"
               required
               value={newBookName}
               onChange={(e) => setNewBookName(e.target.value)}
-              placeholder="Book name (e.g. Ops Team)"
+              placeholder={t("ab.bookNamePlaceholder")}
               className="cinder-elevated w-full rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
             />
             <input
               type="text"
               value={newBookNote}
               onChange={(e) => setNewBookNote(e.target.value)}
-              placeholder="Optional note"
+              placeholder={t("ab.optionalNotePlaceholder")}
               className="cinder-elevated w-full rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
             />
             {createBookMut.isError && (
@@ -368,19 +369,18 @@ export default function AddressBookView() {
               className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
             >
               <Plus className="h-3.5 w-3.5" />
-              Create Book
+              {t("ab.createBook")}
             </button>
           </form>
 
           {/* Shared Books Selector */}
           <div className="cinder-surface overflow-hidden rounded-xl lg:col-span-2">
             <div className="cinder-border border-b px-4 py-2.5 text-xs font-semibold">
-              Visible Shared Address Books
+              {t("ab.visibleSharedTitle")}
             </div>
             {(sharedListQuery.data?.data ?? []).length === 0 ? (
               <div className="cinder-muted p-6 text-center text-xs">
-                No shared address books visible to your account yet. Create one
-                on the left.
+                {t("ab.noShared")}
               </div>
             ) : (
               <div className="grid gap-2 p-3 sm:grid-cols-2">
@@ -406,10 +406,12 @@ export default function AddressBookView() {
                     </div>
                     <div className="cinder-muted mt-1 flex items-center justify-between text-[11px]">
                       <span className="truncate">
-                        Owner: {b.owner_username || "—"}
-                        {b.is_owner ? " (You)" : ""}
+                        {t("ab.ownerPrefix", {
+                          owner: b.owner_username || "—",
+                        })}
+                        {b.is_owner ? t("ab.youSuffix") : ""}
                       </span>
-                      <span>{b.peer_count} peers</span>
+                      <span>{t("ab.peersCount", { count: b.peer_count })}</span>
                     </div>
                   </button>
                 ))}
@@ -426,8 +428,10 @@ export default function AddressBookView() {
             <div>
               <h2 className="text-sm font-semibold">{activeBook.name}</h2>
               <p className="cinder-muted font-mono text-[11px]">
-                GUID: {activeBook.guid} · Effective Access:{" "}
-                {ruleLabel(activeBook.rule)}
+                {t("ab.effectiveAccess", {
+                  guid: activeBook.guid,
+                  rule: ruleLabel(activeBook.rule),
+                })}
               </p>
             </div>
             {canManageRules && (
@@ -437,7 +441,7 @@ export default function AddressBookView() {
                 onClick={() => {
                   if (
                     window.confirm(
-                      `Delete shared address book "${activeBook.name}" and all its contacts?`,
+                      t("ab.confirmDeleteBook", { name: activeBook.name }),
                     )
                   ) {
                     deleteBookMut.mutate(activeBook.guid);
@@ -446,7 +450,7 @@ export default function AddressBookView() {
                 className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                Delete Book
+                {t("ab.deleteBook")}
               </button>
             )}
           </div>
@@ -464,14 +468,14 @@ export default function AddressBookView() {
                 required
                 value={editBookName}
                 onChange={(e) => setEditBookName(e.target.value)}
-                placeholder="Book name"
+                placeholder={t("ab.bookNameInput")}
                 className="cinder-elevated rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
               />
               <input
                 type="text"
                 value={editBookNote}
                 onChange={(e) => setEditBookNote(e.target.value)}
-                placeholder="Book note"
+                placeholder={t("ab.bookNoteInput")}
                 className="cinder-elevated rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
               />
               <button
@@ -479,16 +483,16 @@ export default function AddressBookView() {
                 disabled={updateBookMut.isPending}
                 className="cinder-elevated rounded-lg px-3 py-1.5 text-xs font-medium hover:border-amber-500/50"
               >
-                {updateBookMut.isPending ? "Saving..." : "Update Book Details"}
+                {updateBookMut.isPending
+                  ? t("common.saving")
+                  : t("ab.updateBookDetails")}
               </button>
             </form>
           )}
 
           {canManageRules && (
             <div className="cinder-border space-y-3 border-t pt-3">
-              <h3 className="text-xs font-semibold">
-                Sharing Rules (User &gt; User Group &gt; Everyone)
-              </h3>
+              <h3 className="text-xs font-semibold">{t("ab.sharingRules")}</h3>
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -511,19 +515,19 @@ export default function AddressBookView() {
                   }}
                   className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
                 >
-                  <option value="everyone">Everyone</option>
-                  <option value="user_group">User Group</option>
-                  <option value="user">Direct User</option>
+                  <option value="everyone">{t("ab.everyone")}</option>
+                  <option value="user_group">{t("ab.userGroup")}</option>
+                  <option value="user">{t("ab.directUser")}</option>
                 </select>
                 {rulePrincipalType === "everyone" ? (
                   <div className="cinder-elevated cinder-muted flex items-center rounded-lg px-2.5 py-1.5 text-xs">
-                    All authenticated users
+                    {t("ab.allAuthUsers")}
                   </div>
                 ) : rulePrincipalType === "user" && isAdmin ? (
                   <UserSearchSelect
                     value={rulePrincipalId}
                     onChange={setRulePrincipalId}
-                    emptyOptionLabel="Select user..."
+                    emptyOptionLabel={t("ab.selectUser")}
                   />
                 ) : rulePrincipalType === "user_group" && canListGroups ? (
                   <select
@@ -531,7 +535,7 @@ export default function AddressBookView() {
                     onChange={(e) => setRulePrincipalId(e.target.value)}
                     className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
                   >
-                    <option value="">Select user group...</option>
+                    <option value="">{t("ab.selectUserGroup")}</option>
                     {(userGroupsQuery.data?.data ?? []).map((ug) => (
                       <option key={ug.id} value={ug.id}>
                         {ug.name}
@@ -543,7 +547,9 @@ export default function AddressBookView() {
                     type="text"
                     value={rulePrincipalId}
                     onChange={(e) => setRulePrincipalId(e.target.value)}
-                    placeholder={`Target ${rulePrincipalType} UUID`}
+                    placeholder={t("ab.targetUuidPlaceholder", {
+                      type: rulePrincipalType,
+                    })}
                     className="cinder-elevated rounded-lg px-2.5 py-1.5 font-mono text-xs outline-none focus:border-amber-500"
                   />
                 )}
@@ -552,16 +558,16 @@ export default function AddressBookView() {
                   onChange={(e) => setRuleLevel(Number(e.target.value))}
                   className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
                 >
-                  <option value={1}>1 — Read-Only</option>
-                  <option value={2}>2 — Read/Write</option>
-                  <option value={3}>3 — Full (Rename/Note)</option>
+                  <option value={1}>{t("ab.ruleOpt1")}</option>
+                  <option value={2}>{t("ab.ruleOpt2")}</option>
+                  <option value={3}>{t("ab.ruleOpt3")}</option>
                 </select>
                 <button
                   type="submit"
                   disabled={upsertRuleMut.isPending}
                   className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
                 >
-                  Save Rule
+                  {t("ab.saveRule")}
                 </button>
               </form>
               {upsertRuleMut.isError && (
@@ -577,9 +583,16 @@ export default function AddressBookView() {
                       className="cinder-elevated inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs"
                     >
                       <span>
-                        <strong>{r.principal_type}</strong>:{" "}
+                        <strong>
+                          {r.principal_type === "everyone"
+                            ? t("ab.everyone")
+                            : r.principal_type === "user_group"
+                              ? t("ab.userGroup")
+                              : t("ab.directUser")}
+                        </strong>
+                        :{" "}
                         {r.principal_type === "everyone"
-                          ? "All Users"
+                          ? t("ab.allUsers")
                           : r.principal_name || r.principal_id}{" "}
                         ({ruleLabel(r.rule)})
                       </span>
@@ -587,7 +600,7 @@ export default function AddressBookView() {
                         type="button"
                         onClick={() => deleteRuleMut.mutate(r.id)}
                         className="cinder-muted hover:text-rose-500"
-                        aria-label="Delete rule"
+                        aria-label={t("ab.deleteRule")}
                       >
                         ×
                       </button>
@@ -614,21 +627,21 @@ export default function AddressBookView() {
                 required
                 value={peerId}
                 onChange={(e) => setPeerId(e.target.value)}
-                placeholder="Peer ID (e.g. 123456789)"
+                placeholder={t("ab.peerIdPlaceholder")}
                 className="cinder-elevated rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
               />
               <input
                 type="text"
                 value={alias}
                 onChange={(e) => setAlias(e.target.value)}
-                placeholder="Alias (optional)"
+                placeholder={t("ab.aliasPlaceholder")}
                 className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
               />
               <input
                 type="text"
                 value={tagsInput}
                 onChange={(e) => setTagsInput(e.target.value)}
-                placeholder="Tags (comma-separated)"
+                placeholder={t("ab.tagsPlaceholder")}
                 className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
               />
               <button
@@ -637,7 +650,7 @@ export default function AddressBookView() {
                 className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
               >
                 <Plus className="h-3.5 w-3.5" />
-                Add Contact
+                {t("ab.addContact")}
               </button>
             </form>
           )}
@@ -646,17 +659,17 @@ export default function AddressBookView() {
           <div className="cinder-surface flex flex-wrap items-center gap-2 rounded-xl p-4">
             <span className="cinder-muted inline-flex items-center gap-1 text-xs font-medium">
               <Tag className="h-3.5 w-3.5" />
-              Tags:
+              {t("ab.tagsLabel")}
             </span>
-            {(activeData?.tags ?? []).map((t) =>
-              renamingTag === t.name ? (
+            {(activeData?.tags ?? []).map((tagItem) =>
+              renamingTag === tagItem.name ? (
                 <form
-                  key={t.name}
+                  key={tagItem.name}
                   onSubmit={(e) => {
                     e.preventDefault();
                     if (renameTagValue.trim()) {
                       renameTagMut.mutate({
-                        oldName: t.name,
+                        oldName: tagItem.name,
                         nextName: renameTagValue.trim(),
                       });
                     }
@@ -674,40 +687,40 @@ export default function AddressBookView() {
                     type="submit"
                     className="rounded bg-amber-500 px-2 py-0.5 text-[11px] font-semibold text-slate-950"
                   >
-                    Save
+                    {t("common.save")}
                   </button>
                   <button
                     type="button"
                     onClick={() => setRenamingTag(null)}
                     className="cinder-muted text-[11px]"
                   >
-                    Cancel
+                    {t("common.cancel")}
                   </button>
                 </form>
               ) : (
                 <span
-                  key={t.name}
+                  key={tagItem.name}
                   className="cinder-elevated inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs"
                 >
-                  <span>{t.name}</span>
+                  <span>{tagItem.name}</span>
                   {canWriteContent && (
                     <>
                       <button
                         type="button"
                         onClick={() => {
-                          setRenamingTag(t.name);
-                          setRenameTagValue(t.name);
+                          setRenamingTag(tagItem.name);
+                          setRenameTagValue(tagItem.name);
                         }}
                         className="cinder-muted hover:text-amber-500"
-                        aria-label={`Rename tag ${t.name}`}
+                        aria-label={t("ab.renameTag", { name: tagItem.name })}
                       >
                         <Pencil className="h-2.5 w-2.5" />
                       </button>
                       <button
                         type="button"
-                        onClick={() => deleteTagMut.mutate(t.name)}
+                        onClick={() => deleteTagMut.mutate(tagItem.name)}
                         className="cinder-muted hover:text-rose-500"
-                        aria-label={`Delete tag ${t.name}`}
+                        aria-label={t("ab.deleteTag", { name: tagItem.name })}
                       >
                         ×
                       </button>
@@ -728,14 +741,14 @@ export default function AddressBookView() {
                   type="text"
                   value={newTag}
                   onChange={(e) => setNewTag(e.target.value)}
-                  placeholder="New tag..."
+                  placeholder={t("ab.newTagPlaceholder")}
                   className="cinder-elevated w-32 rounded-lg px-2.5 py-1 text-xs outline-none focus:border-amber-500"
                 />
                 <button
                   type="submit"
                   className="cinder-elevated rounded-lg px-2.5 py-1 text-xs font-medium hover:border-amber-500/50"
                 >
-                  Add
+                  {t("common.add")}
                 </button>
               </form>
             )}
@@ -745,7 +758,7 @@ export default function AddressBookView() {
           <div className="cinder-surface overflow-hidden rounded-xl">
             {isLoading ? (
               <div className="cinder-muted p-10 text-center text-sm">
-                Loading address book...
+                {t("ab.loading")}
               </div>
             ) : isError ? (
               <div
@@ -753,10 +766,12 @@ export default function AddressBookView() {
                 className="flex flex-col items-center justify-center gap-3 p-10 text-center text-sm text-rose-600 dark:text-rose-400"
               >
                 <p>
-                  Failed to load address book:{" "}
-                  {errorObj instanceof Error
-                    ? errorObj.message
-                    : "unexpected error"}
+                  {t("ab.loadError", {
+                    msg:
+                      errorObj instanceof Error
+                        ? errorObj.message
+                        : t("common.unexpectedError"),
+                  })}
                 </p>
                 <button
                   type="button"
@@ -767,28 +782,36 @@ export default function AddressBookView() {
                   }
                   className="cinder-elevated rounded-lg px-3 py-1.5 text-xs font-medium"
                 >
-                  Retry
+                  {t("common.retry")}
                 </button>
               </div>
             ) : !activeData || activeData.peers.length === 0 ? (
               <div className="cinder-muted p-10 text-center text-sm">
-                This address book is empty.
+                {t("ab.empty")}
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead className="cinder-elevated cinder-muted">
                     <tr>
-                      <th className="px-4 py-2.5 font-medium">Peer ID</th>
-                      <th className="px-4 py-2.5 font-medium">Alias</th>
                       <th className="px-4 py-2.5 font-medium">
-                        Host / Platform
+                        {t("ab.colPeerId")}
                       </th>
-                      <th className="px-4 py-2.5 font-medium">Tags</th>
-                      <th className="px-4 py-2.5 font-medium">Credential</th>
+                      <th className="px-4 py-2.5 font-medium">
+                        {t("ab.colAlias")}
+                      </th>
+                      <th className="px-4 py-2.5 font-medium">
+                        {t("ab.colHostPlatform")}
+                      </th>
+                      <th className="px-4 py-2.5 font-medium">
+                        {t("ab.colTags")}
+                      </th>
+                      <th className="px-4 py-2.5 font-medium">
+                        {t("ab.colCredential")}
+                      </th>
                       {canWriteContent && (
                         <th className="px-4 py-2.5 text-right font-medium">
-                          Actions
+                          {t("common.actions")}
                         </th>
                       )}
                     </tr>
@@ -821,7 +844,7 @@ export default function AddressBookView() {
                           {p.has_password ? (
                             <span className="cinder-muted inline-flex items-center gap-1 text-[11px]">
                               <Lock className="h-3 w-3" />
-                              Saved
+                              {t("common.saved")}
                             </span>
                           ) : (
                             <span className="cinder-muted text-[11px]">—</span>
@@ -833,7 +856,9 @@ export default function AddressBookView() {
                               type="button"
                               onClick={() => deletePeerMut.mutate(p.peer_id)}
                               className="cinder-muted inline-flex items-center gap-1 rounded px-2 py-1 hover:bg-rose-500/10 hover:text-rose-500"
-                              aria-label={`Remove ${p.peer_id}`}
+                              aria-label={t("ab.removePeer", {
+                                peerId: p.peer_id,
+                              })}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -848,8 +873,11 @@ export default function AddressBookView() {
             {activeData && activeData.total > AB_PAGE_SIZE && (
               <div className="cinder-border flex items-center justify-between border-t px-4 py-2.5 text-xs">
                 <span className="cinder-muted">
-                  Page {page} of {Math.ceil(activeData.total / AB_PAGE_SIZE)} (
-                  {activeData.total} peers)
+                  {t("ab.pageFooter", {
+                    page,
+                    totalPages: Math.ceil(activeData.total / AB_PAGE_SIZE),
+                    total: activeData.total,
+                  })}
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -859,7 +887,7 @@ export default function AddressBookView() {
                     className="cinder-elevated inline-flex items-center gap-1 rounded-md px-2.5 py-1 disabled:opacity-40"
                   >
                     <ChevronLeft className="h-3.5 w-3.5" />
-                    Prev
+                    {t("common.prev")}
                   </button>
                   <button
                     type="button"
@@ -867,7 +895,7 @@ export default function AddressBookView() {
                     onClick={() => setPage((p) => p + 1)}
                     className="cinder-elevated inline-flex items-center gap-1 rounded-md px-2.5 py-1 disabled:opacity-40"
                   >
-                    Next
+                    {t("common.next")}
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 </div>

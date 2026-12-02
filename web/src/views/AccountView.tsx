@@ -12,6 +12,7 @@ import {
   Unlink,
 } from "lucide-react";
 import { PasswordStrengthMeter } from "../components/PasswordStrengthMeter";
+import { translate, useI18n } from "../i18n";
 import {
   ApiError,
   type TotpSetupResponse,
@@ -22,6 +23,7 @@ import { DEFAULT_PASSWORD_POLICY } from "../lib/passwordPolicy";
 import { useAuthStore } from "../store/auth";
 
 export default function AccountView() {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const user = useAuthStore((s) => s.user);
   const [currentPassword, setCurrentPassword] = useState("");
@@ -60,13 +62,15 @@ export default function AccountView() {
     if (linked === "1") {
       setLinkBanner({
         kind: "ok",
-        text: "External OIDC identity linked to your account.",
+        text: translate("account.oidcLinkedOk"),
       });
       params.delete("oidc_linked");
     } else if (oidcErr) {
       setLinkBanner({
         kind: "err",
-        text: `Failed to link OIDC identity (${oidcErr.replaceAll("_", " ")}).`,
+        text: translate("account.oidcLinkErr", {
+          reason: oidcErr.replaceAll("_", " "),
+        }),
       });
       params.delete("oidc_error");
     }
@@ -103,7 +107,7 @@ export default function AccountView() {
     onSuccess: () => {
       setLinkBanner({
         kind: "ok",
-        text: "Identity unlinked and sessions bound to it were revoked.",
+        text: t("account.unlinkedOk"),
       });
       void queryClient.invalidateQueries({
         queryKey: ["auth-identities", user?.id ?? "anon"],
@@ -112,8 +116,7 @@ export default function AccountView() {
     onError: (err) => {
       setLinkBanner({
         kind: "err",
-        text:
-          err instanceof ApiError ? err.message : "Failed to unlink identity.",
+        text: err instanceof ApiError ? err.message : t("account.unlinkErr"),
       });
     },
   });
@@ -138,19 +141,19 @@ export default function AccountView() {
     setSuccess(null);
 
     if (!currentPassword) {
-      setError("Please enter your current password.");
+      setError(t("account.errCurrentPw"));
       return;
     }
     if (!newPassword) {
-      setError("Please enter a new password.");
+      setError(t("login.errEnterNewPw"));
       return;
     }
     if (newPassword !== confirmPassword) {
-      setError("New password and confirmation do not match.");
+      setError(t("login.errConfirmMismatch"));
       return;
     }
     if (newPassword === currentPassword) {
-      setError("New password must be different from your current password.");
+      setError(t("account.errSamePw"));
       return;
     }
 
@@ -160,14 +163,12 @@ export default function AccountView() {
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
-      setSuccess(
-        "Password updated. Your active session has been refreshed and all other sessions were revoked.",
-      );
+      setSuccess(t("account.pwUpdated"));
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
-        setError("Network error while changing password.");
+        setError(t("account.errChangePwNetwork"));
       }
     } finally {
       setSubmitting(false);
@@ -185,7 +186,7 @@ export default function AccountView() {
       setTotpCode("");
     } catch (err) {
       setTotpError(
-        err instanceof ApiError ? err.message : "Failed to start 2FA setup.",
+        err instanceof ApiError ? err.message : t("account.errStartTotp"),
       );
     } finally {
       setTotpBusy(false);
@@ -205,12 +206,10 @@ export default function AccountView() {
       setTotpSetup(null);
       setTotpCode("");
       setRecoveryCodes(res.recovery_codes);
-      setTotpSuccess(
-        "Two-factor authentication is now enabled. Save these single-use recovery codes in a safe place—they will not be shown again.",
-      );
+      setTotpSuccess(t("account.totpEnabledOk"));
     } catch (err) {
       setTotpError(
-        err instanceof ApiError ? err.message : "Failed to confirm 2FA code.",
+        err instanceof ApiError ? err.message : t("account.errConfirmTotp"),
       );
     } finally {
       setTotpBusy(false);
@@ -227,12 +226,10 @@ export default function AccountView() {
       setDisablePassword("");
       setDisableCode("");
       setRecoveryCodes(null);
-      setTotpSuccess(
-        "Two-factor authentication disabled. Other active sessions were revoked.",
-      );
+      setTotpSuccess(t("account.totpDisabledOk"));
     } catch (err) {
       setTotpError(
-        err instanceof ApiError ? err.message : "Failed to disable 2FA.",
+        err instanceof ApiError ? err.message : t("account.errDisableTotp"),
       );
     } finally {
       setTotpBusy(false);
@@ -257,7 +254,7 @@ export default function AccountView() {
         text:
           err instanceof ApiError
             ? err.message
-            : "Failed to initiate OIDC account link.",
+            : t("account.errStartOidcLink"),
       });
       setLinkBusy(false);
     }
@@ -272,17 +269,20 @@ export default function AccountView() {
   const linkableProviders = (publicOidcQuery.data?.providers ?? []).filter(
     (p) => !linkedProviderIds.has(p.id),
   );
+  const roleLabel =
+    user.role === "admin"
+      ? t("common.roleAdmin")
+      : user.role === "operator"
+        ? t("common.roleOperator")
+        : t("common.roleUser");
 
   return (
     <div className="mx-auto max-w-2xl space-y-5">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">
-          Account & Security
+          {t("account.title")}
         </h1>
-        <p className="cinder-muted text-xs">
-          Manage your password, two-factor authentication, and linked SSO
-          identities
-        </p>
+        <p className="cinder-muted text-xs">{t("account.subtitle")}</p>
       </div>
 
       {/* Account Summary */}
@@ -298,29 +298,31 @@ export default function AccountView() {
           </div>
           <span className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium uppercase">
             <ShieldCheck className="h-3.5 w-3.5 text-amber-500" />
-            {user.role}
+            {roleLabel}
           </span>
         </div>
 
         <dl className="cinder-border mt-4 grid gap-3 border-t pt-4 text-xs sm:grid-cols-3">
           <div>
-            <dt className="cinder-muted">Local Password</dt>
+            <dt className="cinder-muted">{t("account.localPassword")}</dt>
             <dd className="mt-0.5 font-medium">
-              {user.has_password ? "Enabled" : "Disabled (OIDC-only)"}
+              {user.has_password
+                ? t("common.enabled")
+                : t("account.disabledOidcOnly")}
             </dd>
           </div>
           <div>
-            <dt className="cinder-muted">Two-Factor (TOTP)</dt>
+            <dt className="cinder-muted">{t("account.twoFactorTotp")}</dt>
             <dd className="mt-0.5 font-medium">
-              {user.totp_enabled ? "Enabled" : "Disabled"}
+              {user.totp_enabled ? t("common.enabled") : t("common.disabled")}
             </dd>
           </div>
           <div>
-            <dt className="cinder-muted">Last Password Change</dt>
+            <dt className="cinder-muted">{t("account.lastPasswordChange")}</dt>
             <dd className="mt-0.5 font-medium">
               {user.password_changed_at
                 ? formatRelativeTime(user.password_changed_at)
-                : "Never recorded"}
+                : t("account.neverRecorded")}
             </dd>
           </div>
         </dl>
@@ -331,22 +333,18 @@ export default function AccountView() {
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 text-amber-500" />
-            <h2 className="text-sm font-semibold">
-              Two-Factor Authentication (TOTP)
-            </h2>
+            <h2 className="text-sm font-semibold">{t("account.totpTitle")}</h2>
           </div>
           {user.totp_enabled && (
             <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-300">
-              Active
+              {t("common.active")}
             </span>
           )}
         </div>
 
         {!user.has_password ? (
           <div className="cinder-elevated rounded-lg p-4 text-xs">
-            This account signs in exclusively through Single Sign-On (OIDC).
-            Manage multi-factor authentication directly in your identity
-            provider.
+            {t("account.totpOidcOnly")}
           </div>
         ) : (
           <>
@@ -372,7 +370,7 @@ export default function AccountView() {
               <div className="cinder-elevated space-y-2 rounded-lg p-4 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold">
-                    Single-Use Recovery Codes (shown once)
+                    {t("account.recoveryCodesTitle")}
                   </span>
                   <button
                     type="button"
@@ -386,7 +384,9 @@ export default function AccountView() {
                     ) : (
                       <Copy className="h-3 w-3" />
                     )}
-                    {copiedKey === "recovery" ? "Copied" : "Copy All"}
+                    {copiedKey === "recovery"
+                      ? t("common.copied")
+                      : t("common.copyAll")}
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5 font-mono text-xs sm:grid-cols-5">
@@ -410,8 +410,7 @@ export default function AccountView() {
                 >
                   <div className="cinder-elevated space-y-2 rounded-lg p-3">
                     <div className="cinder-muted text-[11px]">
-                      Add this secret key or otpauth URI to your authenticator
-                      app (Google Authenticator, 1Password, Bitwarden, etc.):
+                      {t("account.totpInstructions")}
                     </div>
                     <div className="flex items-center justify-between gap-2">
                       <code className="break-all font-mono text-xs font-semibold">
@@ -427,7 +426,7 @@ export default function AccountView() {
                         ) : (
                           <Copy className="h-3 w-3" />
                         )}
-                        Secret
+                        {t("account.secret")}
                       </button>
                     </div>
                     <div className="flex items-center justify-between gap-2 pt-1">
@@ -446,7 +445,7 @@ export default function AccountView() {
                         ) : (
                           <Copy className="h-3 w-3" />
                         )}
-                        URI
+                        {t("account.uri")}
                       </button>
                     </div>
                   </div>
@@ -458,7 +457,7 @@ export default function AccountView() {
                       required
                       value={totpCode}
                       onChange={(e) => setTotpCode(e.target.value)}
-                      placeholder="Enter 6-digit code to verify"
+                      placeholder={t("account.verifyCodePlaceholder")}
                       className="cinder-elevated flex-1 rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
                     />
                     <button
@@ -466,30 +465,27 @@ export default function AccountView() {
                       disabled={totpBusy || !totpCode.trim()}
                       className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
                     >
-                      {totpBusy ? "Verifying..." : "Enable 2FA"}
+                      {totpBusy ? t("login.verifying") : t("account.enable2fa")}
                     </button>
                     <button
                       type="button"
                       onClick={() => setTotpSetup(null)}
                       className="cinder-elevated rounded-lg px-3 py-2 text-xs"
                     >
-                      Cancel
+                      {t("common.cancel")}
                     </button>
                   </div>
                 </form>
               ) : (
                 <div className="flex items-center justify-between gap-3 text-xs">
-                  <p className="cinder-muted">
-                    Protect both Web Console and RustDesk client password logins
-                    with an RFC 6238 authenticator app.
-                  </p>
+                  <p className="cinder-muted">{t("account.setup2faDesc")}</p>
                   <button
                     type="button"
                     disabled={totpBusy}
                     onClick={() => void handleBeginTotp()}
                     className="shrink-0 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
                   >
-                    {totpBusy ? "Starting..." : "Set up 2FA"}
+                    {totpBusy ? t("account.starting") : t("account.setup2fa")}
                   </button>
                 </div>
               )
@@ -498,17 +494,14 @@ export default function AccountView() {
                 onSubmit={(e) => void handleDisableTotp(e)}
                 className="space-y-3 text-xs"
               >
-                <p className="cinder-muted">
-                  To disable two-factor authentication, confirm your current
-                  password and a valid TOTP or recovery code.
-                </p>
+                <p className="cinder-muted">{t("account.disable2faDesc")}</p>
                 <div className="grid gap-2 sm:grid-cols-2">
                   <input
                     type="password"
                     required
                     value={disablePassword}
                     onChange={(e) => setDisablePassword(e.target.value)}
-                    placeholder="Current password"
+                    placeholder={t("account.currentPasswordPlaceholder")}
                     className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
                   />
                   <input
@@ -516,7 +509,7 @@ export default function AccountView() {
                     required
                     value={disableCode}
                     onChange={(e) => setDisableCode(e.target.value)}
-                    placeholder="6-digit code or recovery code"
+                    placeholder={t("account.codeOrRecoveryPlaceholder")}
                     className="cinder-elevated rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
                   />
                 </div>
@@ -526,7 +519,7 @@ export default function AccountView() {
                     disabled={totpBusy || !disablePassword || !disableCode.trim()}
                     className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
                   >
-                    {totpBusy ? "Disabling..." : "Disable 2FA"}
+                    {totpBusy ? t("account.disabling") : t("account.disable2fa")}
                   </button>
                 </div>
               </form>
@@ -539,7 +532,9 @@ export default function AccountView() {
       <div className="cinder-surface space-y-4 rounded-xl p-5">
         <div className="flex items-center gap-2">
           <Link2 className="h-4 w-4 text-amber-500" />
-          <h2 className="text-sm font-semibold">Linked SSO Identities</h2>
+          <h2 className="text-sm font-semibold">
+            {t("account.linkedSsoTitle")}
+          </h2>
         </div>
 
         {linkBanner && (
@@ -556,9 +551,7 @@ export default function AccountView() {
         )}
 
         {identities.length === 0 ? (
-          <p className="cinder-muted text-xs">
-            No external OIDC identities are linked to this account.
-          </p>
+          <p className="cinder-muted text-xs">{t("account.noLinkedSso")}</p>
         ) : (
           <div className="space-y-2">
             {identities.map((ident) => (
@@ -578,7 +571,9 @@ export default function AccountView() {
                   onClick={() => {
                     if (
                       window.confirm(
-                        `Unlink '${ident.provider_name}'? Active sessions signed in through this provider will be revoked.`,
+                        t("account.confirmUnlink", {
+                          name: ident.provider_name,
+                        }),
                       )
                     ) {
                       unlinkMut.mutate(ident.id);
@@ -587,7 +582,7 @@ export default function AccountView() {
                   className="cinder-surface inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium hover:border-rose-500/50 hover:text-rose-500 disabled:opacity-50"
                 >
                   <Unlink className="h-3 w-3" />
-                  Unlink
+                  {t("account.unlink")}
                 </button>
               </div>
             ))}
@@ -597,7 +592,7 @@ export default function AccountView() {
         {linkableProviders.length > 0 && (
           <div className="cinder-border space-y-2 border-t pt-3 text-xs">
             <div className="cinder-muted text-[11px] font-medium">
-              Link another OIDC provider
+              {t("account.linkAnother")}
             </div>
             {linkingProviderId ? (
               <form
@@ -612,7 +607,7 @@ export default function AccountView() {
                   required
                   value={linkPassword}
                   onChange={(e) => setLinkPassword(e.target.value)}
-                  placeholder="Confirm your current password to link"
+                  placeholder={t("account.confirmPwToLink")}
                   className="cinder-elevated flex-1 rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
                 />
                 <button
@@ -620,7 +615,7 @@ export default function AccountView() {
                   disabled={linkBusy || !linkPassword}
                   className="rounded-lg bg-amber-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
                 >
-                  {linkBusy ? "Redirecting..." : "Continue"}
+                  {linkBusy ? t("account.redirecting") : t("account.continue")}
                 </button>
                 <button
                   type="button"
@@ -630,7 +625,7 @@ export default function AccountView() {
                   }}
                   className="cinder-elevated rounded-lg px-3 py-2 text-xs"
                 >
-                  Cancel
+                  {t("common.cancel")}
                 </button>
               </form>
             ) : (
@@ -651,7 +646,7 @@ export default function AccountView() {
                     className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:border-amber-500/60"
                   >
                     <Link2 className="h-3.5 w-3.5 text-amber-500" />
-                    Link {p.name}
+                    {t("account.linkProvider", { name: p.name })}
                   </button>
                 ))}
               </div>
@@ -664,13 +659,14 @@ export default function AccountView() {
       <div className="cinder-surface rounded-xl p-5">
         <div className="mb-4 flex items-center gap-2">
           <KeyRound className="h-4 w-4 text-amber-500" />
-          <h2 className="text-sm font-semibold">Change Password</h2>
+          <h2 className="text-sm font-semibold">
+            {t("account.changePasswordTitle")}
+          </h2>
         </div>
 
         {!user.has_password ? (
           <div className="cinder-elevated rounded-lg p-4 text-xs">
-            This account is authenticated exclusively through Single Sign-On
-            (OIDC) and does not have a local password to rotate.
+            {t("account.changePwOidcOnly")}
           </div>
         ) : (
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
@@ -679,7 +675,7 @@ export default function AccountView() {
                 htmlFor="account-current-password"
                 className="mb-1.5 block text-xs font-medium"
               >
-                Current Password
+                {t("account.currentPassword")}
               </label>
               <div className="cinder-elevated flex items-center gap-2 rounded-lg px-3 py-2 focus-within:border-amber-500">
                 <Lock className="cinder-muted h-4 w-4 shrink-0" />
@@ -700,7 +696,7 @@ export default function AccountView() {
                 htmlFor="account-new-password"
                 className="mb-1.5 block text-xs font-medium"
               >
-                New Password
+                {t("login.newPassword")}
               </label>
               <div className="cinder-elevated flex items-center gap-2 rounded-lg px-3 py-2 focus-within:border-amber-500">
                 <KeyRound className="cinder-muted h-4 w-4 shrink-0" />
@@ -728,7 +724,7 @@ export default function AccountView() {
                 htmlFor="account-confirm-password"
                 className="mb-1.5 block text-xs font-medium"
               >
-                Confirm New Password
+                {t("login.confirmNewPassword")}
               </label>
               <div className="cinder-elevated flex items-center gap-2 rounded-lg px-3 py-2 focus-within:border-amber-500">
                 <KeyRound className="cinder-muted h-4 w-4 shrink-0" />
@@ -744,7 +740,7 @@ export default function AccountView() {
               </div>
               {confirmPassword.length > 0 && !passwordsMatch && (
                 <p className="mt-1 text-[11px] text-rose-500">
-                  Passwords do not match.
+                  {t("login.passwordsMismatch")}
                 </p>
               )}
             </div>
@@ -770,15 +766,16 @@ export default function AccountView() {
 
             <div className="flex items-center justify-between gap-3 pt-1">
               <p className="cinder-muted text-[11px]">
-                Changing your password signs out all other RustDesk clients and
-                browser sessions.
+                {t("account.changePwNote")}
               </p>
               <button
                 type="submit"
                 disabled={submitting || !currentPassword || !passwordsMatch}
                 className="shrink-0 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
               >
-                {submitting ? "Updating..." : "Update Password"}
+                {submitting
+                  ? t("account.updating")
+                  : t("account.updatePassword")}
               </button>
             </div>
           </form>

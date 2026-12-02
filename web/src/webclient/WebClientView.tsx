@@ -28,6 +28,8 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-react";
+import { LanguageSelector } from "../components/LanguageSelector";
+import { type TranslationKey, translate, useI18n } from "../i18n";
 import { adminApi, type WebClientSessionResponse } from "../lib/api";
 import { useAuthStore } from "../store/auth";
 import { ClipboardSyncController } from "./clipboard";
@@ -68,16 +70,12 @@ const MAX_CURSOR_DIMENSION = 256;
 const utf8Encoder = new TextEncoder();
 
 const WHEEL_SPEED_OPTIONS: readonly WheelSpeedPreset[] = [0.5, 1, 1.5, 2];
-const IMAGE_QUALITY_OPTIONS: readonly { value: ImageQualityPreset; label: string }[] = [
-  { value: "low", label: "Low" },
-  { value: "balanced", label: "Balanced" },
-  { value: "best", label: "Best" },
+const IMAGE_QUALITY_OPTIONS: readonly { value: ImageQualityPreset; labelKey: TranslationKey }[] = [
+  { value: "low", labelKey: "wc.qualityLow" },
+  { value: "balanced", labelKey: "wc.qualityBalanced" },
+  { value: "best", labelKey: "wc.qualityBest" },
 ];
-const FPS_OPTIONS: readonly { value: CustomFpsPreset; label: string }[] = [
-  { value: 0, label: "Auto" },
-  { value: 30, label: "30 fps" },
-  { value: 60, label: "60 fps" },
-];
+const FPS_OPTIONS: readonly CustomFpsPreset[] = [0, 30, 60];
 const CODEC_LABELS: Record<CodecPreference, string> = {
   auto: "Auto",
   vp9: "VP9",
@@ -192,6 +190,7 @@ export default function WebClientView({
   issueSession = adminApi.createWebClientSession,
   transferCanvas,
 }: WebClientViewProps) {
+  const { t } = useI18n();
   const user = useAuthStore((s) => s.user);
   const myNameRef = useRef(user?.display_name || user?.username || "CinderDesk Web");
   useEffect(() => {
@@ -208,7 +207,7 @@ export default function WebClientView({
   const [phase, setPhase] = useState<SessionPhase>(
     support.supported ? "connecting_signal" : "error",
   );
-  const [phaseDetail, setPhaseDetail] = useState("Issuing secure session ticket...");
+  const [phaseDetail, setPhaseDetail] = useState(() => translate("wc.issuingTicket"));
   const [targetMeta, setTargetMeta] = useState<{
     hostname: string | null;
     platform: string | null;
@@ -543,7 +542,7 @@ export default function WebClientView({
 
     const startSession = async () => {
       setPhase("connecting_signal");
-      setPhaseDetail("Authorizing browser remote desktop session...");
+      setPhaseDetail(translate("wc.authorizingSession"));
       setPasswordError(null);
       setTerminalMessage(null);
       setPeerInfo(null);
@@ -1012,19 +1011,19 @@ export default function WebClientView({
   const handleRefreshVideo = useCallback(() => {
     if (phaseRef.current !== "connected") return;
     workerRef.current?.postMessage({ type: "refresh_video" });
-    showTransientOptionFeedback("Requested fresh screen keyframe.");
+    showTransientOptionFeedback(translate("wc.feedbackRefresh"));
   }, [showTransientOptionFeedback]);
 
   const handleLockRemoteScreen = useCallback(() => {
     if (!canWriteInput) return;
     inputCtrl.sendLockScreen();
-    showTransientOptionFeedback("Sent lock screen command to remote host.");
+    showTransientOptionFeedback(translate("wc.feedbackLock"));
   }, [canWriteInput, inputCtrl, showTransientOptionFeedback]);
 
   const handleReleaseStuckKeys = useCallback(() => {
     if (!canWriteInput) return;
     inputCtrl.releaseAll({ sendToRemote: true });
-    showTransientOptionFeedback("Released all held keys and mouse buttons.");
+    showTransientOptionFeedback(translate("wc.feedbackReleaseKeys"));
   }, [canWriteInput, inputCtrl, showTransientOptionFeedback]);
 
   const handleResetOptions = useCallback(() => {
@@ -1038,7 +1037,7 @@ export default function WebClientView({
       clipboardSync: defaults.clipboardSync,
       lockAfterSessionEnd: defaults.lockAfterSessionEnd,
     });
-    showTransientOptionFeedback("Restored default Web Client options.");
+    showTransientOptionFeedback(translate("wc.feedbackReset"));
   }, [postRemoteOptionUpdate, showTransientOptionFeedback]);
 
   const handleSwitchDisplay = useCallback(
@@ -1056,7 +1055,7 @@ export default function WebClientView({
     (e: FormEvent) => {
       e.preventDefault();
       if (!passwordInput) {
-        setPasswordError("Please enter the host password or request manual approval.");
+        setPasswordError(translate("wc.passwordMissingErr"));
         return;
       }
       setPasswordError(null);
@@ -1108,7 +1107,7 @@ export default function WebClientView({
     if (byteLen > MAX_CLIPBOARD_SEND_UTF8_BYTES) {
       setClipboardFeedbackIsError(true);
       setClipboardFeedback(
-        `Clipboard text is ${byteLen.toLocaleString()} bytes, exceeding the 1 MiB limit and was not sent.`,
+        translate("wc.clipboardOversized", { bytes: byteLen.toLocaleString() }),
       );
       return;
     }
@@ -1126,7 +1125,7 @@ export default function WebClientView({
       });
       clipboardCtrlRef.current.markSent(manualClipboardInput);
       setClipboardFeedbackIsError(false);
-      setClipboardFeedback("Sent to remote clipboard");
+      setClipboardFeedback(translate("wc.clipboardSent"));
       window.setTimeout(() => setClipboardFeedback(null), 1800);
     }
   }, [canWriteClipboard, manualClipboardInput, viewOnly, permissions.clipboard]);
@@ -1136,12 +1135,12 @@ export default function WebClientView({
     try {
       await navigator.clipboard.writeText(remoteClipboardText);
       setClipboardFeedbackIsError(false);
-      setClipboardFeedback("Copied to local clipboard");
+      setClipboardFeedback(translate("wc.clipboardCopied"));
       setClipboardPermissionFallback(false);
     } catch {
       setClipboardPermissionFallback(true);
       setClipboardFeedbackIsError(true);
-      setClipboardFeedback("Browser blocked clipboard write — select text manually below");
+      setClipboardFeedback(translate("wc.clipboardWriteBlocked"));
     }
     window.setTimeout(() => setClipboardFeedback(null), 2500);
   }, [remoteClipboardText]);
@@ -1172,16 +1171,15 @@ export default function WebClientView({
           <div className="flex items-center gap-3 text-amber-400">
             <ShieldAlert className="h-6 w-6 shrink-0" />
             <h1 className="text-lg font-semibold">
-              Browser Unsupported for Web Remote Desktop
+              {t("wc.unsupportedTitle")}
             </h1>
           </div>
           <p className="mt-3 text-sm text-neutral-300">
-            CinderDesk Web Client requires hardware-accelerated WebCodecs video decoding
-            and OffscreenCanvas rendering. Missing browser APIs:{" "}
+            {t("wc.unsupportedBody")}{" "}
             <span className="font-mono text-amber-300">{support.missing.join(", ")}</span>.
           </p>
           <div className="mt-4 rounded-xl border border-neutral-800 bg-neutral-950/70 p-3.5 text-xs text-neutral-300">
-            <div className="font-semibold text-neutral-200">Supported Browsers</div>
+            <div className="font-semibold text-neutral-200">{t("wc.supportedBrowsers")}</div>
             <ul className="mt-1.5 list-disc space-y-1 pl-4">
               <li>Chrome / Edge 120+</li>
               <li>Firefox 130+</li>
@@ -1195,7 +1193,7 @@ export default function WebClientView({
               className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-neutral-950 hover:bg-amber-400"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
-              Back to Console
+              {t("wc.backToConsole")}
             </button>
           </div>
         </div>
@@ -1218,11 +1216,11 @@ export default function WebClientView({
             ref={exitButtonRef}
             type="button"
             onClick={onExit}
-            aria-label="Back to Console"
+            aria-label={t("wc.backToConsole")}
             className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 font-medium text-neutral-200 hover:border-amber-500/50 hover:text-white"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            <span>Console</span>
+            <span>{t("wc.console")}</span>
           </button>
 
           <div className="flex items-center gap-2">
@@ -1247,7 +1245,7 @@ export default function WebClientView({
 
         {/* Display Switcher Pills */}
         {peerInfo && peerInfo.displays.length > 1 && (
-          <div className="flex items-center gap-1" role="group" aria-label="Remote displays">
+          <div className="flex items-center gap-1" role="group" aria-label={t("wc.remoteDisplays")}>
             {peerInfo.displays.map((d) => (
               <button
                 key={d.index}
@@ -1295,10 +1293,10 @@ export default function WebClientView({
           {canWriteInput && (
             <span
               data-testid="focus-escape-hint"
-              title="Press Ctrl+Shift+` (or Ctrl+Shift+Escape / Alt+Shift+Escape) to release remote keyboard focus back to the toolbar"
+              title={t("wc.exitFocusTitle")}
               className="hidden rounded-md border border-neutral-800 bg-neutral-950 px-2 py-1 font-mono text-[10px] text-neutral-400 xl:inline-flex"
             >
-              Exit focus: Ctrl+Shift+`
+              {t("wc.exitFocusHint")}
             </span>
           )}
 
@@ -1307,7 +1305,7 @@ export default function WebClientView({
             onClick={handleToggleScaleMode}
             className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50"
           >
-            {scaleMode === "fit" ? "Fit" : "1:1"}
+            {scaleMode === "fit" ? t("wc.fit") : t("wc.actual")}
           </button>
 
           <button
@@ -1321,7 +1319,7 @@ export default function WebClientView({
             }`}
           >
             {viewOnly ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-            <span>{viewOnly ? "View Only" : "Interactive"}</span>
+            <span>{viewOnly ? t("wc.viewOnly") : t("wc.interactive")}</span>
           </button>
 
           <button
@@ -1330,7 +1328,7 @@ export default function WebClientView({
             onClick={() => inputCtrl.sendCtrlAltDel()}
             className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            Ctrl+Alt+Del
+            {t("wc.ctrlAltDel")}
           </button>
 
           <button
@@ -1350,7 +1348,7 @@ export default function WebClientView({
             }`}
           >
             <ClipboardIcon className="h-3 w-3" />
-            <span>Clipboard</span>
+            <span>{t("wc.clipboard")}</span>
           </button>
 
           <button
@@ -1370,7 +1368,7 @@ export default function WebClientView({
             }`}
           >
             <SlidersHorizontal className="h-3 w-3" />
-            <span>Options</span>
+            <span>{t("wc.options")}</span>
             {(blockInput || privacyMode) && (
               <span
                 aria-hidden="true"
@@ -1379,10 +1377,12 @@ export default function WebClientView({
             )}
           </button>
 
+          <LanguageSelector variant="webclient" />
+
           <button
             type="button"
             onClick={handleToggleFullscreen}
-            aria-label={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
+            aria-label={isFullscreen ? t("wc.exitFullscreen") : t("wc.enterFullscreen")}
             className="rounded-md border border-neutral-700 bg-neutral-800 p-1.5 text-neutral-200 hover:border-amber-500/50"
           >
             {isFullscreen ? (
@@ -1399,7 +1399,7 @@ export default function WebClientView({
               className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/25"
             >
               <Power className="h-3 w-3" />
-              <span>Disconnect</span>
+              <span>{t("wc.disconnect")}</span>
             </button>
           )}
         </div>
@@ -1410,14 +1410,14 @@ export default function WebClientView({
         <div className="flex items-center gap-2 border-b border-amber-500/20 bg-amber-500/10 px-3 py-1 text-[11px] text-amber-200">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           <span>
-            Remote host disabled:{" "}
-            {[
-              !permissions.keyboard && "Keyboard/Mouse input",
-              !permissions.clipboard && "Clipboard sync",
-            ]
-              .filter(Boolean)
-              .join(", ")}
-            .
+            {t("wc.hostDisabledBanner", {
+              items: [
+                !permissions.keyboard && t("wc.permKeyboardMouse"),
+                !permissions.clipboard && t("wc.permClipboardSync"),
+              ]
+                .filter(Boolean)
+                .join(", "),
+            })}
           </span>
         </div>
       )}
@@ -1428,7 +1428,7 @@ export default function WebClientView({
         {optionsOpen && (
           <div
             role="region"
-            aria-label="Session options"
+            aria-label={t("wc.optionsRegion")}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.stopPropagation();
@@ -1440,14 +1440,14 @@ export default function WebClientView({
             <div className="mb-3 flex items-center justify-between gap-2 border-b border-neutral-800 pb-2.5">
               <div className="flex items-center gap-2">
                 <SlidersHorizontal className="h-3.5 w-3.5 text-amber-400" />
-                <span className="font-semibold text-white">Session Options</span>
+                <span className="font-semibold text-white">{t("wc.optionsTitle")}</span>
                 <span className="hidden text-[10px] text-neutral-400 sm:inline">
-                  Applies immediately without resizing viewport
+                  {t("wc.optionsSubtitle")}
                 </span>
               </div>
               <button
                 type="button"
-                aria-label="Close options"
+                aria-label={t("wc.closeOptions")}
                 onClick={() => setOptionsOpen(false)}
                 className="rounded-md border border-neutral-700 bg-neutral-800 p-1 text-neutral-300 hover:border-amber-500/50 hover:text-white"
               >
@@ -1460,19 +1460,19 @@ export default function WebClientView({
                 {/* Column 1: Input & Mouse */}
                 <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
-                    Input &amp; Mouse
+                    {t("wc.sectionInput")}
                   </div>
 
                   <label className="flex cursor-pointer items-center justify-between gap-2">
                     <div>
-                      <div className="font-medium text-neutral-200">Invert Mouse Wheel</div>
+                      <div className="font-medium text-neutral-200">{t("wc.invertWheel")}</div>
                       <div className="text-[10px] text-neutral-400">
-                        Reverse scroll direction (Natural scroll)
+                        {t("wc.invertWheelDesc")}
                       </div>
                     </div>
                     <input
                       type="checkbox"
-                      aria-label="Invert Mouse Wheel"
+                      aria-label={t("wc.invertWheel")}
                       checked={prefs.invertWheel}
                       onChange={(e) => updatePref("invertWheel", e.target.checked)}
                       className="h-4 w-4 accent-amber-500"
@@ -1481,12 +1481,12 @@ export default function WebClientView({
 
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-neutral-300">
-                      <span className="font-medium">Wheel Scroll Speed</span>
+                      <span className="font-medium">{t("wc.wheelSpeed")}</span>
                       <span className="font-mono text-[10px] text-neutral-400">
                         {prefs.wheelSpeed}×
                       </span>
                     </div>
-                    <div className="grid grid-cols-4 gap-1" role="group" aria-label="Wheel scroll speed">
+                    <div className="grid grid-cols-4 gap-1" role="group" aria-label={t("wc.wheelSpeedGroup")}>
                       {WHEEL_SPEED_OPTIONS.map((spd) => (
                         <button
                           key={spd}
@@ -1507,14 +1507,14 @@ export default function WebClientView({
 
                   <label className="flex cursor-pointer items-center justify-between gap-2">
                     <div>
-                      <div className="font-medium text-neutral-200">Swap Ctrl / Cmd</div>
+                      <div className="font-medium text-neutral-200">{t("wc.swapCtrlMeta")}</div>
                       <div className="text-[10px] text-neutral-400">
-                        Map macOS Cmd to remote Ctrl and vice versa
+                        {t("wc.swapCtrlMetaDesc")}
                       </div>
                     </div>
                     <input
                       type="checkbox"
-                      aria-label="Swap Ctrl and Cmd"
+                      aria-label={t("wc.swapCtrlMetaLabel")}
                       checked={prefs.swapCtrlMeta}
                       onChange={(e) => updatePref("swapCtrlMeta", e.target.checked)}
                       className="h-4 w-4 accent-amber-500"
@@ -1523,14 +1523,14 @@ export default function WebClientView({
 
                   <label className="flex cursor-pointer items-center justify-between gap-2">
                     <div>
-                      <div className="font-medium text-neutral-200">Show Remote Cursor</div>
+                      <div className="font-medium text-neutral-200">{t("wc.showRemoteCursor")}</div>
                       <div className="text-[10px] text-neutral-400">
-                        Display remote mouse cursor on canvas
+                        {t("wc.showRemoteCursorDesc")}
                       </div>
                     </div>
                     <input
                       type="checkbox"
-                      aria-label="Show Remote Cursor"
+                      aria-label={t("wc.showRemoteCursor")}
                       checked={prefs.showRemoteCursor}
                       onChange={(e) => updatePref("showRemoteCursor", e.target.checked)}
                       className="h-4 w-4 accent-amber-500"
@@ -1541,12 +1541,12 @@ export default function WebClientView({
                 {/* Column 2: Display & Video */}
                 <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
-                    Display &amp; Video
+                    {t("wc.sectionDisplay")}
                   </div>
 
                   <div className="space-y-1">
-                    <div className="font-medium text-neutral-300">Image Quality</div>
-                    <div className="grid grid-cols-3 gap-1" role="group" aria-label="Image quality">
+                    <div className="font-medium text-neutral-300">{t("wc.imageQuality")}</div>
+                    <div className="grid grid-cols-3 gap-1" role="group" aria-label={t("wc.imageQualityGroup")}>
                       {IMAGE_QUALITY_OPTIONS.map((opt) => (
                         <button
                           key={opt.value}
@@ -1559,44 +1559,44 @@ export default function WebClientView({
                               : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
                           }`}
                         >
-                          {opt.label}
+                          {t(opt.labelKey)}
                         </button>
                       ))}
                     </div>
                   </div>
 
                   <div className="space-y-1">
-                    <div className="font-medium text-neutral-300">Max Frame Rate</div>
-                    <div className="grid grid-cols-3 gap-1" role="group" aria-label="Max frame rate">
-                      {FPS_OPTIONS.map((opt) => (
+                    <div className="font-medium text-neutral-300">{t("wc.maxFps")}</div>
+                    <div className="grid grid-cols-3 gap-1" role="group" aria-label={t("wc.maxFpsGroup")}>
+                      {FPS_OPTIONS.map((fpsVal) => (
                         <button
-                          key={opt.value}
+                          key={fpsVal}
                           type="button"
-                          aria-pressed={prefs.customFps === opt.value}
-                          onClick={() => updatePref("customFps", opt.value)}
+                          aria-pressed={prefs.customFps === fpsVal}
+                          onClick={() => updatePref("customFps", fpsVal)}
                           className={`rounded-md px-2 py-1 text-[11px] font-medium ${
-                            prefs.customFps === opt.value
+                            prefs.customFps === fpsVal
                               ? "bg-amber-500 text-neutral-950"
                               : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
                           }`}
                         >
-                          {opt.label}
+                          {fpsVal === 0 ? t("common.auto") : t("wc.fpsValue", { fps: fpsVal })}
                         </button>
                       ))}
                     </div>
                   </div>
 
                   <label className="block space-y-1">
-                    <span className="font-medium text-neutral-300">Preferred Video Codec</span>
+                    <span className="font-medium text-neutral-300">{t("wc.preferredCodec")}</span>
                     <select
-                      aria-label="Preferred Video Codec"
+                      aria-label={t("wc.preferredCodec")}
                       value={prefs.preferCodec}
                       onChange={(e) =>
                         updatePref("preferCodec", e.target.value as CodecPreference)
                       }
                       className="w-full rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-[11px] text-neutral-200 outline-none focus:border-amber-500"
                     >
-                      <option value="auto">{CODEC_LABELS.auto}</option>
+                      <option value="auto">{t("common.auto")}</option>
                       {(supportedCodecs.length > 0
                         ? supportedCodecs
                         : (["vp9", "h264", "av1", "vp8", "h265"] as const)
@@ -1612,19 +1612,19 @@ export default function WebClientView({
                 {/* Column 3: Host Session & Security */}
                 <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
-                    Host &amp; Security
+                    {t("wc.sectionHost")}
                   </div>
 
                   <label className="flex cursor-pointer items-center justify-between gap-2">
                     <div>
-                      <div className="font-medium text-neutral-200">Clipboard Auto-Sync</div>
+                      <div className="font-medium text-neutral-200">{t("wc.clipboardAutoSync")}</div>
                       <div className="text-[10px] text-neutral-400">
-                        Sync clipboard text automatically with host
+                        {t("wc.clipboardAutoSyncDesc")}
                       </div>
                     </div>
                     <input
                       type="checkbox"
-                      aria-label="Clipboard Auto-Sync"
+                      aria-label={t("wc.clipboardAutoSync")}
                       checked={prefs.clipboardSync}
                       onChange={(e) => updatePref("clipboardSync", e.target.checked)}
                       className="h-4 w-4 accent-amber-500"
@@ -1633,14 +1633,14 @@ export default function WebClientView({
 
                   <label className="flex cursor-pointer items-center justify-between gap-2">
                     <div>
-                      <div className="font-medium text-neutral-200">Lock on Disconnect</div>
+                      <div className="font-medium text-neutral-200">{t("wc.lockOnDisconnect")}</div>
                       <div className="text-[10px] text-neutral-400">
-                        Lock remote OS session after disconnecting
+                        {t("wc.lockOnDisconnectDesc")}
                       </div>
                     </div>
                     <input
                       type="checkbox"
-                      aria-label="Lock on Disconnect"
+                      aria-label={t("wc.lockOnDisconnect")}
                       checked={prefs.lockAfterSessionEnd}
                       onChange={(e) => updatePref("lockAfterSessionEnd", e.target.checked)}
                       className="h-4 w-4 accent-amber-500"
@@ -1655,16 +1655,16 @@ export default function WebClientView({
                     }`}
                   >
                     <div>
-                      <div className="font-medium text-neutral-200">Block Remote Input</div>
+                      <div className="font-medium text-neutral-200">{t("wc.blockRemoteInput")}</div>
                       <div className="text-[10px] text-neutral-400">
                         {permissions.blockInput === false
-                          ? "Disabled by remote host policy"
-                          : "Disable local keyboard/mouse on host"}
+                          ? t("wc.disabledByHostPolicy")
+                          : t("wc.blockRemoteInputDesc")}
                       </div>
                     </div>
                     <input
                       type="checkbox"
-                      aria-label="Block Remote Input"
+                      aria-label={t("wc.blockRemoteInput")}
                       disabled={phase !== "connected" || permissions.blockInput === false}
                       checked={blockInput}
                       onChange={handleToggleBlockInput}
@@ -1682,18 +1682,18 @@ export default function WebClientView({
                     }`}
                   >
                     <div>
-                      <div className="font-medium text-neutral-200">Privacy Mode</div>
+                      <div className="font-medium text-neutral-200">{t("wc.privacyMode")}</div>
                       <div className="text-[10px] text-neutral-400">
                         {permissions.privacyMode === false
-                          ? "Disabled by remote host policy"
+                          ? t("wc.disabledByHostPolicy")
                           : peerInfo?.privacyModeSupported === false
-                            ? "Not supported by remote host"
-                            : "Blank remote screen (OS dependent)"}
+                            ? t("wc.privacyNotSupported")
+                            : t("wc.privacyModeDesc")}
                       </div>
                     </div>
                     <input
                       type="checkbox"
-                      aria-label="Privacy Mode"
+                      aria-label={t("wc.privacyMode")}
                       disabled={
                         phase !== "connected" ||
                         permissions.privacyMode === false ||
@@ -1717,7 +1717,7 @@ export default function WebClientView({
                     className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <RefreshCw className="h-3 w-3" />
-                    <span>Refresh Screen</span>
+                    <span>{t("wc.refreshScreen")}</span>
                   </button>
                   <button
                     type="button"
@@ -1726,7 +1726,7 @@ export default function WebClientView({
                     className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Lock className="h-3 w-3" />
-                    <span>Lock Remote Screen</span>
+                    <span>{t("wc.lockRemoteScreen")}</span>
                   </button>
                   <button
                     type="button"
@@ -1735,7 +1735,7 @@ export default function WebClientView({
                     className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Keyboard className="h-3 w-3" />
-                    <span>Release Stuck Keys</span>
+                    <span>{t("wc.releaseStuckKeys")}</span>
                   </button>
                 </div>
 
@@ -1745,7 +1745,7 @@ export default function WebClientView({
                   className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-300 hover:border-amber-500/50 hover:text-white"
                 >
                   <RotateCcw className="h-3 w-3" />
-                  <span>Reset Defaults</span>
+                  <span>{t("wc.resetDefaults")}</span>
                 </button>
               </div>
 
@@ -1767,7 +1767,7 @@ export default function WebClientView({
         {clipboardOpen && (
           <div
             role="region"
-            aria-label="Clipboard synchronization"
+            aria-label={t("wc.clipboardRegion")}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.stopPropagation();
@@ -1779,11 +1779,11 @@ export default function WebClientView({
             <div className="mb-3 flex items-center justify-between gap-2 border-b border-neutral-800 pb-2">
               <div className="flex items-center gap-2">
                 <ClipboardIcon className="h-3.5 w-3.5 text-amber-400" />
-                <span className="font-semibold text-white">Clipboard Sync</span>
+                <span className="font-semibold text-white">{t("wc.clipboardTitle")}</span>
               </div>
               <button
                 type="button"
-                aria-label="Close clipboard"
+                aria-label={t("wc.closeClipboard")}
                 onClick={() => setClipboardOpen(false)}
                 className="rounded-md border border-neutral-700 bg-neutral-800 p-1 text-neutral-300 hover:border-amber-500/50 hover:text-white"
               >
@@ -1793,7 +1793,7 @@ export default function WebClientView({
             <div className="grid gap-3 md:grid-cols-2">
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="font-medium text-neutral-300">Remote Clipboard (Text)</span>
+                  <span className="font-medium text-neutral-300">{t("wc.remoteClipboard")}</span>
                   <button
                     type="button"
                     disabled={!remoteClipboardText}
@@ -1801,21 +1801,21 @@ export default function WebClientView({
                     className="inline-flex items-center gap-1 rounded border border-neutral-700 bg-neutral-800 px-2 py-0.5 text-[11px] hover:border-amber-500/50 disabled:opacity-40"
                   >
                     <Copy className="h-3 w-3" />
-                    Copy Locally
+                    {t("wc.copyLocally")}
                   </button>
                 </div>
                 <textarea
                   readOnly
                   rows={3}
                   value={remoteClipboardText}
-                  placeholder="No remote text received yet"
+                  placeholder={t("wc.remoteClipboardEmpty")}
                   className="w-full rounded-lg border border-neutral-700 bg-neutral-950 p-2 font-mono text-[11px] text-neutral-200 select-text"
                 />
               </div>
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="font-medium text-neutral-300">Send Text to Remote</span>
+                  <span className="font-medium text-neutral-300">{t("wc.sendTextToRemote")}</span>
                   <button
                     type="button"
                     disabled={!canWriteClipboard || !manualClipboardInput}
@@ -1823,7 +1823,7 @@ export default function WebClientView({
                     className="inline-flex items-center gap-1 rounded bg-amber-500 px-2 py-0.5 text-[11px] font-semibold text-neutral-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Send className="h-3 w-3" />
-                    Send to Remote
+                    {t("wc.sendToRemote")}
                   </button>
                 </div>
                 <textarea
@@ -1833,10 +1833,10 @@ export default function WebClientView({
                   onChange={(e) => setManualClipboardInput(e.target.value)}
                   placeholder={
                     !permissions.clipboard
-                      ? "Clipboard disabled by remote host"
+                      ? t("wc.clipboardDisabledByHost")
                       : viewOnly
-                        ? "Disabled in View Only mode"
-                        : "Paste or type text to send to remote clipboard..."
+                        ? t("wc.clipboardDisabledViewOnly")
+                        : t("wc.clipboardSendPlaceholder")
                   }
                   className="w-full rounded-lg border border-neutral-700 bg-neutral-950 p-2 font-mono text-[11px] text-neutral-200 select-text disabled:opacity-50"
                 />
@@ -1849,8 +1849,7 @@ export default function WebClientView({
                   clipboardFeedbackIsError ? "text-rose-300" : "text-amber-300"
                 }`}
               >
-                {clipboardFeedback ??
-                  "Browser clipboard permission restricted; use the manual Copy / Send controls above."}
+                {clipboardFeedback ?? t("wc.clipboardFallbackNotice")}
               </div>
             )}
           </div>
@@ -2106,7 +2105,7 @@ export default function WebClientView({
             <div className="w-full max-w-sm rounded-2xl border border-neutral-800 bg-neutral-900 p-6 text-center shadow-2xl">
               <Loader2 className="mx-auto h-8 w-8 animate-spin text-amber-400" />
               <h2 className="mt-3 text-base font-semibold text-white">
-                Connecting to {displayTitle}
+                {t("wc.connectingTo", { target: displayTitle })}
               </h2>
               <p className="mt-1.5 text-xs text-neutral-400">{phaseDetail}</p>
               <button
@@ -2114,7 +2113,7 @@ export default function WebClientView({
                 onClick={onExit}
                 className="mt-5 rounded-lg border border-neutral-700 bg-neutral-800 px-4 py-1.5 text-xs font-medium text-neutral-200 hover:border-amber-500/50"
               >
-                Cancel
+                {t("common.cancel")}
               </button>
             </div>
           </div>
@@ -2130,13 +2129,11 @@ export default function WebClientView({
               <div className="flex items-center gap-2.5 text-amber-400">
                 <KeyRound className="h-5 w-5" />
                 <h2 className="text-base font-semibold text-white">
-                  Host Authentication Required
+                  {t("wc.authRequired")}
                 </h2>
               </div>
               <p className="mt-1.5 text-xs text-neutral-400">
-                Enter the RustDesk connection password for{" "}
-                <span className="font-mono text-neutral-200">{peerId}</span>, or request
-                manual approval from the remote user.
+                {t("wc.authPrompt", { peerId })}
               </p>
 
               {passwordError && (
@@ -2149,14 +2146,14 @@ export default function WebClientView({
               )}
 
               <label className="mt-4 block text-xs font-medium text-neutral-300">
-                Connection Password
+                {t("wc.connectionPassword")}
                 <input
                   type="password"
                   autoFocus
                   autoComplete="off"
                   value={passwordInput}
                   onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Enter host password"
+                  placeholder={t("wc.passwordPlaceholder")}
                   className="mt-1.5 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-white outline-none focus:border-amber-500 select-text"
                 />
               </label>
@@ -2170,10 +2167,20 @@ export default function WebClientView({
                     onChange={(e) => updatePref("invertWheel", e.target.checked)}
                     className="h-3.5 w-3.5 accent-amber-500"
                   />
-                  <span>Invert wheel</span>
+                  <span>{t("wc.quickInvertWheel")}</span>
                 </label>
                 <div className="flex items-center gap-2 text-[10px] text-neutral-400">
-                  <span className="capitalize">{prefs.imageQuality} quality</span>
+                  <span>
+                    {t("wc.quickQuality", {
+                      quality: t(
+                        prefs.imageQuality === "low"
+                          ? "wc.qualityLow"
+                          : prefs.imageQuality === "best"
+                            ? "wc.qualityBest"
+                            : "wc.qualityBalanced",
+                      ),
+                    })}
+                  </span>
                   <span>·</span>
                   <button
                     type="button"
@@ -2183,7 +2190,7 @@ export default function WebClientView({
                     }}
                     className="font-medium text-amber-400 hover:text-amber-300"
                   >
-                    More options
+                    {t("wc.moreOptions")}
                   </button>
                 </div>
               </div>
@@ -2194,7 +2201,7 @@ export default function WebClientView({
                   onClick={handleRequestManualApproval}
                   className="rounded-lg border border-neutral-700 bg-neutral-800 px-3 py-2 text-xs font-medium text-neutral-200 hover:border-amber-500/50"
                 >
-                  Request Host Approval
+                  {t("wc.requestHostApproval")}
                 </button>
                 <div className="flex items-center gap-2">
                   <button
@@ -2202,13 +2209,13 @@ export default function WebClientView({
                     onClick={onExit}
                     className="rounded-lg border border-neutral-700 bg-neutral-800 px-3 py-2 text-xs font-medium text-neutral-300 hover:text-white"
                   >
-                    Cancel
+                    {t("common.cancel")}
                   </button>
                   <button
                     type="submit"
                     className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-neutral-950 hover:bg-amber-400"
                   >
-                    Connect
+                    {t("wc.connect")}
                   </button>
                 </div>
               </div>
@@ -2222,19 +2229,17 @@ export default function WebClientView({
             <div className="w-full max-w-sm rounded-2xl border border-neutral-800 bg-neutral-900 p-6 text-center shadow-2xl">
               <Loader2 className="mx-auto h-8 w-8 animate-spin text-amber-400" />
               <h2 className="mt-3 text-base font-semibold text-white">
-                Waiting for Host Approval
+                {t("wc.waitingApprovalTitle")}
               </h2>
               <p className="mt-1.5 text-xs text-neutral-400">
-                A connection request (without password) was sent to{" "}
-                <span className="font-mono text-neutral-200">{peerId}</span>. Please accept
-                on the remote desktop.
+                {t("wc.waitingApprovalDesc", { peerId })}
               </p>
               <button
                 type="button"
                 onClick={onExit}
                 className="mt-5 rounded-lg border border-neutral-700 bg-neutral-800 px-4 py-1.5 text-xs font-medium text-neutral-200 hover:border-amber-500/50"
               >
-                Cancel
+                {t("common.cancel")}
               </button>
             </div>
           </div>
@@ -2254,7 +2259,7 @@ export default function WebClientView({
               >
                 <AlertTriangle className="h-5 w-5 shrink-0" />
                 <h2 className="text-base font-semibold text-white">
-                  {phase === "error" ? "Connection Error" : "Session Disconnected"}
+                  {phase === "error" ? t("wc.connErrorTitle") : t("wc.disconnectedTitle")}
                 </h2>
               </div>
               <p className="mt-2 text-xs text-neutral-300">
@@ -2267,7 +2272,7 @@ export default function WebClientView({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-3.5 py-2 text-xs font-medium text-neutral-200 hover:border-amber-500/50"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
-                  Back to Console
+                  {t("wc.backToConsole")}
                 </button>
                 <button
                   type="button"
@@ -2275,7 +2280,7 @@ export default function WebClientView({
                   className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-neutral-950 hover:bg-amber-400"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  Reconnect
+                  {t("wc.reconnect")}
                 </button>
               </div>
             </div>

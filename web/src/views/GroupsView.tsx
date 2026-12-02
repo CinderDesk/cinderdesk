@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Layers, Plus, Shield, Trash2, UserPlus, Users } from "lucide-react";
 import UserSearchSelect from "../components/UserSearchSelect";
+import { useI18n } from "../i18n";
 import {
   adminApi,
   type DeviceGroupItem,
@@ -10,6 +11,7 @@ import {
 import { useAuthStore } from "../store/auth";
 
 export default function GroupsView() {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const user = useAuthStore((s) => s.user);
   const userId = user?.id ?? "anon";
@@ -182,8 +184,7 @@ export default function GroupsView() {
   if (!canRead) {
     return (
       <div className="cinder-surface mx-auto max-w-2xl rounded-xl p-8 text-center text-sm text-rose-500">
-        Administrator or operator privileges are required to view groups and
-        ACLs.
+        {t("groups.noPermission")}
       </div>
     );
   }
@@ -200,17 +201,22 @@ export default function GroupsView() {
     createDgMut.mutate();
   };
 
+  const roleLabel = (r: string) => {
+    if (r === "admin") return t("common.roleAdmin");
+    if (r === "operator") return t("common.roleOperator");
+    return t("common.roleUser");
+  };
+
   return (
     <div className="mx-auto max-w-6xl space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">
-            Groups &amp; Device ACLs
+            {t("groups.title")}
           </h1>
           <p className="cinder-muted text-xs">
-            Organize users into groups and assign explicit ro / rw / full device
-            group permissions
-            {!isAdmin && " (Read-Only for Operators)"}
+            {t("groups.subtitle")}
+            {!isAdmin && t("groups.readOnlyOps")}
           </p>
         </div>
 
@@ -225,7 +231,9 @@ export default function GroupsView() {
             }`}
           >
             <Users className="h-3.5 w-3.5" />
-            User Groups ({userGroupsQuery.data?.total ?? 0})
+            {t("groups.userGroupsTab", {
+              count: userGroupsQuery.data?.total ?? 0,
+            })}
           </button>
           <button
             type="button"
@@ -237,7 +245,9 @@ export default function GroupsView() {
             }`}
           >
             <Layers className="h-3.5 w-3.5" />
-            Device Groups &amp; ACLs ({deviceGroupsQuery.data?.total ?? 0})
+            {t("groups.deviceGroupsTab", {
+              count: deviceGroupsQuery.data?.total ?? 0,
+            })}
           </button>
         </div>
       </div>
@@ -251,20 +261,22 @@ export default function GroupsView() {
                 onSubmit={handleCreateUg}
                 className="cinder-surface space-y-2.5 rounded-xl p-4"
               >
-                <h2 className="text-xs font-semibold">New User Group</h2>
+                <h2 className="text-xs font-semibold">
+                  {t("groups.newUserGroup")}
+                </h2>
                 <input
                   type="text"
                   required
                   value={newUgName}
                   onChange={(e) => setNewUgName(e.target.value)}
-                  placeholder="Group name (e.g. SRE On-Call)"
+                  placeholder={t("groups.ugNamePlaceholder")}
                   className="cinder-elevated w-full rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
                 />
                 <input
                   type="text"
                   value={newUgNote}
                   onChange={(e) => setNewUgNote(e.target.value)}
-                  placeholder="Optional note"
+                  placeholder={t("ab.optionalNotePlaceholder")}
                   className="cinder-elevated w-full rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
                 />
                 {createUgMut.isError && (
@@ -278,22 +290,22 @@ export default function GroupsView() {
                   className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  Create User Group
+                  {t("groups.createUserGroup")}
                 </button>
               </form>
             )}
 
             <div className="cinder-surface overflow-hidden rounded-xl">
               <div className="cinder-border border-b px-4 py-2.5 text-xs font-semibold">
-                User Groups
+                {t("groups.userGroupsTitle")}
               </div>
               {userGroupsQuery.isLoading ? (
                 <div className="cinder-muted p-6 text-center text-xs">
-                  Loading...
+                  {t("common.loading")}
                 </div>
               ) : (userGroupsQuery.data?.data ?? []).length === 0 ? (
                 <div className="cinder-muted p-6 text-center text-xs">
-                  No user groups yet.
+                  {t("groups.noUserGroups")}
                 </div>
               ) : (
                 <div className="divide-y divide-[var(--border-hairline)]">
@@ -317,7 +329,7 @@ export default function GroupsView() {
                         )}
                       </div>
                       <span className="cinder-elevated ml-2 shrink-0 rounded-full px-2 py-0.5 text-[11px]">
-                        {g.member_count} members
+                        {t("groups.membersCount", { count: g.member_count })}
                       </span>
                     </button>
                   ))}
@@ -330,7 +342,7 @@ export default function GroupsView() {
           <div className="lg:col-span-2">
             {!activeUg ? (
               <div className="cinder-surface cinder-muted rounded-xl p-10 text-center text-xs">
-                Select or create a user group to manage its members.
+                {t("groups.selectUgPrompt")}
               </div>
             ) : (
               <div className="cinder-surface space-y-4 rounded-xl p-5">
@@ -338,7 +350,7 @@ export default function GroupsView() {
                   <div>
                     <h2 className="text-base font-semibold">{activeUg.name}</h2>
                     <p className="cinder-muted text-xs">
-                      {activeUg.note || "No description"}
+                      {activeUg.note || t("groups.noDescription")}
                     </p>
                   </div>
                   {isAdmin && (
@@ -348,7 +360,9 @@ export default function GroupsView() {
                       onClick={() => {
                         if (
                           window.confirm(
-                            `Delete user group "${activeUg.name}" and its polymorphic ACL/AB rules?`,
+                            t("groups.confirmDeleteUg", {
+                              name: activeUg.name,
+                            }),
                           )
                         ) {
                           deleteUgMut.mutate(activeUg.id);
@@ -357,7 +371,7 @@ export default function GroupsView() {
                       className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      Delete Group
+                      {t("groups.deleteGroup")}
                     </button>
                   )}
                 </div>
@@ -378,7 +392,7 @@ export default function GroupsView() {
                     <UserSearchSelect
                       value={addMemberUserId}
                       onChange={setAddMemberUserId}
-                      emptyOptionLabel="Select a user to add..."
+                      emptyOptionLabel={t("groups.selectUserToAdd")}
                       showRole
                       className="min-w-60 flex-1"
                     />
@@ -388,7 +402,7 @@ export default function GroupsView() {
                       className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
                     >
                       <UserPlus className="h-3.5 w-3.5" />
-                      Add Member
+                      {t("groups.addMember")}
                     </button>
                   </form>
                 )}
@@ -396,22 +410,28 @@ export default function GroupsView() {
                 <div className="cinder-border overflow-hidden rounded-lg border">
                   {membersQuery.isLoading ? (
                     <div className="cinder-muted p-6 text-center text-xs">
-                      Loading members...
+                      {t("groups.loadingMembers")}
                     </div>
                   ) : (membersQuery.data?.data ?? []).length === 0 ? (
                     <div className="cinder-muted p-6 text-center text-xs">
-                      No members in this user group yet.
+                      {t("groups.noMembers")}
                     </div>
                   ) : (
                     <table className="w-full text-left text-xs">
                       <thead className="cinder-elevated cinder-muted">
                         <tr>
-                          <th className="px-4 py-2 font-medium">Username</th>
-                          <th className="px-4 py-2 font-medium">Role</th>
-                          <th className="px-4 py-2 font-medium">Status</th>
+                          <th className="px-4 py-2 font-medium">
+                            {t("groups.colUsername")}
+                          </th>
+                          <th className="px-4 py-2 font-medium">
+                            {t("groups.colRole")}
+                          </th>
+                          <th className="px-4 py-2 font-medium">
+                            {t("common.status")}
+                          </th>
                           {isAdmin && (
                             <th className="px-4 py-2 text-right font-medium">
-                              Actions
+                              {t("common.actions")}
                             </th>
                           )}
                         </tr>
@@ -427,9 +447,13 @@ export default function GroupsView() {
                                 </span>
                               )}
                             </td>
-                            <td className="px-4 py-2.5 uppercase">{m.role}</td>
+                            <td className="px-4 py-2.5 uppercase">
+                              {roleLabel(m.role)}
+                            </td>
                             <td className="px-4 py-2.5">
-                              {m.is_active ? "Active" : "Disabled"}
+                              {m.is_active
+                                ? t("common.active")
+                                : t("common.disabled")}
                             </td>
                             {isAdmin && (
                               <td className="px-4 py-2.5 text-right">
@@ -444,7 +468,7 @@ export default function GroupsView() {
                                   }
                                   className="cinder-muted rounded px-2 py-1 hover:bg-rose-500/10 hover:text-rose-500"
                                 >
-                                  Remove
+                                  {t("common.remove")}
                                 </button>
                               </td>
                             )}
@@ -467,20 +491,22 @@ export default function GroupsView() {
                 onSubmit={handleCreateDg}
                 className="cinder-surface space-y-2.5 rounded-xl p-4"
               >
-                <h2 className="text-xs font-semibold">New Device Group</h2>
+                <h2 className="text-xs font-semibold">
+                  {t("groups.newDeviceGroup")}
+                </h2>
                 <input
                   type="text"
                   required
                   value={newDgName}
                   onChange={(e) => setNewDgName(e.target.value)}
-                  placeholder="Group name (e.g. Production Linux)"
+                  placeholder={t("groups.dgNamePlaceholder")}
                   className="cinder-elevated w-full rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
                 />
                 <input
                   type="text"
                   value={newDgNote}
                   onChange={(e) => setNewDgNote(e.target.value)}
-                  placeholder="Optional note"
+                  placeholder={t("ab.optionalNotePlaceholder")}
                   className="cinder-elevated w-full rounded-lg px-3 py-1.5 text-xs outline-none focus:border-amber-500"
                 />
                 {createDgMut.isError && (
@@ -494,22 +520,22 @@ export default function GroupsView() {
                   className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  Create Device Group
+                  {t("groups.createDeviceGroup")}
                 </button>
               </form>
             )}
 
             <div className="cinder-surface overflow-hidden rounded-xl">
               <div className="cinder-border border-b px-4 py-2.5 text-xs font-semibold">
-                Device Groups
+                {t("groups.deviceGroupsTitle")}
               </div>
               {deviceGroupsQuery.isLoading ? (
                 <div className="cinder-muted p-6 text-center text-xs">
-                  Loading...
+                  {t("common.loading")}
                 </div>
               ) : (deviceGroupsQuery.data?.data ?? []).length === 0 ? (
                 <div className="cinder-muted p-6 text-center text-xs">
-                  No device groups yet.
+                  {t("groups.noDeviceGroups")}
                 </div>
               ) : (
                 <div className="divide-y divide-[var(--border-hairline)]">
@@ -527,7 +553,10 @@ export default function GroupsView() {
                       <div className="min-w-0">
                         <div className="truncate font-semibold">{g.name}</div>
                         <div className="cinder-muted text-[11px]">
-                          {g.device_count} devices · {g.acl_count} ACLs
+                          {t("groups.dgSummary", {
+                            devices: g.device_count,
+                            acls: g.acl_count,
+                          })}
                         </div>
                       </div>
                     </button>
@@ -541,7 +570,7 @@ export default function GroupsView() {
           <div className="lg:col-span-2">
             {!activeDg ? (
               <div className="cinder-surface cinder-muted rounded-xl p-10 text-center text-xs">
-                Select or create a device group to configure ACL rules.
+                {t("groups.selectDgPrompt")}
               </div>
             ) : (
               <div className="cinder-surface space-y-4 rounded-xl p-5">
@@ -549,8 +578,10 @@ export default function GroupsView() {
                   <div>
                     <h2 className="text-base font-semibold">{activeDg.name}</h2>
                     <p className="cinder-muted text-xs">
-                      {activeDg.note || "No description"} ·{" "}
-                      {activeDg.device_count} assigned devices
+                      {activeDg.note || t("groups.noDescription")} ·{" "}
+                      {t("groups.assignedDevices", {
+                        count: activeDg.device_count,
+                      })}
                     </p>
                   </div>
                   {isAdmin && (
@@ -560,7 +591,9 @@ export default function GroupsView() {
                       onClick={() => {
                         if (
                           window.confirm(
-                            `Delete device group "${activeDg.name}"? Assigned devices will be ungrouped.`,
+                            t("groups.confirmDeleteDg", {
+                              name: activeDg.name,
+                            }),
                           )
                         ) {
                           deleteDgMut.mutate(activeDg.id);
@@ -569,7 +602,7 @@ export default function GroupsView() {
                       className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      Delete Group
+                      {t("groups.deleteGroup")}
                     </button>
                   )}
                 </div>
@@ -594,14 +627,14 @@ export default function GroupsView() {
                       }}
                       className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
                     >
-                      <option value="user_group">User Group</option>
-                      <option value="user">Direct User</option>
+                      <option value="user_group">{t("ab.userGroup")}</option>
+                      <option value="user">{t("ab.directUser")}</option>
                     </select>
                     {aclPrincipalType === "user" ? (
                       <UserSearchSelect
                         value={aclPrincipalId}
                         onChange={setAclPrincipalId}
-                        emptyOptionLabel="Select user..."
+                        emptyOptionLabel={t("ab.selectUser")}
                       />
                     ) : (
                       <select
@@ -609,7 +642,7 @@ export default function GroupsView() {
                         onChange={(e) => setAclPrincipalId(e.target.value)}
                         className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
                       >
-                        <option value="">Select user group...</option>
+                        <option value="">{t("ab.selectUserGroup")}</option>
                         {(userGroupsQuery.data?.data ?? []).map((ug) => (
                           <option key={ug.id} value={ug.id}>
                             {ug.name}
@@ -626,9 +659,9 @@ export default function GroupsView() {
                       }
                       className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
                     >
-                      <option value="ro">ro (Read-Only)</option>
-                      <option value="rw">rw (Alias / Note)</option>
-                      <option value="full">full (Alias / Note / Approve)</option>
+                      <option value="ro">{t("groups.aclRo")}</option>
+                      <option value="rw">{t("groups.aclRw")}</option>
+                      <option value="full">{t("groups.aclFull")}</option>
                     </select>
                     <button
                       type="submit"
@@ -636,7 +669,7 @@ export default function GroupsView() {
                       className="inline-flex items-center justify-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
                     >
                       <Shield className="h-3.5 w-3.5" />
-                      Save ACL
+                      {t("groups.saveAcl")}
                     </button>
                   </form>
                 )}
@@ -650,22 +683,28 @@ export default function GroupsView() {
                 <div className="cinder-border overflow-hidden rounded-lg border">
                   {aclsQuery.isLoading ? (
                     <div className="cinder-muted p-6 text-center text-xs">
-                      Loading ACLs...
+                      {t("groups.loadingAcls")}
                     </div>
                   ) : (aclsQuery.data?.data ?? []).length === 0 ? (
                     <div className="cinder-muted p-6 text-center text-xs">
-                      No ACL rules configured for this device group.
+                      {t("groups.noAcls")}
                     </div>
                   ) : (
                     <table className="w-full text-left text-xs">
                       <thead className="cinder-elevated cinder-muted">
                         <tr>
-                          <th className="px-4 py-2 font-medium">Type</th>
-                          <th className="px-4 py-2 font-medium">Principal</th>
-                          <th className="px-4 py-2 font-medium">Permission</th>
+                          <th className="px-4 py-2 font-medium">
+                            {t("groups.colType")}
+                          </th>
+                          <th className="px-4 py-2 font-medium">
+                            {t("groups.colPrincipal")}
+                          </th>
+                          <th className="px-4 py-2 font-medium">
+                            {t("groups.colPermission")}
+                          </th>
                           {isAdmin && (
                             <th className="px-4 py-2 text-right font-medium">
-                              Actions
+                              {t("common.actions")}
                             </th>
                           )}
                         </tr>
@@ -675,8 +714,8 @@ export default function GroupsView() {
                           <tr key={acl.id}>
                             <td className="cinder-muted px-4 py-2.5">
                               {acl.principal_type === "user"
-                                ? "User"
-                                : "User Group"}
+                                ? t("common.roleUser")
+                                : t("ab.userGroup")}
                             </td>
                             <td className="px-4 py-2.5 font-medium">
                               {acl.principal_name || acl.principal_id}
@@ -699,7 +738,7 @@ export default function GroupsView() {
                                   }
                                   className="cinder-muted rounded px-2 py-1 hover:bg-rose-500/10 hover:text-rose-500"
                                 >
-                                  Revoke
+                                  {t("groups.revoke")}
                                 </button>
                               </td>
                             )}

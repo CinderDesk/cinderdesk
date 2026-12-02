@@ -13,6 +13,7 @@ import {
   Terminal,
   Users,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import { useAuthStore } from "../store/auth";
 
 interface CommandItem {
@@ -37,6 +38,7 @@ export function CommandPalette({
   const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const { t } = useI18n();
   const user = useAuthStore((s) => s.user);
   const theme = useAuthStore((s) => s.theme);
   const toggleTheme = useAuthStore((s) => s.toggleTheme);
@@ -44,8 +46,8 @@ export function CommandPalette({
   const items: CommandItem[] = [
     {
       id: "fleet",
-      label: "Go to Fleet Devices",
-      hint: "View live devices & status",
+      label: t("palette.fleet"),
+      hint: t("palette.fleetHint"),
       icon: Monitor,
       action: () => navigate("/devices"),
     },
@@ -53,15 +55,15 @@ export function CommandPalette({
       ? [
           {
             id: "sessions",
-            label: "Go to Active Relay Sessions",
-            hint: "Monitor & kick live relayed sessions",
+            label: t("palette.sessions"),
+            hint: t("palette.sessionsHint"),
             icon: Activity,
             action: () => navigate("/sessions"),
           },
           {
             id: "audits",
-            label: "Go to Audit Logs",
-            hint: "Search & export connection, file, and security audits",
+            label: t("palette.audits"),
+            hint: t("palette.auditsHint"),
             icon: FileSearch,
             action: () => navigate("/audits"),
           },
@@ -69,8 +71,8 @@ export function CommandPalette({
       : []),
     {
       id: "ab",
-      label: "Go to Address Books",
-      hint: "Personal & shared address books, peers & tags",
+      label: t("palette.addressBook"),
+      hint: t("palette.addressBookHint"),
       icon: BookUser,
       action: () => navigate("/address-book"),
     },
@@ -78,8 +80,8 @@ export function CommandPalette({
       ? [
           {
             id: "groups",
-            label: "Go to Groups & Device ACLs",
-            hint: "User groups, device groups & ACL permissions",
+            label: t("palette.groups"),
+            hint: t("palette.groupsHint"),
             icon: Layers,
             action: () => navigate("/groups"),
           },
@@ -89,15 +91,15 @@ export function CommandPalette({
       ? [
           {
             id: "users",
-            label: "Go to Users",
-            hint: "Create & manage accounts",
+            label: t("palette.users"),
+            hint: t("palette.usersHint"),
             icon: Users,
             action: () => navigate("/users"),
           },
           {
             id: "settings",
-            label: "Go to System Settings",
-            hint: "Admission, retention, password policy & OIDC SSO",
+            label: t("palette.settings"),
+            hint: t("palette.settingsHint"),
             icon: Settings,
             action: () => navigate("/settings"),
           },
@@ -105,22 +107,22 @@ export function CommandPalette({
       : []),
     {
       id: "account",
-      label: "Go to Account & Security",
-      hint: "Change password & review account info",
+      label: t("palette.account"),
+      hint: t("palette.accountHint"),
       icon: KeyRound,
       action: () => navigate("/account"),
     },
     {
       id: "setup",
-      label: "Go to Setup Guide & Activity",
-      hint: "ID/Relay key, sessions & audits",
+      label: t("palette.setup"),
+      hint: t("palette.setupHint"),
       icon: Terminal,
       action: () => navigate("/setup"),
     },
     {
       id: "theme",
-      label: `Switch to ${theme === "dark" ? "Light" : "Dark"} Theme`,
-      hint: "Toggle console appearance",
+      label: theme === "dark" ? t("palette.switchToLight") : t("palette.switchToDark"),
+      hint: t("palette.themeHint"),
       icon: theme === "dark" ? Sun : Moon,
       action: () => toggleTheme(),
     },
@@ -198,7 +200,7 @@ export function CommandPalette({
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-24 backdrop-blur-xs"
       role="dialog"
       aria-modal="true"
-      aria-label="Command Palette"
+      aria-label={t("palette.title")}
       onClick={onClose}
     >
       <div
@@ -229,7 +231,7 @@ export function CommandPalette({
                 onClose();
               }
             }}
-            placeholder="Jump to view or run action..."
+            placeholder={t("palette.placeholder")}
             className="w-full bg-transparent text-sm outline-none"
           />
           <kbd className="cinder-elevated cinder-muted rounded px-1.5 py-0.5 text-[11px]">
@@ -239,7 +241,7 @@ export function CommandPalette({
         <div className="max-h-72 overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
             <p className="cinder-muted px-3 py-6 text-center text-sm">
-              No matching commands
+              {t("palette.empty")}
             </p>
           ) : (
             filtered.map((item, idx) => {

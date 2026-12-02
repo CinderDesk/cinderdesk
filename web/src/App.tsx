@@ -1,6 +1,7 @@
 import { Suspense, lazy, startTransition, useCallback, useEffect, useState } from "react";
 import { Layout } from "./components/Layout";
 import { useEventStream } from "./hooks/useEventStream";
+import { useI18n } from "./i18n";
 import { refreshSession } from "./lib/api";
 import { safeDecodeUriComponent } from "./lib/route";
 import { useAuthStore } from "./store/auth";
@@ -19,12 +20,16 @@ const SettingsView = lazy(() => import("./views/SettingsView"));
 const WebClientView = lazy(() => import("./webclient/WebClientView"));
 
 function RouteSpinner() {
+  const { t } = useI18n();
   return (
-    <div className="cinder-muted py-16 text-center text-sm">Loading view...</div>
+    <div className="cinder-muted py-16 text-center text-sm">
+      {t("common.loadingView")}
+    </div>
   );
 }
 
 export function App() {
+  const { t } = useI18n();
   const [path, setPath] = useState<string>(() => window.location.pathname || "/");
   const accessToken = useAuthStore((s) => s.accessToken);
   const userId = useAuthStore((s) => s.user?.id ?? null);
@@ -57,7 +62,7 @@ export function App() {
   if (!bootstrapped) {
     return (
       <div className="cinder-muted flex min-h-screen items-center justify-center text-sm">
-        Connecting to CinderDesk...
+        {t("common.connectingToServer")}
       </div>
     );
   }

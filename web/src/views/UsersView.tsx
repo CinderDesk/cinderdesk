@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import OidcProvidersPanel from "../components/OidcProvidersPanel";
 import { PasswordStrengthMeter } from "../components/PasswordStrengthMeter";
+import { useI18n } from "../i18n";
 import { ApiError, adminApi } from "../lib/api";
 import { formatRelativeTime } from "../lib/format";
 import {
@@ -28,6 +29,7 @@ import { type AdminUser, useAuthStore } from "../store/auth";
 const USERS_PAGE_SIZE = 100;
 
 export default function UsersView() {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const currentUser = useAuthStore((s) => s.user);
   const userId = currentUser?.id ?? "anon";
@@ -135,9 +137,7 @@ export default function UsersView() {
       void queryClient.invalidateQueries({ queryKey: ["users", userId] });
     },
     onError: (err) => {
-      setFormError(
-        err instanceof ApiError ? err.message : "Failed to create user",
-      );
+      setFormError(err instanceof ApiError ? err.message : t("users.errCreate"));
     },
   });
 
@@ -181,9 +181,7 @@ export default function UsersView() {
       void queryClient.invalidateQueries({ queryKey: ["users", userId] });
     },
     onError: (err) => {
-      setResetError(
-        err instanceof ApiError ? err.message : "Failed to reset password",
-      );
+      setResetError(err instanceof ApiError ? err.message : t("users.errReset"));
     },
   });
 
@@ -205,8 +203,8 @@ export default function UsersView() {
       setPolicyMessage({
         kind: "ok",
         text: reconciled.dirty
-          ? "Password policy saved. Additional unsaved edits remain pending."
-          : "Password policy saved. New long-term passwords will be validated immediately.",
+          ? t("users.policySavedMoreEdits")
+          : t("users.policySaved"),
       });
       void queryClient.invalidateQueries({ queryKey: ["settings", userId] });
       void queryClient.invalidateQueries({
@@ -217,9 +215,7 @@ export default function UsersView() {
       setPolicyMessage({
         kind: "err",
         text:
-          err instanceof ApiError
-            ? err.message
-            : "Failed to save password policy",
+          err instanceof ApiError ? err.message : t("users.errSavePolicy"),
       });
     },
   });
@@ -241,7 +237,7 @@ export default function UsersView() {
   if (currentUser?.role !== "admin") {
     return (
       <div className="cinder-surface mx-auto max-w-3xl rounded-xl p-10 text-center text-sm text-rose-500">
-        Administrator privileges are required to manage users.
+        {t("users.noPermission")}
       </div>
     );
   }
@@ -259,7 +255,7 @@ export default function UsersView() {
     e.preventDefault();
     setFormError(null);
     if (!username.trim() || !password) {
-      setFormError("Username and password are required.");
+      setFormError(t("users.errRequired"));
       return;
     }
     // R08: PasswordStrengthMeter provides advisory pre-check; the Rust backend is authoritative
@@ -282,7 +278,7 @@ export default function UsersView() {
     if (!resetTarget) return;
     setResetError(null);
     if (resetMode === "custom" && !resetCustomPassword) {
-      setResetError("Please enter a new password.");
+      setResetError(t("users.errEnterNewPw"));
       return;
     }
     resetPasswordMut.mutate({
@@ -294,13 +290,19 @@ export default function UsersView() {
     });
   };
 
+  const roleLabel = (r: "admin" | "operator" | "user") => {
+    if (r === "admin") return t("common.roleAdmin");
+    if (r === "operator") return t("common.roleOperator");
+    return t("common.roleUser");
+  };
+
   return (
     <div className="mx-auto max-w-5xl space-y-5">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">Users & Policy</h1>
-        <p className="cinder-muted text-xs">
-          Manage local accounts, RBAC roles, forced first-login password rotation, and server password policy
-        </p>
+        <h1 className="text-xl font-semibold tracking-tight">
+          {t("users.title")}
+        </h1>
+        <p className="cinder-muted text-xs">{t("users.subtitle")}</p>
       </div>
 
       {/* Create User Form */}
@@ -314,7 +316,7 @@ export default function UsersView() {
             required
             value={username}
             onChange={(e) => setUsername(e.target.value)}
-            placeholder="Username"
+            placeholder={t("users.usernamePlaceholder")}
             className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
           />
           <div className="cinder-elevated flex items-center gap-1 rounded-lg px-2 py-1 focus-within:border-amber-500">
@@ -325,20 +327,22 @@ export default function UsersView() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder={
-                mustChangePassword ? "Temp password (8+)" : "Password"
+                mustChangePassword
+                  ? t("users.tempPasswordPlaceholder")
+                  : t("users.passwordPlaceholder")
               }
               className="w-full min-w-0 bg-transparent px-1 py-1 text-xs outline-none"
             />
             <button
               type="button"
-              title="Generate 8-character unambiguous temporary password"
+              title={t("users.generateTempPwTitle")}
               onClick={() => {
                 setPassword(generateTemporaryPassword(username.trim()));
                 setMustChangePassword(true);
                 setShowCreatePassword(true);
               }}
               className="cinder-muted shrink-0 rounded p-1 hover:bg-amber-500/15 hover:text-amber-500"
-              aria-label="Generate temporary password"
+              aria-label={t("users.generateTempPwLabel")}
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
@@ -347,20 +351,20 @@ export default function UsersView() {
             type="text"
             value={displayName}
             onChange={(e) => setDisplayName(e.target.value)}
-            placeholder="Display Name"
+            placeholder={t("users.displayNamePlaceholder")}
             className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
           />
           <select
-            aria-label="User role"
+            aria-label={t("users.roleLabel")}
             value={role}
             onChange={(e) =>
               setRole(e.target.value as "admin" | "operator" | "user")
             }
             className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none"
           >
-            <option value="user">User</option>
-            <option value="operator">Operator</option>
-            <option value="admin">Admin</option>
+            <option value="user">{t("common.roleUser")}</option>
+            <option value="operator">{t("common.roleOperator")}</option>
+            <option value="admin">{t("common.roleAdmin")}</option>
           </select>
           <button
             type="submit"
@@ -368,7 +372,7 @@ export default function UsersView() {
             className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
           >
             <UserPlus className="h-3.5 w-3.5" />
-            Create User
+            {t("users.createUser")}
           </button>
         </div>
 
@@ -380,14 +384,16 @@ export default function UsersView() {
               onChange={(e) => setMustChangePassword(e.target.checked)}
               className="h-3.5 w-3.5 accent-amber-500"
             />
-            <span>Require password change on first login (recommended)</span>
+            <span>{t("users.requirePwChangeFirstLogin")}</span>
           </label>
           <button
             type="button"
             onClick={() => setShowCreatePassword((v) => !v)}
             className="cinder-muted text-[11px] hover:text-[var(--text-primary)]"
           >
-            {showCreatePassword ? "Hide password" : "Show password"}
+            {showCreatePassword
+              ? t("users.hidePassword")
+              : t("users.showPassword")}
           </button>
         </div>
 
@@ -405,12 +411,11 @@ export default function UsersView() {
         {createdBanner && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
             <div>
-              Created <span className="font-mono font-semibold">@{createdBanner.username}</span>{" "}
-              with initial password:{" "}
+              {t("users.createdPrefix", { username: createdBanner.username })}{" "}
               <code className="rounded bg-black/15 px-1.5 py-0.5 font-mono font-semibold dark:bg-white/10">
                 {createdBanner.password}
               </code>
-              {createdBanner.mustChange && " (must change on first login)"}
+              {createdBanner.mustChange && t("users.createdMustChange")}
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -423,13 +428,13 @@ export default function UsersView() {
                 ) : (
                   <Copy className="h-3 w-3" />
                 )}
-                {copiedSecret ? "Copied" : "Copy"}
+                {copiedSecret ? t("common.copied") : t("common.copy")}
               </button>
               <button
                 type="button"
                 onClick={() => setCreatedBanner(null)}
                 className="rounded p-1 hover:bg-black/10"
-                aria-label="Dismiss created user banner"
+                aria-label={t("users.dismissBanner")}
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -442,18 +447,28 @@ export default function UsersView() {
       <div className="cinder-surface overflow-hidden rounded-xl">
         {usersQuery.isLoading ? (
           <div className="cinder-muted p-10 text-center text-sm">
-            Loading users...
+            {t("users.loading")}
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="cinder-elevated cinder-muted">
                 <tr>
-                  <th className="px-4 py-2.5 font-medium">User</th>
-                  <th className="px-4 py-2.5 font-medium">Role</th>
-                  <th className="px-4 py-2.5 font-medium">Status</th>
-                  <th className="px-4 py-2.5 font-medium">Last Login</th>
-                  <th className="px-4 py-2.5 font-medium text-right">Actions</th>
+                  <th className="px-4 py-2.5 font-medium">
+                    {t("users.colUser")}
+                  </th>
+                  <th className="px-4 py-2.5 font-medium">
+                    {t("users.colRole")}
+                  </th>
+                  <th className="px-4 py-2.5 font-medium">
+                    {t("users.colStatus")}
+                  </th>
+                  <th className="px-4 py-2.5 font-medium">
+                    {t("users.colLastLogin")}
+                  </th>
+                  <th className="px-4 py-2.5 font-medium text-right">
+                    {t("common.actions")}
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -473,11 +488,13 @@ export default function UsersView() {
                         {isSelf ? (
                           <span className="cinder-elevated inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium uppercase">
                             <Shield className="h-3 w-3 text-amber-500" />
-                            {u.role}
+                            {roleLabel(u.role)}
                           </span>
                         ) : (
                           <select
-                            aria-label={`Role for ${u.username}`}
+                            aria-label={t("users.roleForUser", {
+                              username: u.username,
+                            })}
                             value={u.role}
                             disabled={updateUserMut.isPending}
                             onChange={(e) =>
@@ -493,9 +510,13 @@ export default function UsersView() {
                             }
                             className="cinder-elevated rounded px-2 py-1 text-[11px] font-medium uppercase outline-none"
                           >
-                            <option value="user">user</option>
-                            <option value="operator">operator</option>
-                            <option value="admin">admin</option>
+                            <option value="user">{t("common.roleUser")}</option>
+                            <option value="operator">
+                              {t("common.roleOperator")}
+                            </option>
+                            <option value="admin">
+                              {t("common.roleAdmin")}
+                            </option>
                           </select>
                         )}
                       </td>
@@ -508,11 +529,13 @@ export default function UsersView() {
                                 : "bg-rose-500/15 text-rose-600 dark:text-rose-300"
                             }`}
                           >
-                            {u.is_active ? "Active" : "Disabled"}
+                            {u.is_active
+                              ? t("common.active")
+                              : t("common.disabled")}
                           </span>
                           {u.must_change_password && (
                             <span className="inline-flex rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                              Password reset pending
+                              {t("users.pwResetPending")}
                             </span>
                           )}
                         </div>
@@ -529,7 +552,9 @@ export default function UsersView() {
                               onClick={() => {
                                 if (
                                   window.confirm(
-                                    `Reset 2FA for '${u.username}'? All active sessions for this user will be revoked.`,
+                                    t("users.confirmReset2fa", {
+                                      username: u.username,
+                                    }),
                                   )
                                 ) {
                                   reset2faMut.mutate(u.id);
@@ -538,7 +563,7 @@ export default function UsersView() {
                               className="cinder-elevated inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium hover:border-amber-500/50"
                             >
                               <Shield className="h-3 w-3 text-amber-500" />
-                              Reset 2FA
+                              {t("users.reset2fa")}
                             </button>
                           )}
                           {!isSelf && (
@@ -548,7 +573,7 @@ export default function UsersView() {
                               className="cinder-elevated inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium hover:border-amber-500/50"
                             >
                               <KeyRound className="h-3 w-3 text-amber-500" />
-                              Reset Password
+                              {t("users.resetPassword")}
                             </button>
                           )}
                           {!isSelf && (
@@ -562,7 +587,9 @@ export default function UsersView() {
                               }
                               className="cinder-elevated rounded px-2.5 py-1 text-[11px] font-medium hover:border-amber-500/50"
                             >
-                              {u.is_active ? "Disable" : "Enable"}
+                              {u.is_active
+                                ? t("common.disable")
+                                : t("common.enable")}
                             </button>
                           )}
                           {!isSelf && (
@@ -570,13 +597,19 @@ export default function UsersView() {
                               type="button"
                               onClick={() => {
                                 if (
-                                  window.confirm(`Delete user '${u.username}'?`)
+                                  window.confirm(
+                                    t("users.confirmDelete", {
+                                      username: u.username,
+                                    }),
+                                  )
                                 ) {
                                   deleteMut.mutate(u.id);
                                 }
                               }}
                               className="cinder-muted rounded p-1 hover:bg-rose-500/10 hover:text-rose-500"
-                              aria-label={`Delete ${u.username}`}
+                              aria-label={t("users.deleteUserLabel", {
+                                username: u.username,
+                              })}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -593,9 +626,11 @@ export default function UsersView() {
         {usersQuery.data && usersQuery.data.total > USERS_PAGE_SIZE && (
           <div className="cinder-border flex items-center justify-between border-t px-4 py-2.5 text-xs">
             <span className="cinder-muted">
-              Page {page} of{" "}
-              {Math.ceil(usersQuery.data.total / USERS_PAGE_SIZE)} (
-              {usersQuery.data.total} users)
+              {t("users.pageFooter", {
+                page,
+                totalPages: Math.ceil(usersQuery.data.total / USERS_PAGE_SIZE),
+                total: usersQuery.data.total,
+              })}
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -605,7 +640,7 @@ export default function UsersView() {
                 className="cinder-elevated inline-flex items-center gap-1 rounded-md px-2.5 py-1 disabled:opacity-40"
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
-                Prev
+                {t("common.prev")}
               </button>
               <button
                 type="button"
@@ -615,7 +650,7 @@ export default function UsersView() {
                 onClick={() => setPage((p) => p + 1)}
                 className="cinder-elevated inline-flex items-center gap-1 rounded-md px-2.5 py-1 disabled:opacity-40"
               >
-                Next
+                {t("common.next")}
                 <ChevronRight className="h-3.5 w-3.5" />
               </button>
             </div>
@@ -630,10 +665,10 @@ export default function UsersView() {
             <SlidersHorizontal className="h-4 w-4 text-amber-500" />
             <div>
               <h2 className="text-sm font-semibold">
-                Long-Term Password Policy
+                {t("users.policyTitle")}
               </h2>
               <p className="cinder-muted text-[11px]">
-                Applies to self-service password changes, forced first-login rotations, and non-temporary admin passwords
+                {t("users.policyDesc")}
               </p>
             </div>
           </div>
@@ -644,20 +679,18 @@ export default function UsersView() {
             role="alert"
             className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-600 dark:text-rose-300"
           >
-            <span>
-              Failed to load current password policy from server. Editing is disabled to prevent overwriting active settings.
-            </span>
+            <span>{t("users.policyLoadError")}</span>
             <button
               type="button"
               onClick={() => void settingsQuery.refetch()}
               className="cinder-elevated rounded-md px-2.5 py-1 text-[11px] font-medium"
             >
-              Retry
+              {t("common.retry")}
             </button>
           </div>
         ) : !settingsQuery.isSuccess || !policyDraft ? (
           <div className="cinder-muted py-4 text-xs">
-            Loading current password policy...
+            {t("users.policyLoading")}
           </div>
         ) : (
           <>
@@ -667,7 +700,7 @@ export default function UsersView() {
                   htmlFor="policy-min-length"
                   className="mb-1 block text-xs font-medium"
                 >
-                  Minimum Length (8–64)
+                  {t("users.minLengthLabel")}
                 </label>
                 <input
                   id="policy-min-length"
@@ -696,7 +729,7 @@ export default function UsersView() {
                   htmlFor="policy-min-classes"
                   className="mb-1 block text-xs font-medium"
                 >
-                  Minimum Character Classes (1–4)
+                  {t("users.minClassesLabel")}
                 </label>
                 <select
                   id="policy-min-classes"
@@ -715,10 +748,10 @@ export default function UsersView() {
                   }}
                   className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none"
                 >
-                  <option value={1}>1 class</option>
-                  <option value={2}>2 classes (Recommended)</option>
-                  <option value={3}>3 classes</option>
-                  <option value={4}>4 classes (Lower, Upper, Digit, Symbol)</option>
+                  <option value={1}>{t("users.class1")}</option>
+                  <option value={2}>{t("users.class2")}</option>
+                  <option value={3}>{t("users.class3")}</option>
+                  <option value={4}>{t("users.class4")}</option>
                 </select>
               </div>
             </div>
@@ -742,7 +775,7 @@ export default function UsersView() {
                   }}
                   className="h-3.5 w-3.5 accent-amber-500"
                 />
-                <span>Forbid username substring</span>
+                <span>{t("users.forbidUsername")}</span>
               </label>
 
               <label className="inline-flex cursor-pointer items-center gap-2">
@@ -763,7 +796,7 @@ export default function UsersView() {
                   }}
                   className="h-3.5 w-3.5 accent-amber-500"
                 />
-                <span>Reject common weak passwords</span>
+                <span>{t("users.rejectCommon")}</span>
               </label>
             </div>
 
@@ -787,7 +820,9 @@ export default function UsersView() {
                 onClick={() => savePolicyMut.mutate({ ...policyDraft })}
                 className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
               >
-                {savePolicyMut.isPending ? "Saving..." : "Save Policy"}
+                {savePolicyMut.isPending
+                  ? t("common.saving")
+                  : t("users.savePolicy")}
               </button>
             </div>
           </>
@@ -803,7 +838,9 @@ export default function UsersView() {
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
           role="dialog"
           aria-modal="true"
-          aria-label={`Reset password for ${resetTarget.username}`}
+          aria-label={t("users.resetDialogLabel", {
+            username: resetTarget.username,
+          })}
           onClick={() => setResetTarget(null)}
         >
           <div
@@ -812,7 +849,9 @@ export default function UsersView() {
           >
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-semibold">Reset Password</h3>
+                <h3 className="text-sm font-semibold">
+                  {t("users.resetPassword")}
+                </h3>
                 <p className="cinder-muted font-mono text-xs">
                   @{resetTarget.username}
                 </p>
@@ -821,7 +860,7 @@ export default function UsersView() {
                 type="button"
                 onClick={() => setResetTarget(null)}
                 className="cinder-muted rounded p-1 hover:text-[var(--text-primary)]"
-                aria-label="Close dialog"
+                aria-label={t("users.closeDialog")}
               >
                 <X className="h-4 w-4" />
               </button>
@@ -830,12 +869,12 @@ export default function UsersView() {
             {resetResult ? (
               <div className="space-y-4 text-xs">
                 <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-emerald-700 dark:text-emerald-300">
-                  <p className="font-semibold">Password reset complete</p>
+                  <p className="font-semibold">{t("users.resetComplete")}</p>
                   <p className="mt-1 opacity-90">
-                    All existing sessions for @{resetResult.username} were revoked.
-                    {resetResult.mustChange
-                      ? " They must set a new password on their next login."
-                      : ""}
+                    {t("users.resetRevokedDesc", {
+                      username: resetResult.username,
+                    })}
+                    {resetResult.mustChange ? t("users.resetMustChangeDesc") : ""}
                   </p>
                 </div>
 
@@ -843,7 +882,7 @@ export default function UsersView() {
                   <div className="cinder-elevated flex items-center justify-between gap-2 rounded-lg p-3">
                     <div>
                       <div className="cinder-muted text-[11px]">
-                        New Password (shown once)
+                        {t("users.newPasswordOnce")}
                       </div>
                       <code className="font-mono text-sm font-semibold">
                         {resetResult.temporaryPassword}
@@ -861,7 +900,7 @@ export default function UsersView() {
                       ) : (
                         <Copy className="h-3.5 w-3.5" />
                       )}
-                      {copiedSecret ? "Copied" : "Copy"}
+                      {copiedSecret ? t("common.copied") : t("common.copy")}
                     </button>
                   </div>
                 )}
@@ -872,7 +911,7 @@ export default function UsersView() {
                     onClick={() => setResetTarget(null)}
                     className="cinder-elevated rounded-lg px-4 py-2 text-xs font-medium"
                   >
-                    Done
+                    {t("common.done")}
                   </button>
                 </div>
               </div>
@@ -891,7 +930,7 @@ export default function UsersView() {
                         : "cinder-elevated"
                     }`}
                   >
-                    Generate temporary (8 chars)
+                    {t("users.generateTemp8")}
                   </button>
                   <button
                     type="button"
@@ -902,7 +941,7 @@ export default function UsersView() {
                         : "cinder-elevated"
                     }`}
                   >
-                    Set custom password
+                    {t("users.setCustomPw")}
                   </button>
                 </div>
 
@@ -913,7 +952,7 @@ export default function UsersView() {
                       required
                       value={resetCustomPassword}
                       onChange={(e) => setResetCustomPassword(e.target.value)}
-                      placeholder="Enter new password"
+                      placeholder={t("users.enterNewPw")}
                       className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
                     />
                     <PasswordStrengthMeter
@@ -940,10 +979,10 @@ export default function UsersView() {
                     className="h-3.5 w-3.5 accent-amber-500"
                   />
                   <span>
-                    Require password change on next login
+                    {t("users.requirePwChangeNext")}
                     {resetMode === "generate" && (
                       <span className="cinder-muted ml-1 text-[11px]">
-                        (required for generated temporary password)
+                        {t("users.requiredForGenerated")}
                       </span>
                     )}
                   </span>
@@ -964,7 +1003,7 @@ export default function UsersView() {
                     onClick={() => setResetTarget(null)}
                     className="cinder-elevated rounded-lg px-3 py-2 font-medium"
                   >
-                    Cancel
+                    {t("common.cancel")}
                   </button>
                   <button
                     type="submit"
@@ -975,8 +1014,8 @@ export default function UsersView() {
                     className="rounded-lg bg-amber-500 px-4 py-2 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
                   >
                     {resetPasswordMut.isPending
-                      ? "Resetting..."
-                      : "Reset Password"}
+                      ? t("users.resetting")
+                      : t("users.resetPassword")}
                   </button>
                 </div>
               </form>

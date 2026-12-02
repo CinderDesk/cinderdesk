@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useI18n } from "../i18n";
 import { adminApi } from "../lib/api";
 import { type AdminUser, useAuthStore } from "../store/auth";
 
@@ -33,12 +34,15 @@ export default function UserSearchSelect({
   value,
   selectedLabel,
   onChange,
-  placeholder = "Search users by username, name, or email...",
-  emptyOptionLabel = "Select a user...",
+  placeholder,
+  emptyOptionLabel,
   showRole = false,
   disabled = false,
   className = "",
 }: UserSearchSelectProps) {
+  const { t } = useI18n();
+  const resolvedPlaceholder = placeholder ?? t("userPicker.placeholder");
+  const resolvedEmptyOptionLabel = emptyOptionLabel ?? t("userPicker.empty");
   const authUserId = useAuthStore((s) => s.user?.id ?? "anon");
   const isAdmin = useAuthStore((s) => s.user?.role === "admin");
 
@@ -99,8 +103,8 @@ export default function UserSearchSelect({
           value={searchInput}
           disabled={disabled}
           onChange={(e) => setSearchInput(e.target.value)}
-          placeholder={placeholder}
-          aria-label={placeholder}
+          placeholder={resolvedPlaceholder}
+          aria-label={resolvedPlaceholder}
           className="cinder-elevated min-w-0 flex-1 rounded-lg px-2.5 py-1 text-xs outline-none focus:border-amber-500"
         />
         {total > PICKER_PAGE_SIZE && (
@@ -110,9 +114,9 @@ export default function UserSearchSelect({
               disabled={displayPage <= 1 || usersQuery.isFetching}
               onClick={() => setPage((p) => Math.max(1, Math.min(p, totalPages) - 1))}
               className="cinder-elevated rounded px-1.5 py-1 disabled:opacity-40"
-              aria-label="Previous user page"
+              aria-label={t("userPicker.prevPage")}
             >
-              Prev
+              {t("common.prev")}
             </button>
             <span className="cinder-muted font-mono">
               {displayPage}/{totalPages}
@@ -122,9 +126,9 @@ export default function UserSearchSelect({
               disabled={displayPage >= totalPages || usersQuery.isFetching}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
               className="cinder-elevated rounded px-1.5 py-1 disabled:opacity-40"
-              aria-label="Next user page"
+              aria-label={t("userPicker.nextPage")}
             >
-              Next
+              {t("common.next")}
             </button>
           </div>
         )}
@@ -147,7 +151,7 @@ export default function UserSearchSelect({
         }}
         className="cinder-elevated w-full rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
       >
-        <option value="">{emptyOptionLabel}</option>
+        <option value="">{resolvedEmptyOptionLabel}</option>
         {fallbackSelectedLabel && (
           <option value={value}>{fallbackSelectedLabel}</option>
         )}
@@ -160,12 +164,12 @@ export default function UserSearchSelect({
 
       {usersQuery.isError && (
         <p className="text-[11px] text-rose-500">
-          Failed to search users. Try again.
+          {t("userPicker.error")}
         </p>
       )}
       {total > PICKER_PAGE_SIZE && (
         <p className="cinder-muted text-[10px]">
-          Showing {items.length} of {total} matching users — type to filter.
+          {t("userPicker.showing", { shown: items.length, total })}
         </p>
       )}
     </div>

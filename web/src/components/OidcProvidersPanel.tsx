@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Globe, Pencil, Plus, Trash2, X } from "lucide-react";
+import { useI18n } from "../i18n";
 import {
   ApiError,
   type OidcProviderItem,
@@ -27,6 +28,7 @@ function formatTokenAuthMethod(
 }
 
 export default function OidcProvidersPanel() {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const userId = useAuthStore((s) => s.user?.id ?? "anon");
 
@@ -90,14 +92,12 @@ export default function OidcProvidersPanel() {
       setScopes("openid email profile");
       setAutoRegister(false);
       setError(null);
-      setStatusMsg(`OIDC provider "${res.provider.name}" created.`);
+      setStatusMsg(t("oidc.created", { name: res.provider.name }));
       void queryClient.invalidateQueries({ queryKey: ["oidc-providers", userId] });
     },
     onError: (err) => {
       setStatusMsg(null);
-      setError(
-        err instanceof ApiError ? err.message : "Failed to create OIDC provider",
-      );
+      setError(err instanceof ApiError ? err.message : t("oidc.errCreate"));
     },
   });
 
@@ -121,15 +121,13 @@ export default function OidcProvidersPanel() {
       setError(null);
       if (editingId === res.provider.id) {
         setEditingId(null);
-        setStatusMsg(`OIDC provider "${res.provider.name}" updated.`);
+        setStatusMsg(t("oidc.updated", { name: res.provider.name }));
       }
       void queryClient.invalidateQueries({ queryKey: ["oidc-providers", userId] });
     },
     onError: (err) => {
       setStatusMsg(null);
-      setError(
-        err instanceof ApiError ? err.message : "Failed to update OIDC provider",
-      );
+      setError(err instanceof ApiError ? err.message : t("oidc.errUpdate"));
     },
   });
 
@@ -137,13 +135,11 @@ export default function OidcProvidersPanel() {
     mutationFn: (id: string) => adminApi.deleteOidcProvider(id),
     onSuccess: () => {
       setError(null);
-      setStatusMsg("OIDC provider deleted and bound sessions revoked.");
+      setStatusMsg(t("oidc.deleted"));
       void queryClient.invalidateQueries({ queryKey: ["oidc-providers", userId] });
     },
     onError: (err) => {
-      setError(
-        err instanceof ApiError ? err.message : "Failed to delete OIDC provider",
-      );
+      setError(err instanceof ApiError ? err.message : t("oidc.errDelete"));
     },
   });
 
@@ -187,12 +183,8 @@ export default function OidcProvidersPanel() {
       <div className="flex items-center gap-2">
         <Globe className="h-4 w-4 text-amber-500" />
         <div>
-          <h2 className="text-sm font-semibold">OIDC Single Sign-On Providers</h2>
-          <p className="cinder-muted text-[11px]">
-            Configure OpenID Connect identity providers (PKCE S256). Issuer URL is
-            immutable after creation; disabling a provider immediately revokes all
-            sessions bound to it.
-          </p>
+          <h2 className="text-sm font-semibold">{t("oidc.title")}</h2>
+          <p className="cinder-muted text-[11px]">{t("oidc.desc")}</p>
         </div>
       </div>
 
@@ -205,7 +197,7 @@ export default function OidcProvidersPanel() {
           required
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="Provider name (e.g. Authentik, Okta)"
+          placeholder={t("oidc.namePlaceholder")}
           className="cinder-surface rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
         />
         <input
@@ -213,7 +205,7 @@ export default function OidcProvidersPanel() {
           required
           value={issuerUrl}
           onChange={(e) => setIssuerUrl(e.target.value)}
-          placeholder="Issuer URL (https://idp.example.com/...)"
+          placeholder={t("oidc.issuerPlaceholder")}
           className="cinder-surface rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
         />
         <input
@@ -221,38 +213,36 @@ export default function OidcProvidersPanel() {
           required
           value={clientId}
           onChange={(e) => setClientId(e.target.value)}
-          placeholder="Client ID"
+          placeholder={t("oidc.clientIdPlaceholder")}
           className="cinder-surface rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
         />
         <input
           type="password"
           value={clientSecret}
           onChange={(e) => setClientSecret(e.target.value)}
-          placeholder="Client Secret (optional for public PKCE clients)"
+          placeholder={t("oidc.clientSecretPlaceholder")}
           className="cinder-surface rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
         />
         <select
-          aria-label="Token endpoint authentication method"
+          aria-label={t("oidc.tokenAuthLabel")}
           value={tokenAuthMethod}
           onChange={(e) =>
             setTokenAuthMethod(e.target.value as AuthMethodOption)
           }
           className="cinder-surface rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
         >
-          <option value="">Token Auth: Auto (Discovery Default)</option>
+          <option value="">{t("oidc.tokenAuthAuto")}</option>
           <option value="client_secret_basic">
-            Token Auth: client_secret_basic (HTTP Basic)
+            {t("oidc.tokenAuthBasic")}
           </option>
-          <option value="client_secret_post">
-            Token Auth: client_secret_post (Form Body)
-          </option>
-          <option value="none">Token Auth: none (Public PKCE Client)</option>
+          <option value="client_secret_post">{t("oidc.tokenAuthPost")}</option>
+          <option value="none">{t("oidc.tokenAuthNone")}</option>
         </select>
         <input
           type="text"
           value={scopes}
           onChange={(e) => setScopes(e.target.value)}
-          placeholder="Scopes (default: openid email profile)"
+          placeholder={t("oidc.scopesPlaceholder")}
           className="cinder-surface rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
         />
         <div className="flex items-center justify-between gap-3 sm:col-span-2">
@@ -263,7 +253,7 @@ export default function OidcProvidersPanel() {
               onChange={(e) => setAutoRegister(e.target.checked)}
               className="h-3.5 w-3.5 accent-amber-500"
             />
-            <span>Auto-register new users (JIT)</span>
+            <span>{t("oidc.autoRegister")}</span>
           </label>
           <button
             type="submit"
@@ -271,7 +261,7 @@ export default function OidcProvidersPanel() {
             className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
-            {createMut.isPending ? "Validating..." : "Add Provider"}
+            {createMut.isPending ? t("oidc.validating") : t("oidc.addProvider")}
           </button>
         </div>
       </form>
@@ -300,13 +290,13 @@ export default function OidcProvidersPanel() {
         >
           <div className="flex items-center justify-between">
             <div className="text-xs font-semibold">
-              Edit OIDC Provider: {editingProvider.name}
+              {t("oidc.editTitle", { name: editingProvider.name })}
             </div>
             <button
               type="button"
               onClick={() => setEditingId(null)}
               className="cinder-muted rounded p-1 hover:text-[var(--text-primary)]"
-              aria-label="Cancel editing provider"
+              aria-label={t("oidc.cancelEdit")}
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -317,7 +307,7 @@ export default function OidcProvidersPanel() {
               required
               value={editName}
               onChange={(e) => setEditName(e.target.value)}
-              placeholder="Provider name"
+              placeholder={t("oidc.editNamePlaceholder")}
               className="cinder-surface rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
             />
             <input
@@ -325,37 +315,35 @@ export default function OidcProvidersPanel() {
               required
               value={editClientId}
               onChange={(e) => setEditClientId(e.target.value)}
-              placeholder="Client ID"
+              placeholder={t("oidc.clientIdPlaceholder")}
               className="cinder-surface rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
             />
             <select
-              aria-label="Edit token endpoint authentication method"
+              aria-label={t("oidc.editTokenAuthLabel")}
               value={editTokenAuthMethod}
               onChange={(e) =>
                 setEditTokenAuthMethod(e.target.value as AuthMethodOption)
               }
               className="cinder-surface rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
             >
-              <option value="">Token Auth: Auto (Discovery Default)</option>
+              <option value="">{t("oidc.tokenAuthAuto")}</option>
               <option value="client_secret_basic">
-                Token Auth: client_secret_basic (HTTP Basic)
+                {t("oidc.tokenAuthBasic")}
               </option>
               <option value="client_secret_post">
-                Token Auth: client_secret_post (Form Body)
+                {t("oidc.tokenAuthPost")}
               </option>
-              <option value="none">
-                Token Auth: none (Public PKCE Client)
-              </option>
+              <option value="none">{t("oidc.tokenAuthNone")}</option>
             </select>
             <input
               type="text"
               value={editScopes}
               onChange={(e) => setEditScopes(e.target.value)}
-              placeholder="Scopes (leave empty for default)"
+              placeholder={t("oidc.editScopesPlaceholder")}
               className="cinder-surface rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
             />
             <select
-              aria-label="Client secret update action"
+              aria-label={t("oidc.secretActionLabel")}
               value={editSecretMode}
               onChange={(e) =>
                 setEditSecretMode(
@@ -365,15 +353,14 @@ export default function OidcProvidersPanel() {
               className="cinder-surface rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
             >
               <option value="keep">
-                Client Secret: Keep existing (
-                {editingProvider.has_client_secret ? "configured" : "none"})
+                {t("oidc.secretKeep", {
+                  state: editingProvider.has_client_secret
+                    ? t("oidc.secretConfigured")
+                    : t("oidc.secretNone"),
+                })}
               </option>
-              <option value="replace">
-                Client Secret: Set / Rotate secret
-              </option>
-              <option value="clear">
-                Client Secret: Clear secret (public PKCE)
-              </option>
+              <option value="replace">{t("oidc.secretReplace")}</option>
+              <option value="clear">{t("oidc.secretClear")}</option>
             </select>
             {editSecretMode === "replace" && (
               <input
@@ -381,7 +368,7 @@ export default function OidcProvidersPanel() {
                 required
                 value={editClientSecret}
                 onChange={(e) => setEditClientSecret(e.target.value)}
-                placeholder="New client secret"
+                placeholder={t("oidc.newSecretPlaceholder")}
                 className="cinder-surface rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
               />
             )}
@@ -392,33 +379,35 @@ export default function OidcProvidersPanel() {
               onClick={() => setEditingId(null)}
               className="cinder-elevated rounded-lg px-3 py-1.5 text-xs font-medium"
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="submit"
               disabled={updateMut.isPending}
               className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
             >
-              {updateMut.isPending ? "Saving..." : "Save Changes"}
+              {updateMut.isPending
+                ? t("common.saving")
+                : t("common.saveChanges")}
             </button>
           </div>
         </form>
       )}
 
       {providers.length === 0 ? (
-        <p className="cinder-muted text-xs">No OIDC providers configured yet.</p>
+        <p className="cinder-muted text-xs">{t("oidc.empty")}</p>
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="cinder-border cinder-muted border-b text-[11px] uppercase">
               <tr>
-                <th className="py-2 pr-3">Provider</th>
-                <th className="py-2 pr-3">Issuer URL (immutable)</th>
-                <th className="py-2 pr-3">Client ID</th>
-                <th className="py-2 pr-3">Token Auth</th>
-                <th className="py-2 pr-3">JIT</th>
-                <th className="py-2 pr-3">Status</th>
-                <th className="py-2 text-right">Actions</th>
+                <th className="py-2 pr-3">{t("oidc.colProvider")}</th>
+                <th className="py-2 pr-3">{t("oidc.colIssuer")}</th>
+                <th className="py-2 pr-3">{t("oidc.colClientId")}</th>
+                <th className="py-2 pr-3">{t("oidc.colTokenAuth")}</th>
+                <th className="py-2 pr-3">{t("oidc.colJit")}</th>
+                <th className="py-2 pr-3">{t("common.status")}</th>
+                <th className="py-2 text-right">{t("common.actions")}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -434,7 +423,7 @@ export default function OidcProvidersPanel() {
                   <td className="cinder-muted py-2.5 pr-3 font-mono text-[11px]">
                     <span>{formatTokenAuthMethod(p.token_endpoint_auth_method)}</span>
                     <span className="ml-1 opacity-70">
-                      ({p.has_client_secret ? "secret" : "public"})
+                      ({p.has_client_secret ? t("oidc.secretTag") : t("oidc.publicTag")})
                     </span>
                   </td>
                   <td className="py-2.5 pr-3">
@@ -449,7 +438,7 @@ export default function OidcProvidersPanel() {
                       }
                       className="cinder-elevated rounded px-2 py-0.5 text-[11px] hover:border-amber-500/50"
                     >
-                      {p.auto_register ? "On" : "Off"}
+                      {p.auto_register ? t("common.on") : t("common.off")}
                     </button>
                   </td>
                   <td className="py-2.5 pr-3">
@@ -460,7 +449,7 @@ export default function OidcProvidersPanel() {
                           : "bg-slate-500/15 text-slate-500"
                       }`}
                     >
-                      {p.is_enabled ? "Enabled" : "Disabled"}
+                      {p.is_enabled ? t("common.enabled") : t("common.disabled")}
                     </span>
                   </td>
                   <td className="py-2.5 text-right">
@@ -470,10 +459,10 @@ export default function OidcProvidersPanel() {
                         disabled={updateMut.isPending}
                         onClick={() => startEdit(p)}
                         className="cinder-elevated inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium hover:border-amber-500/50"
-                        aria-label={`Edit ${p.name}`}
+                        aria-label={`${t("common.edit")} ${p.name}`}
                       >
                         <Pencil className="h-3 w-3" />
-                        Edit
+                        {t("common.edit")}
                       </button>
                       <button
                         type="button"
@@ -482,7 +471,7 @@ export default function OidcProvidersPanel() {
                           if (
                             !p.is_enabled ||
                             window.confirm(
-                              `Disable '${p.name}'? All sessions signed in via '${p.name}' will be revoked immediately.`,
+                              t("oidc.confirmDisable", { name: p.name }),
                             )
                           ) {
                             updateMut.mutate({
@@ -493,7 +482,7 @@ export default function OidcProvidersPanel() {
                         }}
                         className="cinder-elevated rounded px-2.5 py-1 text-[11px] font-medium hover:border-amber-500/50"
                       >
-                        {p.is_enabled ? "Disable" : "Enable"}
+                        {p.is_enabled ? t("common.disable") : t("common.enable")}
                       </button>
                       <button
                         type="button"
@@ -501,14 +490,14 @@ export default function OidcProvidersPanel() {
                         onClick={() => {
                           if (
                             window.confirm(
-                              `Delete OIDC provider '${p.name}'? Linked identities and active sessions for this provider will be permanently removed.`,
+                              t("oidc.confirmDelete", { name: p.name }),
                             )
                           ) {
                             deleteMut.mutate(p.id);
                           }
                         }}
                         className="cinder-muted rounded p-1 hover:bg-rose-500/10 hover:text-rose-500"
-                        aria-label={`Delete ${p.name}`}
+                        aria-label={`${t("common.delete")} ${p.name}`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

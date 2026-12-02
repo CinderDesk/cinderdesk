@@ -17,30 +17,32 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { type TranslationKey, useI18n } from "../i18n";
 import { adminApi } from "../lib/api";
 import { useAuthStore } from "../store/auth";
 import { usePresenceStore } from "../store/presence";
 import { CommandPalette } from "./CommandPalette";
+import { LanguageSelector } from "./LanguageSelector";
 import { StreamFreshnessPill } from "./StatusBadges";
 
 interface NavLink {
   path: string;
-  label: string;
+  labelKey: TranslationKey;
   icon: typeof Monitor;
   adminOnly?: boolean;
   opOrAdminOnly?: boolean;
 }
 
 const NAV_LINKS: NavLink[] = [
-  { path: "/devices", label: "Fleet", icon: Monitor },
-  { path: "/sessions", label: "Sessions", icon: Activity, opOrAdminOnly: true },
-  { path: "/audits", label: "Audit Logs", icon: FileSearch, opOrAdminOnly: true },
-  { path: "/address-book", label: "Address Book", icon: BookUser },
-  { path: "/groups", label: "Groups & ACLs", icon: Layers, opOrAdminOnly: true },
-  { path: "/users", label: "Users", icon: Users, adminOnly: true },
-  { path: "/settings", label: "Settings", icon: Settings, adminOnly: true },
-  { path: "/account", label: "Account", icon: KeyRound },
-  { path: "/setup", label: "Setup Guide", icon: Terminal },
+  { path: "/devices", labelKey: "nav.fleet", icon: Monitor },
+  { path: "/sessions", labelKey: "nav.sessions", icon: Activity, opOrAdminOnly: true },
+  { path: "/audits", labelKey: "nav.audits", icon: FileSearch, opOrAdminOnly: true },
+  { path: "/address-book", labelKey: "nav.addressBook", icon: BookUser },
+  { path: "/groups", labelKey: "nav.groups", icon: Layers, opOrAdminOnly: true },
+  { path: "/users", labelKey: "nav.users", icon: Users, adminOnly: true },
+  { path: "/settings", labelKey: "nav.settings", icon: Settings, adminOnly: true },
+  { path: "/account", labelKey: "nav.account", icon: KeyRound },
+  { path: "/setup", labelKey: "nav.setup", icon: Terminal },
 ];
 
 export function Layout({
@@ -52,6 +54,7 @@ export function Layout({
   navigate: (path: string) => void;
   children: ReactNode;
 }) {
+  const { t } = useI18n();
   const user = useAuthStore((s) => s.user);
   const theme = useAuthStore((s) => s.theme);
   const toggleTheme = useAuthStore((s) => s.toggleTheme);
@@ -89,10 +92,8 @@ export function Layout({
       const msg =
         err instanceof Error && err.message
           ? err.message
-          : "Network or server error";
-      setLogoutError(
-        `Server sign-out failed (${msg}). Your session cookie may still be active — please retry.`,
-      );
+          : t("common.networkError");
+      setLogoutError(t("nav.logoutFailed", { msg }));
     } finally {
       setLoggingOut(false);
     }
@@ -118,11 +119,11 @@ export function Layout({
             <div className="text-sm font-semibold tracking-tight">
               CinderDesk
             </div>
-            <div className="cinder-muted text-[11px]">Control Plane</div>
+            <div className="cinder-muted text-[11px]">{t("nav.controlPlane")}</div>
           </div>
         </div>
 
-        <nav className="flex-1 space-y-1 p-3" aria-label="Main navigation">
+        <nav className="flex-1 space-y-1 p-3" aria-label={t("nav.mainNavigation")}>
           {visibleLinks.map((item) => {
             const Icon = item.icon;
             const active =
@@ -141,7 +142,7 @@ export function Layout({
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
+                <span>{t(item.labelKey)}</span>
               </button>
             );
           })}
@@ -164,7 +165,7 @@ export function Layout({
             className="cinder-muted flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-60 dark:hover:text-rose-400"
           >
             <LogOut className="h-3.5 w-3.5" />
-            <span>{loggingOut ? "Signing out..." : "Sign out"}</span>
+            <span>{loggingOut ? t("nav.signingOut") : t("nav.signOut")}</span>
           </button>
         </div>
       </aside>
@@ -177,7 +178,7 @@ export function Layout({
               type="button"
               onClick={() => setMobileMenuOpen((v) => !v)}
               className="cinder-elevated rounded-lg p-1.5 md:hidden"
-              aria-label="Toggle navigation menu"
+              aria-label={t("nav.toggleMenu")}
             >
               {mobileMenuOpen ? (
                 <X className="h-4 w-4" />
@@ -195,7 +196,7 @@ export function Layout({
               className="cinder-elevated cinder-muted hidden items-center gap-2 rounded-lg px-3 py-1.5 text-xs hover:text-[var(--text-primary)] sm:flex"
             >
               <Command className="h-3.5 w-3.5" />
-              <span>Quick jump...</span>
+              <span>{t("nav.quickJump")}</span>
               <kbd className="cinder-surface rounded px-1.5 py-0.5 text-[10px]">
                 ⌘K
               </kbd>
@@ -204,15 +205,20 @@ export function Layout({
 
           <div className="flex items-center gap-2.5">
             <span className="cinder-muted hidden text-xs sm:inline">
-              {onlineCount} online
+              {t("nav.onlineCount", { count: onlineCount })}
             </span>
             <StreamFreshnessPill freshness={freshness} />
+            <LanguageSelector />
             <button
               type="button"
               onClick={toggleTheme}
               className="cinder-elevated rounded-lg p-1.5 transition-colors hover:border-amber-500/40"
-              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-              title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+              aria-label={
+                theme === "dark" ? t("nav.switchToLight") : t("nav.switchToDark")
+              }
+              title={
+                theme === "dark" ? t("nav.switchToLight") : t("nav.switchToDark")
+              }
             >
               {theme === "dark" ? (
                 <Sun className="h-4 w-4 text-amber-400" />
@@ -240,7 +246,7 @@ export function Layout({
                     className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium hover:bg-amber-500/10"
                   >
                     <Icon className="h-4 w-4" />
-                    {item.label}
+                    {t(item.labelKey)}
                   </button>
                 );
               })}
@@ -250,7 +256,7 @@ export function Layout({
                 className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium text-rose-500"
               >
                 <LogOut className="h-4 w-4" />
-                Sign out
+                {t("nav.signOut")}
               </button>
             </div>
           </div>
@@ -269,14 +275,14 @@ export function Layout({
                 onClick={() => void handleLogout()}
                 className="rounded-md bg-rose-600 px-2.5 py-1 font-medium text-white hover:bg-rose-500 disabled:opacity-60"
               >
-                Retry sign out
+                {t("nav.retrySignOut")}
               </button>
               <button
                 type="button"
                 onClick={() => setLogoutError(null)}
                 className="rounded-md px-2 py-1 hover:bg-rose-500/20"
               >
-                Dismiss
+                {t("common.dismiss")}
               </button>
             </div>
           </div>

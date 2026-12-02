@@ -43,10 +43,9 @@ import {
   formatLocalDateTime,
   formatLocalTime,
   formatObservedSignalingLabel,
-  formatSessionKindLabel,
-  formatTransportLabel,
 } from "../lib/connectionSessions";
 import { formatBytes, formatDurationMs } from "../lib/format";
+import { type TranslationKey, useI18n } from "../i18n";
 import { useAuthStore } from "../store/auth";
 
 type AuditTab = "connections" | "files" | "security";
@@ -60,11 +59,12 @@ function toUtcIso(localVal: string): string | undefined {
 }
 
 function StatusPill({ status }: { status: SessionStatus }) {
+  const { t } = useI18n();
   if (status === "active") {
     return (
       <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-        Active
+        {t("common.active")}
       </span>
     );
   }
@@ -72,48 +72,67 @@ function StatusPill({ status }: { status: SessionStatus }) {
     return (
       <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-300">
         <XCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
-        Failed
+        {t("common.failed")}
       </span>
     );
   }
   return (
     <span className="inline-flex items-center gap-1 rounded-full border border-slate-400/30 bg-slate-500/10 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300">
       <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-      Closed
+      {t("common.closed")}
     </span>
   );
 }
 
-function shortSessionKindLabel(kind: SessionKind): string {
+function shortSessionKindKey(kind: SessionKind): TranslationKey {
   switch (kind) {
     case "desktop":
-      return "Desktop";
+      return "audits.kindDesktop";
     case "file_transfer":
-      return "Files";
+      return "audits.kindFiles";
     case "port_forward":
-      return "Tunnel";
+      return "audits.kindTunnel";
     case "terminal":
-      return "Terminal";
+      return "audits.kindTerminal";
     case "camera":
-      return "Camera";
+      return "audits.kindCamera";
     default:
-      return "Other";
+      return "audits.kindOther";
   }
 }
 
-function shortFailureTag(reason: string | null): string | null {
+function shortFailureTagKey(reason: string | null): TranslationKey | null {
   if (!reason) return null;
   const low = reason.toLowerCase();
   if (low.includes("licence_key") || low.includes("key mismatch")) {
-    return "Key mismatch";
+    return "audits.failKeyMismatch";
   }
   if (low.includes("timed out") || low.includes("timeout")) {
-    return "Timed out";
+    return "audits.failTimedOut";
   }
   if (low.includes("denied") || low.includes("policy")) {
-    return "Denied";
+    return "audits.failDenied";
   }
-  return "Error";
+  return "audits.failError";
+}
+
+function transportLabelKey(mode: TransportMode): TranslationKey {
+  switch (mode) {
+    case "p2p":
+      return "audits.transportDirectP2P";
+    case "webrtc":
+      return "audits.transportWebrtc";
+    case "udp_direct":
+      return "audits.transportUdp";
+    case "tcp_direct":
+      return "audits.transportTcp";
+    case "lan_direct":
+      return "audits.transportLan";
+    case "relay":
+      return "audits.transportRelay";
+    default:
+      return "common.unknown";
+  }
 }
 
 function TransportBadge({
@@ -133,15 +152,18 @@ function TransportBadge({
   failureReason?: string | null;
   unattributedRelay?: boolean;
 }) {
+  const { t } = useI18n();
   if (status === "failed") {
-    const tag = shortFailureTag(failureReason ?? null);
+    const tagKey = shortFailureTagKey(failureReason ?? null);
     return (
       <span
         className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-300"
-        title={failureReason ?? "Connection failed"}
+        title={failureReason ?? t("audits.drawerConnFailed")}
       >
         <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-        <span>{tag ? `Failed · ${tag}` : "Failed"}</span>
+        <span>
+          {tagKey ? `${t("common.failed")} · ${t(tagKey)}` : t("common.failed")}
+        </span>
       </span>
     );
   }
@@ -154,42 +176,46 @@ function TransportBadge({
       return (
         <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
           <Zap className="h-3 w-3 shrink-0" aria-hidden="true" />
-          <span>Direct P2P</span>
+          <span>{t("audits.transportDirectP2P")}</span>
         </span>
       );
     case "webrtc":
       return (
         <span className="inline-flex items-center gap-1 rounded-md border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:text-violet-300">
           <Radio className="h-3 w-3 shrink-0" aria-hidden="true" />
-          <span>WebRTC Direct</span>
+          <span>{t("audits.transportWebrtc")}</span>
         </span>
       );
     case "udp_direct":
       return (
         <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
           <Zap className="h-3 w-3 shrink-0" aria-hidden="true" />
-          <span>UDP Direct</span>
+          <span>{t("audits.transportUdp")}</span>
         </span>
       );
     case "tcp_direct":
       return (
         <span className="inline-flex items-center gap-1 rounded-md border border-teal-500/30 bg-teal-500/10 px-2 py-0.5 text-[11px] font-medium text-teal-700 dark:text-teal-300">
           <Network className="h-3 w-3 shrink-0" aria-hidden="true" />
-          <span>TCP Direct</span>
+          <span>{t("audits.transportTcp")}</span>
         </span>
       );
     case "lan_direct":
       return (
         <span className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300">
           <Wifi className="h-3 w-3 shrink-0" aria-hidden="true" />
-          <span>LAN Direct</span>
+          <span>{t("audits.transportLan")}</span>
         </span>
       );
     case "relay":
       return (
         <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
           <Server className="h-3 w-3 shrink-0" aria-hidden="true" />
-          <span>{unattributedRelay ? "Relay (Unattributed)" : "Relay"}</span>
+          <span>
+            {unattributedRelay
+              ? t("audits.transportRelayUnattributed")
+              : t("audits.transportRelay")}
+          </span>
           {totalBytes != null && totalBytes > 0 && (
             <span className="opacity-80">· {formatBytes(totalBytes)}</span>
           )}
@@ -200,23 +226,27 @@ function TransportBadge({
         return (
           <span
             className="inline-flex items-center gap-1 rounded-md border border-dashed border-slate-400/50 bg-slate-500/10 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300"
-            title="Only server-side signaling was observed; actual data-plane transport is not client-confirmed."
+            title={t("audits.unknownSignalingTitle")}
           >
             <Activity className="h-3 w-3 shrink-0" aria-hidden="true" />
-            <span>Unknown · {formatObservedSignalingLabel(observedSignaling)}</span>
+            <span>
+              {t("common.unknown")} ·{" "}
+              {formatObservedSignalingLabel(observedSignaling)}
+            </span>
           </span>
         );
       }
       return (
         <span className="inline-flex items-center gap-1 rounded-md border border-slate-400/30 bg-slate-500/10 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300">
           <Activity className="h-3 w-3 shrink-0" aria-hidden="true" />
-          <span>{formatTransportLabel(mode)}</span>
+          <span>{t(transportLabelKey(mode))}</span>
         </span>
       );
   }
 }
 
 function SessionKindChip({ kind }: { kind: SessionKind }) {
+  const { t } = useI18n();
   const Icon =
     kind === "file_transfer"
       ? FolderSync
@@ -226,7 +256,7 @@ function SessionKindChip({ kind }: { kind: SessionKind }) {
   return (
     <span className="cinder-muted inline-flex items-center gap-1 text-[11px]">
       <Icon className="h-3 w-3 shrink-0" aria-hidden="true" />
-      <span>{formatSessionKindLabel(kind)}</span>
+      <span>{t(shortSessionKindKey(kind))}</span>
     </span>
   );
 }
@@ -238,6 +268,7 @@ function ConnectionDetailDrawer({
   session: ConnectionSessionRecord;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const [showRaw, setShowRaw] = useState(false);
 
   useEffect(() => {
@@ -258,7 +289,7 @@ function ConnectionDetailDrawer({
       className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-[1px]"
       role="dialog"
       aria-modal="true"
-      aria-label="Connection Session Details"
+      aria-label={t("audits.drawerTitle")}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -281,14 +312,17 @@ function ConnectionDetailDrawer({
               {session.recordOrigin === "unattributed_relay" ? (
                 <span className="cinder-muted inline-flex items-center gap-1 text-[11px]">
                   <Server className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  <span>Unattributed Relay Observation</span>
+                  <span>{t("audits.drawerUnattributedObs")}</span>
                 </span>
               ) : (
                 <SessionKindChip kind={session.sessionKind} />
               )}
             </div>
             <h2 className="truncate text-sm font-semibold">
-              {session.sourceHostname ?? session.sourcePeerId ?? session.sourceIp ?? "Caller"}{" "}
+              {session.sourceHostname ??
+                session.sourcePeerId ??
+                session.sourceIp ??
+                t("audits.caller")}{" "}
               <span className="cinder-muted font-normal">→</span>{" "}
               {session.targetHostname ?? session.targetPeerId}
             </h2>
@@ -300,7 +334,7 @@ function ConnectionDetailDrawer({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close connection details"
+            aria-label={t("audits.drawerClose")}
             className="cinder-elevated rounded-lg p-1.5 hover:border-amber-500/50"
           >
             <X className="h-4 w-4" />
@@ -314,7 +348,9 @@ function ConnectionDetailDrawer({
             <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-rose-700 dark:text-rose-300">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <div className="space-y-0.5">
-                <div className="font-semibold">Connection Failed</div>
+                <div className="font-semibold">
+                  {t("audits.drawerConnFailed")}
+                </div>
                 <div className="text-[11px] leading-relaxed">
                   {session.failureReason}
                 </div>
@@ -325,13 +361,17 @@ function ConnectionDetailDrawer({
           {/* Endpoint Topology */}
           <div className="cinder-elevated rounded-xl p-4">
             <div className="cinder-muted mb-2.5 text-[11px] font-medium uppercase tracking-wide">
-              Connection Path
+              {t("audits.drawerConnPath")}
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto_1fr] sm:items-center">
               <div className="cinder-surface rounded-lg p-3">
-                <div className="cinder-muted text-[10px] uppercase">Controller (Source)</div>
+                <div className="cinder-muted text-[10px] uppercase">
+                  {t("audits.drawerController")}
+                </div>
                 <div className="mt-0.5 truncate font-semibold">
-                  {session.sourceHostname ?? session.sourceName ?? "Unknown Host"}
+                  {session.sourceHostname ??
+                    session.sourceName ??
+                    t("audits.drawerUnknownHost")}
                 </div>
                 <div className="cinder-muted mt-0.5 font-mono text-[11px]">
                   ID: {session.sourcePeerId ?? "—"}
@@ -344,12 +384,14 @@ function ConnectionDetailDrawer({
               <div className="flex flex-col items-center justify-center gap-1 py-1 text-center">
                 <ArrowRight className="h-4 w-4 text-amber-500" />
                 <span className="cinder-muted text-[10px] font-medium">
-                  {formatTransportLabel(session.transportMode)}
+                  {t(transportLabelKey(session.transportMode))}
                 </span>
               </div>
 
               <div className="cinder-surface rounded-lg p-3">
-                <div className="cinder-muted text-[10px] uppercase">Controlled (Target)</div>
+                <div className="cinder-muted text-[10px] uppercase">
+                  {t("audits.drawerControlled")}
+                </div>
                 <div className="mt-0.5 truncate font-semibold">
                   {session.targetHostname ?? session.targetPeerId}
                 </div>
@@ -357,7 +399,7 @@ function ConnectionDetailDrawer({
                   ID: {session.targetPeerId}
                 </div>
                 <div className="cinder-muted text-[11px]">
-                  Platform: {session.targetPlatform ?? "—"}
+                  {t("audits.drawerPlatform")}: {session.targetPlatform ?? "—"}
                 </div>
               </div>
             </div>
@@ -369,7 +411,9 @@ function ConnectionDetailDrawer({
           {/* Timing & Traffic Summary */}
           <div className="grid grid-cols-2 gap-3">
             <div className="cinder-elevated rounded-lg p-3">
-              <div className="cinder-muted text-[10px] uppercase">Opened (Local)</div>
+              <div className="cinder-muted text-[10px] uppercase">
+                {t("audits.drawerOpenedLocal")}
+              </div>
               <div className="mt-1 font-mono font-medium">
                 {formatLocalDateTime(session.openedAt)}
               </div>
@@ -378,46 +422,62 @@ function ConnectionDetailDrawer({
               </div>
             </div>
             <div className="cinder-elevated rounded-lg p-3">
-              <div className="cinder-muted text-[10px] uppercase">Closed (Local)</div>
+              <div className="cinder-muted text-[10px] uppercase">
+                {t("audits.drawerClosedLocal")}
+              </div>
               <div className="mt-1 font-mono font-medium">
-                {session.closedAt ? formatLocalDateTime(session.closedAt) : "Still active"}
+                {session.closedAt
+                  ? formatLocalDateTime(session.closedAt)
+                  : t("audits.drawerStillActive")}
               </div>
               <div className="cinder-muted mt-0.5 font-mono text-[10px]">
-                Duration:{" "}
+                {t("audits.colDuration")}:{" "}
                 {session.status === "active"
-                  ? `${formatDurationMs(session.durationMs)} (ongoing)`
+                  ? `${formatDurationMs(session.durationMs)} (${t("audits.drawerOngoing")})`
                   : formatDurationMs(session.durationMs)}
               </div>
             </div>
             <div className="cinder-elevated rounded-lg p-3">
-              <div className="cinder-muted text-[10px] uppercase">Actor</div>
-              <div className="mt-1 font-medium">{session.actorDisplay}</div>
+              <div className="cinder-muted text-[10px] uppercase">
+                {t("audits.colActor")}
+              </div>
+              <div className="mt-1 font-medium">
+                {session.actorDisplay === "Anonymous"
+                  ? t("common.anonymous")
+                  : session.actorDisplay}
+              </div>
               {session.sourceName && session.sourceName !== session.actorDisplay && (
                 <div className="cinder-muted mt-0.5 text-[10px]">
-                  Client name: {session.sourceName}
+                  {t("audits.drawerClientName")}: {session.sourceName}
                 </div>
               )}
             </div>
             <div className="cinder-elevated rounded-lg p-3">
-              <div className="cinder-muted text-[10px] uppercase">Relay Traffic</div>
+              <div className="cinder-muted text-[10px] uppercase">
+                {t("audits.kpiRelayTraffic")}
+              </div>
               <div className="mt-1 font-mono font-medium">
                 {totalRelayBytes != null && totalRelayBytes > 0
                   ? `${formatBytes(session.bytesTx)} TX / ${formatBytes(session.bytesRx)} RX`
                   : session.transportMode === "unknown"
-                    ? "0 B server relay (data plane unconfirmed)"
-                    : "0 B (Direct P2P)"}
+                    ? t("audits.drawerZeroRelayUnconfirmed")
+                    : t("audits.drawerZeroRelayDirect")}
               </div>
               <div className="cinder-muted mt-0.5 text-[10px]">
                 {session.probeRelays.length > 0
-                  ? `Excludes ${session.probeRelays.length} discarded race probe(s)`
-                  : "No standby relay probes"}
+                  ? t("audits.drawerExcludesProbes", {
+                      n: session.probeRelays.length,
+                    })
+                  : t("audits.drawerNoProbes")}
               </div>
             </div>
           </div>
 
           {/* Signaling & Negotiation Timeline */}
           <div className="space-y-2.5">
-            <div className="text-xs font-semibold">Negotiation & Connection Timeline</div>
+            <div className="text-xs font-semibold">
+              {t("audits.drawerTimeline")}
+            </div>
             <ol className="cinder-elevated divide-y divide-[var(--border-hairline)] rounded-xl">
               {session.signalingSteps.map((step, i) => (
                 <li key={`${step.stage}-${i}`} className="flex items-start gap-3 px-3.5 py-2.5">
@@ -452,13 +512,13 @@ function ConnectionDetailDrawer({
               <div className="flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-300">
                 <Layers className="h-3.5 w-3.5" />
                 <span>
-                  Folded Race-Probe Relay Legs ({session.probeRelays.length})
+                  {t("audits.drawerFoldedProbes", {
+                    n: session.probeRelays.length,
+                  })}
                 </span>
               </div>
               <p className="cinder-muted mt-1 text-[11px]">
-                RustDesk races direct P2P and standby relay legs in parallel. These sub-1 KB
-                probes were folded out of the main table so they do not misreport direct
-                sessions as relayed.
+                {t("audits.drawerFoldedProbesDesc")}
               </p>
               <div className="mt-2.5 space-y-1.5">
                 {session.probeRelays.map((probe) => (
@@ -485,7 +545,9 @@ function ConnectionDetailDrawer({
                 className="flex w-full items-center justify-between px-3.5 py-2.5 text-left font-medium hover:bg-black/5 dark:hover:bg-white/5"
               >
                 <span>
-                  Underlying Raw Audit Events ({session.rawEvents.length} rows merged)
+                  {t("audits.drawerUnderlyingRaw", {
+                    n: session.rawEvents.length,
+                  })}
                 </span>
                 <ChevronDown
                   className={`h-4 w-4 transition-transform ${showRaw ? "rotate-180" : ""}`}
@@ -496,11 +558,21 @@ function ConnectionDetailDrawer({
                   <table className="w-full text-left font-mono text-[10px]">
                     <thead className="cinder-muted border-b border-[var(--border-hairline)]">
                       <tr>
-                        <th className="px-3 py-1.5">Time</th>
-                        <th className="px-3 py-1.5">Source</th>
-                        <th className="px-3 py-1.5">Action</th>
-                        <th className="px-3 py-1.5">Mode / Bytes</th>
-                        <th className="px-3 py-1.5">Duration</th>
+                        <th className="px-3 py-1.5">
+                          {t("audits.drawerColTime")}
+                        </th>
+                        <th className="px-3 py-1.5">
+                          {t("audits.colSource")}
+                        </th>
+                        <th className="px-3 py-1.5">
+                          {t("device.colAction")}
+                        </th>
+                        <th className="px-3 py-1.5">
+                          {t("audits.colModeTraffic")}
+                        </th>
+                        <th className="px-3 py-1.5">
+                          {t("audits.colDuration")}
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -521,7 +593,7 @@ function ConnectionDetailDrawer({
                           <td className="px-3 py-1.5">
                             {ev.duration_ms != null
                               ? formatDurationMs(ev.duration_ms)
-                              : "open"}
+                              : t("audits.open")}
                           </td>
                         </tr>
                       ))}
@@ -538,6 +610,7 @@ function ConnectionDetailDrawer({
 }
 
 export default function AuditsView() {
+  const { t } = useI18n();
   const user = useAuthStore((s) => s.user);
   const userId = user?.id ?? "anon";
   const canRead = user?.role === "admin" || user?.role === "operator";
@@ -692,7 +765,7 @@ export default function AuditsView() {
   if (!canRead) {
     return (
       <div className="cinder-surface mx-auto max-w-3xl rounded-xl p-10 text-center text-sm text-rose-500">
-        Operator or Administrator privileges are required to view audit logs.
+        {t("audits.noPermission")}
       </div>
     );
   }
@@ -737,13 +810,11 @@ export default function AuditsView() {
       URL.revokeObjectURL(href);
     } catch (err) {
       if (err instanceof ApiError && err.status === 413) {
-        setExportError(
-          "Export exceeds the 50,000-row / 32 MiB snapshot limit. Narrow your date range or filter and try again.",
-        );
+        setExportError(t("audits.exportLimitErr"));
       } else if (err instanceof ApiError) {
         setExportError(err.message);
       } else {
-        setExportError("Failed to export audit logs.");
+        setExportError(t("audits.exportFailed"));
       }
     } finally {
       setExportBusy(null);
@@ -761,11 +832,9 @@ export default function AuditsView() {
         <div>
           <h1 className="flex items-center gap-2 text-xl font-semibold tracking-tight">
             <FileSearch className="h-5 w-5 text-amber-500" />
-            Connection & Audit Logs
+            {t("audits.title")}
           </h1>
-          <p className="cinder-muted text-xs">
-            Session-centric connection history with transport classification, file transfers, and security events
-          </p>
+          <p className="cinder-muted text-xs">{t("audits.subtitle")}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -776,7 +845,9 @@ export default function AuditsView() {
             className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:border-amber-500/60 disabled:opacity-50"
           >
             <Download className="h-3.5 w-3.5 text-amber-500" />
-            {exportBusy === "csv" ? "Exporting CSV..." : "Export CSV"}
+            {exportBusy === "csv"
+              ? t("audits.exportingCsv")
+              : t("audits.exportCsv")}
           </button>
           <button
             type="button"
@@ -785,7 +856,9 @@ export default function AuditsView() {
             className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:border-amber-500/60 disabled:opacity-50"
           >
             <Download className="h-3.5 w-3.5 text-amber-500" />
-            {exportBusy === "json" ? "Exporting JSON..." : "Export JSON"}
+            {exportBusy === "json"
+              ? t("audits.exportingJson")
+              : t("audits.exportJson")}
           </button>
           <button
             type="button"
@@ -793,7 +866,7 @@ export default function AuditsView() {
             className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:border-amber-500/60"
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            Refresh
+            {t("common.refresh")}
           </button>
         </div>
       </div>
@@ -803,9 +876,9 @@ export default function AuditsView() {
         <div className="flex flex-wrap gap-2">
           {(
             [
-              ["connections", "Connections"],
-              ["files", "File Transfers"],
-              ["security", "Security Events"],
+              ["connections", t("audits.tabConnections")],
+              ["files", t("audits.tabFiles")],
+              ["security", t("audits.tabSecurity")],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -837,7 +910,7 @@ export default function AuditsView() {
                   : "cinder-muted hover:text-[var(--text-primary)]"
               }`}
             >
-              By Connection
+              {t("audits.byConnection")}
             </button>
             <button
               type="button"
@@ -848,7 +921,7 @@ export default function AuditsView() {
                   : "cinder-muted hover:text-[var(--text-primary)]"
               }`}
             >
-              Raw Events
+              {t("audits.rawEvents")}
             </button>
           </div>
         )}
@@ -859,7 +932,7 @@ export default function AuditsView() {
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div className="cinder-surface rounded-xl p-4">
             <div className="cinder-muted flex items-center justify-between text-[11px] font-medium uppercase">
-              <span>Connections</span>
+              <span>{t("audits.kpiConnections")}</span>
               <Activity className="h-3.5 w-3.5 text-amber-500" />
             </div>
             <div className="mt-1.5 flex items-baseline gap-2">
@@ -868,28 +941,30 @@ export default function AuditsView() {
               </span>
               {stats.active > 0 && (
                 <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-300">
-                  {stats.active} active
+                  {t("audits.activeBadge", { n: stats.active })}
                 </span>
               )}
               {stats.failed > 0 && (
                 <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-600 dark:text-rose-300">
-                  {stats.failed} failed
+                  {t("audits.failedBadge", { n: stats.failed })}
                 </span>
               )}
             </div>
             <div className="cinder-muted mt-1 text-[11px]">
-              Merged from {stats.rawRowsCollapsed} raw audit events
+              {t("audits.mergedFrom", { n: stats.rawRowsCollapsed })}
               {stats.webclientCount > 0 && (
                 <span>
                   {" "}
-                  · {stats.webclientCount} via Web Client
+                  · {t("audits.viaWebClient", { n: stats.webclientCount })}
                 </span>
               )}
               {stats.unattributedRelayCount > 0 && (
                 <span>
                   {" "}
-                  · +{stats.unattributedRelayCount} unattributed relay leg
-                  {stats.unattributedRelayCount === 1 ? "" : "s"}
+                  ·{" "}
+                  {t("audits.unattributedRelay", {
+                    n: stats.unattributedRelayCount,
+                  })}
                 </span>
               )}
             </div>
@@ -897,14 +972,14 @@ export default function AuditsView() {
 
           <div
             className="cinder-surface rounded-xl p-4"
-            title="Calculated strictly over sessions with a confirmed data-plane transport (direct vs server relay). Unconfirmed/signaling-only sessions are excluded."
+            title={t("audits.kpiDirectRateTitle")}
           >
             <div className="cinder-muted flex items-center justify-between text-[11px] font-medium uppercase">
               <span>
-                Direct P2P Rate
+                {t("audits.kpiDirectRate")}
                 {stats.confirmedTransportCount > 0 && (
                   <span className="ml-1 font-normal normal-case opacity-80">
-                    (confirmed only)
+                    {t("audits.confirmedOnly")}
                   </span>
                 )}
               </span>
@@ -918,64 +993,67 @@ export default function AuditsView() {
               </span>
               <span className="cinder-muted text-[11px]">
                 {stats.directRatePct == null
-                  ? "Unconfirmed (no confirmed transport samples)"
-                  : `${stats.directCount} direct / ${stats.relayCount} relay`}
+                  ? t("audits.unconfirmedNoSamples")
+                  : t("audits.directVsRelay", {
+                      direct: stats.directCount,
+                      relay: stats.relayCount,
+                    })}
                 {stats.directRatePct != null && stats.unknownCount > 0
-                  ? ` · ${stats.unknownCount} unconfirmed`
+                  ? ` · ${t("audits.unconfirmedCount", { n: stats.unknownCount })}`
                   : ""}
               </span>
             </div>
             <div
               className="mt-2 flex h-1.5 w-full overflow-hidden rounded-full bg-slate-500/20"
-              aria-label="Transport distribution bar"
+              aria-label={t("audits.transportDistLabel")}
             >
               {stats.p2pCount > 0 && (
                 <div
                   className="bg-emerald-500"
                   style={{ width: segPct(stats.p2pCount) }}
-                  title={`Direct P2P: ${stats.p2pCount}`}
+                  title={`${t("audits.transportDirectP2P")}: ${stats.p2pCount}`}
                 />
               )}
               {stats.webrtcCount > 0 && (
                 <div
                   className="bg-violet-500"
                   style={{ width: segPct(stats.webrtcCount) }}
-                  title={`WebRTC: ${stats.webrtcCount}`}
+                  title={`${t("audits.transportWebrtc")}: ${stats.webrtcCount}`}
                 />
               )}
               {stats.udpCount > 0 && (
                 <div
                   className="bg-emerald-400"
                   style={{ width: segPct(stats.udpCount) }}
-                  title={`UDP Direct: ${stats.udpCount}`}
+                  title={`${t("audits.transportUdp")}: ${stats.udpCount}`}
                 />
               )}
               {stats.tcpCount > 0 && (
                 <div
                   className="bg-teal-500"
                   style={{ width: segPct(stats.tcpCount) }}
-                  title={`TCP Direct: ${stats.tcpCount}`}
+                  title={`${t("audits.transportTcp")}: ${stats.tcpCount}`}
                 />
               )}
               {stats.lanCount > 0 && (
                 <div
                   className="bg-sky-500"
                   style={{ width: segPct(stats.lanCount) }}
-                  title={`LAN Direct: ${stats.lanCount}`}
+                  title={`${t("audits.transportLan")}: ${stats.lanCount}`}
                 />
               )}
               {stats.relayCount > 0 && (
                 <div
                   className="bg-amber-500"
                   style={{ width: segPct(stats.relayCount) }}
-                  title={`Relay: ${stats.relayCount}`}
+                  title={`${t("audits.transportRelay")}: ${stats.relayCount}`}
                 />
               )}
             </div>
             <div className="cinder-muted mt-1.5 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
               {stats.p2pCount > 0 && (
                 <span className="text-emerald-600 dark:text-emerald-300">
-                  ● Direct P2P {stats.p2pCount}
+                  ● {t("audits.transportDirectP2P")} {stats.p2pCount}
                 </span>
               )}
               {stats.webrtcCount > 0 && (
@@ -1000,14 +1078,14 @@ export default function AuditsView() {
               )}
               {stats.relayCount > 0 && (
                 <span className="text-amber-600 dark:text-amber-300">
-                  ● Relay {stats.relayCount}
+                  ● {t("audits.transportRelay")} {stats.relayCount}
                 </span>
               )}
               {stats.unknownCount > 0 && (
                 <span>
-                  ● Unknown {stats.unknownCount}
+                  ● {t("common.unknown")} {stats.unknownCount}
                   {stats.observedSignalingCount > 0
-                    ? ` (${stats.observedSignalingCount} signal hint)`
+                    ? ` ${t("audits.signalHint", { n: stats.observedSignalingCount })}`
                     : ""}
                 </span>
               )}
@@ -1016,27 +1094,27 @@ export default function AuditsView() {
 
           <div className="cinder-surface rounded-xl p-4">
             <div className="cinder-muted flex items-center justify-between text-[11px] font-medium uppercase">
-              <span>Relay Traffic</span>
+              <span>{t("audits.kpiRelayTraffic")}</span>
               <Server className="h-3.5 w-3.5 text-amber-500" />
             </div>
             <div className="mt-1.5 text-2xl font-semibold tabular-nums">
               {formatBytes(stats.totalRelayBytes)}
             </div>
             <div className="cinder-muted mt-1 text-[11px]">
-              Current page aggregation ({stats.rawRowsCollapsed} raw events)
+              {t("audits.currentPageAgg", { n: stats.rawRowsCollapsed })}
             </div>
           </div>
 
           <div className="cinder-surface rounded-xl p-4">
             <div className="cinder-muted flex items-center justify-between text-[11px] font-medium uppercase">
-              <span>Total Session Time</span>
+              <span>{t("audits.kpiSessionTime")}</span>
               <Clock className="h-3.5 w-3.5 text-sky-500" />
             </div>
             <div className="mt-1.5 text-2xl font-semibold tabular-nums">
               {formatDurationMs(stats.totalDurationMs)}
             </div>
             <div className="cinder-muted mt-1 text-[11px]">
-              Across {establishedTotal} established session{establishedTotal === 1 ? "" : "s"}
+              {t("audits.acrossEstablished", { n: establishedTotal })}
             </div>
           </div>
         </div>
@@ -1052,7 +1130,7 @@ export default function AuditsView() {
               setEventType(e.target.value);
               resetPagination();
             }}
-            placeholder="Event type (e.g. auth.admin_login)"
+            placeholder={t("audits.eventTypePlaceholder")}
             className="cinder-elevated rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500 lg:col-span-2"
           />
         ) : (
@@ -1065,7 +1143,7 @@ export default function AuditsView() {
                 setPeerId(e.target.value);
                 resetPagination();
               }}
-              placeholder="Filter by exact target Peer ID..."
+              placeholder={t("audits.peerFilterPlaceholder")}
               className="cinder-elevated w-full rounded-lg py-2 pr-3 pl-8 font-mono text-xs outline-none focus:border-amber-500"
             />
           </div>
@@ -1079,14 +1157,14 @@ export default function AuditsView() {
                 setTransportFilter(e.target.value as TransportMode | "all");
                 resetPagination();
               }}
-              aria-label="Filter by transport mode"
+              aria-label={t("audits.transportFilterLabel")}
               className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none"
             >
-              <option value="all">All Transports</option>
-              <option value="p2p">Direct P2P</option>
-              <option value="webrtc">WebRTC Direct</option>
-              <option value="relay">Relay (:21117)</option>
-              <option value="unknown">Unknown</option>
+              <option value="all">{t("audits.allTransports")}</option>
+              <option value="p2p">{t("audits.transportDirectP2P")}</option>
+              <option value="webrtc">{t("audits.transportWebrtc")}</option>
+              <option value="relay">{t("audits.relayPort")}</option>
+              <option value="unknown">{t("common.unknown")}</option>
             </select>
 
             <select
@@ -1095,12 +1173,12 @@ export default function AuditsView() {
                 setStatusFilter(e.target.value as SessionStatus | "all");
                 resetPagination();
               }}
-              aria-label="Filter by connection status"
+              aria-label={t("audits.statusFilterLabel")}
               className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none"
             >
-              <option value="all">All Status</option>
-              <option value="active">Active</option>
-              <option value="closed">Closed</option>
+              <option value="all">{t("audits.allStatus")}</option>
+              <option value="active">{t("common.active")}</option>
+              <option value="closed">{t("common.closed")}</option>
             </select>
           </>
         )}
@@ -1112,7 +1190,7 @@ export default function AuditsView() {
             setFromLocal(e.target.value);
             resetPagination();
           }}
-          aria-label="From timestamp"
+          aria-label={t("audits.fromTimestamp")}
           className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
         />
 
@@ -1123,7 +1201,7 @@ export default function AuditsView() {
             setToLocal(e.target.value);
             resetPagination();
           }}
-          aria-label="To timestamp"
+          aria-label={t("audits.toTimestamp")}
           className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
         />
 
@@ -1133,12 +1211,12 @@ export default function AuditsView() {
             setPageSize(Number(e.target.value));
             resetPagination();
           }}
-          aria-label="Rows per page"
+          aria-label={t("audits.rowsPerPage")}
           className="cinder-elevated rounded-lg px-3 py-2 text-xs outline-none"
         >
-          <option value={50}>50 raw / page</option>
-          <option value={100}>100 raw / page</option>
-          <option value={200}>200 raw / page</option>
+          <option value={50}>{t("audits.rawPerPage", { n: 50 })}</option>
+          <option value={100}>{t("audits.rawPerPage", { n: 100 })}</option>
+          <option value={200}>{t("audits.rawPerPage", { n: 200 })}</option>
         </select>
 
         <button
@@ -1154,7 +1232,7 @@ export default function AuditsView() {
           }}
           className="cinder-elevated rounded-lg px-3 py-2 text-xs font-medium hover:border-amber-500/50"
         >
-          Clear Filters
+          {t("audits.clearFilters")}
         </button>
       </div>
 
@@ -1174,7 +1252,7 @@ export default function AuditsView() {
         >
           {activeQuery.error instanceof Error
             ? activeQuery.error.message
-            : "Failed to load audit logs."}
+            : t("audits.loadFailed")}
         </div>
       )}
 
@@ -1185,20 +1263,27 @@ export default function AuditsView() {
             <table className="w-full text-left text-xs">
               <thead className="cinder-border cinder-muted border-b text-[11px] uppercase">
                 <tr>
-                  <th className="px-4 py-2.5">Status</th>
-                  <th className="px-4 py-2.5">Source</th>
-                  <th className="px-4 py-2.5">Target</th>
-                  <th className="px-4 py-2.5">Transport</th>
-                  <th className="px-4 py-2.5">Time (Local)</th>
-                  <th className="px-4 py-2.5 text-right">Duration</th>
-                  <th className="px-4 py-2.5 text-right">Actor</th>
+                  <th className="px-4 py-2.5">{t("audits.colStatus")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colSource")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colTarget")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colTransport")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colTimeLocal")}</th>
+                  <th className="px-4 py-2.5 text-right">
+                    {t("audits.colDuration")}
+                  </th>
+                  <th className="px-4 py-2.5 text-right">
+                    {t("audits.colActor")}
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
                 {filteredSessions.map((sess) => {
                   const isSelected = selectedSession?.id === sess.id;
                   const sourceTitle =
-                    sess.sourceHostname ?? sess.sourcePeerId ?? sess.sourceIp ?? "Caller";
+                    sess.sourceHostname ??
+                    sess.sourcePeerId ??
+                    sess.sourceIp ??
+                    t("audits.caller");
                   const sourceMeta = [
                     sess.sourceHostname ? sess.sourcePeerId : null,
                     sess.sourceIp !== sourceTitle ? sess.sourceIp : null,
@@ -1209,10 +1294,10 @@ export default function AuditsView() {
                   const targetMeta = [
                     sess.targetHostname ? sess.targetPeerId : null,
                     sess.recordOrigin === "unattributed_relay"
-                      ? "Unattributed Relay"
+                      ? t("audits.unattributedRelayLabel")
                       : sess.recordOrigin === "webclient_session"
-                        ? "Web Client Relay"
-                        : shortSessionKindLabel(sess.sessionKind),
+                        ? t("audits.webClientRelay")
+                        : t(shortSessionKindKey(sess.sessionKind)),
                   ]
                     .filter(Boolean)
                     .join(" · ");
@@ -1258,7 +1343,9 @@ export default function AuditsView() {
                         <div>
                           {formatLocalTime(sess.openedAt)}{" "}
                           <span className="cinder-muted">→</span>{" "}
-                          {sess.closedAt ? formatLocalTime(sess.closedAt) : "now"}
+                          {sess.closedAt
+                            ? formatLocalTime(sess.closedAt)
+                            : t("audits.now")}
                         </div>
                         <div className="cinder-muted mt-0.5 text-[10px]">
                           {formatLocalDate(sess.openedAt)}
@@ -1269,7 +1356,11 @@ export default function AuditsView() {
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right">
                         <span className="inline-flex items-center justify-end gap-1.5">
-                          <span className="cinder-muted">{sess.actorDisplay}</span>
+                          <span className="cinder-muted">
+                            {sess.actorDisplay === "Anonymous"
+                              ? t("common.anonymous")
+                              : sess.actorDisplay}
+                          </span>
                           <ChevronRight className="cinder-muted h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5 group-hover:text-amber-500" />
                         </span>
                       </td>
@@ -1279,7 +1370,7 @@ export default function AuditsView() {
                 {!connQuery.isLoading && filteredSessions.length === 0 && (
                   <tr>
                     <td colSpan={7} className="cinder-muted px-4 py-10 text-center">
-                      No connection sessions match the current filter.
+                      {t("audits.emptySessions")}
                     </td>
                   </tr>
                 )}
@@ -1291,12 +1382,12 @@ export default function AuditsView() {
             <table className="w-full text-left text-xs">
               <thead className="cinder-border cinder-muted border-b text-[11px] uppercase">
                 <tr>
-                  <th className="px-4 py-2.5">Opened (UTC)</th>
-                  <th className="px-4 py-2.5">Source</th>
-                  <th className="px-4 py-2.5">Target Peer</th>
-                  <th className="px-4 py-2.5">Actor</th>
-                  <th className="px-4 py-2.5">Mode / Traffic</th>
-                  <th className="px-4 py-2.5">Duration</th>
+                  <th className="px-4 py-2.5">{t("audits.colOpenedUtc")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colSource")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colTargetPeer")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colActor")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colModeTraffic")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colDuration")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -1312,7 +1403,7 @@ export default function AuditsView() {
                       {row.target_peer_id}
                     </td>
                     <td className="px-4 py-2.5">
-                      {row.actor_display ?? "Anonymous"}
+                      {row.actor_display ?? t("common.anonymous")}
                     </td>
                     <td className="cinder-muted px-4 py-2.5">
                       {row.relay_mode ?? row.source}
@@ -1324,14 +1415,14 @@ export default function AuditsView() {
                     <td className="cinder-muted px-4 py-2.5 font-mono">
                       {row.duration_ms != null
                         ? `${Math.round(row.duration_ms / 1000)}s`
-                        : "open"}
+                        : t("audits.open")}
                     </td>
                   </tr>
                 ))}
                 {!connQuery.isLoading && filteredRawRows.length === 0 && (
                   <tr>
                     <td colSpan={6} className="cinder-muted px-4 py-8 text-center">
-                      No connection audit records match the current filter.
+                      {t("audits.emptyRaw")}
                     </td>
                   </tr>
                 )}
@@ -1343,11 +1434,11 @@ export default function AuditsView() {
             <table className="w-full text-left text-xs">
               <thead className="cinder-border cinder-muted border-b text-[11px] uppercase">
                 <tr>
-                  <th className="px-4 py-2.5">Time (UTC)</th>
-                  <th className="px-4 py-2.5">Direction</th>
-                  <th className="px-4 py-2.5">Target Peer</th>
-                  <th className="px-4 py-2.5">Actor</th>
-                  <th className="px-4 py-2.5">Path</th>
+                  <th className="px-4 py-2.5">{t("audits.colTimeUtc")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colDirection")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colTargetPeer")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colActor")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colPath")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -1357,13 +1448,15 @@ export default function AuditsView() {
                       {row.created_at}
                     </td>
                     <td className="px-4 py-2.5">
-                      {row.direction === 0 ? "Upload" : "Download"}
+                      {row.direction === 0
+                        ? t("audits.upload")
+                        : t("audits.download")}
                     </td>
                     <td className="px-4 py-2.5 font-mono font-medium">
                       {row.target_peer_id}
                     </td>
                     <td className="px-4 py-2.5">
-                      {row.actor_display ?? "Anonymous"}
+                      {row.actor_display ?? t("common.anonymous")}
                     </td>
                     <td className="max-w-md truncate px-4 py-2.5 font-mono text-[11px]">
                       {row.path}
@@ -1373,7 +1466,7 @@ export default function AuditsView() {
                 {!fileQuery.isLoading && (fileQuery.data?.data.length ?? 0) === 0 && (
                   <tr>
                     <td colSpan={5} className="cinder-muted px-4 py-8 text-center">
-                      No file audit records match the current filter.
+                      {t("audits.emptyFiles")}
                     </td>
                   </tr>
                 )}
@@ -1385,12 +1478,12 @@ export default function AuditsView() {
             <table className="w-full text-left text-xs">
               <thead className="cinder-border cinder-muted border-b text-[11px] uppercase">
                 <tr>
-                  <th className="px-4 py-2.5">Time (UTC)</th>
-                  <th className="px-4 py-2.5">Event</th>
-                  <th className="px-4 py-2.5">Actor</th>
-                  <th className="px-4 py-2.5">IP</th>
-                  <th className="px-4 py-2.5">Target</th>
-                  <th className="px-4 py-2.5">Metadata / Correlation</th>
+                  <th className="px-4 py-2.5">{t("audits.colTimeUtc")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colEvent")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colActor")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colIp")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colTarget")}</th>
+                  <th className="px-4 py-2.5">{t("audits.colMetadata")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -1420,7 +1513,9 @@ export default function AuditsView() {
                         {row.event_type}
                       </td>
                       <td className="px-4 py-2.5">
-                        {row.actor_display ?? row.actor_username ?? "Anonymous"}
+                        {row.actor_display ??
+                          row.actor_username ??
+                          t("common.anonymous")}
                       </td>
                       <td className="cinder-muted px-4 py-2.5 font-mono">
                         {row.actor_ip ?? "—"}
@@ -1453,7 +1548,7 @@ export default function AuditsView() {
                 {!secQuery.isLoading && (secQuery.data?.data.length ?? 0) === 0 && (
                   <tr>
                     <td colSpan={6} className="cinder-muted px-4 py-8 text-center">
-                      No security audit records match the current filter.
+                      {t("audits.emptySecurity")}
                     </td>
                   </tr>
                 )}
@@ -1465,10 +1560,16 @@ export default function AuditsView() {
         {/* Cursor Pagination Footer */}
         <div className="cinder-border flex items-center justify-between border-t px-4 py-2.5 text-xs">
           <span className="cinder-muted">
-            Page {pageIdx + 1} ·{" "}
             {tab === "connections" && viewMode === "sessions"
-              ? `${filteredSessions.length.toLocaleString()} sessions on page (${total.toLocaleString()} raw audit events)`
-              : `${total.toLocaleString()} matching records`}
+              ? t("audits.pageSessions", {
+                  page: pageIdx + 1,
+                  shown: filteredSessions.length.toLocaleString(),
+                  total: total.toLocaleString(),
+                })
+              : t("audits.pageRecords", {
+                  page: pageIdx + 1,
+                  total: total.toLocaleString(),
+                })}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -1478,7 +1579,7 @@ export default function AuditsView() {
               className="cinder-elevated inline-flex items-center gap-1 rounded-md px-2.5 py-1 disabled:opacity-40"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
-              Prev
+              {t("common.prev")}
             </button>
             <button
               type="button"
@@ -1486,7 +1587,7 @@ export default function AuditsView() {
               onClick={handleNext}
               className="cinder-elevated inline-flex items-center gap-1 rounded-md px-2.5 py-1 disabled:opacity-40"
             >
-              Next
+              {t("common.next")}
               <ChevronRight className="h-3.5 w-3.5" />
             </button>
           </div>

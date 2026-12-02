@@ -1,18 +1,19 @@
 import { Check, CircleAlert } from "lucide-react";
+import { type TranslationKey, useI18n } from "../i18n";
 import {
   DEFAULT_PASSWORD_POLICY,
   type PasswordPolicy,
-  describeViolationCode,
+  type PasswordViolationCode,
   evaluateLongTermPassword,
   evaluateTemporaryPassword,
 } from "../lib/passwordPolicy";
 
-const SCORE_LABELS: Record<0 | 1 | 2 | 3 | 4, string> = {
-  0: "Empty",
-  1: "Weak",
-  2: "Acceptable",
-  3: "Good",
-  4: "Strong",
+const SCORE_LABEL_KEYS: Record<0 | 1 | 2 | 3 | 4, TranslationKey> = {
+  0: "pw.score0",
+  1: "pw.score1",
+  2: "pw.score2",
+  3: "pw.score3",
+  4: "pw.score4",
 };
 
 const SCORE_COLORS: Record<0 | 1 | 2 | 3 | 4, string> = {
@@ -34,6 +35,7 @@ export function PasswordStrengthMeter({
   policy?: PasswordPolicy;
   mode?: "long_term" | "temporary";
 }) {
+  const { t } = useI18n();
   const evaluation =
     mode === "temporary"
       ? evaluateTemporaryPassword(password, username)
@@ -50,13 +52,32 @@ export function PasswordStrengthMeter({
         }
       : policy;
 
+  const describeViolation = (code: PasswordViolationCode): string => {
+    switch (code) {
+      case "forbidden_control_or_format_char":
+        return t("pw.errControlChar");
+      case "too_short":
+        return t("pw.errTooShort", { minLen: effectivePolicy.min_length });
+      case "too_long":
+        return t("pw.errTooLong", { maxLen: effectivePolicy.max_length });
+      case "insufficient_char_classes":
+        return t("pw.errCharClasses", {
+          minClasses: effectivePolicy.min_char_classes,
+        });
+      case "contains_username":
+        return t("pw.errContainsUsername");
+      case "common_password":
+        return t("pw.errCommon");
+    }
+  };
+
   const activeColor = SCORE_COLORS[evaluation.score];
 
   return (
     <div className="space-y-2 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="cinder-muted">
-          {mode === "temporary" ? "Temporary password strength" : "Password strength"}
+          {mode === "temporary" ? t("pw.tempStrength") : t("pw.strength")}
         </span>
         <span
           className={`font-medium ${
@@ -67,7 +88,7 @@ export function PasswordStrengthMeter({
                 : "text-emerald-500"
           }`}
         >
-          {SCORE_LABELS[evaluation.score]}
+          {t(SCORE_LABEL_KEYS[evaluation.score])}
         </span>
       </div>
 
@@ -87,7 +108,7 @@ export function PasswordStrengthMeter({
           {evaluation.codes.map((code) => (
             <li key={code} className="flex items-start gap-1.5">
               <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>{describeViolationCode(code, effectivePolicy)}</span>
+              <span>{describeViolation(code)}</span>
             </li>
           ))}
         </ul>
@@ -96,15 +117,18 @@ export function PasswordStrengthMeter({
           <Check className="h-3.5 w-3.5 shrink-0" />
           <span>
             {mode === "temporary"
-              ? "Meets temporary password requirements"
-              : "Meets server password policy"}
+              ? t("pw.meetsTempPolicy")
+              : t("pw.meetsPolicy")}
           </span>
         </p>
       ) : (
         <p className="cinder-muted text-[11px]">
           {mode === "temporary"
-            ? "At least 8 characters, not common or containing the username."
-            : `At least ${policy.min_length} characters and ${policy.min_char_classes} character class${policy.min_char_classes === 1 ? "" : "es"}.`}
+            ? t("pw.tempHint")
+            : t("pw.policyHint", {
+                minLen: policy.min_length,
+                minClasses: policy.min_char_classes,
+              })}
         </p>
       )}
     </div>

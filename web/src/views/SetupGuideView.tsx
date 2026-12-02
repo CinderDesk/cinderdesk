@@ -9,9 +9,11 @@ import {
   formatRelativeTime,
   formatRelayEndpoint,
 } from "../lib/format";
+import { useI18n } from "../i18n";
 import { useAuthStore } from "../store/auth";
 
 function CopyRow({ label, value }: { label: string; value: string }) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   return (
     <div className="cinder-elevated flex items-center justify-between gap-3 rounded-lg px-3.5 py-2.5">
@@ -34,12 +36,12 @@ function CopyRow({ label, value }: { label: string; value: string }) {
         {copied ? (
           <>
             <Check className="h-3.5 w-3.5 text-emerald-500" />
-            Copied
+            {t("common.copied")}
           </>
         ) : (
           <>
             <Copy className="h-3.5 w-3.5" />
-            Copy
+            {t("common.copy")}
           </>
         )}
       </button>
@@ -48,6 +50,7 @@ function CopyRow({ label, value }: { label: string; value: string }) {
 }
 
 export default function SetupGuideView() {
+  const { t } = useI18n();
   const user = useAuthStore((s) => s.user);
   const userId = user?.id ?? "anon";
   const canViewOps = user?.role === "admin" || user?.role === "operator";
@@ -84,28 +87,26 @@ export default function SetupGuideView() {
     <div className="mx-auto max-w-5xl space-y-5">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">
-          Client Setup Guide & Activity
+          {t("setup.title")}
         </h1>
-        <p className="cinder-muted text-xs">
-          Configure official RustDesk 1.4.1+ / 1.5.x clients under Settings → Network → ID/Relay Server
-        </p>
+        <p className="cinder-muted text-xs">{t("setup.subtitle")}</p>
       </div>
 
       {/* RustDesk Client Configuration Card */}
       <div className="cinder-surface space-y-3 rounded-xl p-5">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <KeyRound className="h-4 w-4 text-amber-500" />
-          <span>RustDesk Client Parameters</span>
+          <span>{t("setup.paramsTitle")}</span>
         </div>
 
         {setupQuery.isLoading || !s ? (
-          <div className="cinder-muted py-4 text-xs">Loading setup info...</div>
+          <div className="cinder-muted py-4 text-xs">{t("setup.loading")}</div>
         ) : (
           <div className="grid gap-3 sm:grid-cols-2">
-            <CopyRow label="ID Server" value={idServerValue} />
-            <CopyRow label="Relay Server" value={relayServerValue} />
-            <CopyRow label="API Server" value={apiUrl} />
-            <CopyRow label="Key (Ed25519 Public Key)" value={s.public_key} />
+            <CopyRow label={t("setup.idServer")} value={idServerValue} />
+            <CopyRow label={t("setup.relayServer")} value={relayServerValue} />
+            <CopyRow label={t("setup.apiServer")} value={apiUrl} />
+            <CopyRow label={t("setup.publicKey")} value={s.public_key} />
           </div>
         )}
       </div>
@@ -116,25 +117,35 @@ export default function SetupGuideView() {
           <div className="cinder-border flex items-center justify-between border-b px-5 py-3">
             <div className="flex items-center gap-2 text-sm font-semibold">
               <Activity className="h-4 w-4 text-emerald-500" />
-              <span>Active Relay Sessions</span>
+              <span>{t("sessions.title")}</span>
             </div>
             <span className="cinder-muted text-xs">
-              {sessionsQuery.data?.total ?? 0} active
+              {t("sessions.activeCount", {
+                count: sessionsQuery.data?.total ?? 0,
+              })}
             </span>
           </div>
           {!sessionsQuery.data || sessionsQuery.data.data.length === 0 ? (
             <div className="cinder-muted p-6 text-center text-xs">
-              No active relay sessions right now.
+              {t("sessions.empty")}
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="cinder-elevated cinder-muted">
                   <tr>
-                    <th className="px-4 py-2 font-medium">Target Peer</th>
-                    <th className="px-4 py-2 font-medium">Source IP</th>
-                    <th className="px-4 py-2 font-medium">TX / RX</th>
-                    <th className="px-4 py-2 font-medium">Started</th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("sessions.colTargetPeer")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("setup.colSourceIp")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("sessions.colTxRx")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("sessions.colStarted")}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -164,22 +175,32 @@ export default function SetupGuideView() {
         <div className="cinder-surface overflow-hidden rounded-xl">
           <div className="cinder-border flex items-center gap-2 border-b px-5 py-3 text-sm font-semibold">
             <ShieldCheck className="h-4 w-4 text-amber-500" />
-            <span>Recent Security Audit Events (Read-Only)</span>
+            <span>{t("setup.recentSecurityTitle")}</span>
           </div>
           {!secAuditsQuery.data || secAuditsQuery.data.data.length === 0 ? (
             <div className="cinder-muted p-6 text-center text-xs">
-              No security audit events recorded yet.
+              {t("setup.noSecurityEvents")}
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="cinder-elevated cinder-muted">
                   <tr>
-                    <th className="px-4 py-2 font-medium">Event</th>
-                    <th className="px-4 py-2 font-medium">Actor</th>
-                    <th className="px-4 py-2 font-medium">IP</th>
-                    <th className="px-4 py-2 font-medium">Target</th>
-                    <th className="px-4 py-2 font-medium">When</th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("audits.colEvent")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("audits.colActor")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("audits.colIp")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("audits.colTarget")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("device.colWhen")}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">

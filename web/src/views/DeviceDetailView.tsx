@@ -13,6 +13,7 @@ import {
   AdmissionBadge,
   ConnectivityBadge,
 } from "../components/StatusBadges";
+import { useI18n } from "../i18n";
 import { useAuthStore } from "../store/auth";
 import { resolveConnectivity, usePresenceStore } from "../store/presence";
 
@@ -25,6 +26,7 @@ export default function DeviceDetailView({
   onBack: () => void;
   onConnectBrowser?: (peerId: string) => void;
 }) {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const user = useAuthStore((s) => s.user);
   const userId = user?.id ?? "anon";
@@ -117,7 +119,7 @@ export default function DeviceDetailView({
       setStatus(updated.status);
       setOwnerUserId(updated.owner_user_id ?? "");
       setDeviceGroupId(updated.device_group_id ?? "");
-      setSavedMsg("Saved");
+      setSavedMsg(t("common.saved"));
       void queryClient.invalidateQueries({ queryKey: ["device", userId, peerId] });
       void queryClient.invalidateQueries({ queryKey: ["devices", userId] });
       void queryClient.invalidateQueries({ queryKey: ["overview", userId] });
@@ -148,7 +150,7 @@ export default function DeviceDetailView({
   if (deviceQuery.isLoading) {
     return (
       <div className="cinder-muted mx-auto max-w-4xl py-12 text-center text-sm">
-        Loading device {peerId}...
+        {t("device.loading", { peerId })}
       </div>
     );
   }
@@ -162,16 +164,22 @@ export default function DeviceDetailView({
           className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
-          Back to Fleet
+          {t("device.backToFleet")}
         </button>
         <div className="cinder-surface rounded-xl p-8 text-center text-sm text-rose-500">
-          Device not found or access denied.
+          {t("device.notFound")}
         </div>
       </div>
     );
   }
 
   const d = deviceQuery.data;
+  const statusLabel =
+    d.status === "approved"
+      ? t("badge.approved")
+      : d.status === "pending"
+        ? t("badge.pending")
+        : t("badge.blocked");
 
   return (
     <div className="mx-auto max-w-4xl space-y-5">
@@ -182,7 +190,7 @@ export default function DeviceDetailView({
           className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:border-amber-500/40"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
-          Back to Fleet
+          {t("device.backToFleet")}
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -195,7 +203,7 @@ export default function DeviceDetailView({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-neutral-950 hover:bg-amber-400"
               >
                 <Monitor className="h-3.5 w-3.5" />
-                Connect in Browser
+                {t("device.connectInBrowser")}
               </button>
             )}
 
@@ -205,7 +213,9 @@ export default function DeviceDetailView({
               disabled={deleteMut.isPending}
               onClick={() => {
                 if (
-                  window.confirm(`Delete device ${d.peer_id} from inventory?`)
+                  window.confirm(
+                    t("device.confirmDelete", { peerId: d.peer_id }),
+                  )
                 ) {
                   deleteMut.mutate();
                 }
@@ -213,7 +223,7 @@ export default function DeviceDetailView({
               className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              Delete Device
+              {t("device.deleteDevice")}
             </button>
           )}
         </div>
@@ -233,7 +243,7 @@ export default function DeviceDetailView({
             }}
             className="cinder-elevated rounded-md px-2.5 py-1 text-xs font-medium"
           >
-            Reload Device
+            {t("device.reloadDevice")}
           </button>
         </div>
       )}
@@ -262,7 +272,7 @@ export default function DeviceDetailView({
                 className="cinder-elevated inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px]"
               >
                 <Copy className="h-3 w-3" />
-                {copiedId ? "Copied" : "Copy ID"}
+                {copiedId ? t("common.copied") : t("device.copyId")}
               </button>
             </div>
           </div>
@@ -283,48 +293,48 @@ export default function DeviceDetailView({
 
         <dl className="cinder-border mt-5 grid grid-cols-2 gap-4 border-t pt-4 text-xs sm:grid-cols-3">
           <div>
-            <dt className="cinder-muted">Hostname</dt>
+            <dt className="cinder-muted">{t("device.hostname")}</dt>
             <dd className="mt-0.5 font-medium">{d.hostname || "—"}</dd>
           </div>
           <div>
-            <dt className="cinder-muted">OS / Platform</dt>
+            <dt className="cinder-muted">{t("device.osPlatform")}</dt>
             <dd className="mt-0.5 font-medium">
               {d.os || d.platform || "—"}
             </dd>
           </div>
           <div>
-            <dt className="cinder-muted">OS User</dt>
+            <dt className="cinder-muted">{t("device.osUser")}</dt>
             <dd className="mt-0.5 font-medium">{d.os_username || "—"}</dd>
           </div>
           <div>
-            <dt className="cinder-muted">Client Version</dt>
+            <dt className="cinder-muted">{t("device.clientVersion")}</dt>
             <dd className="mt-0.5 font-mono">{d.client_version || "—"}</dd>
           </div>
           <div>
-            <dt className="cinder-muted">CPU / Memory</dt>
+            <dt className="cinder-muted">{t("device.cpuMemory")}</dt>
             <dd className="mt-0.5 font-medium">
               {[d.cpu, d.memory].filter(Boolean).join(" · ") || "—"}
             </dd>
           </div>
           <div>
-            <dt className="cinder-muted">Owner / Group</dt>
+            <dt className="cinder-muted">{t("device.ownerGroup")}</dt>
             <dd className="mt-0.5 font-medium">
-              {d.owner_username || "Unassigned"} ·{" "}
-              {d.device_group_name || "No Group"}
+              {d.owner_username || t("common.unassigned")} ·{" "}
+              {d.device_group_name || t("device.noGroup")}
             </dd>
           </div>
           <div>
-            <dt className="cinder-muted">Signaling IP (Verified)</dt>
+            <dt className="cinder-muted">{t("device.signalingIp")}</dt>
             <dd className="mt-0.5 font-mono">
               {live?.last_ip || d.last_ip || "—"}
             </dd>
           </div>
           <div>
-            <dt className="cinder-muted">HTTP Telemetry IP</dt>
+            <dt className="cinder-muted">{t("device.httpIp")}</dt>
             <dd className="mt-0.5 font-mono">{d.http_last_ip || "—"}</dd>
           </div>
           <div>
-            <dt className="cinder-muted">Last Seen</dt>
+            <dt className="cinder-muted">{t("device.lastSeen")}</dt>
             <dd className="mt-0.5 font-medium">
               {formatRelativeTime(
                 live?.observed_at || d.last_seen_at || d.http_last_seen_at,
@@ -341,7 +351,9 @@ export default function DeviceDetailView({
           className="cinder-surface space-y-4 rounded-xl p-5"
         >
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">Managed Metadata</h2>
+            <h2 className="text-sm font-semibold">
+              {t("device.managedMetadata")}
+            </h2>
             {savedMsg && (
               <span className="text-xs font-medium text-emerald-500">
                 {savedMsg}
@@ -354,14 +366,14 @@ export default function DeviceDetailView({
                 htmlFor="dev-alias"
                 className="mb-1 block text-xs font-medium"
               >
-                Alias
+                {t("device.alias")}
               </label>
               <input
                 id="dev-alias"
                 type="text"
                 value={alias}
                 onChange={(e) => setAlias(e.target.value)}
-                placeholder="e.g. Build Server HK-01"
+                placeholder={t("device.aliasPlaceholder")}
                 className="cinder-elevated w-full rounded-lg px-3 py-2 text-sm outline-none focus:border-amber-500"
               />
             </div>
@@ -372,7 +384,7 @@ export default function DeviceDetailView({
                   htmlFor="dev-status"
                   className="mb-1 block text-xs font-medium"
                 >
-                  Admission Status
+                  {t("device.admissionStatus")}
                 </label>
                 <select
                   id="dev-status"
@@ -384,10 +396,16 @@ export default function DeviceDetailView({
                   }
                   className="cinder-elevated w-full rounded-lg px-3 py-2 text-sm outline-none focus:border-amber-500"
                 >
-                  <option value="approved">Approved (Allowed)</option>
-                  <option value="pending">Pending Approval (Denied)</option>
+                  <option value="approved">
+                    {t("device.statusApprovedOpt")}
+                  </option>
+                  <option value="pending">
+                    {t("device.statusPendingOpt")}
+                  </option>
                   {isOpOrAdmin && (
-                    <option value="blocked">Blocked (Denied)</option>
+                    <option value="blocked">
+                      {t("device.statusBlockedOpt")}
+                    </option>
                   )}
                 </select>
               </div>
@@ -398,14 +416,14 @@ export default function DeviceDetailView({
                 htmlFor="dev-note"
                 className="mb-1 block text-xs font-medium"
               >
-                Note
+                {t("device.note")}
               </label>
               <input
                 id="dev-note"
                 type="text"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder="Optional inventory note"
+                placeholder={t("device.notePlaceholder")}
                 className="cinder-elevated w-full rounded-lg px-3 py-2 text-sm outline-none focus:border-amber-500"
               />
             </div>
@@ -416,7 +434,7 @@ export default function DeviceDetailView({
                   htmlFor="dev-group"
                   className="mb-1 block text-xs font-medium"
                 >
-                  Device Group
+                  {t("device.deviceGroup")}
                 </label>
                 <select
                   id="dev-group"
@@ -424,7 +442,7 @@ export default function DeviceDetailView({
                   onChange={(e) => setDeviceGroupId(e.target.value)}
                   className="cinder-elevated w-full rounded-lg px-3 py-2 text-sm outline-none focus:border-amber-500"
                 >
-                  <option value="">Unassigned</option>
+                  <option value="">{t("common.unassigned")}</option>
                   {(deviceGroupsQuery.data?.data ?? []).map((g) => (
                     <option key={g.id} value={g.id}>
                       {g.name}
@@ -440,7 +458,7 @@ export default function DeviceDetailView({
                   htmlFor="dev-owner"
                   className="mb-1 block text-xs font-medium"
                 >
-                  Owner
+                  {t("device.owner")}
                 </label>
                 <UserSearchSelect
                   id="dev-owner"
@@ -451,7 +469,7 @@ export default function DeviceDetailView({
                       : undefined
                   }
                   onChange={setOwnerUserId}
-                  emptyOptionLabel="Unassigned"
+                  emptyOptionLabel={t("common.unassigned")}
                 />
               </div>
             )}
@@ -459,17 +477,14 @@ export default function DeviceDetailView({
 
           {d.status !== "approved" && (isOpOrAdmin || canTogglePendingApproved) && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-              <span>
-                This device is currently <strong>{d.status}</strong> and blocked
-                from signaling &amp; relay connections.
-              </span>
+              <span>{t("device.blockedBanner", { status: statusLabel })}</span>
               <button
                 type="button"
                 disabled={updateMut.isPending}
                 onClick={() => updateMut.mutate("approved")}
                 className="rounded-md bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
               >
-                Approve Now
+                {t("device.approveNow")}
               </button>
             </div>
           )}
@@ -486,7 +501,9 @@ export default function DeviceDetailView({
               className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
             >
               <Save className="h-3.5 w-3.5" />
-              {updateMut.isPending ? "Saving..." : "Save Changes"}
+              {updateMut.isPending
+                ? t("common.saving")
+                : t("common.saveChanges")}
             </button>
           </div>
         </form>
@@ -497,28 +514,40 @@ export default function DeviceDetailView({
         <div className="cinder-surface overflow-hidden rounded-xl">
           <div className="cinder-border border-b px-5 py-3">
             <h2 className="text-sm font-semibold">
-              Recent Connection Audits (Read-Only)
+              {t("device.recentAudits")}
             </h2>
           </div>
           {auditsQuery.isLoading ? (
             <div className="cinder-muted p-6 text-center text-xs">
-              Loading audits...
+              {t("device.loadingAudits")}
             </div>
           ) : !auditsQuery.data || auditsQuery.data.data.length === 0 ? (
             <div className="cinder-muted p-6 text-center text-xs">
-              No connection audits recorded for this peer yet.
+              {t("device.noAudits")}
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="cinder-elevated cinder-muted">
                   <tr>
-                    <th className="px-4 py-2 font-medium">Source</th>
-                    <th className="px-4 py-2 font-medium">Action</th>
-                    <th className="px-4 py-2 font-medium">Caller</th>
-                    <th className="px-4 py-2 font-medium">Traffic (TX / RX)</th>
-                    <th className="px-4 py-2 font-medium">Duration</th>
-                    <th className="px-4 py-2 font-medium">When</th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("device.colSource")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("device.colAction")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("device.colCaller")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("device.colTraffic")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("device.colDuration")}
+                    </th>
+                    <th className="px-4 py-2 font-medium">
+                      {t("device.colWhen")}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">

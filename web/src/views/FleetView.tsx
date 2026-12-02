@@ -38,6 +38,7 @@ import {
   AdmissionBadge,
   ConnectivityBadge,
 } from "../components/StatusBadges";
+import { useI18n } from "../i18n";
 import { useAuthStore } from "../store/auth";
 import { useFleetUiStore } from "../store/fleetUi";
 import {
@@ -66,6 +67,7 @@ function FleetRow({
   onFocusPeer: (peerId: string, index: number) => void;
   onConnectBrowser?: (peerId: string) => void;
 }) {
+  const { t } = useI18n();
   const live = usePresenceStore((s) => s.byPeerId[device.peer_id]);
   const freshness = usePresenceStore((s) => s.freshness);
   const connectivity = resolveConnectivity(live, freshness);
@@ -113,7 +115,7 @@ function FleetRow({
                   device.client_version && `v${device.client_version}`,
                 ]
                   .filter(Boolean)
-                  .join(" · ") || "No telemetry yet"}
+                  .join(" · ") || t("fleet.noTelemetry")}
               </span>
               {/* M2-14: Always keep admission state visible on narrow screens */}
               <span className="shrink-0 lg:hidden">
@@ -147,11 +149,11 @@ function FleetRow({
         <button
           type="button"
           onClick={() => onConnectBrowser?.(device.peer_id)}
-          aria-label={`Connect in Browser to ${device.peer_id}`}
+          aria-label={t("fleet.connectInBrowserTo", { peerId: device.peer_id })}
           className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-600 hover:bg-amber-500/25 dark:text-amber-300"
         >
           <Monitor className="h-3 w-3" />
-          <span className="hidden sm:inline">Connect</span>
+          <span className="hidden sm:inline">{t("fleet.connect")}</span>
         </button>
       )}
     </div>
@@ -195,6 +197,7 @@ function VirtualizedFleetList({
 }) {
   "use no memo";
 
+  const { t } = useI18n();
   const parentRef = containerRef;
   const restoredScrollRef = useRef(false);
   // Tracks whether keyboard focus currently belongs to this virtualized list so that
@@ -396,7 +399,7 @@ function VirtualizedFleetList({
       }}
       className="h-[calc(100vh-20rem)] min-h-72 overflow-y-auto"
       role="region"
-      aria-label="Fleet device list"
+      aria-label={t("fleet.listLabel")}
     >
       <div
         style={{
@@ -443,6 +446,7 @@ export function FleetView({
   onSelectDevice: (peerId: string) => void;
   onConnectBrowser?: (peerId: string) => void;
 }) {
+  const { t } = useI18n();
   const userId = useAuthStore((s) => s.user?.id ?? "anon");
 
   // M2-06: Persist Fleet filter, page, scroll position, and focus anchor across routes.
@@ -711,7 +715,7 @@ export function FleetView({
     }) => adminApi.patchSettings(patch),
     onSuccess: (updated) => {
       queryClient.setQueryData(["settings", userId], updated);
-      setPolicySavedNotice("Admission policy updated");
+      setPolicySavedNotice(t("fleet.admissionUpdated"));
       window.setTimeout(() => setPolicySavedNotice(null), 2000);
     },
   });
@@ -733,14 +737,21 @@ export function FleetView({
     setPage,
   ]);
 
+  const onlineFilterLabel =
+    onlineFilter === "online"
+      ? t("common.online")
+      : onlineFilter === "offline"
+        ? t("common.offline")
+        : t("common.all");
+
   return (
     <div className="mx-auto max-w-6xl space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Fleet</h1>
-          <p className="cinder-muted text-xs">
-            Real-time signaling reachability, hardware telemetry, and managed devices
-          </p>
+          <h1 className="text-xl font-semibold tracking-tight">
+            {t("fleet.title")}
+          </h1>
+          <p className="cinder-muted text-xs">{t("fleet.subtitle")}</p>
         </div>
         <button
           type="button"
@@ -753,32 +764,34 @@ export function FleetView({
           <RefreshCw
             className={`h-3.5 w-3.5 ${devicesQuery.isFetching ? "animate-spin" : ""}`}
           />
-          Refresh
+          {t("common.refresh")}
         </button>
       </div>
 
       {/* Summary KPI Row */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="cinder-surface rounded-xl p-3.5">
-          <div className="cinder-muted text-xs">Total Devices</div>
+          <div className="cinder-muted text-xs">{t("fleet.totalDevices")}</div>
           <div className="mt-1 text-2xl font-semibold tabular-nums">
             {totalDevices}
           </div>
         </div>
         <div className="cinder-surface rounded-xl p-3.5">
-          <div className="cinder-muted text-xs">Online Now</div>
+          <div className="cinder-muted text-xs">{t("fleet.onlineNow")}</div>
           <div className="mt-1 text-2xl font-semibold text-emerald-500 tabular-nums">
             {onlineCount}
           </div>
         </div>
         <div className="cinder-surface rounded-xl p-3.5">
-          <div className="cinder-muted text-xs">Active Relays</div>
+          <div className="cinder-muted text-xs">{t("fleet.activeRelays")}</div>
           <div className="mt-1 text-2xl font-semibold text-amber-500 tabular-nums">
             {activeSessions}
           </div>
         </div>
         <div className="cinder-surface rounded-xl p-3.5">
-          <div className="cinder-muted text-xs">Filtered Results</div>
+          <div className="cinder-muted text-xs">
+            {t("fleet.filteredResults")}
+          </div>
           <div className="mt-1 text-2xl font-semibold tabular-nums">
             {filteredDevices.length}
           </div>
@@ -790,7 +803,7 @@ export function FleetView({
         <div className="cinder-surface flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 text-xs">
           <div className="flex items-center gap-2 font-medium">
             <Shield className="h-4 w-4 text-amber-500" />
-            <span>Signaling & Relay Admission</span>
+            <span>{t("fleet.admissionTitle")}</span>
             {policySavedNotice && (
               <span className="text-[11px] font-medium text-emerald-500">
                 {policySavedNotice}
@@ -799,9 +812,9 @@ export function FleetView({
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <label className="inline-flex items-center gap-1.5">
-              <span className="cinder-muted">Policy Mode</span>
+              <span className="cinder-muted">{t("fleet.policyMode")}</span>
               <select
-                aria-label="Admission policy mode"
+                aria-label={t("fleet.policyModeLabel")}
                 disabled={admissionPatchMut.isPending}
                 value={admissionSettingsQuery.data["admission.policy_mode"]}
                 onFocus={cancelReturnFocus}
@@ -813,15 +826,17 @@ export function FleetView({
                 }
                 className="cinder-elevated rounded-md px-2 py-1 text-xs outline-none focus:border-amber-500"
               >
-                <option value="open">Open (Approved devices)</option>
-                <option value="authenticated_only">Authenticated Only</option>
-                <option value="strict_acl">Strict ACL</option>
+                <option value="open">{t("fleet.policyOpen")}</option>
+                <option value="authenticated_only">
+                  {t("fleet.policyAuth")}
+                </option>
+                <option value="strict_acl">{t("fleet.policyStrict")}</option>
               </select>
             </label>
             <label className="inline-flex items-center gap-1.5">
-              <span className="cinder-muted">New Devices</span>
+              <span className="cinder-muted">{t("fleet.newDevices")}</span>
               <select
-                aria-label="Default status for new devices"
+                aria-label={t("fleet.newDevicesLabel")}
                 disabled={admissionPatchMut.isPending}
                 value={
                   admissionSettingsQuery.data["admission.default_device_status"]
@@ -835,8 +850,8 @@ export function FleetView({
                 }
                 className="cinder-elevated rounded-md px-2 py-1 text-xs outline-none focus:border-amber-500"
               >
-                <option value="approved">Auto-approve</option>
-                <option value="pending">Pending approval</option>
+                <option value="approved">{t("fleet.autoApprove")}</option>
+                <option value="pending">{t("fleet.pendingApproval")}</option>
               </select>
             </label>
           </div>
@@ -857,7 +872,7 @@ export function FleetView({
                 cancelReturnFocus();
                 setSearch(e.target.value);
               }}
-              placeholder="Filter by ID, alias, hostname, OS, or IP..."
+              placeholder={t("fleet.searchPlaceholder")}
               className="w-full bg-transparent text-sm outline-none"
             />
           </div>
@@ -865,7 +880,7 @@ export function FleetView({
           <div
             className="cinder-elevated inline-flex rounded-lg p-0.5 text-xs"
             role="group"
-            aria-label="Connectivity filter"
+            aria-label={t("fleet.connectivityFilterLabel")}
           >
             {(["all", "online", "offline"] as const).map((mode) => (
               <button
@@ -880,62 +895,79 @@ export function FleetView({
                     : "cinder-muted hover:text-[var(--text-primary)]"
                 }`}
               >
-                {mode}
+                {mode === "all"
+                  ? t("common.all")
+                  : mode === "online"
+                    ? t("common.online")
+                    : t("common.offline")}
               </button>
             ))}
           </div>
 
           <select
-            aria-label="Admission status filter"
+            aria-label={t("fleet.admissionFilterLabel")}
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
             className="cinder-elevated rounded-lg px-2.5 py-1.5 text-xs outline-none"
           >
-            <option value="">All admission states</option>
-            <option value="approved">Approved</option>
-            <option value="pending">Pending</option>
-            <option value="blocked">Blocked</option>
+            <option value="">{t("fleet.allAdmissionStates")}</option>
+            <option value="approved">{t("badge.approved")}</option>
+            <option value="pending">{t("badge.pending")}</option>
+            <option value="blocked">{t("badge.blocked")}</option>
           </select>
         </div>
 
         {onlineFilter !== "all" && totalPages > 1 && (
           <div className="cinder-border cinder-muted flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs">
             <span>
-              Showing {filteredDevices.length} {onlineFilter} device
-              {filteredDevices.length === 1 ? "" : "s"} on page {page} of{" "}
-              {totalPages} (connectivity filter applies to the current page of up
-              to {FLEET_PAGE_SIZE.toLocaleString()} devices).
+              {t("fleet.pageNotice", {
+                count: filteredDevices.length,
+                filter: onlineFilterLabel,
+                page,
+                totalPages,
+                pageSize: FLEET_PAGE_SIZE.toLocaleString(),
+              })}
             </span>
             <button
               type="button"
               onClick={() => setOnlineFilter("all")}
               className="text-amber-500 hover:underline"
             >
-              Show all on page
+              {t("fleet.showAllOnPage")}
             </button>
           </div>
         )}
 
         {devicesQuery.isLoading ? (
           <div className="cinder-muted p-12 text-center text-sm">
-            Loading fleet devices...
+            {t("fleet.loadingDevices")}
           </div>
         ) : devicesQuery.isError ? (
           <div className="p-12 text-center text-sm text-rose-500">
-            Failed to load devices: {(devicesQuery.error as Error).message}
+            {t("fleet.loadError", {
+              msg: (devicesQuery.error as Error).message,
+            })}
           </div>
         ) : filteredDevices.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 p-12 text-center">
             <Server className="cinder-muted h-8 w-8 opacity-60" />
             <div className="text-sm font-medium">
               {onlineFilter !== "all" && totalPages > 1
-                ? `No ${onlineFilter} devices on page ${page} of ${totalPages}`
-                : "No devices match your filters"}
+                ? t("fleet.emptyPageTitle", {
+                    filter: onlineFilterLabel,
+                    page,
+                    totalPages,
+                  })
+                : t("fleet.emptyTitle")}
             </div>
             <p className="cinder-muted max-w-md text-xs">
               {onlineFilter !== "all" && totalPages > 1
-                ? `The ${onlineFilter} filter applies to the current page (up to ${FLEET_PAGE_SIZE.toLocaleString()} devices). Matching devices may exist on another page of the ${matchedTotal.toLocaleString()} total devices.`
-                : "Connect a RustDesk client using the Setup Guide or adjust your search criteria."}
+                ? t("fleet.emptyPageSubtitle", {
+                    filter: onlineFilterLabel,
+                    pageSize: FLEET_PAGE_SIZE.toLocaleString(),
+                    total: matchedTotal.toLocaleString(),
+                  })
+                : t("fleet.emptySubtitle")}
             </p>
             {onlineFilter !== "all" && totalPages > 1 && (
               <div className="mt-2 flex items-center gap-2">
@@ -946,7 +978,7 @@ export function FleetView({
                     className="cinder-elevated inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs"
                   >
                     <ChevronLeft className="h-3.5 w-3.5" />
-                    Previous page
+                    {t("common.previousPage")}
                   </button>
                 )}
                 {page < totalPages && (
@@ -955,7 +987,7 @@ export function FleetView({
                     onClick={() => setPage(Math.min(totalPages, page + 1))}
                     className="cinder-elevated inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs"
                   >
-                    Next page
+                    {t("common.nextPage")}
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 )}
@@ -964,7 +996,7 @@ export function FleetView({
                   onClick={() => setOnlineFilter("all")}
                   className="cinder-elevated rounded-md px-3 py-1.5 text-xs text-amber-500"
                 >
-                  Clear {onlineFilter} filter
+                  {t("fleet.clearFilter", { filter: onlineFilterLabel })}
                 </button>
               </div>
             )}
@@ -996,10 +1028,16 @@ export function FleetView({
         {totalPages > 1 && (
           <div className="cinder-border flex items-center justify-between border-t px-4 py-2.5 text-xs">
             <span className="cinder-muted">
-              Page {page} of {totalPages}
+              {t("common.pageOf", { page, totalPages })}
               {onlineFilter !== "all"
-                ? ` · ${filteredDevices.length} ${onlineFilter} on this page · ${matchedTotal.toLocaleString()} total devices across all pages`
-                : ` (${matchedTotal.toLocaleString()} total devices)`}
+                ? ` · ${t("fleet.filteredPageSummary", {
+                    count: filteredDevices.length,
+                    filter: onlineFilterLabel,
+                    total: matchedTotal.toLocaleString(),
+                  })}`
+                : ` ${t("fleet.totalDevicesSuffix", {
+                    total: matchedTotal.toLocaleString(),
+                  })}`}
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -1009,7 +1047,7 @@ export function FleetView({
                 className="cinder-elevated inline-flex items-center gap-1 rounded-md px-2.5 py-1 disabled:opacity-40"
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
-                Prev
+                {t("common.prev")}
               </button>
               <button
                 type="button"
@@ -1017,7 +1055,7 @@ export function FleetView({
                 onClick={() => setPage(Math.min(totalPages, page + 1))}
                 className="cinder-elevated inline-flex items-center gap-1 rounded-md px-2.5 py-1 disabled:opacity-40"
               >
-                Next
+                {t("common.next")}
                 <ChevronRight className="h-3.5 w-3.5" />
               </button>
             </div>

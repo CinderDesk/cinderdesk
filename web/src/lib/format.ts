@@ -1,3 +1,5 @@
+import { translate } from "../i18n";
+
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null || Number.isNaN(bytes)) return "—";
   if (bytes === 0) return "0 B";
@@ -12,18 +14,18 @@ export function formatBytes(bytes: number | null | undefined): string {
 }
 
 export function formatRelativeTime(iso: string | null | undefined): string {
-  if (!iso) return "Never";
+  if (!iso) return translate("time.never");
   const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return "Never";
+  if (Number.isNaN(ts)) return translate("time.never");
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 10) return "Just now";
-  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 10) return translate("time.justNow");
+  if (diffSec < 60) return translate("time.secondsAgo", { n: diffSec });
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
+  if (diffMin < 60) return translate("time.minutesAgo", { n: diffMin });
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
+  if (diffHr < 24) return translate("time.hoursAgo", { n: diffHr });
   const diffDays = Math.floor(diffHr / 24);
-  return `${diffDays}d ago`;
+  return translate("time.daysAgo", { n: diffDays });
 }
 
 export function formatDurationMs(ms: number | null | undefined): string {

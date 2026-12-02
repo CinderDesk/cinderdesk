@@ -9,6 +9,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import OidcProvidersPanel from "../components/OidcProvidersPanel";
+import { useI18n } from "../i18n";
 import {
   type AdmissionPolicyMode,
   ApiError,
@@ -40,6 +41,7 @@ function toDraft(data: {
 }
 
 export default function SettingsView() {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const user = useAuthStore((s) => s.user);
   const userId = user?.id ?? "anon";
@@ -100,7 +102,7 @@ export default function SettingsView() {
   const saveMut = useMutation({
     mutationFn: (submittedPatch: SettingsPatchPayload) => {
       if (Object.keys(submittedPatch).length === 0) {
-        return Promise.reject(new Error("No modified settings to save."));
+        return Promise.reject(new Error(t("settings.noChanges")));
       }
       return adminApi.patchSettings(submittedPatch);
     },
@@ -122,8 +124,8 @@ export default function SettingsView() {
         kind: "ok",
         text:
           reconciled.dirtyKeys.size > 0
-            ? "Submitted settings saved. You have additional unsaved edits."
-            : "System settings saved and applied immediately.",
+            ? t("settings.savedMoreEdits")
+            : t("settings.savedAll"),
       });
       void queryClient.invalidateQueries({ queryKey: ["settings", userId] });
       void queryClient.invalidateQueries({
@@ -133,8 +135,7 @@ export default function SettingsView() {
     onError: (err) => {
       setMessage({
         kind: "err",
-        text:
-          err instanceof ApiError ? err.message : "Failed to save settings.",
+        text: err instanceof ApiError ? err.message : t("settings.saveFailed"),
       });
     },
   });
@@ -142,7 +143,7 @@ export default function SettingsView() {
   if (user?.role !== "admin") {
     return (
       <div className="cinder-surface mx-auto max-w-3xl rounded-xl p-10 text-center text-sm text-rose-500">
-        Administrator privileges are required to manage system settings.
+        {t("settings.noPermission")}
       </div>
     );
   }
@@ -161,7 +162,7 @@ export default function SettingsView() {
     if (!retentionValid) {
       setMessage({
         kind: "err",
-        text: "Audit retention days must be an integer between 0 and 3650.",
+        text: t("settings.retentionInvalid"),
       });
       return;
     }
@@ -174,12 +175,9 @@ export default function SettingsView() {
       <div>
         <h1 className="flex items-center gap-2 text-xl font-semibold tracking-tight">
           <Settings className="h-5 w-5 text-amber-500" />
-          System Settings
+          {t("settings.title")}
         </h1>
-        <p className="cinder-muted text-xs">
-          Centralized admission policy, audit retention, password rules, and
-          OIDC Single Sign-On configuration
-        </p>
+        <p className="cinder-muted text-xs">{t("settings.subtitle")}</p>
       </div>
 
       {settingsQuery.isError ? (
@@ -188,10 +186,12 @@ export default function SettingsView() {
           className="cinder-surface flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 p-5 text-xs text-rose-600 dark:text-rose-300"
         >
           <span>
-            Failed to load system settings:{" "}
-            {settingsQuery.error instanceof ApiError
-              ? settingsQuery.error.message
-              : "Network or server error."}
+            {t("settings.loadFailed", {
+              msg:
+                settingsQuery.error instanceof ApiError
+                  ? settingsQuery.error.message
+                  : t("common.networkError"),
+            })}
           </span>
           <button
             type="button"
@@ -199,12 +199,12 @@ export default function SettingsView() {
             className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 font-medium hover:bg-rose-500/20"
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            Retry
+            {t("common.retry")}
           </button>
         </div>
       ) : !settingsQuery.isSuccess || !draft ? (
         <div className="cinder-surface cinder-muted rounded-xl p-8 text-center text-xs">
-          Loading current system settings...
+          {t("settings.loading")}
         </div>
       ) : (
         <form onSubmit={handleSave} className="space-y-5">
@@ -214,11 +214,10 @@ export default function SettingsView() {
               <Shield className="h-4 w-4 text-amber-500" />
               <div>
                 <h2 className="text-sm font-semibold">
-                  Signaling & Relay Admission Policy
+                  {t("settings.admissionTitle")}
                 </h2>
                 <p className="cinder-muted text-[11px]">
-                  Controls who may initiate remote desktop connections and the
-                  default approval state for newly registered hosts
+                  {t("settings.admissionDesc")}
                 </p>
               </div>
             </div>
@@ -229,7 +228,7 @@ export default function SettingsView() {
                   htmlFor="settings-policy-mode"
                   className="mb-1 block text-xs font-medium"
                 >
-                  Policy Mode
+                  {t("fleet.policyMode")}
                 </label>
                 <select
                   id="settings-policy-mode"
@@ -242,12 +241,12 @@ export default function SettingsView() {
                   }
                   className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none"
                 >
-                  <option value="open">Open (anonymous + authenticated)</option>
+                  <option value="open">{t("settings.policyOpenOpt")}</option>
                   <option value="authenticated_only">
-                    Authenticated Only (signed-in users)
+                    {t("settings.policyAuthOpt")}
                   </option>
                   <option value="strict_acl">
-                    Strict ACL (admin/operator/owner/device-group ACL)
+                    {t("settings.policyStrictOpt")}
                   </option>
                 </select>
               </div>
@@ -257,7 +256,7 @@ export default function SettingsView() {
                   htmlFor="settings-default-status"
                   className="mb-1 block text-xs font-medium"
                 >
-                  Default New Device Status
+                  {t("settings.defaultNewDevice")}
                 </label>
                 <select
                   id="settings-default-status"
@@ -270,9 +269,11 @@ export default function SettingsView() {
                   }
                   className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none"
                 >
-                  <option value="approved">Approved (immediate access)</option>
+                  <option value="approved">
+                    {t("settings.defaultApprovedOpt")}
+                  </option>
                   <option value="pending">
-                    Pending (requires administrator approval)
+                    {t("settings.defaultPendingOpt")}
                   </option>
                 </select>
               </div>
@@ -284,11 +285,11 @@ export default function SettingsView() {
             <div className="flex items-center gap-2">
               <Clock className="h-4 w-4 text-amber-500" />
               <div>
-                <h2 className="text-sm font-semibold">Audit Log Retention</h2>
+                <h2 className="text-sm font-semibold">
+                  {t("settings.retentionTitle")}
+                </h2>
                 <p className="cinder-muted text-[11px]">
-                  Set to <code className="font-mono">0</code> to disable
-                  automatic audit pruning (range: 0–3650 days). Expired tokens
-                  and OIDC challenges are always cleaned up independently.
+                  {t("settings.retentionDesc")}
                 </p>
               </div>
             </div>
@@ -298,7 +299,7 @@ export default function SettingsView() {
                 htmlFor="settings-retention-days"
                 className="mb-1 block text-xs font-medium"
               >
-                Retention Days (0 = disabled, max 3650)
+                {t("settings.retentionDaysLabel")}
               </label>
               <input
                 id="settings-retention-days"
@@ -321,11 +322,10 @@ export default function SettingsView() {
               <SlidersHorizontal className="h-4 w-4 text-amber-500" />
               <div>
                 <h2 className="text-sm font-semibold">
-                  Long-Term Password Policy
+                  {t("users.policyTitle")}
                 </h2>
                 <p className="cinder-muted text-[11px]">
-                  Applies to self-service password rotations, forced first-login
-                  changes, and non-temporary admin passwords
+                  {t("users.policyDesc")}
                 </p>
               </div>
             </div>
@@ -336,7 +336,7 @@ export default function SettingsView() {
                   htmlFor="settings-pw-min-length"
                   className="mb-1 block text-xs font-medium"
                 >
-                  Minimum Length (8–64)
+                  {t("users.minLengthLabel")}
                 </label>
                 <input
                   id="settings-pw-min-length"
@@ -359,7 +359,7 @@ export default function SettingsView() {
                   htmlFor="settings-pw-min-classes"
                   className="mb-1 block text-xs font-medium"
                 >
-                  Minimum Character Classes (1–4)
+                  {t("users.minClassesLabel")}
                 </label>
                 <select
                   id="settings-pw-min-classes"
@@ -372,12 +372,10 @@ export default function SettingsView() {
                   }
                   className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none"
                 >
-                  <option value={1}>1 class</option>
-                  <option value={2}>2 classes (Recommended)</option>
-                  <option value={3}>3 classes</option>
-                  <option value={4}>
-                    4 classes (Lower, Upper, Digit, Symbol)
-                  </option>
+                  <option value={1}>{t("users.class1")}</option>
+                  <option value={2}>{t("users.class2")}</option>
+                  <option value={3}>{t("users.class3")}</option>
+                  <option value={4}>{t("users.class4")}</option>
                 </select>
               </div>
             </div>
@@ -395,7 +393,7 @@ export default function SettingsView() {
                   }
                   className="h-3.5 w-3.5 accent-amber-500"
                 />
-                <span>Forbid username substring</span>
+                <span>{t("users.forbidUsername")}</span>
               </label>
 
               <label className="inline-flex cursor-pointer items-center gap-2">
@@ -412,7 +410,7 @@ export default function SettingsView() {
                   }
                   className="h-3.5 w-3.5 accent-amber-500"
                 />
-                <span>Reject common weak passwords</span>
+                <span>{t("users.rejectCommon")}</span>
               </label>
             </div>
           </div>
@@ -441,7 +439,9 @@ export default function SettingsView() {
               }
               className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
             >
-              {saveMut.isPending ? "Saving..." : "Save System Settings"}
+              {saveMut.isPending
+                ? t("common.saving")
+                : t("settings.saveSettings")}
             </button>
           </div>
         </form>
