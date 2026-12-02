@@ -22,20 +22,28 @@
   <a href="./README.pt-BR.md">Português (Brasil)</a>
 </p>
 
+<p>
+  <a href="#schnellstart">Schnellstart</a> •
+  <a href="#dokumentation">Dokumentation</a> •
+  <a href="#netzwerkports--firewall">Ports &amp; Firewall</a> •
+  <a href="#ersten-rustdesk-client-verbinden">Client-Einrichtung</a> •
+  <a href="#referenz-der-umgebungsvariablen">Konfiguration</a>
+</p>
+
 </div>
 
 ---
 
 ## Überblick
 
-**CinderDesk** vereint einen drahtkompatiblen RustDesk-Signaling- und Relay-Server (`1.4.1+ / 1.5.x`) mit einer nativen Rust-HTTP/WebSocket-API, einer RBAC/ACL-Control-Plane sowie einer statisch eingebetteten React-19-SPA-Konsole samt WebCodecs-Browser-Remote-Desktop – kompiliert in **eine einzige Binärdatei ohne Laufzeitabhängigkeiten**.
+**CinderDesk** vereint einen drahtkompatiblen RustDesk-Signaling- und Relay-Server (`1.4.1+` / `1.5.x`) mit einer nativen Rust-HTTP/WebSocket-API, einer Enterprise-RBAC/ACL-Control-Plane sowie einer statisch eingebetteten React-19-Webkonsole samt WebCodecs-Browser-Remote-Desktop – kompiliert in **eine einzige Binärdatei ohne Laufzeitabhängigkeiten**.
 
 ### Hauptmerkmale
 
 - **Eine Binärdatei, keine Laufzeitabhängigkeiten**: Rust-Signaling (`:21115`/`:21116`), Zero-Copy-TCP-Relay (`:21117`), HTTP/SSE/WS-API (`:21114`) und statisch eingebettete React-19-Oberfläche in einer einzigen, ca. 15 MB großen statischen Binärdatei.
 - **Integrierter Browser-Remote-Desktop (WebClient)**:
   - Pluginfreier Fernzugriff direkt in Chrome/Edge 120+, Firefox 130+ und Safari 17.4+ über **WebCodecs `VideoDecoder` + `OffscreenCanvas` + Web Worker**.
-  - Ende-zu-Ende-verschlüsselte (E2EE) Browser-↔-Host-Sitzungen über `/ws/id` und `/ws/relay` mit RustDesk KeyExchange v0/v1.
+  - Ende-zu-Ende-verschlüsselte (E2EE) Browser-↔-Host-Sitzungen über `/ws/id` und `/ws/relay` mit RustDesk KeyExchange v1 & verifizierter Host-Identität (`SignedId`).
   - Schwebende, unaufdringliche **Optionen**- und **Zwischenablage**-Popovers: Mausrad umkehren (natürliches Scrollen), Scrollgeschwindigkeit (`0.5×–2×`), Strg/Cmd tauschen, Bildqualität (`Low`/`Balanced`/`Best`), maximale FPS (`Auto`/`30`/`60`), bevorzugter Videocodec (`VP9`/`H.264`/`AV1`/`VP8`/`H.265`), Remote-Cursor umschalten, beim Trennen sperren, Remote-Eingabe blockieren, Datenschutzmodus, Bildschirm aktualisieren und Remote-Bildschirm sperren.
 - **10-sprachige Webkonsole & WebClient (Lazy-Loaded i18n)**:
   - Native Unterstützung für **English, 简体中文, 繁體中文, 日本語, Deutsch, Français, Español, 한국어, Русский und Português (Brasil)** mit automatischer Erkennung der Browsersprache und ohne Aufblähen des Initial-Bundles.
@@ -47,7 +55,229 @@
 - **Duale Speicher-Engine & HA-Failover**:
   - Eingebettetes **SQLite** (WAL-Modus, keine externen Dienste) für Einzelknoten-Deployments oder **PostgreSQL 16+** mit Advisory-Leader-Lock für Active-Standby-Failover im Hochverfügbarkeitsbetrieb.
 - **Gehärtete Kryptografie**:
-  - Reines Rust mit libsodium-kompatiblem `ed25519-dalek 3.0` + `x25519-dalek 3.0` (`curve25519-dalek 5.x`) + `XSalsa20Poly1305` (null `RUSTSEC`-Advisories, null Ausnahmen) sowie AEAD-`master.key`-Secret-Envelope.
+  - Reines Rust mit libsodium-kompatiblem `ed25519-dalek 3.0` + `x25519-dalek 3.0` (`curve25519-dalek 5.x`) + `XSalsa20Poly1305` (null `RUSTSEC`-Advisories) sowie AEAD-`master.key`-Secret-Envelope.
+
+---
+
+## Dokumentation
+
+| Anleitung | Inhalte |
+|---|---|
+| **[Leitfaden für Produktiv-Deployments](../guides/deployment.md)** | Docker Compose (SQLite & PostgreSQL 16), Bare-Metal-Linux + `systemd`, Kompilieren aus dem Quellcode, Firewall-Regeln sowie Caddy/Nginx-HTTPS-Reverse-Proxys. |
+| **[RustDesk-Client-Einrichtung](../guides/client-setup.md)** | Einrichtung von RustDesk-Clients für Windows, macOS, Linux, iOS und Android, Abrufen des öffentlichen Schlüssels, Anmeldung und Adressbuch-Synchronisation. |
+| **[Browser-WebClient-Handbuch](../guides/webclient.md)** | Browser-Kompatibilität, E2EE-Architektur, schwebende Optionen- & Zwischenablage-Steuerelemente, Multi-Monitor-Unterstützung und Transportdetails. |
+| **[Zugriffskontrolle, OIDC SSO & Sicherheit](../guides/sso-and-security.md)** | Zulassungsmodi, RBAC/ACL-Regeln, OIDC-SSO-Callback-URLs & IdP-Beispiele (Authentik, Keycloak, Entra ID, Google), TOTP-2FA und CLI-Wiederherstellung. |
+| **[Betrieb, Migration & Hochverfügbarkeit (HA)](../guides/operations-and-ha.md)** | Vollständige CLI- & Umgebungsvariablen-Referenz, Migration von `hbbs`, Backup/Wiederherstellung, PostgreSQL Active-Standby-HA und Prometheus-Metriken. |
+| **[Fehlerbehebung & FAQ](../guides/troubleshooting.md)** | Diagnose von Schlüsselabweichungen, Reverse-Proxy-Cookie-/WebSocket-Fehlern, Relay- vs. Direct-P2P-Verhalten und `cinderdesk doctor`-Prüfungen. |
+
+---
+
+## Schnellstart
+
+Mit dieser Schritt-für-Schritt-Anleitung gelangen Sie in weniger als 5 Minuten von einem frischen Linux-Server zu einer laufenden HTTPS-Instanz von CinderDesk mit Ihrem ersten verbundenen RustDesk-Gerät.
+
+### Voraussetzungen
+
+1. **DNS-Eintrag**: Lassen Sie einen Domainnamen (z. B. `rd.example.com`) auf die öffentliche IPv4-Adresse (und optional IPv6-Adresse) Ihres Servers zeigen.
+2. **Firewall-Regeln**: Öffnen Sie die folgenden eingehenden Ports in der Firewall bzw. Cloud-Sicherheitsgruppe Ihres Servers:
+   - `80/tcp`, `443/tcp` — TLS-Reverse-Proxy (Caddy oder Nginx) für Webkonsole, Client-API und Browser-WebClient (`HTTPS`/`WSS`).
+   - `21115/tcp` — RustDesk-NAT-Test & Online-Status-Bitmap.
+   - `21116/tcp` **und** `21116/udp` — RustDesk-Rendezvous-Signaling (`hbbs`) & Hole-Punching.
+   - `21117/tcp` — Verschlüsseltes RustDesk-Relay (`hbbr`).
+   - *(Belassen Sie `21114/tcp` an `127.0.0.1` gebunden, sodass nur Ihr lokaler TLS-Reverse-Proxy darauf zugreifen kann.)*
+
+---
+
+### Methode A: Docker Compose (Empfohlen — SQLite-Einzelknoten)
+
+#### Schritt 1: Repository klonen und `.env`-Datei erstellen
+
+```bash
+git clone https://github.com/CinderDesk/cinderdesk.git
+cd cinderdesk
+
+cat <<'EOF' > deploy/.env
+# Öffentliche Domain oder IP, die RustDesk-Clients für ID/Relay (:21116/:21117) verwenden
+CINDER_PUBLIC_HOST=rd.example.com
+
+# Öffentliche HTTPS-URL der Webkonsole (erforderlich für OIDC SSO & WebClient-Origin-Prüfungen)
+CINDER_PUBLIC_WEB_URL=https://rd.example.com
+
+# Einmaliges initiales Admin-Konto (wird NUR einmal angewendet, wenn die users-Tabelle leer ist)
+# Mindestens 12 Zeichen mit gemischten Zeichenklassen
+CINDER_BOOTSTRAP_ADMIN_USER=admin
+CINDER_BOOTSTRAP_ADMIN_PASSWORD=ChangeMe-Strong-Pass-2026!
+EOF
+chmod 600 deploy/.env
+```
+
+#### Schritt 2: CinderDesk bauen und starten
+
+```bash
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+```
+
+> **Möchten Sie PostgreSQL 16 statt SQLite verwenden?** Fügen Sie `POSTGRES_PASSWORD=<strong-db-secret>` zu `deploy/.env` hinzu und überlagern Sie die Postgres-Compose-Datei:
+> ```bash
+> docker compose --env-file deploy/.env \
+>   -f deploy/docker-compose.yml \
+>   -f deploy/docker-compose.postgres.yml up -d --build
+> ```
+
+#### Schritt 3: Zustand prüfen und öffentlichen Serverschlüssel abrufen
+
+```bash
+# 1. Prüfen, ob CinderDesk bereit ist (sollte {"status":"ready"} zurückgeben)
+curl -fsS http://127.0.0.1:21114/readyz && echo
+
+# 2. Öffentlichen Schlüssel Ihres RustDesk-Servers ausgeben (wird in die RustDesk-Clients eingefügt)
+docker compose -f deploy/docker-compose.yml exec cinderdesk \
+  cinderdesk keygen --data-dir /data
+```
+
+#### Schritt 4: Port `21114` mit HTTPS absichern (Caddy — automatisches Let's Encrypt TLS)
+
+Produktive Anmeldungen und Browser-WebClient-Verbindungen erfordern HTTPS/WSS. Mit [Caddy](https://caddyserver.com/) genügen 5 Zeilen (siehe [deploy/Caddyfile.example](../deploy/Caddyfile.example) oder [deploy/nginx.conf.example](../deploy/nginx.conf.example) für Nginx):
+
+```caddyfile
+rd.example.com {
+    reverse_proxy 127.0.0.1:21114 {
+        flush_interval -1
+        header_up X-Forwarded-Proto https
+    }
+}
+```
+
+Laden Sie Caddy neu und prüfen Sie HTTPS Ende-zu-Ende:
+
+```bash
+curl -fsS https://rd.example.com/readyz && echo
+```
+
+#### Schritt 5: In der Webkonsole anmelden
+
+1. Öffnen Sie `https://rd.example.com` im Browser und melden Sie sich mit `CINDER_BOOTSTRAP_ADMIN_USER` / `CINDER_BOOTSTRAP_ADMIN_PASSWORD` an.
+2. Über das Globus-Menü oben rechts können Sie die Oberflächensprache jederzeit wechseln (10 Sprachen unterstützt).
+3. *(Optional)* Entfernen Sie `CINDER_BOOTSTRAP_ADMIN_PASSWORD` nach Ihrer ersten Anmeldung aus `deploy/.env`. Um jederzeit manuell Benutzer anzulegen oder zurückzusetzen:
+
+```bash
+docker compose -f deploy/docker-compose.yml exec cinderdesk \
+  cinderdesk user create --data-dir /data --username alice --role operator
+```
+
+---
+
+### Methode B: Einzelne Binärdatei + `systemd` (Bare-Metal-Linux)
+
+Wenn Sie CinderDesk lieber nativ ohne Docker betreiben möchten:
+
+#### Option B1 — Vorgefertigte Release-Binärdatei herunterladen (am schnellsten)
+
+Prüfen Sie die Seite [GitHub Releases](https://github.com/CinderDesk/cinderdesk/releases) auf vorgefertigte statische Binärdateien oder kompilieren Sie direkt aus dem Quellcode (Option B2).
+
+#### Option B2 — Aus dem Quellcode kompilieren
+
+**Voraussetzungen**: Stabile Rust-Toolchain, `protoc` (Protocol-Buffers-Compiler), Node.js 22+ und `pnpm`.
+
+```bash
+git clone https://github.com/CinderDesk/cinderdesk.git
+cd cinderdesk
+
+# 1. Eingebettete React-Webkonsole bauen (erforderlich vor dem Kompilieren von `cinder-api`)
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web build
+
+# 2. Einzelne Release-Binärdatei kompilieren
+cargo build --release --locked --bin cinderdesk
+
+# 3. Binärdatei installieren sowie Dienstbenutzer + Datenverzeichnis anlegen
+sudo install -m 0755 target/release/cinderdesk /usr/local/bin/cinderdesk
+sudo useradd --system --home-dir /var/lib/cinderdesk --shell /usr/sbin/nologin cinderdesk || true
+sudo install -d -o cinderdesk -g cinderdesk -m 0750 /var/lib/cinderdesk
+sudo install -d -m 0755 /etc/cinderdesk
+```
+
+Erstellen Sie `/etc/cinderdesk/cinderdesk.env`:
+
+```bash
+sudo tee /etc/cinderdesk/cinderdesk.env >/dev/null <<'EOF'
+CINDER_DATA_DIR=/var/lib/cinderdesk
+CINDER_PUBLIC_HOST=rd.example.com
+CINDER_PUBLIC_WEB_URL=https://rd.example.com
+CINDER_API_BIND_IP=127.0.0.1
+CINDER_API_PORT=21114
+CINDER_TRUSTED_PROXIES=127.0.0.1,::1
+EOF
+sudo chmod 600 /etc/cinderdesk/cinderdesk.env
+```
+
+Schlüssel initialisieren, ersten Administrator anlegen, Diagnose ausführen und `systemd` starten:
+
+```bash
+# Server-Schlüsselpaar erzeugen & öffentlichen Schlüssel ausgeben
+sudo -u cinderdesk cinderdesk keygen --data-dir /var/lib/cinderdesk
+
+# Initiales Admin-Konto anlegen (fragt interaktiv nach einem verdeckten Passwort)
+sudo -u cinderdesk cinderdesk user create --data-dir /var/lib/cinderdesk --username admin --role admin
+
+# Schlüssel, Datenbank und Ports vor dem Start validieren
+sudo -u cinderdesk cinderdesk doctor --data-dir /var/lib/cinderdesk
+
+# systemd-Unit installieren & starten
+sudo cp deploy/cinderdesk.service /etc/systemd/system/cinderdesk.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now cinderdesk
+sudo systemctl status cinderdesk
+```
+
+Konfigurieren Sie anschließend Caddy oder Nginx wie in [Schritt 4](#schritt-4-port-21114-mit-https-absichern-caddy--automatisches-lets-encrypt-tls) gezeigt (oder lesen Sie [guides/deployment.md](../guides/deployment.md) für alle Details).
+
+---
+
+### Lokale Evaluation (nur Loopback, ohne TLS-Proxy)
+
+Für einen schnellen lokalen Test auf dem eigenen Rechner (HTTP auf `127.0.0.1` / `localhost` erlaubt):
+
+```bash
+mkdir -p ./data
+./target/release/cinderdesk user create --data-dir ./data --username admin --role admin
+./target/release/cinderdesk serve --data-dir ./data --public-host 127.0.0.1
+```
+
+Öffnen Sie anschließend `http://127.0.0.1:21114`.
+
+---
+
+## Ersten RustDesk-Client verbinden
+
+Sobald CinderDesk läuft, öffnen Sie die Seite **Einrichtungsanleitung** (**Setup Guide**) in der Webkonsole (`https://rd.example.com`) – dort finden Sie Ihre exakten Serverwerte sowie eine per Klick kopierbare RustDesk-Konfigurationszeichenfolge.
+
+Alternativ können Sie diese vier Felder manuell unter **RustDesk → Einstellungen → Netzwerk → ID/Relay-Server** eintragen:
+
+| RustDesk-Client-Feld | Wert |
+|---|---|
+| **ID-Server** | `rd.example.com` *(Standardport `21116`)* |
+| **Relay-Server** | `rd.example.com` *(Standardport `21117`)* |
+| **API-Server** | `https://rd.example.com` |
+| **Schlüssel (Key)** | Ausgabe von `cinderdesk keygen --data-dir /data` *(oder `<data-dir>/id_ed25519.pub`)* |
+
+Nach dem Speichern zeigt der RustDesk-Client unten **„Bereit“** (**„Ready“**) an und erscheint sofort in der **Flotten**-Ansicht Ihrer Webkonsole. Klicken Sie bei einem beliebigen Online-Gerät auf **Verbinden (Web)**, um direkt im Browser eine Ende-zu-Ende-verschlüsselte Remote-Desktop-Sitzung zu öffnen.
+
+Informationen zu mobilen Clients, Client-Anmeldung, Adressbuch-Synchronisation und Zulassungsrichtlinien finden Sie in [guides/client-setup.md](../guides/client-setup.md).
+
+---
+
+## Netzwerkports & Firewall
+
+| Port | Protokoll | Freigabe | Zweck |
+|---|---|---|---|
+| `21114` | TCP | Loopback (`127.0.0.1`) hinter Caddy/Nginx | HTTP-API, eingebettete Webkonsole, Admin-SSE (`/admin/api/events`) und Browser-WebClient-WebSockets (`/ws/id`, `/ws/relay`). |
+| `21115` | TCP | Öffentlich | RustDesk-NAT-Typ-Test & Online-Status-Bitmap. |
+| `21116` | TCP / UDP | Öffentlich | RustDesk-Rendezvous-Signaling (`hbbs`), Peer-Registrierung, Hole-Punching und WebRTC-ICE-Vermittlung. |
+| `21117` | TCP | Öffentlich | Verschlüsseltes RustDesk-TCP-Relay (`hbbr`). |
+| `9090` | TCP | Loopback (`127.0.0.1`) | Optionaler interner Prometheus-`/metrics`-Listener (deaktivierbar mit `CINDER_DISABLE_METRICS=true`). |
+
+Health-Endpunkte: `GET /healthz` (Prozess-Liveness) und `GET /readyz` (Datenbank- & Laufzeitbereitschaft).
 
 ---
 
@@ -61,84 +291,8 @@
 | `crates/cinder-signal` | `:21115` NAT-Test & Online-Bitmap, `:21116` UDP/TCP-Signaling, verbindungsbezogenes Target-Identity-Pinning und WebRTC-ICE-Kandidatenvermittlung. |
 | `crates/cinder-relay` | `:21117` bidirektionales Zero-Copy-TCP-Relay mit Ticket-Kontingenten, geordnetem Drain und Byte-/Audit-Abrechnung pro Sitzung. |
 | `crates/cinder-api` | `:21114` RustDesk-Client-API (`/api/*`), Admin-REST- + zusammengeführte SSE-API (`/admin/api/*`), Browser-WebClient-WebSocket-Bridges (`/ws/id`, `/ws/relay`), `/healthz`, `/readyz`, optionaler interner Prometheus-Endpunkt `/metrics` sowie SPA-Auslieferung via `rust-embed`. |
-| `crates/cinderdesk` | CLI-Einstiegspunkt der Einzel-Binärdatei (`serve`, `doctor`, `user`, `import-hbbs`, `migrate-recovery-codes`) und mehrstufiger Graceful-Shutdown-Orchestrator. |
+| `crates/cinderdesk` | CLI-Einstiegspunkt der Einzel-Binärdatei (`serve`, `doctor`, `keygen`, `migrate`, `user`, `import-hbbs`, `migrate-recovery-codes`) und mehrstufiger Graceful-Shutdown-Orchestrator. |
 | `web/` | React 19 + TypeScript + Vite SPA-Konsole & per Lazy-Loading nachgeladener WebClient, zur Kompilierzeit statisch in `cinder-api` eingebettet. |
-
----
-
-## Schnellstart
-
-### Option 1: Docker Compose (SQLite, Einzelknoten)
-
-```bash
-git clone https://github.com/CinderDesk/cinderdesk.git
-cd cinderdesk
-
-CINDER_PUBLIC_HOST=rd.example.com \
-CINDER_PUBLIC_WEB_URL=https://rd.example.com \
-CINDER_BOOTSTRAP_ADMIN_USER=admin \
-CINDER_BOOTSTRAP_ADMIN_PASSWORD='<strong-password>' \
-docker compose -f deploy/docker-compose.yml up -d --build
-```
-
-- Standardmäßig bindet Port `21114` an `127.0.0.1:21114` für den Betrieb hinter einem TLS-Reverse-Proxy (Caddy/Nginx).
-- `CINDER_BOOTSTRAP_ADMIN_*` wird **einmalig** bei leerer `users`-Tabelle ausgeführt. Benutzer können jederzeit manuell angelegt werden:
-
-```bash
-docker compose -f deploy/docker-compose.yml run --rm cinderdesk \
-  user create --username admin --password '<strong-password>' --role admin
-```
-
-### Option 2: Docker Compose (PostgreSQL 16)
-
-```bash
-POSTGRES_PASSWORD='<strong-db-secret>' \
-CINDER_PUBLIC_HOST=rd.example.com \
-CINDER_PUBLIC_WEB_URL=https://rd.example.com \
-CINDER_BOOTSTRAP_ADMIN_USER=admin \
-CINDER_BOOTSTRAP_ADMIN_PASSWORD='<strong-password>' \
-docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.postgres.yml up -d --build
-```
-
-### Option 3: Aus dem Quellcode bauen und starten
-
-**Voraussetzungen**: Stabile Rust-Toolchain, `protoc` (Protocol-Buffers-Compiler), Node.js 22+ und `pnpm`.
-
-```bash
-# 1. Eingebettete Webkonsolen-Assets bauen (erforderlich vor dem Kompilieren von `cinder-api`)
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
-
-# 2. Einzelne Release-Binärdatei bauen
-cargo build --release --bin cinderdesk
-
-# 3. Vorabdiagnose ausführen und Server starten (Standard-SQLite unter ./data)
-mkdir -p ./data
-./target/release/cinderdesk doctor --data-dir ./data --skip-port-checks
-./target/release/cinderdesk serve --data-dir ./data --public-host rd.example.com
-```
-
-Für systemd-Deployments siehe [deploy/cinderdesk.service](../deploy/cinderdesk.service).
-
----
-
-## Netzwerkports & Browser-WebClient (HTTPS / WSS)
-
-| Port | Protokoll | Zweck |
-|---|---|---|
-| `21114` | TCP | HTTP-API, eingebettete Webkonsole, Admin-SSE (`/admin/api/events`) und Browser-WebClient-WebSockets (`/ws/id`, `/ws/relay`). Hinter einem TLS-Reverse-Proxy betreiben und `CINDER_TRUSTED_PROXIES` konfigurieren. |
-| `21115` | TCP | RustDesk-NAT-Typ-Test & Online-Status-Bitmap. |
-| `21116` | TCP / UDP | RustDesk-Rendezvous-Signaling (`hbbs`), Registrierung, Hole-Punching und WebRTC-ICE-Vermittlung. |
-| `21117` | TCP | RustDesk-Relay (`hbbr`). |
-
-Health-Checks: `GET /healthz` (Prozess-Liveness) und `GET /readyz` (Speicher-Bereitschaft).
-
-### Anforderungen für Browser-WebClient & Reverse-Proxy
-
-- **TLS-Pflicht**: Produktive Anmeldungen und WebClient-WebSocket-Upgrades erfordern HTTPS/WSS (`X-Forwarded-Proto: https` von einem Peer, der zu `CINDER_TRUSTED_PROXIES` passt, oder Loopback `127.0.0.1`/`::1` für lokale Tests).
-- **Reverse-Proxy-Vorlagen**: Einsatzbereite Konfigurationen mit WebSocket-Upgrade-Headern, ungepuffertem SSE-Streaming und 1-Stunden-Idle-Timeouts sind in [deploy/nginx.conf.example](../deploy/nginx.conf.example) und [deploy/Caddyfile.example](../deploy/Caddyfile.example) enthalten.
-- **Browser-Anforderungen**: Chrome/Edge 120+, Safari 17.4+ oder Firefox 130+ mit aktiviertem WebCodecs `VideoDecoder` und `OffscreenCanvas`.
-- **Hinweis zum Transport**: Browser-WebClient-Sitzungen tunneln Ende-zu-Ende-verschlüsselte RustDesk-Frames über `/ws/relay`, sodass sie zuverlässig durch Unternehmens-Firewalls und mit allen RustDesk-`1.4.1+ / 1.5.x`-Hosts ohne native Browser-Socket-Einschränkungen funktionieren.
 
 ---
 
@@ -167,59 +321,22 @@ Alle nicht-englischen Sprachpakete der Oberfläche werden dynamisch per Code-Spl
 
 | Variable | Standard | Beschreibung |
 |---|---|---|
-| `CINDER_DATA_DIR` | `./data` | Verzeichnis für `id_ed25519`, `master.key` und die Standard-SQLite-Datenbank. |
+| `CINDER_DATA_DIR` | `.` | Verzeichnis für `id_ed25519`, `master.key` und die Standard-SQLite-Datenbank. |
 | `CINDER_DATABASE_URL` | `sqlite://<data-dir>/cinderdesk.sqlite3` | SQLite-Datei-URL oder PostgreSQL-Verbindungs-URI (`postgres://...`). |
 | `CINDER_PUBLIC_HOST` | *(nicht gesetzt)* | Öffentlicher Hostname bzw. öffentliche IP für Relay-Endpunkte (`<host>:21117`) und die Client-Einrichtungsanleitung. |
 | `CINDER_PUBLIC_WEB_URL` | *(nicht gesetzt)* | Öffentliche `https://`-Basis-URL der Webkonsole (**erforderlich für OIDC-SSO-Callbacks** und WebClient-Origin-Prüfungen). |
 | `CINDER_RELAY_SERVERS` | `<public-host>:21117` | Kommagetrennte Allowlist erlaubter Relay-Endpunkte im Format `host:port`. |
+| `CINDER_ALWAYS_USE_RELAY` | `false` | Erzwingt alle RustDesk-Peer-Verbindungen über den Relay-Server. |
 | `CINDER_TRUSTED_PROXIES` | `127.0.0.1,::1` | Kommagetrennte Reverse-Proxy-IPs oder CIDRs, denen für die Rightmost-Untrusted-Auswertung von `X-Forwarded-For` und `X-Forwarded-Proto` vertraut wird. |
 | `CINDER_BIND_IP` | `0.0.0.0` | Bind-Adresse für native RustDesk-Ports (`21115`/`21116`/`21117`). |
 | `CINDER_API_BIND_IP` | `127.0.0.1` | Bind-Adresse für die HTTP/WS-API (`21114`). |
 | `CINDER_MASTER_KEY` | *(automatisch erzeugte Datei)* | 32-Byte-Master-Verschlüsselungsschlüssel (Hex/Base64), der `<data-dir>/master.key` überschreibt. |
-| `CINDER_METRICS_BIND_IP` / `CINDER_METRICS_PORT` | `127.0.0.1` / `9090` | Interner Prometheus-`/metrics`-Listener (mit `CINDER_DISABLE_METRICS=true` deaktivierbar; kombinierbar mit `CINDER_METRICS_TOKEN`). |
+| `CINDER_METRICS_BIND_IP` / `CINDER_METRICS_PORT` | `127.0.0.1` / `9090` | Interner Prometheus-`/metrics`-Listener (mit `CINDER_DISABLE_METRICS=true` deaktivierbar; optional schützbar mit `CINDER_METRICS_TOKEN`). |
 | `CINDER_BOOTSTRAP_ADMIN_USER` / `_PASSWORD` | *(nicht gesetzt)* | Einmalige Bootstrap-Admin-Zugangsdaten, die nur bei einer leeren `users`-Tabelle angewendet werden. |
+| `CINDER_OIDC_ALLOW_PRIVATE_HOSTS` | *(nicht gesetzt)* | Kommagetrennte interne IdP-Hostnamen, die für Unternehmens-OIDC-SSO auf private/Loopback-IPs auflösen dürfen. |
 | `CINDER_ALLOW_INSECURE_COOKIES` | `false` | Notfall-Option ausschließlich für LAN/Entwicklung, um nicht-`Secure`-Admin-Refresh-Cookies über unverschlüsseltes HTTP zuzulassen (niemals im öffentlichen Internet aktivieren). |
 
----
-
-## Betrieb, Migration & Disaster Recovery
-
-### Bestehende `hbbs`-SQLite-Daten importieren
-
-```bash
-cinderdesk import-hbbs --data-dir /data /path/to/db_v2.sqlite3
-```
-
-### Backup & Wiederherstellung (kritische Schlüssel + Datenbank)
-
-Sichern Sie immer **sowohl** die Datenbank **als auch** das kryptografische Schlüsselmaterial in `CINDER_DATA_DIR`:
-
-1. **`id_ed25519` / `id_ed25519.pub`** – Server-Identitätsschlüsselpaar, dem die RustDesk-Clients vertrauen.
-2. **`master.key`** (oder `CINDER_MASTER_KEY`) – AEAD-Envelope-Schlüssel zur Verschlüsselung gespeicherter Adressbuch-Passwörter und Secrets.
-3. **Datenbank**:
-   - **SQLite**: Online-Backup über `sqlite3 cinderdesk.sqlite3 ".backup '/backup/cinderdesk.sqlite3'"`.
-   - **PostgreSQL**: `pg_dump --format=custom "$CINDER_DATABASE_URL" > cinderdesk.dump` und Wiederherstellung über `pg_restore --clean --if-exists --dbname="$CINDER_DATABASE_URL" cinderdesk.dump`.
-
-Integrität vor Freigabe des Datenverkehrs prüfen:
-
-```bash
-# Prüfung der SQLite-Wiederherstellung
-cinderdesk doctor --data-dir /data --skip-port-checks
-
-# Prüfung der PostgreSQL-Wiederherstellung
-cinderdesk doctor --data-dir /data --database-url "$CINDER_DATABASE_URL" --skip-port-checks
-```
-
-### PostgreSQL Active-Standby-Failover
-
-Im PostgreSQL-Modus erwirbt CinderDesk beim Start einen sitzungsgebundenen Advisory-Leader-Lock (`PG_LEADER_LOCK_KEY`). Verliert der Primary seine Lock-Sitzung, leitet er innerhalb eines begrenzten Drain-Zeitfensters einen Fail-Closed-Shutdown ein, während ein Standby mit gemeinsamer `CINDER_DATABASE_URL`, `id_ed25519` und `master.key` nahtlos übernimmt.
-
-### Upgrade von `v0.5.0` auf `v1.0.0` & Rollback
-
-1. **Vor dem Upgrade sichern**: Erstellen Sie einen Snapshot der Datenbank zusammen mit `id_ed25519` und `master.key`.
-2. **PostgreSQL-HA-Upgrade-Reihenfolge**: Stoppen oder aktualisieren Sie **zuerst** alle **Standby**-Knoten auf `v1.0.0` und aktualisieren sowie starten Sie erst danach den **Primary**-Knoten, damit die Migrationen `0005`–`0006` sauber durchlaufen.
-3. **Optionale Offline-Migration der TOTP-Wiederherstellungscodes**: Führen Sie `cinderdesk migrate-recovery-codes --data-dir /data` aus (oder lassen Sie die verzögerte Migration bei der nächsten Einlösung erfolgen).
-4. **Unterstütztes Rollback**: Stellen Sie das Datenbank-Backup aus dem Stand vor dem Upgrade zusammen mit `id_ed25519` und `master.key` wieder her.
+Die vollständige Liste der CLI-Unterbefehle, Backup-/Wiederherstellungsprozeduren, `hbbs`-Migration und PostgreSQL-HA-Failover finden Sie in [guides/operations-and-ha.md](../guides/operations-and-ha.md).
 
 ---
 
