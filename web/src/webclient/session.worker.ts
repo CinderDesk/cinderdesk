@@ -49,6 +49,9 @@ workerSelf.onmessage = (ev: MessageEvent<MainToWorkerMessage>) => {
     case "set_view_only":
       engine.setViewOnly(msg.viewOnly);
       break;
+    case "update_options":
+      engine.updateOptions(msg.options);
+      break;
     case "disconnect":
       engine.disconnect("Disconnected by user");
       break;

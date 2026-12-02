@@ -2,7 +2,8 @@
  * Typed RPC contract between main-thread `WebClientView` and `session.worker.ts`.
  */
 
-import type { KeyEventMsg, MouseEventMsg, SwitchDisplay } from "./proto";
+import type { WebClientRemoteOptions } from "./options";
+import type { KeyEventMsg, MouseEventMsg, SwitchDisplay, VideoCodecKind } from "./proto";
 
 export type SessionPhase =
   | "idle"
@@ -26,6 +27,7 @@ export interface WebClientBootstrapParams {
   targetPeerId: string;
   targetPublicKey: string;
   myName: string;
+  initialOptions?: Partial<WebClientRemoteOptions>;
 }
 
 export interface RemoteDisplay {
@@ -48,11 +50,14 @@ export interface RemotePeerSummary {
   displays: RemoteDisplay[];
   currentDisplay: number;
   sasEnabled: boolean;
+  privacyModeSupported?: boolean;
 }
 
 export interface RemotePermissions {
   keyboard: boolean;
   clipboard: boolean;
+  blockInput?: boolean;
+  privacyMode?: boolean;
 }
 
 export interface SessionTelemetry {
@@ -86,13 +91,22 @@ export type MainToWorkerMessage =
   | { type: "switch_display"; display: number }
   | { type: "refresh_video" }
   | { type: "set_view_only"; viewOnly: boolean }
+  | { type: "update_options"; options: Partial<WebClientRemoteOptions> }
   | { type: "disconnect" };
 
 export type WorkerToMainMessage =
   | { type: "phase"; phase: SessionPhase; detail?: string }
+  | { type: "capabilities"; supportedCodecs: VideoCodecKind[] }
   | { type: "peer_info"; peerInfo: RemotePeerSummary }
   | { type: "display_switched"; display: SwitchDisplay }
   | { type: "permissions"; permissions: RemotePermissions }
+  | {
+      type: "option_feedback";
+      kind: "block_input" | "privacy_mode";
+      active: boolean;
+      message: string;
+      isError: boolean;
+    }
   | { type: "clipboard_text"; text: string }
   | { type: "cursor_data"; cursor: CursorShapePayload }
   | { type: "cursor_position"; x: number; y: number }

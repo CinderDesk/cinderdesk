@@ -20,12 +20,24 @@ import {
   probeSupportedDecoding,
 } from "./decoder";
 import {
+  DEFAULT_WEBCLIENT_PREFERENCES,
+  type CodecPreference,
+  type WebClientRemoteOptions,
+  codecPreferenceToProto,
+  imageQualityPresetToProto,
+  toInitialRemoteOptions,
+} from "./options";
+import {
+  BlockInputState,
   BoolOption,
   ClipboardFormat,
-  ImageQuality,
   Permission,
+  PreferCodec,
+  PrivacyModeState,
+  type BackNotification,
   type KeyEventMsg,
   type MouseEventMsg,
+  type OptionMessage,
   type PeerHash,
   type PeerMessage,
   type SupportedDecoding,
@@ -187,11 +199,20 @@ export class WebClientSessionEngine {
   private peerCipher: StreamCipher | null = null;
   private renderer: WebCodecsRenderer | null = null;
   private supportedDecoding: SupportedDecoding | null = null;
+  private defaultPreferCodec: number = PreferCodec.Auto;
   private supportedCodecs: VideoCodecKind[] = [];
+  private remoteOptions: WebClientRemoteOptions = toInitialRemoteOptions(
+    DEFAULT_WEBCLIENT_PREFERENCES,
+  );
   private lastHash: PeerHash | null = null;
   private abortController: AbortController | null = null;
 
-  private permissions: RemotePermissions = { keyboard: true, clipboard: true };
+  private permissions: RemotePermissions = {
+    keyboard: true,
+    clipboard: true,
+    blockInput: true,
+    privacyMode: true,
+  };
   private viewOnly = false;
   private signalingKxVersion: number | null = null;
   private peerKxVersion: number | null = null;
@@ -221,6 +242,13 @@ export class WebClientSessionEngine {
     if (this.destroyed) return;
     try {
       this.params = params;
+      this.remoteOptions = {
+        ...toInitialRemoteOptions(DEFAULT_WEBCLIENT_PREFERENCES),
+        ...(params.initialOptions ?? {}),
+        // Never silently activate destructive host modes on session start
+        blockInput: false,
+        privacyMode: false,
+      };
       this.targetPkBytes = decodeBase64(params.targetPublicKey);
       this.abortController = new AbortController();
 
@@ -233,8 +261,16 @@ export class WebClientSessionEngine {
         );
         return;
       }
-      this.supportedDecoding = probe.supportedDecoding;
       this.supportedCodecs = probe.supportedCodecs;
+      this.defaultPreferCodec = probe.supportedDecoding.prefer ?? PreferCodec.Auto;
+      this.supportedDecoding = {
+        ...probe.supportedDecoding,
+        prefer: this.resolvePreferCodec(this.remoteOptions.preferCodec),
+      };
+      this.deps.postMessage({
+        type: "capabilities",
+        supportedCodecs: [...probe.supportedCodecs],
+      });
 
       this.renderer = new WebCodecsRenderer({
         canvas,
@@ -358,10 +394,20 @@ export class WebClientSessionEngine {
           myId: "cinderdesk-web",
           myName: this.params.myName || "CinderDesk Web",
           option: {
-            imageQuality: ImageQuality.Balanced,
-            showRemoteCursor: BoolOption.Yes,
+            imageQuality: imageQualityPresetToProto(this.remoteOptions.imageQuality),
+            lockAfterSessionEnd: this.remoteOptions.lockAfterSessionEnd
+              ? BoolOption.Yes
+              : BoolOption.No,
+            showRemoteCursor: this.remoteOptions.showRemoteCursor
+              ? BoolOption.Yes
+              : BoolOption.No,
             disableAudio: BoolOption.Yes,
+            disableClipboard: this.remoteOptions.clipboardSync
+              ? BoolOption.No
+              : BoolOption.Yes,
             enableFileTransfer: BoolOption.No,
+            customFps:
+              this.remoteOptions.customFps > 0 ? this.remoteOptions.customFps : undefined,
             disableCamera: BoolOption.Yes,
             supportedDecoding: this.supportedDecoding ?? undefined,
           },
@@ -422,6 +468,87 @@ export class WebClientSessionEngine {
 
   setViewOnly(viewOnly: boolean): void {
     this.viewOnly = viewOnly;
+  }
+
+  updateOptions(partial: Partial<WebClientRemoteOptions>): void {
+    if (this.destroyed) return;
+    const prev = this.remoteOptions;
+    const next: WebClientRemoteOptions = { ...prev, ...partial };
+    this.remoteOptions = next;
+
+    let codecChanged = false;
+    if (partial.preferCodec !== undefined && this.supportedDecoding) {
+      const nextPrefer = this.resolvePreferCodec(partial.preferCodec);
+      if (this.supportedDecoding.prefer !== nextPrefer) {
+        this.supportedDecoding = {
+          ...this.supportedDecoding,
+          prefer: nextPrefer,
+        };
+        codecChanged = true;
+      }
+    }
+
+    if (this.phase !== "connected") return;
+
+    const delta: OptionMessage = {};
+    let hasDelta = false;
+
+    if (partial.imageQuality !== undefined) {
+      delta.imageQuality = imageQualityPresetToProto(partial.imageQuality);
+      hasDelta = true;
+    }
+    if (partial.customFps !== undefined) {
+      // RustDesk interprets custom_fps <= 0 as auto/default; send explicit value (e.g. 0 -> 30 or 0)
+      // Note: proto3 omits 0 on wire unless > 0, so send 0 when auto and 30/60 when capped.
+      delta.customFps = partial.customFps > 0 ? partial.customFps : 30;
+      hasDelta = true;
+    }
+    if (partial.showRemoteCursor !== undefined) {
+      delta.showRemoteCursor = partial.showRemoteCursor ? BoolOption.Yes : BoolOption.No;
+      hasDelta = true;
+    }
+    if (partial.clipboardSync !== undefined) {
+      delta.disableClipboard = partial.clipboardSync ? BoolOption.No : BoolOption.Yes;
+      hasDelta = true;
+    }
+    if (partial.lockAfterSessionEnd !== undefined) {
+      delta.lockAfterSessionEnd = partial.lockAfterSessionEnd
+        ? BoolOption.Yes
+        : BoolOption.No;
+      hasDelta = true;
+    }
+    if (partial.blockInput !== undefined && this.permissions.blockInput !== false) {
+      delta.blockInput = partial.blockInput ? BoolOption.Yes : BoolOption.No;
+      hasDelta = true;
+    }
+    if (partial.privacyMode !== undefined && this.permissions.privacyMode !== false) {
+      delta.privacyMode = partial.privacyMode ? BoolOption.Yes : BoolOption.No;
+      hasDelta = true;
+    }
+    if (codecChanged && this.supportedDecoding) {
+      delta.supportedDecoding = this.supportedDecoding;
+      hasDelta = true;
+    }
+
+    if (hasDelta) {
+      this.sendEncryptedPeerMessage({
+        type: "misc",
+        value: { type: "option", value: delta },
+      });
+      if (codecChanged) {
+        this.sendRefreshVideo();
+      }
+    }
+  }
+
+  private resolvePreferCodec(pref: CodecPreference): number {
+    if (pref === "auto") {
+      return this.defaultPreferCodec;
+    }
+    if (this.supportedCodecs.includes(pref)) {
+      return codecPreferenceToProto(pref);
+    }
+    return this.defaultPreferCodec;
   }
 
   disconnect(reason = "Disconnected by user"): void {
@@ -517,6 +644,7 @@ export class WebClientSessionEngine {
           version: pi.version,
           currentDisplay: pi.currentDisplay,
           sasEnabled: pi.sasEnabled,
+          privacyModeSupported: pi.features ? pi.features.privacyMode : undefined,
           displays: pi.displays.map((d, index) => ({
             index,
             x: d.x,
@@ -601,6 +729,7 @@ export class WebClientSessionEngine {
             version: pi.version,
             currentDisplay: pi.currentDisplay,
             sasEnabled: pi.sasEnabled,
+            privacyModeSupported: pi.features ? pi.features.privacyMode : undefined,
             displays: pi.displays.map((d, index) => ({
               index,
               x: d.x,
@@ -690,7 +819,15 @@ export class WebClientSessionEngine {
           } else if (m.value.permission === Permission.Clipboard) {
             this.permissions = { ...this.permissions, clipboard: m.value.enabled };
             this.deps.postMessage({ type: "permissions", permissions: this.permissions });
+          } else if (m.value.permission === Permission.BlockInput) {
+            this.permissions = { ...this.permissions, blockInput: m.value.enabled };
+            this.deps.postMessage({ type: "permissions", permissions: this.permissions });
+          } else if (m.value.permission === Permission.PrivacyMode) {
+            this.permissions = { ...this.permissions, privacyMode: m.value.enabled };
+            this.deps.postMessage({ type: "permissions", permissions: this.permissions });
           }
+        } else if (m.type === "back_notification") {
+          this.handleBackNotification(m.value);
         } else if (m.type === "close_reason") {
           this.cleanupSession("disconnected", m.value || "Remote host closed the session");
         }
@@ -706,6 +843,125 @@ export class WebClientSessionEngine {
       }
       default:
         break;
+    }
+  }
+
+  private handleBackNotification(bn: BackNotification): void {
+    if (bn.blockInputState !== undefined) {
+      switch (bn.blockInputState) {
+        case BlockInputState.BlkOnSucceeded:
+          this.remoteOptions = { ...this.remoteOptions, blockInput: true };
+          this.deps.postMessage({
+            type: "option_feedback",
+            kind: "block_input",
+            active: true,
+            message: "Remote keyboard & mouse input blocked.",
+            isError: false,
+          });
+          break;
+        case BlockInputState.BlkOnFailed:
+          this.remoteOptions = { ...this.remoteOptions, blockInput: false };
+          this.deps.postMessage({
+            type: "option_feedback",
+            kind: "block_input",
+            active: false,
+            message: bn.details || "Host failed to block remote input.",
+            isError: true,
+          });
+          break;
+        case BlockInputState.BlkOffSucceeded:
+          this.remoteOptions = { ...this.remoteOptions, blockInput: false };
+          this.deps.postMessage({
+            type: "option_feedback",
+            kind: "block_input",
+            active: false,
+            message: "Remote keyboard & mouse input restored.",
+            isError: false,
+          });
+          break;
+        case BlockInputState.BlkOffFailed:
+          this.deps.postMessage({
+            type: "option_feedback",
+            kind: "block_input",
+            active: this.remoteOptions.blockInput,
+            message: bn.details || "Host failed to unblock remote input.",
+            isError: true,
+          });
+          break;
+        default:
+          break;
+      }
+      return;
+    }
+
+    if (bn.privacyModeState !== undefined) {
+      switch (bn.privacyModeState) {
+        case PrivacyModeState.PrvOnSucceeded:
+          this.remoteOptions = { ...this.remoteOptions, privacyMode: true };
+          this.deps.postMessage({
+            type: "option_feedback",
+            kind: "privacy_mode",
+            active: true,
+            message: "Privacy mode enabled on remote host.",
+            isError: false,
+          });
+          break;
+        case PrivacyModeState.PrvOffSucceeded:
+          this.remoteOptions = { ...this.remoteOptions, privacyMode: false };
+          this.deps.postMessage({
+            type: "option_feedback",
+            kind: "privacy_mode",
+            active: false,
+            message: "Privacy mode disabled.",
+            isError: false,
+          });
+          break;
+        case PrivacyModeState.PrvOffByPeer:
+          this.remoteOptions = { ...this.remoteOptions, privacyMode: false };
+          this.deps.postMessage({
+            type: "option_feedback",
+            kind: "privacy_mode",
+            active: false,
+            message: "Privacy mode turned off by remote user (Ctrl+P).",
+            isError: false,
+          });
+          break;
+        case PrivacyModeState.PrvNotSupported:
+          this.remoteOptions = { ...this.remoteOptions, privacyMode: false };
+          this.deps.postMessage({
+            type: "option_feedback",
+            kind: "privacy_mode",
+            active: false,
+            message: "Privacy mode is not supported on this remote host.",
+            isError: true,
+          });
+          break;
+        case PrivacyModeState.PrvOnByOther:
+        case PrivacyModeState.PrvOnFailedDenied:
+        case PrivacyModeState.PrvOnFailedPlugin:
+        case PrivacyModeState.PrvOnFailed:
+          this.remoteOptions = { ...this.remoteOptions, privacyMode: false };
+          this.deps.postMessage({
+            type: "option_feedback",
+            kind: "privacy_mode",
+            active: false,
+            message: bn.details || "Remote host denied or failed to enable privacy mode.",
+            isError: true,
+          });
+          break;
+        case PrivacyModeState.PrvOffFailed:
+        case PrivacyModeState.PrvOffUnknown:
+          this.deps.postMessage({
+            type: "option_feedback",
+            kind: "privacy_mode",
+            active: this.remoteOptions.privacyMode,
+            message: bn.details || "Failed to turn off privacy mode.",
+            isError: true,
+          });
+          break;
+        default:
+          break;
+      }
     }
   }
 

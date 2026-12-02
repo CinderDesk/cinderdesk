@@ -13,15 +13,19 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Keyboard,
   KeyRound,
   Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   Monitor,
   Power,
   RefreshCw,
+  RotateCcw,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
 } from "lucide-react";
 import { adminApi, type WebClientSessionResponse } from "../lib/api";
 import { useAuthStore } from "../store/auth";
@@ -33,6 +37,19 @@ import {
   mapClientPointToDisplay,
   mapDisplayPointToCanvasCss,
 } from "./input";
+import {
+  DEFAULT_WEBCLIENT_PREFERENCES,
+  type CodecPreference,
+  type CustomFpsPreset,
+  type ImageQualityPreset,
+  type WebClientPreferences,
+  type WebClientRemoteOptions,
+  type WheelSpeedPreset,
+  loadWebClientPreferences,
+  saveWebClientPreferences,
+  toInitialRemoteOptions,
+} from "./options";
+import type { VideoCodecKind } from "./proto";
 import type {
   CursorShapePayload,
   MainToWorkerMessage,
@@ -48,6 +65,26 @@ const MAX_CLIPBOARD_SEND_UTF8_BYTES = 1024 * 1024; // 1 MiB (matches worker ceil
 const MAX_CACHED_CURSORS = 64;
 const MAX_CURSOR_DIMENSION = 256;
 const utf8Encoder = new TextEncoder();
+
+const WHEEL_SPEED_OPTIONS: readonly WheelSpeedPreset[] = [0.5, 1, 1.5, 2];
+const IMAGE_QUALITY_OPTIONS: readonly { value: ImageQualityPreset; label: string }[] = [
+  { value: "low", label: "Low" },
+  { value: "balanced", label: "Balanced" },
+  { value: "best", label: "Best" },
+];
+const FPS_OPTIONS: readonly { value: CustomFpsPreset; label: string }[] = [
+  { value: 0, label: "Auto" },
+  { value: 30, label: "30 fps" },
+  { value: 60, label: "60 fps" },
+];
+const CODEC_LABELS: Record<CodecPreference, string> = {
+  auto: "Auto",
+  vp9: "VP9",
+  h264: "H.264",
+  av1: "AV1",
+  vp8: "VP8",
+  h265: "H.265",
+};
 
 function extractErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message) return err.message;
@@ -180,11 +217,25 @@ export default function WebClientView({
   const [permissions, setPermissions] = useState<RemotePermissions>({
     keyboard: true,
     clipboard: true,
+    blockInput: true,
+    privacyMode: true,
   });
   const [telemetry, setTelemetry] = useState<SessionTelemetry | null>(null);
+  const [supportedCodecs, setSupportedCodecs] = useState<VideoCodecKind[]>([]);
   const [viewOnly, setViewOnly] = useState(false);
-  const [scaleMode, setScaleMode] = useState<ScaleMode>("fit");
+  const [prefs, setPrefs] = useState<WebClientPreferences>(() => loadWebClientPreferences());
+  const scaleMode: ScaleMode = prefs.scaleMode;
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  // Session-only host security toggles (never persisted across sessions)
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [blockInput, setBlockInput] = useState(false);
+  const [privacyMode, setPrivacyMode] = useState(false);
+  const [optionFeedback, setOptionFeedback] = useState<{
+    message: string;
+    isError: boolean;
+  } | null>(null);
+  const optionFeedbackTimerRef = useRef<number | null>(null);
 
   // Ephemeral in-memory password state (cleared on submit, disconnect, and unmount).
   const [passwordInput, setPasswordInput] = useState("");
@@ -219,6 +270,7 @@ export default function WebClientView({
   const phaseRef = useRef<SessionPhase>(phase);
   const viewOnlyRef = useRef(viewOnly);
   const permissionsRef = useRef(permissions);
+  const prefsRef = useRef<WebClientPreferences>(prefs);
   const clipboardCtrlRef = useRef(new ClipboardSyncController());
 
   useEffect(() => {
@@ -230,33 +282,60 @@ export default function WebClientView({
   useEffect(() => {
     permissionsRef.current = permissions;
   }, [permissions]);
+  useEffect(() => {
+    prefsRef.current = prefs;
+    saveWebClientPreferences(prefs);
+  }, [prefs]);
 
   const inputCtrl = useMemo(
     () =>
-      new InputSessionController({
-        sendMouse: (event) => {
-          if (
-            phaseRef.current !== "connected" ||
-            viewOnlyRef.current ||
-            !permissionsRef.current.keyboard
-          ) {
-            return;
-          }
-          workerRef.current?.postMessage({ type: "mouse_event", event });
+      new InputSessionController(
+        {
+          sendMouse: (event) => {
+            if (
+              phaseRef.current !== "connected" ||
+              viewOnlyRef.current ||
+              !permissionsRef.current.keyboard
+            ) {
+              return;
+            }
+            workerRef.current?.postMessage({ type: "mouse_event", event });
+          },
+          sendKey: (event) => {
+            if (
+              phaseRef.current !== "connected" ||
+              viewOnlyRef.current ||
+              !permissionsRef.current.keyboard
+            ) {
+              return;
+            }
+            workerRef.current?.postMessage({ type: "key_event", event });
+          },
         },
-        sendKey: (event) => {
-          if (
-            phaseRef.current !== "connected" ||
-            viewOnlyRef.current ||
-            !permissionsRef.current.keyboard
-          ) {
-            return;
-          }
-          workerRef.current?.postMessage({ type: "key_event", event });
+        {
+          invertWheel: prefsRef.current.invertWheel,
+          wheelSpeed: prefsRef.current.wheelSpeed,
+          swapCtrlMeta: prefsRef.current.swapCtrlMeta,
         },
-      }),
+      ),
     [],
   );
+
+  useEffect(() => {
+    inputCtrl.setInvertWheel(prefs.invertWheel);
+  }, [inputCtrl, prefs.invertWheel]);
+
+  useEffect(() => {
+    inputCtrl.setWheelSpeed(prefs.wheelSpeed);
+  }, [inputCtrl, prefs.wheelSpeed]);
+
+  useEffect(() => {
+    const online =
+      phaseRef.current === "connected" &&
+      !viewOnlyRef.current &&
+      permissionsRef.current.keyboard;
+    inputCtrl.setSwapCtrlMeta(prefs.swapCtrlMeta, { sendToRemote: online });
+  }, [inputCtrl, prefs.swapCtrlMeta]);
 
   const activeDisplay: RemoteDisplay = useMemo(() => {
     const found = peerInfo?.displays.find((d) => d.index === activeDisplayIdx);
@@ -313,7 +392,14 @@ export default function WebClientView({
     const shape = activeCursorRef.current;
     const pos = remoteCursorPosRef.current;
     const disp = activeDisplayRef.current;
-    if (!el || !shape || !pos || phaseRef.current !== "connected" || disp.cursorEmbedded) {
+    if (
+      !el ||
+      !shape ||
+      !pos ||
+      phaseRef.current !== "connected" ||
+      disp.cursorEmbedded ||
+      !prefsRef.current.showRemoteCursor
+    ) {
       if (el) el.style.display = "none";
       return;
     }
@@ -350,28 +436,45 @@ export default function WebClientView({
 
   // Paint & position the separate cursor canvas whenever it mounts or display/scale changes
   useEffect(() => {
-    if (phase === "connected" && !activeDisplay.cursorEmbedded && cursorOverlayReady) {
+    if (
+      phase === "connected" &&
+      !activeDisplay.cursorEmbedded &&
+      prefs.showRemoteCursor &&
+      cursorOverlayReady
+    ) {
       if (activeCursorRef.current) {
         paintCursorBitmap(activeCursorRef.current);
       }
       syncCursorTransform();
     }
-  }, [phase, activeDisplay, scaleMode, cursorOverlayReady, paintCursorBitmap, syncCursorTransform]);
+  }, [
+    phase,
+    activeDisplay,
+    scaleMode,
+    prefs.showRemoteCursor,
+    cursorOverlayReady,
+    paintCursorBitmap,
+    syncCursorTransform,
+  ]);
 
   // P1-18 / R2-P1-11: Automatically hand focus to hidden IME input when entering interactive
-  // connected state, without stealing focus while the clipboard drawer is open.
+  // connected state, without stealing focus while the clipboard or options drawer is open.
   useEffect(() => {
-    if (canWriteInput && !clipboardOpen) {
+    if (canWriteInput && !clipboardOpen && !optionsOpen) {
       imeInputRef.current?.focus({ preventScroll: true });
     }
-  }, [canWriteInput, clipboardOpen]);
+  }, [canWriteInput, clipboardOpen, optionsOpen]);
 
-  // Clear pending IME deduplication timer on unmount
+  // Clear pending IME deduplication & option feedback timers on unmount
   useEffect(() => {
     return () => {
       if (pendingCompTimerRef.current !== null) {
         window.clearTimeout(pendingCompTimerRef.current);
         pendingCompTimerRef.current = null;
+      }
+      if (optionFeedbackTimerRef.current !== null) {
+        window.clearTimeout(optionFeedbackTimerRef.current);
+        optionFeedbackTimerRef.current = null;
       }
       pendingCompCommitRef.current = "";
     };
@@ -390,7 +493,12 @@ export default function WebClientView({
         return;
       }
       e.preventDefault();
-      inputCtrl.handleWheel(e.deltaX, e.deltaY, extractModifiers(e), e.deltaMode);
+      inputCtrl.handleWheel(
+        e.deltaX,
+        e.deltaY,
+        extractModifiers(e, { swapCtrlMeta: prefsRef.current.swapCtrlMeta }),
+        e.deltaMode,
+      );
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
@@ -439,7 +547,11 @@ export default function WebClientView({
       setTerminalMessage(null);
       setPeerInfo(null);
       setTelemetry(null);
-      setPermissions({ keyboard: true, clipboard: true });
+      setSupportedCodecs([]);
+      setPermissions({ keyboard: true, clipboard: true, blockInput: true, privacyMode: true });
+      setBlockInput(false);
+      setPrivacyMode(false);
+      setOptionFeedback(null);
       setRemoteClipboardText("");
       setManualClipboardInput("");
       setClipboardPermissionFallback(false);
@@ -520,7 +632,27 @@ export default function WebClientView({
             if (msg.phase === "disconnected" || msg.phase === "error") {
               inputCtrl.releaseAll({ sendToRemote: false });
               setPasswordInput("");
+              setBlockInput(false);
+              setPrivacyMode(false);
             }
+            break;
+          case "capabilities":
+            setSupportedCodecs(msg.supportedCodecs);
+            break;
+          case "option_feedback":
+            if (msg.kind === "block_input") {
+              setBlockInput(msg.active);
+            } else if (msg.kind === "privacy_mode") {
+              setPrivacyMode(msg.active);
+            }
+            setOptionFeedback({ message: msg.message, isError: msg.isError });
+            if (optionFeedbackTimerRef.current !== null) {
+              window.clearTimeout(optionFeedbackTimerRef.current);
+            }
+            optionFeedbackTimerRef.current = window.setTimeout(() => {
+              optionFeedbackTimerRef.current = null;
+              setOptionFeedback(null);
+            }, 4000);
             break;
           case "peer_info":
             setPeerInfo(msg.peerInfo);
@@ -567,12 +699,14 @@ export default function WebClientView({
             break;
           case "clipboard_text":
             setRemoteClipboardText(msg.text);
-            void clipCtrl.applyRemoteText(msg.text).then((res) => {
-              if (cancelled || sessionGenRef.current !== myGen) return;
-              if (!res.writtenToSystem) {
-                setClipboardPermissionFallback(true);
-              }
-            });
+            if (prefsRef.current.clipboardSync) {
+              void clipCtrl.applyRemoteText(msg.text).then((res) => {
+                if (cancelled || sessionGenRef.current !== myGen) return;
+                if (!res.writtenToSystem) {
+                  setClipboardPermissionFallback(true);
+                }
+              });
+            }
             break;
           case "cursor_data": {
             // #12 / PERF-09: Cache remote cursor bitmap in true LRU order (bounded to 64 entries)
@@ -655,6 +789,7 @@ export default function WebClientView({
           targetPeerId: issued.target_peer_id,
           targetPublicKey: issued.target_public_key,
           myName: myNameRef.current,
+          initialOptions: toInitialRemoteOptions(prefsRef.current),
         },
         canvas: offscreen,
       };
@@ -751,7 +886,7 @@ export default function WebClientView({
       }
     };
     const onFocus = () => {
-      if (phaseRef.current !== "connected") return;
+      if (phaseRef.current !== "connected" || !prefsRef.current.clipboardSync) return;
       // #08: Bind async clipboard read to initiating session generation & worker instance
       const boundGen = sessionGenRef.current;
       const boundWorker = workerRef.current;
@@ -812,6 +947,98 @@ export default function WebClientView({
       return next;
     });
   }, [inputCtrl]);
+
+  const postRemoteOptionUpdate = useCallback((partial: Partial<WebClientRemoteOptions>) => {
+    workerRef.current?.postMessage({ type: "update_options", options: partial });
+  }, []);
+
+  const showTransientOptionFeedback = useCallback((message: string, isError = false) => {
+    setOptionFeedback({ message, isError });
+    if (optionFeedbackTimerRef.current !== null) {
+      window.clearTimeout(optionFeedbackTimerRef.current);
+    }
+    optionFeedbackTimerRef.current = window.setTimeout(() => {
+      optionFeedbackTimerRef.current = null;
+      setOptionFeedback(null);
+    }, 3000);
+  }, []);
+
+  const updatePref = useCallback(
+    <K extends keyof WebClientPreferences>(key: K, value: WebClientPreferences[K]) => {
+      setPrefs((prev) => {
+        if (prev[key] === value) return prev;
+        return { ...prev, [key]: value };
+      });
+      if (
+        key === "imageQuality" ||
+        key === "customFps" ||
+        key === "preferCodec" ||
+        key === "showRemoteCursor" ||
+        key === "clipboardSync" ||
+        key === "lockAfterSessionEnd"
+      ) {
+        postRemoteOptionUpdate({ [key]: value } as Partial<WebClientRemoteOptions>);
+      }
+    },
+    [postRemoteOptionUpdate],
+  );
+
+  const handleToggleScaleMode = useCallback(() => {
+    setPrefs((prev) => ({
+      ...prev,
+      scaleMode: prev.scaleMode === "fit" ? "actual" : "fit",
+    }));
+  }, []);
+
+  const handleToggleBlockInput = useCallback(() => {
+    if (phaseRef.current !== "connected" || permissionsRef.current.blockInput === false) return;
+    setBlockInput((prev) => {
+      const next = !prev;
+      postRemoteOptionUpdate({ blockInput: next });
+      return next;
+    });
+  }, [postRemoteOptionUpdate]);
+
+  const handleTogglePrivacyMode = useCallback(() => {
+    if (phaseRef.current !== "connected" || permissionsRef.current.privacyMode === false) return;
+    setPrivacyMode((prev) => {
+      const next = !prev;
+      postRemoteOptionUpdate({ privacyMode: next });
+      return next;
+    });
+  }, [postRemoteOptionUpdate]);
+
+  const handleRefreshVideo = useCallback(() => {
+    if (phaseRef.current !== "connected") return;
+    workerRef.current?.postMessage({ type: "refresh_video" });
+    showTransientOptionFeedback("Requested fresh screen keyframe.");
+  }, [showTransientOptionFeedback]);
+
+  const handleLockRemoteScreen = useCallback(() => {
+    if (!canWriteInput) return;
+    inputCtrl.sendLockScreen();
+    showTransientOptionFeedback("Sent lock screen command to remote host.");
+  }, [canWriteInput, inputCtrl, showTransientOptionFeedback]);
+
+  const handleReleaseStuckKeys = useCallback(() => {
+    if (!canWriteInput) return;
+    inputCtrl.releaseAll({ sendToRemote: true });
+    showTransientOptionFeedback("Released all held keys and mouse buttons.");
+  }, [canWriteInput, inputCtrl, showTransientOptionFeedback]);
+
+  const handleResetOptions = useCallback(() => {
+    const defaults = { ...DEFAULT_WEBCLIENT_PREFERENCES };
+    setPrefs(defaults);
+    postRemoteOptionUpdate({
+      imageQuality: defaults.imageQuality,
+      customFps: defaults.customFps,
+      preferCodec: defaults.preferCodec,
+      showRemoteCursor: defaults.showRemoteCursor,
+      clipboardSync: defaults.clipboardSync,
+      lockAfterSessionEnd: defaults.lockAfterSessionEnd,
+    });
+    showTransientOptionFeedback("Restored default Web Client options.");
+  }, [postRemoteOptionUpdate, showTransientOptionFeedback]);
 
   const handleSwitchDisplay = useCallback(
     (displayIndex: number) => {
@@ -1076,7 +1303,7 @@ export default function WebClientView({
 
           <button
             type="button"
-            onClick={() => setScaleMode((m) => (m === "fit" ? "actual" : "fit"))}
+            onClick={handleToggleScaleMode}
             className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50"
           >
             {scaleMode === "fit" ? "Fit" : "1:1"}
@@ -1107,7 +1334,13 @@ export default function WebClientView({
 
           <button
             type="button"
-            onClick={() => setClipboardOpen((v) => !v)}
+            onClick={() => {
+              setClipboardOpen((v) => {
+                const next = !v;
+                if (next) setOptionsOpen(false);
+                return next;
+              });
+            }}
             aria-expanded={clipboardOpen}
             className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium ${
               clipboardOpen || clipboardPermissionFallback
@@ -1117,6 +1350,32 @@ export default function WebClientView({
           >
             <ClipboardIcon className="h-3 w-3" />
             <span>Clipboard</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setOptionsOpen((v) => {
+                const next = !v;
+                if (next) setClipboardOpen(false);
+                return next;
+              });
+            }}
+            aria-expanded={optionsOpen}
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium ${
+              optionsOpen || blockInput || privacyMode
+                ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                : "border-neutral-700 bg-neutral-800 text-neutral-200 hover:border-amber-500/50"
+            }`}
+          >
+            <SlidersHorizontal className="h-3 w-3" />
+            <span>Options</span>
+            {(blockInput || privacyMode) && (
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-amber-400"
+              />
+            )}
           </button>
 
           <button
@@ -1159,6 +1418,321 @@ export default function WebClientView({
               .join(", ")}
             .
           </span>
+        </div>
+      )}
+
+      {/* Options Popover Drawer (Input, Display, Host & Session Actions) */}
+      {optionsOpen && (
+        <div
+          role="region"
+          aria-label="Session options"
+          className="border-b border-neutral-800 bg-neutral-900 px-4 py-3 text-xs"
+        >
+          <div className="mx-auto max-w-5xl space-y-3">
+            <div className="grid gap-4 md:grid-cols-3">
+              {/* Column 1: Input & Mouse */}
+              <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
+                  Input &amp; Mouse
+                </div>
+
+                <label className="flex cursor-pointer items-center justify-between gap-2">
+                  <div>
+                    <div className="font-medium text-neutral-200">Invert Mouse Wheel</div>
+                    <div className="text-[10px] text-neutral-400">
+                      Reverse scroll direction (Natural scroll)
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Invert Mouse Wheel"
+                    checked={prefs.invertWheel}
+                    onChange={(e) => updatePref("invertWheel", e.target.checked)}
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-neutral-300">
+                    <span className="font-medium">Wheel Scroll Speed</span>
+                    <span className="font-mono text-[10px] text-neutral-400">
+                      {prefs.wheelSpeed}×
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1" role="group" aria-label="Wheel scroll speed">
+                    {WHEEL_SPEED_OPTIONS.map((spd) => (
+                      <button
+                        key={spd}
+                        type="button"
+                        aria-pressed={prefs.wheelSpeed === spd}
+                        onClick={() => updatePref("wheelSpeed", spd)}
+                        className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                          prefs.wheelSpeed === spd
+                            ? "bg-amber-500 text-neutral-950"
+                            : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                        }`}
+                      >
+                        {spd}×
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-center justify-between gap-2">
+                  <div>
+                    <div className="font-medium text-neutral-200">Swap Ctrl / Cmd</div>
+                    <div className="text-[10px] text-neutral-400">
+                      Map macOS Cmd to remote Ctrl and vice versa
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Swap Ctrl and Cmd"
+                    checked={prefs.swapCtrlMeta}
+                    onChange={(e) => updatePref("swapCtrlMeta", e.target.checked)}
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between gap-2">
+                  <div>
+                    <div className="font-medium text-neutral-200">Show Remote Cursor</div>
+                    <div className="text-[10px] text-neutral-400">
+                      Display remote mouse cursor on canvas
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Show Remote Cursor"
+                    checked={prefs.showRemoteCursor}
+                    onChange={(e) => updatePref("showRemoteCursor", e.target.checked)}
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+              </div>
+
+              {/* Column 2: Display & Video */}
+              <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
+                  Display &amp; Video
+                </div>
+
+                <div className="space-y-1">
+                  <div className="font-medium text-neutral-300">Image Quality</div>
+                  <div className="grid grid-cols-3 gap-1" role="group" aria-label="Image quality">
+                    {IMAGE_QUALITY_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        aria-pressed={prefs.imageQuality === opt.value}
+                        onClick={() => updatePref("imageQuality", opt.value)}
+                        className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                          prefs.imageQuality === opt.value
+                            ? "bg-amber-500 text-neutral-950"
+                            : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="font-medium text-neutral-300">Max Frame Rate</div>
+                  <div className="grid grid-cols-3 gap-1" role="group" aria-label="Max frame rate">
+                    {FPS_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        aria-pressed={prefs.customFps === opt.value}
+                        onClick={() => updatePref("customFps", opt.value)}
+                        className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                          prefs.customFps === opt.value
+                            ? "bg-amber-500 text-neutral-950"
+                            : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="font-medium text-neutral-300">Preferred Video Codec</span>
+                  <select
+                    aria-label="Preferred Video Codec"
+                    value={prefs.preferCodec}
+                    onChange={(e) =>
+                      updatePref("preferCodec", e.target.value as CodecPreference)
+                    }
+                    className="w-full rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-[11px] text-neutral-200 outline-none focus:border-amber-500"
+                  >
+                    <option value="auto">{CODEC_LABELS.auto}</option>
+                    {(supportedCodecs.length > 0
+                      ? supportedCodecs
+                      : (["vp9", "h264", "av1", "vp8", "h265"] as const)
+                    ).map((codec) => (
+                      <option key={codec} value={codec}>
+                        {CODEC_LABELS[codec]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              {/* Column 3: Host Session & Security */}
+              <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
+                  Host &amp; Security
+                </div>
+
+                <label className="flex cursor-pointer items-center justify-between gap-2">
+                  <div>
+                    <div className="font-medium text-neutral-200">Clipboard Auto-Sync</div>
+                    <div className="text-[10px] text-neutral-400">
+                      Sync clipboard text automatically with host
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Clipboard Auto-Sync"
+                    checked={prefs.clipboardSync}
+                    onChange={(e) => updatePref("clipboardSync", e.target.checked)}
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between gap-2">
+                  <div>
+                    <div className="font-medium text-neutral-200">Lock on Disconnect</div>
+                    <div className="text-[10px] text-neutral-400">
+                      Lock remote OS session after disconnecting
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Lock on Disconnect"
+                    checked={prefs.lockAfterSessionEnd}
+                    onChange={(e) => updatePref("lockAfterSessionEnd", e.target.checked)}
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+
+                <label
+                  className={`flex items-center justify-between gap-2 ${
+                    phase === "connected" && permissions.blockInput !== false
+                      ? "cursor-pointer"
+                      : "cursor-not-allowed opacity-50"
+                  }`}
+                >
+                  <div>
+                    <div className="font-medium text-neutral-200">Block Remote Input</div>
+                    <div className="text-[10px] text-neutral-400">
+                      {permissions.blockInput === false
+                        ? "Disabled by remote host policy"
+                        : "Disable local keyboard/mouse on host"}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Block Remote Input"
+                    disabled={phase !== "connected" || permissions.blockInput === false}
+                    checked={blockInput}
+                    onChange={handleToggleBlockInput}
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+
+                <label
+                  className={`flex items-center justify-between gap-2 ${
+                    phase === "connected" &&
+                    permissions.privacyMode !== false &&
+                    peerInfo?.privacyModeSupported !== false
+                      ? "cursor-pointer"
+                      : "cursor-not-allowed opacity-50"
+                  }`}
+                >
+                  <div>
+                    <div className="font-medium text-neutral-200">Privacy Mode</div>
+                    <div className="text-[10px] text-neutral-400">
+                      {permissions.privacyMode === false
+                        ? "Disabled by remote host policy"
+                        : peerInfo?.privacyModeSupported === false
+                          ? "Not supported by remote host"
+                          : "Blank remote screen (OS dependent)"}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Privacy Mode"
+                    disabled={
+                      phase !== "connected" ||
+                      permissions.privacyMode === false ||
+                      peerInfo?.privacyModeSupported === false
+                    }
+                    checked={privacyMode}
+                    onChange={handleTogglePrivacyMode}
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* Session Actions & Feedback Strip */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-neutral-800 pt-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={phase !== "connected"}
+                  onClick={handleRefreshVideo}
+                  className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>Refresh Screen</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canWriteInput}
+                  onClick={handleLockRemoteScreen}
+                  className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Lock className="h-3 w-3" />
+                  <span>Lock Remote Screen</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canWriteInput}
+                  onClick={handleReleaseStuckKeys}
+                  className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:border-amber-500/50 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Keyboard className="h-3 w-3" />
+                  <span>Release Stuck Keys</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleResetOptions}
+                className="inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-300 hover:border-amber-500/50 hover:text-white"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Reset Defaults</span>
+              </button>
+            </div>
+
+            {optionFeedback && (
+              <div
+                role={optionFeedback.isError ? "alert" : "status"}
+                className={`text-[11px] ${
+                  optionFeedback.isError ? "text-rose-300" : "text-amber-300"
+                }`}
+              >
+                {optionFeedback.message}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1422,7 +1996,11 @@ export default function WebClientView({
               if (!canWriteInput) return;
               const pt = computePoint(e.clientX, e.clientY);
               if (!pt) return;
-              inputCtrl.handleMouseMove(pt.x, pt.y, extractModifiers(e));
+              inputCtrl.handleMouseMove(
+                pt.x,
+                pt.y,
+                extractModifiers(e, { swapCtrlMeta: prefsRef.current.swapCtrlMeta }),
+              );
             }}
             onMouseDown={(e) => {
               // Prevent default so clicking the canvas keeps focus on the hidden IME textarea
@@ -1432,13 +2010,23 @@ export default function WebClientView({
               if (!canWriteInput) return;
               const pt = computePoint(e.clientX, e.clientY);
               if (!pt) return;
-              inputCtrl.handleMouseDown(e.button, pt.x, pt.y, extractModifiers(e));
+              inputCtrl.handleMouseDown(
+                e.button,
+                pt.x,
+                pt.y,
+                extractModifiers(e, { swapCtrlMeta: prefsRef.current.swapCtrlMeta }),
+              );
             }}
             onMouseUp={(e) => {
               if (!canWriteInput) return;
               const pt = computePoint(e.clientX, e.clientY);
               if (!pt) return;
-              inputCtrl.handleMouseUp(e.button, pt.x, pt.y, extractModifiers(e));
+              inputCtrl.handleMouseUp(
+                e.button,
+                pt.x,
+                pt.y,
+                extractModifiers(e, { swapCtrlMeta: prefsRef.current.swapCtrlMeta }),
+              );
             }}
             className={`outline-none ${
               scaleMode === "fit"
@@ -1448,7 +2036,10 @@ export default function WebClientView({
           />
 
           {/* Separate Remote Cursor Overlay (#12 / PERF-09: imperative zero-rerender canvas) */}
-          {phase === "connected" && !activeDisplay.cursorEmbedded && cursorOverlayReady && (
+          {phase === "connected" &&
+            !activeDisplay.cursorEmbedded &&
+            prefs.showRemoteCursor &&
+            cursorOverlayReady && (
             <canvas
               ref={cursorCanvasRef}
               data-testid="remote-cursor"
@@ -1520,6 +2111,33 @@ export default function WebClientView({
                   className="mt-1.5 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-white outline-none focus:border-amber-500 select-text"
                 />
               </label>
+
+              {/* Quick Pre-Connect Options Summary */}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-950/70 px-3 py-2 text-[11px] text-neutral-300">
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={prefs.invertWheel}
+                    onChange={(e) => updatePref("invertWheel", e.target.checked)}
+                    className="h-3.5 w-3.5 accent-amber-500"
+                  />
+                  <span>Invert wheel</span>
+                </label>
+                <div className="flex items-center gap-2 text-[10px] text-neutral-400">
+                  <span className="capitalize">{prefs.imageQuality} quality</span>
+                  <span>·</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setClipboardOpen(false);
+                      setOptionsOpen((v) => !v);
+                    }}
+                    className="font-medium text-amber-400 hover:text-amber-300"
+                  >
+                    More options
+                  </button>
+                </div>
+              </div>
 
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
                 <button

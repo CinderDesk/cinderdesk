@@ -307,18 +307,40 @@ export interface KeyboardEventLike {
   getModifierState?: (keyArg: string) => boolean;
 }
 
-export function extractModifiers(ev: {
-  altKey?: boolean;
-  ctrlKey?: boolean;
-  shiftKey?: boolean;
-  metaKey?: boolean;
-}): number[] {
+export function extractModifiers(
+  ev: {
+    altKey?: boolean;
+    ctrlKey?: boolean;
+    shiftKey?: boolean;
+    metaKey?: boolean;
+  },
+  opts?: { swapCtrlMeta?: boolean },
+): number[] {
   const mods: number[] = [];
-  if (ev.ctrlKey) mods.push(ControlKey.Control);
+  const swap = Boolean(opts?.swapCtrlMeta);
+  const ctrlPressed = swap ? Boolean(ev.metaKey) : Boolean(ev.ctrlKey);
+  const metaPressed = swap ? Boolean(ev.ctrlKey) : Boolean(ev.metaKey);
+  if (ctrlPressed) mods.push(ControlKey.Control);
   if (ev.shiftKey) mods.push(ControlKey.Shift);
   if (ev.altKey) mods.push(ControlKey.Alt);
-  if (ev.metaKey) mods.push(ControlKey.Meta);
+  if (metaPressed) mods.push(ControlKey.Meta);
   return mods;
+}
+
+function maybeSwapCtrlMetaControlKey(controlKey: number, swapCtrlMeta: boolean): number {
+  if (!swapCtrlMeta) return controlKey;
+  switch (controlKey) {
+    case ControlKey.Control:
+      return ControlKey.Meta;
+    case ControlKey.RControl:
+      return ControlKey.RWin;
+    case ControlKey.Meta:
+      return ControlKey.Control;
+    case ControlKey.RWin:
+      return ControlKey.RControl;
+    default:
+      return controlKey;
+  }
 }
 
 export type MappedKeyTarget =
@@ -341,8 +363,9 @@ export type MappedKeyTarget =
  */
 export function mapDomKey(
   ev: KeyboardEventLike,
-  opts?: { altRightHeld?: boolean },
+  opts?: { altRightHeld?: boolean; swapCtrlMeta?: boolean },
 ): MappedKeyTarget | null {
+  const swapCtrlMeta = Boolean(opts?.swapCtrlMeta);
   // NumLock OFF: Numpad keys report `code: "Numpad*"` with navigation `key` (Arrow*, Home, End,
   // PageUp/Down, Insert, Delete). Prefer the resolved navigation ControlKey over Numpad0-9.
   if (ev.code && ev.code.startsWith("Numpad") && NUMPAD_NAV_KEYS.has(ev.key)) {
@@ -362,18 +385,20 @@ export function mapDomKey(
       ? CODE_TO_CONTROL_KEY[ev.code]
       : undefined;
   if (byCode !== undefined) {
+    const controlKey = maybeSwapCtrlMetaControlKey(byCode, swapCtrlMeta);
     return {
       kind: "control",
-      controlKey: byCode,
-      isModifier: MODIFIER_CONTROL_KEYS.has(byCode),
+      controlKey,
+      isModifier: MODIFIER_CONTROL_KEYS.has(controlKey),
     };
   }
   const byKey = KEY_TO_CONTROL_KEY[ev.key];
   if (byKey !== undefined) {
+    const controlKey = maybeSwapCtrlMetaControlKey(byKey, swapCtrlMeta);
     return {
       kind: "control",
-      controlKey: byKey,
-      isModifier: MODIFIER_CONTROL_KEYS.has(byKey),
+      controlKey,
+      isModifier: MODIFIER_CONTROL_KEYS.has(controlKey),
     };
   }
   const chars = Array.from(ev.key);
@@ -433,6 +458,10 @@ export class InputSessionController {
 
   private composing = false;
   private altRightPhysicallyHeld = false;
+  private readonly physicalMetaCodesHeld = new Set<string>();
+  private invertWheel = false;
+  private wheelSpeed = 1;
+  private swapCtrlMeta = false;
   private pendingMove: MouseEventMsg | null = null;
   private moveRafId: number | null = null;
   private hasSentMove = false;
@@ -446,9 +475,18 @@ export class InputSessionController {
     opts?: {
       requestFrame?: (cb: () => void) => number;
       cancelFrame?: (id: number) => void;
+      invertWheel?: boolean;
+      wheelSpeed?: number;
+      swapCtrlMeta?: boolean;
     },
   ) {
     this.transport = transport;
+    this.invertWheel = Boolean(opts?.invertWheel);
+    this.wheelSpeed =
+      typeof opts?.wheelSpeed === "number" && Number.isFinite(opts.wheelSpeed)
+        ? Math.max(0.25, Math.min(4, opts.wheelSpeed))
+        : 1;
+    this.swapCtrlMeta = Boolean(opts?.swapCtrlMeta);
     this.requestFrame =
       opts?.requestFrame ??
       ((cb) =>
@@ -464,6 +502,31 @@ export class InputSessionController {
           clearTimeout(id);
         }
       });
+  }
+
+  setInvertWheel(invert: boolean): void {
+    const next = Boolean(invert);
+    if (this.invertWheel === next) return;
+    this.invertWheel = next;
+    this.wheelAccumX = 0;
+    this.wheelAccumY = 0;
+  }
+
+  setWheelSpeed(speed: number): void {
+    const next = Number.isFinite(speed) ? Math.max(0.25, Math.min(4, speed)) : 1;
+    if (this.wheelSpeed === next) return;
+    this.wheelSpeed = next;
+    this.wheelAccumX = 0;
+    this.wheelAccumY = 0;
+  }
+
+  setSwapCtrlMeta(swap: boolean, opts?: { sendToRemote?: boolean }): void {
+    const next = Boolean(swap);
+    if (this.swapCtrlMeta === next) return;
+    if (this.hasPressedState()) {
+      this.releaseAll({ sendToRemote: Boolean(opts?.sendToRemote) });
+    }
+    this.swapCtrlMeta = next;
   }
 
   hasPressedState(): boolean {
@@ -574,8 +637,8 @@ export class InputSessionController {
     // so 120Hz sub-pixel inertia events do not fire dozens of full remote scroll steps.
     const unitScale =
       deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? WHEEL_PAGE_PX : 1;
-    const pxX = deltaX * unitScale;
-    const pxY = deltaY * unitScale;
+    const pxX = deltaX * unitScale * this.wheelSpeed;
+    const pxY = deltaY * unitScale * this.wheelSpeed;
 
     if (pxX !== 0 && this.wheelAccumX !== 0 && Math.sign(pxX) !== Math.sign(this.wheelAccumX)) {
       this.wheelAccumX = 0;
@@ -594,14 +657,15 @@ export class InputSessionController {
     this.wheelAccumX -= ticksX * WHEEL_STEP_THRESHOLD_PX;
     this.wheelAccumY -= ticksY * WHEEL_STEP_THRESHOLD_PX;
 
+    const dir = this.invertWheel ? 1 : -1;
     const stepX =
       ticksX === 0
         ? 0
-        : Math.max(-MAX_WHEEL_TICKS_PER_EVENT, Math.min(MAX_WHEEL_TICKS_PER_EVENT, -ticksX));
+        : Math.max(-MAX_WHEEL_TICKS_PER_EVENT, Math.min(MAX_WHEEL_TICKS_PER_EVENT, dir * ticksX));
     const stepY =
       ticksY === 0
         ? 0
-        : Math.max(-MAX_WHEEL_TICKS_PER_EVENT, Math.min(MAX_WHEEL_TICKS_PER_EVENT, -ticksY));
+        : Math.max(-MAX_WHEEL_TICKS_PER_EVENT, Math.min(MAX_WHEEL_TICKS_PER_EVENT, dir * ticksY));
     this.flushPendingMove();
     this.transport.sendMouse({
       mask: makeMouseMask(0, MOUSE_TYPE_WHEEL),
@@ -649,17 +713,23 @@ export class InputSessionController {
     if (ev.code === "AltRight") {
       this.altRightPhysicallyHeld = true;
     }
+    if (ev.code === "MetaLeft" || ev.code === "MetaRight") {
+      this.physicalMetaCodesHeld.add(ev.code);
+    }
     const mapped = mapDomKey(ev, {
       altRightHeld:
         this.altRightPhysicallyHeld || this.pressedControlKeys.has(ControlKey.RAlt),
+      swapCtrlMeta: this.swapCtrlMeta,
     });
     if (!mapped) return;
 
-    const modifiers = extractModifiers(ev);
+    const modifiers = extractModifiers(ev, { swapCtrlMeta: this.swapCtrlMeta });
     const metaHeld = Boolean(
       ev.metaKey ||
-        this.pressedControlKeys.has(ControlKey.Meta) ||
-        this.pressedControlKeys.has(ControlKey.RWin),
+        this.physicalMetaCodesHeld.size > 0 ||
+        (!this.swapCtrlMeta &&
+          (this.pressedControlKeys.has(ControlKey.Meta) ||
+            this.pressedControlKeys.has(ControlKey.RWin))),
     );
 
     if (mapped.kind === "control") {
@@ -785,6 +855,10 @@ export class InputSessionController {
     if (ev.code === "AltRight") {
       this.altRightPhysicallyHeld = false;
     }
+    const liftedPhysicalMeta = ev.code === "MetaLeft" || ev.code === "MetaRight";
+    if (liftedPhysicalMeta) {
+      this.physicalMetaCodesHeld.delete(ev.code);
+    }
     if (this.composing || ev.isComposing || ev.key === "Process" || ev.keyCode === 229) {
       return;
     }
@@ -798,6 +872,7 @@ export class InputSessionController {
     } else {
       const candidate = mapDomKey(ev, {
         altRightHeld: this.pressedControlKeys.has(ControlKey.RAlt),
+        swapCtrlMeta: this.swapCtrlMeta,
       });
       if (!candidate || candidate.kind === "seq") return;
       if (
@@ -810,11 +885,13 @@ export class InputSessionController {
     }
     if (!mapped || mapped.kind === "seq") return;
 
-    const modifiers = extractModifiers(ev);
+    const modifiers = extractModifiers(ev, { swapCtrlMeta: this.swapCtrlMeta });
     if (mapped.kind === "control") {
       // P1-17: macOS Cocoa suppresses `keyup` for non-modifier keys pressed while Meta (Cmd)
-      // is held. When the last Meta key lifts, proactively release all held non-modifier keys.
-      if (META_CONTROL_KEYS.has(mapped.controlKey)) {
+      // is held. When the last physical Meta key lifts, proactively release all held non-modifier keys.
+      if (liftedPhysicalMeta && this.physicalMetaCodesHeld.size === 0) {
+        this.releaseNonModifierKeys();
+      } else if (!this.swapCtrlMeta && META_CONTROL_KEYS.has(mapped.controlKey)) {
         const anotherMetaHeld =
           (mapped.controlKey !== ControlKey.Meta && this.pressedControlKeys.has(ControlKey.Meta)) ||
           (mapped.controlKey !== ControlKey.RWin && this.pressedControlKeys.has(ControlKey.RWin));
@@ -848,6 +925,14 @@ export class InputSessionController {
     });
   }
 
+  sendLockScreen(): void {
+    this.transport.sendKey({
+      press: true,
+      controlKey: ControlKey.LockScreen,
+      mode: KeyboardMode.Legacy,
+    });
+  }
+
   /**
    * Releases ALL currently pressed mouse buttons (including active drags), regular keys, and
    * modifier keys. When `sendToRemote === false` (e.g. after disconnect), performs local state
@@ -861,6 +946,7 @@ export class InputSessionController {
     this.pendingMove = null;
     this.composing = false;
     this.altRightPhysicallyHeld = false;
+    this.physicalMetaCodesHeld.clear();
     this.wheelAccumX = 0;
     this.wheelAccumY = 0;
 

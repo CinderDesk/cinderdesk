@@ -404,6 +404,28 @@ export const Permission = {
   PrivacyMode: 8,
 } as const;
 
+export const BlockInputState = {
+  BlkStateUnknown: 0,
+  BlkOnSucceeded: 2,
+  BlkOnFailed: 3,
+  BlkOffSucceeded: 4,
+  BlkOffFailed: 5,
+} as const;
+
+export const PrivacyModeState = {
+  PrvStateUnknown: 0,
+  PrvOnByOther: 2,
+  PrvNotSupported: 3,
+  PrvOnSucceeded: 4,
+  PrvOnFailedDenied: 5,
+  PrvOnFailedPlugin: 6,
+  PrvOnFailed: 7,
+  PrvOffSucceeded: 8,
+  PrvOffByPeer: 9,
+  PrvOffFailed: 10,
+  PrvOffUnknown: 11,
+} as const;
+
 export const ControlKey = {
   Unknown: 0,
   Alt: 1,
@@ -739,14 +761,34 @@ export interface SupportedDecoding {
 
 export interface OptionMessage {
   imageQuality?: number;
+  lockAfterSessionEnd?: number;
   showRemoteCursor?: number;
+  privacyMode?: number;
+  blockInput?: number;
+  customImageQuality?: number;
   disableAudio?: number;
   disableClipboard?: number;
   enableFileTransfer?: number;
   supportedDecoding?: SupportedDecoding;
   customFps?: number;
   disableKeyboard?: number;
+  followRemoteCursor?: number;
+  followRemoteWindow?: number;
   disableCamera?: number;
+  showMyCursor?: number;
+}
+
+export interface PeerFeatures {
+  privacyMode: boolean;
+  terminal: boolean;
+  portForwardMux: boolean;
+}
+
+export interface BackNotification {
+  privacyModeState?: number;
+  blockInputState?: number;
+  details: string;
+  implKey: string;
 }
 
 export interface SignedId {
@@ -785,6 +827,7 @@ export interface PeerInfo {
   currentDisplay: number;
   sasEnabled: boolean;
   version: string;
+  features?: PeerFeatures;
   encoding?: SupportedEncoding;
   platformAdditions: string;
 }
@@ -872,6 +915,7 @@ export type MiscMsg =
   | { type: "close_reason"; value: string }
   | { type: "refresh_video"; value: boolean }
   | { type: "video_received"; value: boolean }
+  | { type: "back_notification"; value: BackNotification }
   | { type: "refresh_video_display"; value: number }
   | { type: "unknown" };
 
@@ -950,7 +994,11 @@ function encodeSupportedDecoding(sd: SupportedDecoding): Uint8Array {
 function encodeOptionMessage(opt: OptionMessage): Uint8Array {
   const w = new ProtoWriter(64);
   w.writeInt32Field(1, opt.imageQuality);
+  w.writeInt32Field(2, opt.lockAfterSessionEnd);
   w.writeInt32Field(3, opt.showRemoteCursor);
+  w.writeInt32Field(4, opt.privacyMode);
+  w.writeInt32Field(5, opt.blockInput);
+  w.writeInt32Field(6, opt.customImageQuality);
   w.writeInt32Field(7, opt.disableAudio);
   w.writeInt32Field(8, opt.disableClipboard);
   w.writeInt32Field(9, opt.enableFileTransfer);
@@ -959,8 +1007,91 @@ function encodeOptionMessage(opt: OptionMessage): Uint8Array {
   }
   w.writeInt32Field(11, opt.customFps);
   w.writeInt32Field(12, opt.disableKeyboard);
+  w.writeInt32Field(15, opt.followRemoteCursor);
+  w.writeInt32Field(16, opt.followRemoteWindow);
   w.writeInt32Field(17, opt.disableCamera);
+  w.writeInt32Field(19, opt.showMyCursor);
   return w.finish();
+}
+
+function decodeSupportedDecodingReader(r: ProtoReader): SupportedDecoding {
+  const out: SupportedDecoding = {};
+  while (!r.eof()) {
+    const { field, wireType } = r.readTag();
+    if (field === 1 && wireType === WIRE_VARINT) out.abilityVp9 = r.readInt32();
+    else if (field === 2 && wireType === WIRE_VARINT) out.abilityH264 = r.readInt32();
+    else if (field === 3 && wireType === WIRE_VARINT) out.abilityH265 = r.readInt32();
+    else if (field === 4 && wireType === WIRE_VARINT) out.prefer = r.readInt32();
+    else if (field === 5 && wireType === WIRE_VARINT) out.abilityVp8 = r.readInt32();
+    else if (field === 6 && wireType === WIRE_VARINT) out.abilityAv1 = r.readInt32();
+    else if (field === 7 && wireType === WIRE_BYTES) out.i444 = decodeCodecAbilityReader(r.readSubReader());
+    else if (field === 8 && wireType === WIRE_VARINT) out.preferChroma = r.readInt32();
+    else r.skip(wireType);
+  }
+  return out;
+}
+
+function decodeOptionMessageReader(r: ProtoReader): OptionMessage {
+  const out: OptionMessage = {};
+  while (!r.eof()) {
+    const { field, wireType } = r.readTag();
+    if (field === 1 && wireType === WIRE_VARINT) out.imageQuality = r.readInt32();
+    else if (field === 2 && wireType === WIRE_VARINT) out.lockAfterSessionEnd = r.readInt32();
+    else if (field === 3 && wireType === WIRE_VARINT) out.showRemoteCursor = r.readInt32();
+    else if (field === 4 && wireType === WIRE_VARINT) out.privacyMode = r.readInt32();
+    else if (field === 5 && wireType === WIRE_VARINT) out.blockInput = r.readInt32();
+    else if (field === 6 && wireType === WIRE_VARINT) out.customImageQuality = r.readInt32();
+    else if (field === 7 && wireType === WIRE_VARINT) out.disableAudio = r.readInt32();
+    else if (field === 8 && wireType === WIRE_VARINT) out.disableClipboard = r.readInt32();
+    else if (field === 9 && wireType === WIRE_VARINT) out.enableFileTransfer = r.readInt32();
+    else if (field === 10 && wireType === WIRE_BYTES) {
+      out.supportedDecoding = decodeSupportedDecodingReader(r.readSubReader());
+    } else if (field === 11 && wireType === WIRE_VARINT) out.customFps = r.readInt32();
+    else if (field === 12 && wireType === WIRE_VARINT) out.disableKeyboard = r.readInt32();
+    else if (field === 15 && wireType === WIRE_VARINT) out.followRemoteCursor = r.readInt32();
+    else if (field === 16 && wireType === WIRE_VARINT) out.followRemoteWindow = r.readInt32();
+    else if (field === 17 && wireType === WIRE_VARINT) out.disableCamera = r.readInt32();
+    else if (field === 19 && wireType === WIRE_VARINT) out.showMyCursor = r.readInt32();
+    else r.skip(wireType);
+  }
+  return out;
+}
+
+function decodePeerFeaturesReader(r: ProtoReader): PeerFeatures {
+  const out: PeerFeatures = {
+    privacyMode: false,
+    terminal: false,
+    portForwardMux: false,
+  };
+  while (!r.eof()) {
+    const { field, wireType } = r.readTag();
+    if (field === 1 && wireType === WIRE_VARINT) out.privacyMode = r.readBool();
+    else if (field === 2 && wireType === WIRE_VARINT) out.terminal = r.readBool();
+    else if (field === 3 && wireType === WIRE_VARINT) out.portForwardMux = r.readBool();
+    else r.skip(wireType);
+  }
+  return out;
+}
+
+function decodeBackNotificationReader(r: ProtoReader): BackNotification {
+  const out: BackNotification = { details: "", implKey: "" };
+  while (!r.eof()) {
+    const { field, wireType } = r.readTag();
+    if (field === 1 && wireType === WIRE_VARINT) {
+      out.privacyModeState = r.readInt32();
+      out.blockInputState = undefined;
+    } else if (field === 2 && wireType === WIRE_VARINT) {
+      out.blockInputState = r.readInt32();
+      out.privacyModeState = undefined;
+    } else if (field === 3 && wireType === WIRE_BYTES) {
+      out.details = r.readString();
+    } else if (field === 4 && wireType === WIRE_BYTES) {
+      out.implKey = r.readString();
+    } else {
+      r.skip(wireType);
+    }
+  }
+  return out;
 }
 
 function decodeResolutionReader(r: ProtoReader): Resolution {
@@ -1048,7 +1179,9 @@ function decodePeerInfoReader(r: ProtoReader): PeerInfo {
     } else if (field === 5 && wireType === WIRE_VARINT) out.currentDisplay = r.readInt32();
     else if (field === 6 && wireType === WIRE_VARINT) out.sasEnabled = r.readBool();
     else if (field === 7 && wireType === WIRE_BYTES) out.version = r.readString();
-    else if (field === 10 && wireType === WIRE_BYTES) {
+    else if (field === 9 && wireType === WIRE_BYTES) {
+      out.features = decodePeerFeaturesReader(r.readSubReader());
+    } else if (field === 10 && wireType === WIRE_BYTES) {
       out.encoding = decodeSupportedEncodingReader(r.readSubReader());
     } else if (field === 12 && wireType === WIRE_BYTES) out.platformAdditions = r.readString();
     else r.skip(wireType);
@@ -1195,12 +1328,16 @@ function decodeMiscReader(r: ProtoReader): MiscMsg {
       out = { type: "switch_display", value: decodeSwitchDisplayReader(r.readSubReader()) };
     } else if (field === 6 && wireType === WIRE_BYTES) {
       out = { type: "permission_info", value: decodePermissionInfoReader(r.readSubReader()) };
+    } else if (field === 7 && wireType === WIRE_BYTES) {
+      out = { type: "option", value: decodeOptionMessageReader(r.readSubReader()) };
     } else if (field === 9 && wireType === WIRE_BYTES) {
       out = { type: "close_reason", value: r.readString() };
     } else if (field === 10 && wireType === WIRE_VARINT) {
       out = { type: "refresh_video", value: r.readBool() };
     } else if (field === 12 && wireType === WIRE_VARINT) {
       out = { type: "video_received", value: r.readBool() };
+    } else if (field === 13 && wireType === WIRE_BYTES) {
+      out = { type: "back_notification", value: decodeBackNotificationReader(r.readSubReader()) };
     } else if (field === 31 && wireType === WIRE_VARINT) {
       out = { type: "refresh_video_display", value: r.readInt32() };
     } else {
@@ -1246,6 +1383,20 @@ function encodeMisc(msg: MiscMsg): Uint8Array {
       w.writeTag(12, WIRE_VARINT);
       w.writeByte(msg.value ? 1 : 0);
       break;
+    case "back_notification": {
+      const sub = new ProtoWriter(32);
+      if (msg.value.privacyModeState !== undefined) {
+        sub.writeTag(1, WIRE_VARINT);
+        sub.writeInt32(msg.value.privacyModeState);
+      } else if (msg.value.blockInputState !== undefined) {
+        sub.writeTag(2, WIRE_VARINT);
+        sub.writeInt32(msg.value.blockInputState);
+      }
+      sub.writeStringField(3, msg.value.details);
+      sub.writeStringField(4, msg.value.implKey);
+      w.writeEmbeddedMessage(13, sub.finish());
+      break;
+    }
     case "refresh_video_display":
       w.writeTag(31, WIRE_VARINT);
       w.writeInt32(msg.value);
@@ -1527,7 +1678,9 @@ export function decodePeerMessage(data: Uint8Array): PeerMessage {
         else if (t.field === 2 && t.wireType === WIRE_BYTES) lr.password = sub.readBytes();
         else if (t.field === 4 && t.wireType === WIRE_BYTES) lr.myId = sub.readString();
         else if (t.field === 5 && t.wireType === WIRE_BYTES) lr.myName = sub.readString();
-        else if (t.field === 9 && t.wireType === WIRE_VARINT) lr.videoAckRequired = sub.readBool();
+        else if (t.field === 6 && t.wireType === WIRE_BYTES) {
+          lr.option = decodeOptionMessageReader(sub.readSubReader());
+        } else if (t.field === 9 && t.wireType === WIRE_VARINT) lr.videoAckRequired = sub.readBool();
         else if (t.field === 10 && t.wireType === WIRE_VARINT) lr.sessionId = sub.readUint64();
         else if (t.field === 11 && t.wireType === WIRE_BYTES) lr.version = sub.readString();
         else if (t.field === 13 && t.wireType === WIRE_BYTES) lr.myPlatform = sub.readString();

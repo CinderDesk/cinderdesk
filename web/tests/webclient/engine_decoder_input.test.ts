@@ -26,10 +26,15 @@ import {
   mapClientPointToDisplay,
 } from "../../src/webclient/input";
 import {
+  BlockInputState,
+  BoolOption,
   ClipboardFormat,
   ControlKey,
+  ImageQuality,
   KeyboardMode,
   Permission,
+  PreferCodec,
+  PrivacyModeState,
   decodePeerMessage,
   decodeRendezvousMessage,
   encodeIdPk,
@@ -1708,6 +1713,327 @@ describe("P3-3 Signaling, WebCodecs Decoder, Session Engine & Input Controller",
     );
     expect(decodedChunks).toHaveLength(1);
     expect(decodedChunks[0]!.type).toBe("key");
+    engine.disconnect();
+  });
+
+  it("supports invertWheel, wheelSpeed scaling, swapCtrlMeta without sticky keys, and sendLockScreen in InputSessionController", () => {
+    const mouseEvents: MouseEventMsg[] = [];
+    const keyEvents: KeyEventMsg[] = [];
+    const ctrl = new InputSessionController({
+      sendMouse: (ev) => mouseEvents.push(ev),
+      sendKey: (ev) => keyEvents.push(ev),
+    });
+
+    // Normal wheel down (+100px) -> RustDesk stepY = -1
+    ctrl.handleWheel(0, 100, []);
+    expect(mouseEvents[mouseEvents.length - 1]).toMatchObject({ x: 0, y: -1 });
+
+    // Enable invertWheel -> wheel down (+100px) becomes stepY = +1, horizontal flips too
+    ctrl.setInvertWheel(true);
+    ctrl.handleWheel(100, 100, []);
+    expect(mouseEvents[mouseEvents.length - 1]).toMatchObject({ x: 1, y: 1 });
+
+    // Wheel speed 2x -> 50px reaches 100px threshold immediately
+    ctrl.setWheelSpeed(2);
+    ctrl.handleWheel(0, 50, []);
+    expect(mouseEvents[mouseEvents.length - 1]).toMatchObject({ x: 0, y: 1 });
+
+    // Wheel speed 0.5x -> 100px accumulates only 50px (no emit), second 100px emits 1 step
+    const beforeSlow = mouseEvents.length;
+    ctrl.setWheelSpeed(0.5);
+    ctrl.handleWheel(0, 100, []);
+    expect(mouseEvents.length).toBe(beforeSlow);
+    ctrl.handleWheel(0, 100, []);
+    expect(mouseEvents.length).toBe(beforeSlow + 1);
+    expect(mouseEvents[mouseEvents.length - 1]).toMatchObject({ x: 0, y: 1 });
+
+    // Swap Ctrl/Cmd: MetaLeft maps to ControlKey.Control, ControlLeft maps to ControlKey.Meta;
+    // macOS Cmd+C (physical metaKey=true) still sends atomic down+up so key 'c' never sticks!
+    ctrl.setSwapCtrlMeta(true, { sendToRemote: true });
+    ctrl.handleKeyDown({ key: "Meta", code: "MetaLeft", metaKey: true });
+    ctrl.handleKeyDown({ key: "c", code: "KeyC", metaKey: true });
+    ctrl.handleKeyUp({ key: "Meta", code: "MetaLeft", metaKey: false });
+    expect(keyEvents).toEqual([
+      { down: true, controlKey: ControlKey.Control, modifiers: undefined, mode: KeyboardMode.Legacy },
+      { down: true, chr: 99, modifiers: [ControlKey.Control], mode: KeyboardMode.Legacy },
+      { down: false, chr: 99, mode: KeyboardMode.Legacy },
+      { down: false, controlKey: ControlKey.Control, modifiers: undefined, mode: KeyboardMode.Legacy },
+    ]);
+    expect(ctrl.hasPressedState()).toBe(false);
+
+    // Toggling swapCtrlMeta while ControlLeft is held releases old remote key cleanly
+    keyEvents.length = 0;
+    ctrl.handleKeyDown({ key: "Control", code: "ControlLeft", ctrlKey: true });
+    expect(keyEvents[0]).toMatchObject({ down: true, controlKey: ControlKey.Meta });
+    ctrl.setSwapCtrlMeta(false, { sendToRemote: true });
+    expect(keyEvents[1]).toMatchObject({ down: false, controlKey: ControlKey.Meta });
+    expect(ctrl.hasPressedState()).toBe(false);
+
+    // sendLockScreen emits ControlKey.LockScreen (101)
+    keyEvents.length = 0;
+    ctrl.sendLockScreen();
+    expect(keyEvents).toEqual([
+      { press: true, controlKey: ControlKey.LockScreen, mode: KeyboardMode.Legacy },
+    ]);
+  });
+
+  it("applies initialOptions in LoginRequest, sends minimal live Misc::Option deltas, and surfaces BackNotification feedback", async () => {
+    const serverSignKp = nacl.sign.keyPair();
+    const serverBoxKp = nacl.box.keyPair();
+    const hostSignKp = nacl.sign.keyPair();
+    const hostBoxKp = nacl.box.keyPair();
+    const posted: WorkerToMainMessage[] = [];
+
+    let relWs: FakeWebSocket | null = null;
+    let hostCipher: StreamCipher | null = null;
+    const hostReceivedMsgs: ReturnType<typeof decodePeerMessage>[] = [];
+
+    const engine = new WebClientSessionEngine({
+      postMessage: (m) => posted.push(m),
+      isConfigSupported: async (cfg) => ({
+        supported: cfg.codec.startsWith("vp09") || cfg.codec.startsWith("avc1.42"),
+      }),
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket();
+        if (url.includes("/ws/id")) {
+          const { frame, advertisedPk } = makeServerKeyExchangeFrame(serverSignKp, serverBoxKp, 1);
+          let sigCipher: StreamCipher | null = null;
+          ws.onSend = (bytes) => {
+            if (!sigCipher) {
+              sigCipher = completeServerSideKx(bytes, serverBoxKp, advertisedPk, 1);
+              return;
+            }
+            const plain = sigCipher.decryptFrame(bytes);
+            const req = decodeRendezvousMessage(plain);
+            if (req.type === "request_relay") {
+              ws.emitBinary(
+                sigCipher.encryptFrame(
+                  encodeRendezvousMessage({
+                    type: "relay_response",
+                    value: {
+                      socketAddr: new Uint8Array(0),
+                      uuid: req.value.uuid,
+                      relayServer: "relay.local",
+                      refuseReason: "",
+                      version: "1.5.0",
+                      feedback: 0,
+                    },
+                  }),
+                ),
+              );
+            }
+          };
+          queueMicrotask(() => {
+            ws.emitOpen();
+            ws.emitBinary(frame);
+          });
+        } else {
+          relWs = ws;
+          let step = 0;
+          ws.onSend = (bytes) => {
+            step += 1;
+            if (step === 1) return;
+            if (step === 2) {
+              const pkMsg = decodePeerMessage(bytes);
+              if (pkMsg.type !== "public_key") throw new Error("expected public_key");
+              const sym = nacl.box.open(
+                pkMsg.value.symmetricValue,
+                new Uint8Array(24),
+                pkMsg.value.asymmetricValue,
+                hostBoxKp.secretKey,
+              )!;
+              hostCipher = StreamCipher.newV1Split(sym, false, {
+                initiatorPk: pkMsg.value.asymmetricValue,
+                responderPk: hostBoxKp.publicKey,
+                advertised: 1,
+                picked: pkMsg.value.kxVersion,
+              });
+              ws.emitBinary(
+                hostCipher.encryptFrame(
+                  encodePeerMessage({
+                    type: "hash",
+                    value: { salt: "s1", challenge: "c1" },
+                  }),
+                ),
+              );
+              return;
+            }
+            if (hostCipher) {
+              const plain = hostCipher.decryptFrame(bytes);
+              if (plain.byteLength > 0) {
+                hostReceivedMsgs.push(decodePeerMessage(plain));
+              }
+            }
+          };
+          queueMicrotask(() => {
+            ws.emitOpen();
+            const idPkWire = encodeIdPk({
+              id: "185669937",
+              pk: hostBoxKp.publicKey,
+              dtlsFingerprint: "",
+              kxVersion: 1,
+            });
+            ws.emitBinary(
+              encodePeerMessage({
+                type: "signed_id",
+                value: { id: nacl.sign(idPkWire, hostSignKp.secretKey) },
+              }),
+            );
+          });
+        }
+        return ws;
+      },
+    });
+
+    await engine.start(
+      {
+        wsBaseUrl: "wss://desk.example.com",
+        wsSignalPath: "/ws/id",
+        wsRelayPath: "/ws/relay",
+        wsSignalTicket: "s-opt",
+        wsRelayTicket: "r-opt",
+        relayAuthToken: "tok-opt",
+        serverPublicKey: encodeBase64(serverSignKp.publicKey),
+        targetPeerId: "185669937",
+        targetPublicKey: encodeBase64(hostSignKp.publicKey),
+        myName: "Operator",
+        initialOptions: {
+          imageQuality: "best",
+          customFps: 60,
+          preferCodec: "h264",
+          showRemoteCursor: false,
+          clipboardSync: false,
+          lockAfterSessionEnd: true,
+          // Safety invariant: even if passed true, start() must never auto-enable these!
+          blockInput: true,
+          privacyMode: true,
+        },
+      },
+      { width: 0, height: 0, getContext: () => ({ drawImage: vi.fn() }) },
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Capabilities posted after codec probe
+    expect(posted).toContainEqual({
+      type: "capabilities",
+      supportedCodecs: ["vp9", "h264"],
+    });
+
+    // Submit password -> inspect decoded LoginRequest.option
+    engine.submitPassword("secret", false);
+    const loginMsg = hostReceivedMsgs.find((m) => m.type === "login_request");
+    expect(loginMsg?.type).toBe("login_request");
+    if (loginMsg?.type === "login_request") {
+      expect(loginMsg.value.option).toMatchObject({
+        imageQuality: ImageQuality.Best,
+        customFps: 60,
+        showRemoteCursor: BoolOption.No,
+        disableClipboard: BoolOption.Yes,
+        lockAfterSessionEnd: BoolOption.Yes,
+      });
+      expect(loginMsg.value.option?.supportedDecoding?.prefer).toBe(PreferCodec.H264);
+      expect(loginMsg.value.option?.blockInput).toBeUndefined();
+      expect(loginMsg.value.option?.privacyMode).toBeUndefined();
+    }
+
+    // Complete login -> connected
+    const wsRel = relWs!;
+    const hc = hostCipher!;
+    wsRel.emitBinary(
+      hc.encryptFrame(
+        encodePeerMessage({
+          type: "login_response",
+          value: {
+            enableTrustedDevices: false,
+            peerInfo: {
+              username: "bob",
+              hostname: "host",
+              platform: "Windows",
+              version: "1.5.0",
+              currentDisplay: 0,
+              sasEnabled: true,
+              platformAdditions: "",
+              displays: [
+                { x: 0, y: 0, width: 1920, height: 1080, name: "D0", online: true, cursorEmbedded: true, scale: 1 },
+              ],
+            },
+          },
+        }),
+      ),
+    );
+
+    // Live option update: change ONLY imageQuality -> minimal Misc::Option delta!
+    hostReceivedMsgs.length = 0;
+    engine.updateOptions({ imageQuality: "low" });
+    expect(hostReceivedMsgs).toHaveLength(1);
+    expect(hostReceivedMsgs[0]).toEqual({
+      type: "misc",
+      value: {
+        type: "option",
+        value: { imageQuality: ImageQuality.Low },
+      },
+    });
+
+    // Live codec switch -> sends supportedDecoding + refresh_video
+    hostReceivedMsgs.length = 0;
+    engine.updateOptions({ preferCodec: "vp9" });
+    expect(hostReceivedMsgs).toHaveLength(2);
+    expect(hostReceivedMsgs[0]?.type).toBe("misc");
+    if (hostReceivedMsgs[0]?.type === "misc" && hostReceivedMsgs[0].value.type === "option") {
+      expect(hostReceivedMsgs[0].value.value.supportedDecoding?.prefer).toBe(PreferCodec.VP9);
+    }
+    expect(hostReceivedMsgs[1]).toEqual({
+      type: "misc",
+      value: { type: "refresh_video", value: true },
+    });
+
+    // Host replies with BackNotification for BlockInput & PrivacyMode
+    wsRel.emitBinary(
+      hc.encryptFrame(
+        encodePeerMessage({
+          type: "misc",
+          value: {
+            type: "back_notification",
+            value: {
+              blockInputState: BlockInputState.BlkOnSucceeded,
+              details: "",
+              implKey: "",
+            },
+          },
+        }),
+      ),
+    );
+    wsRel.emitBinary(
+      hc.encryptFrame(
+        encodePeerMessage({
+          type: "misc",
+          value: {
+            type: "back_notification",
+            value: {
+              privacyModeState: PrivacyModeState.PrvNotSupported,
+              details: "",
+              implKey: "",
+            },
+          },
+        }),
+      ),
+    );
+
+    expect(posted).toContainEqual({
+      type: "option_feedback",
+      kind: "block_input",
+      active: true,
+      message: "Remote keyboard & mouse input blocked.",
+      isError: false,
+    });
+    expect(posted).toContainEqual({
+      type: "option_feedback",
+      kind: "privacy_mode",
+      active: false,
+      message: "Privacy mode is not supported on this remote host.",
+      isError: true,
+    });
+
     engine.disconnect();
   });
 });

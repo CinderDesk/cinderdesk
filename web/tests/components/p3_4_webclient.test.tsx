@@ -57,6 +57,7 @@ function makeFakeOffscreenCanvas(): OffscreenCanvas {
 
 describe("P3-4 real DOM mount tests (WebClientView & Console integration)", () => {
   beforeEach(() => {
+    window.localStorage.clear();
     useAuthStore.setState({
       accessToken: "test-jwt",
       bootstrapped: true,
@@ -782,5 +783,154 @@ describe("P3-4 real DOM mount tests (WebClientView & Console integration)", () =
     expect(cursorEl.style.display).toBe("none");
 
     unmount();
+  });
+
+  it("Options drawer: invert mouse wheel (persisted), live quality/FPS/codec/cursor/lock/block-input/privacy-mode, and quick actions", async () => {
+    const user = userEvent.setup();
+    const workers: MockWebClientWorker[] = [];
+    const issueSession = vi.fn(async () => SAMPLE_SESSION);
+
+    const { unmount } = render(
+      <WebClientView
+        peerId="185669937"
+        onExit={vi.fn()}
+        browserSupportOverride={{ supported: true, missing: [] }}
+        issueSession={issueSession}
+        createWorker={() => {
+          const w = new MockWebClientWorker();
+          workers.push(w);
+          return w;
+        }}
+        transferCanvas={makeFakeOffscreenCanvas}
+      />,
+    );
+
+    await waitFor(() => expect(workers).toHaveLength(1));
+    const w = workers[0]!;
+    act(() => {
+      w.emit({ type: "capabilities", supportedCodecs: ["vp9", "h264"] });
+      w.emit({
+        type: "peer_info",
+        peerInfo: {
+          username: "alice",
+          hostname: "studio-mac",
+          platform: "Windows",
+          version: "1.5.0",
+          currentDisplay: 0,
+          sasEnabled: true,
+          privacyModeSupported: true,
+          displays: [
+            { index: 0, x: 0, y: 0, width: 1920, height: 1080, name: "Main", online: true, cursorEmbedded: false, scale: 1 },
+          ],
+        },
+      });
+      w.emit({ type: "phase", phase: "connected" });
+      w.emit({
+        type: "cursor_data",
+        cursor: { id: "c1", hotx: 0, hoty: 0, width: 16, height: 16, colors: new Uint8Array(16 * 16 * 4) },
+      });
+      w.emit({ type: "cursor_position", x: 50, y: 50 });
+    });
+
+    const canvas = screen.getByLabelText(/Remote desktop canvas/i);
+
+    // Baseline wheel down (+100px) -> stepY = -1
+    fireEvent.wheel(canvas, { deltaX: 0, deltaY: 100 });
+    const firstWheel = w.posted.find((m) => m.type === "mouse_event");
+    expect(firstWheel).toEqual({
+      type: "mouse_event",
+      event: { mask: 3, x: 0, y: -1, modifiers: [] },
+    });
+
+    // Open Options drawer -> toggle Invert Mouse Wheel -> wheel down (+100px) becomes stepY = +1!
+    await user.click(screen.getByRole("button", { name: /Options/i }));
+    expect(screen.getByRole("region", { name: /Session options/i })).toBeTruthy();
+
+    const invertCheckbox = screen.getByLabelText(/Invert Mouse Wheel/i) as HTMLInputElement;
+    expect(invertCheckbox.checked).toBe(false);
+    await user.click(invertCheckbox);
+    expect(invertCheckbox.checked).toBe(true);
+
+    const beforeInvWheel = w.posted.length;
+    fireEvent.wheel(canvas, { deltaX: 0, deltaY: 100 });
+    expect(w.posted.slice(beforeInvWheel)).toEqual([
+      { type: "mouse_event", event: { mask: 3, x: 0, y: 1, modifiers: [] } },
+    ]);
+
+    // Change Image Quality -> Best, Max FPS -> 60 fps, Codec -> H.264, Lock on Disconnect -> ON
+    await user.click(screen.getByRole("button", { name: /^Best$/i }));
+    await user.click(screen.getByRole("button", { name: /^60 fps$/i }));
+    await user.selectOptions(screen.getByLabelText(/Preferred Video Codec/i), "h264");
+    await user.click(screen.getByLabelText(/Lock on Disconnect/i));
+    expect(w.posted).toContainEqual({ type: "update_options", options: { imageQuality: "best" } });
+    expect(w.posted).toContainEqual({ type: "update_options", options: { customFps: 60 } });
+    expect(w.posted).toContainEqual({ type: "update_options", options: { preferCodec: "h264" } });
+    expect(w.posted).toContainEqual({ type: "update_options", options: { lockAfterSessionEnd: true } });
+
+    // Toggle Show Remote Cursor OFF -> sends update_options AND hides separate cursor overlay!
+    expect(screen.getByTestId("remote-cursor")).toBeTruthy();
+    await user.click(screen.getByLabelText(/Show Remote Cursor/i));
+    expect(w.posted).toContainEqual({ type: "update_options", options: { showRemoteCursor: false } });
+    expect(screen.queryByTestId("remote-cursor")).toBeNull();
+
+    // Toggle Block Remote Input & Privacy Mode -> host reports Privacy Mode unsupported -> reverts checkbox & shows alert
+    await user.click(screen.getByLabelText(/Block Remote Input/i));
+    expect(w.posted).toContainEqual({ type: "update_options", options: { blockInput: true } });
+    const privacyCb = screen.getByLabelText(/Privacy Mode/i) as HTMLInputElement;
+    await user.click(privacyCb);
+    expect(w.posted).toContainEqual({ type: "update_options", options: { privacyMode: true } });
+    act(() => {
+      w.emit({
+        type: "option_feedback",
+        kind: "privacy_mode",
+        active: false,
+        message: "Privacy mode is not supported on this remote host.",
+        isError: true,
+      });
+    });
+    expect(privacyCb.checked).toBe(false);
+    expect(screen.getByRole("alert").textContent).toMatch(/not supported/i);
+
+    // Quick actions: Refresh Screen & Lock Remote Screen
+    await user.click(screen.getByRole("button", { name: /Refresh Screen/i }));
+    expect(w.posted).toContainEqual({ type: "refresh_video" });
+    await user.click(screen.getByRole("button", { name: /Lock Remote Screen/i }));
+    expect(w.posted).toContainEqual({
+      type: "key_event",
+      event: { press: true, controlKey: ControlKey.LockScreen, mode: 0 },
+    });
+
+    // Unmount & remount -> persisted Invert Wheel & Best Quality survive via localStorage!
+    unmount();
+
+    const { unmount: unmount2 } = render(
+      <WebClientView
+        peerId="185669937"
+        onExit={vi.fn()}
+        browserSupportOverride={{ supported: true, missing: [] }}
+        issueSession={issueSession}
+        createWorker={() => {
+          const w2 = new MockWebClientWorker();
+          workers.push(w2);
+          return w2;
+        }}
+        transferCanvas={makeFakeOffscreenCanvas}
+      />,
+    );
+    await waitFor(() => expect(workers).toHaveLength(2));
+    const startMsg = workers[1]!.posted[0];
+    expect(startMsg?.type).toBe("start");
+    if (startMsg?.type === "start") {
+      expect(startMsg.params.initialOptions).toMatchObject({
+        imageQuality: "best",
+        customFps: 60,
+        preferCodec: "h264",
+        showRemoteCursor: false,
+        lockAfterSessionEnd: true,
+        blockInput: false,
+        privacyMode: false,
+      });
+    }
+    unmount2();
   });
 });
