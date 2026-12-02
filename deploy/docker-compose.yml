@@ -29,6 +29,10 @@ services:
       CINDER_BOOTSTRAP_ADMIN_PASSWORD: ${CINDER_BOOTSTRAP_ADMIN_PASSWORD:-}
       # Leave empty for default SQLite in /data/cinderdesk.sqlite3, or use docker-compose.postgres.yml.
       CINDER_DATABASE_URL: ${CINDER_DATABASE_URL:-}
+      # Built-in RFC 5389 STUN mode on :21116/udp (`builtin` default, `disabled`, or `custom`).
+      CINDER_STUN_MODE: ${CINDER_STUN_MODE:-builtin}
+      # Comma-separated custom STUN/TURN URLs (required when CINDER_STUN_MODE=custom).
+      CINDER_ICE_SERVERS: ${CINDER_ICE_SERVERS:-}
     ports:
       # Bind HTTP API to loopback by default so a TLS reverse proxy (Caddy/Nginx) fronts it:
       - "127.0.0.1:21114:21114"

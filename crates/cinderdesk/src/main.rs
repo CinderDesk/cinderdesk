@@ -159,6 +159,14 @@ enum Command {
         #[arg(long, env = "CINDER_ALWAYS_USE_RELAY", default_value_t = false)]
         always_use_relay: bool,
 
+        /// Built-in STUN / WebRTC ICE mode: `builtin` (default, serves RFC 5389 STUN on :21116/udp), `disabled`, or `custom`
+        #[arg(long, env = "CINDER_STUN_MODE", default_value = "builtin")]
+        stun_mode: cinder_core::StunMode,
+
+        /// Comma-separated custom STUN/TURN URLs (required when --stun-mode=custom; optional add-on in builtin mode)
+        #[arg(long, env = "CINDER_ICE_SERVERS", value_delimiter = ',')]
+        ice_servers: Vec<String>,
+
         /// Relay ticket arrival grace window in milliseconds
         #[arg(long, env = "CINDER_RELAY_ARRIVAL_GRACE_MS", default_value_t = 500)]
         relay_arrival_grace_ms: u64,
@@ -856,6 +864,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             oidc_allow_private_hosts,
             relay_servers,
             always_use_relay,
+            stun_mode,
+            ice_servers,
             relay_arrival_grace_ms,
             bootstrap_admin_user,
             bootstrap_admin_password,
@@ -868,6 +878,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(raw) => Some(validate_public_web_url(raw)?),
                 None => None,
             };
+
+            let (public_host, effective_relays) = resolve_public_host_and_relays_with_web_url(
+                public_host,
+                relay_servers,
+                relay_port,
+                validated_public_web_url.as_deref(),
+            );
+            // Validate STUN / ICE server configuration fail-fast before acquiring DB/PG locks.
+            let effective_ice_servers = cinder_core::resolve_effective_ice_servers(
+                stun_mode,
+                public_host.as_deref(),
+                rendezvous_port,
+                &ice_servers,
+            )?;
+            let redacted_stun_servers: Vec<String> = effective_ice_servers
+                .iter()
+                .map(|u| cinder_core::redact_ice_server_url(u))
+                .collect();
 
             // N11: Install Prometheus recorder BEFORE acquiring PG leader lock so initial
             // `cinder_pg_leader_lock_held=1` is captured immediately from startup.
@@ -935,18 +963,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            let (public_host, effective_relays) = resolve_public_host_and_relays_with_web_url(
-                public_host,
-                relay_servers,
-                relay_port,
-                validated_public_web_url.as_deref(),
-            );
             if effective_relays.is_empty() && !bind_ip.is_loopback() {
                 warn!(
                     relay_port,
                     "neither CINDER_PUBLIC_HOST, CINDER_RELAY_SERVERS, nor CINDER_PUBLIC_WEB_URL is configured; falling back to per-connection server socket IP for relay selection (set CINDER_PUBLIC_HOST when running behind NAT or Docker port-mapping)"
                 );
             }
+            info!(
+                stun_mode = %stun_mode,
+                stun_servers = ?redacted_stun_servers,
+                rendezvous_udp_port = rendezvous_port,
+                "configured STUN / WebRTC ICE mode"
+            );
 
             let setup_info = ServerSetupInfo {
                 public_host: public_host.clone(),
@@ -957,6 +985,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 api_port,
                 relay_servers: effective_relays.clone(),
                 always_use_relay,
+                stun_mode,
+                stun_servers: redacted_stun_servers,
             };
 
             let signal_cfg = SignalConfig {
@@ -966,6 +996,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 relay_port,
                 relay_servers: effective_relays,
                 always_use_relay,
+                stun_mode,
                 ..SignalConfig::default()
             };
             let presence_ttl = signal_cfg.presence_ttl;

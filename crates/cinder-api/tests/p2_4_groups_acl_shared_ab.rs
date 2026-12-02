@@ -34,6 +34,7 @@ async fn build_test_app(store: Store) -> (Arc<RuntimeHub>, axum::Router) {
             api_port: 21114,
             relay_servers: vec!["rd.example.com:21117".to_owned()],
             always_use_relay: false,
+            ..ServerSetupInfo::default()
         },
         CancellationToken::new(),
     );

@@ -54,6 +54,7 @@ async fn setup_admin_env() -> (NamedTempFile, Store, Arc<RuntimeHub>, axum::Rout
             api_port: 21114,
             relay_servers: vec!["rd.example.com:21117".to_owned()],
             always_use_relay: false,
+            ..ServerSetupInfo::default()
         },
         CancellationToken::new(),
     );
@@ -1518,6 +1519,7 @@ async fn sse_live_stream_respects_out_of_process_import_hbbs_rename_postgres() {
             api_port: 21114,
             relay_servers: vec!["rd.example.com:21117".to_owned()],
             always_use_relay: false,
+            ..ServerSetupInfo::default()
         },
         CancellationToken::new(),
     );
@@ -3261,6 +3263,7 @@ async fn postgres_d1_anomalous_historical_timestamps_fail_cleanly_without_panic_
             api_port: 21114,
             relay_servers: vec!["rd.example.com:21117".to_owned()],
             always_use_relay: false,
+            ..ServerSetupInfo::default()
         },
         CancellationToken::new(),
     );

@@ -14,6 +14,7 @@ You can copy all values directly from the **Setup Guide** tab inside the CinderD
 | **Relay Server** | `rd.example.com` | Your `CINDER_PUBLIC_HOST` (port `21117` is default) |
 | **API Server** | `https://rd.example.com` | Your `CINDER_PUBLIC_WEB_URL` |
 | **Key** | `aBcDeFgHiJk...=` | Output of `cinderdesk keygen --data-dir /data` or contents of `<data-dir>/id_ed25519.pub` |
+| **STUN / ICE Server** *(optional, RustDesk 1.5.x)* | `stun:rd.example.com:21116` | Shown in **Setup Guide** when built-in STUN (`CINDER_STUN_MODE=builtin`, default) or `custom` is enabled; paste into RustDesk 1.5.x `ice-servers` to replace default third-party public STUN servers. |
 
 > **Important**: Never share `<data-dir>/id_ed25519` (the private key). Only distribute the base64 **Public Key** from `id_ed25519.pub` or `cinderdesk keygen`.
 

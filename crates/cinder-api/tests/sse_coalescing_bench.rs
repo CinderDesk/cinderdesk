@@ -183,6 +183,7 @@ async fn perf2_multi_subscriber_sse_1_5_10_benchmark_and_security() {
             api_port: 21114,
             relay_servers: vec!["rd.example.com:21117".to_owned()],
             always_use_relay: false,
+            ..ServerSetupInfo::default()
         },
         CancellationToken::new(),
     );

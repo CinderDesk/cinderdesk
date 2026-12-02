@@ -327,6 +327,8 @@ All non-English UI locale packs are dynamically code-split and lazy-loaded on de
 | `CINDER_PUBLIC_WEB_URL` | *(unset)* | Public `https://` base URL of the Web Console (**required for OIDC SSO callbacks** and WebClient origin checks). |
 | `CINDER_RELAY_SERVERS` | `<public-host>:21117` | Comma-separated allowlisted relay `host:port` endpoints. |
 | `CINDER_ALWAYS_USE_RELAY` | `false` | Force all RustDesk peer connections through the relay server. |
+| `CINDER_STUN_MODE` | `builtin` | Built-in RFC 5389 STUN mode on `:21116/udp`: `builtin` (default, zero third-party STUN), `disabled`, or `custom`. |
+| `CINDER_ICE_SERVERS` | *(unset)* | Comma-separated custom STUN/TURN URLs (required when `CINDER_STUN_MODE=custom`; optional TURN add-on in `builtin` mode). |
 | `CINDER_TRUSTED_PROXIES` | `127.0.0.1,::1` | Comma-separated reverse-proxy IPs or CIDRs trusted for rightmost-untrusted `X-Forwarded-For` and `X-Forwarded-Proto`. |
 | `CINDER_BIND_IP` | `0.0.0.0` | Bind address for RustDesk native ports (`21115`/`21116`/`21117`). |
 | `CINDER_API_BIND_IP` | `127.0.0.1` | Bind address for HTTP/WS API (`21114`). |

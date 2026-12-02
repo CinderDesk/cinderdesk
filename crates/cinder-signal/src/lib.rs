@@ -3,6 +3,7 @@
 pub mod error;
 pub mod nat_online;
 pub mod server;
+pub mod stun;
 pub mod tcp;
 pub mod udp;
 pub mod ws;

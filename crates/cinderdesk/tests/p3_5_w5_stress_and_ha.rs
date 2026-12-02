@@ -1144,6 +1144,7 @@ async fn w5_postgres_ha_primary_lock_loss_webclient_failover_drill() {
             api_port: api_a,
             relay_servers: vec![format!("127.0.0.1:{rel_a}")],
             always_use_relay: false,
+            ..ServerSetupInfo::default()
         },
         shutdown_a.clone(),
     )
@@ -1309,6 +1310,7 @@ async fn w5_postgres_ha_primary_lock_loss_webclient_failover_drill() {
             api_port: api_b,
             relay_servers: vec![format!("127.0.0.1:{rel_b}")],
             always_use_relay: false,
+            ..ServerSetupInfo::default()
         },
         shutdown_b.clone(),
     )

@@ -183,6 +183,180 @@ fn default_relay_port() -> u16 {
     21117
 }
 
+/// Controls the built-in RFC 5389 STUN responder on the UDP rendezvous socket (`:21116/udp`)
+/// and the ICE/STUN server list advertised to WebClient & RustDesk 1.5.x clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StunMode {
+    /// Serve built-in stateless RFC 5389 STUN on `:21116/udp` (default; zero third-party traffic).
+    #[default]
+    Builtin,
+    /// Disable built-in STUN and advertise no STUN/ICE servers.
+    Disabled,
+    /// Disable built-in STUN and advertise administrator-provided custom ICE/STUN/TURN URLs.
+    Custom,
+}
+
+impl FromStr for StunMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "builtin" | "built_in" | "on" | "enabled" => Ok(Self::Builtin),
+            "disabled" | "none" | "off" => Ok(Self::Disabled),
+            "custom" => Ok(Self::Custom),
+            other => Err(format!(
+                "invalid STUN mode '{other}': expected 'builtin', 'disabled', or 'custom'"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for StunMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Builtin => f.write_str("builtin"),
+            Self::Disabled => f.write_str("disabled"),
+            Self::Custom => f.write_str("custom"),
+        }
+    }
+}
+
+/// Validates and normalizes a single STUN/TURN URL (e.g. `stun:rd.example.com:21116`,
+/// `stun://rd.example.com:21116`, `turn:user:pass@turn.example.com:3478`).
+pub fn validate_ice_server_url(raw: &str) -> Result<String, crate::CoreError> {
+    const MAX_ICE_URL_LEN: usize = 512;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(crate::CoreError::Validation(
+            "ICE/STUN server URL must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_ICE_URL_LEN {
+        return Err(crate::CoreError::Validation(format!(
+            "ICE/STUN server URL exceeds maximum length of {MAX_ICE_URL_LEN} bytes"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(crate::CoreError::Validation(
+            "ICE/STUN server URL must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+
+    let Some((scheme_raw, rest_raw)) = trimmed.split_once(':') else {
+        return Err(crate::CoreError::Validation(format!(
+            "ICE/STUN server URL '{trimmed}' must start with stun:, stuns:, turn:, or turns:"
+        )));
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "stun" | "stuns" | "turn" | "turns") {
+        return Err(crate::CoreError::Validation(format!(
+            "unsupported ICE/STUN scheme '{scheme_raw}': expected stun, stuns, turn, or turns"
+        )));
+    }
+    let rest = rest_raw.strip_prefix("//").unwrap_or(rest_raw);
+    if rest.is_empty() {
+        return Err(crate::CoreError::Validation(format!(
+            "ICE/STUN server URL '{trimmed}' is missing a host"
+        )));
+    }
+
+    // Validate authority/host portion using `url::Url` via a temporary `http://` prefix.
+    let host_check_part = rest.split('?').next().unwrap_or(rest);
+    let parsed = url::Url::parse(&format!("http://{host_check_part}")).map_err(|err| {
+        crate::CoreError::Validation(format!("invalid ICE/STUN server URL '{trimmed}': {err}"))
+    })?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(crate::CoreError::Validation(format!(
+            "ICE/STUN server URL '{trimmed}' is missing a valid host"
+        )));
+    }
+    if parsed.path() != "/" && !parsed.path().is_empty() {
+        return Err(crate::CoreError::Validation(format!(
+            "ICE/STUN server URL '{trimmed}' must not contain a path"
+        )));
+    }
+
+    Ok(format!("{scheme}:{rest}"))
+}
+
+/// Strips any embedded `user:pass@` credentials from an ICE/TURN URL before surfacing it in
+/// read-only setup metadata or startup logs.
+#[must_use]
+pub fn redact_ice_server_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return url.to_owned();
+    };
+    let clean_rest = rest.strip_prefix("//").unwrap_or(rest);
+    if let Some((_, host_part)) = clean_rest.rsplit_once('@') {
+        format!("{scheme}:{host_part}")
+    } else {
+        format!("{scheme}:{clean_rest}")
+    }
+}
+
+/// Formats a built-in STUN URL (`stun:<host>:<port>`), bracketing bare IPv6 literals.
+#[must_use]
+pub fn format_builtin_stun_url(public_host: &str, rendezvous_port: u16) -> String {
+    let trimmed = public_host.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        format!("stun:{trimmed}:{rendezvous_port}")
+    } else if trimmed.contains(':') {
+        format!("stun:[{trimmed}]:{rendezvous_port}")
+    } else {
+        format!("stun:{trimmed}:{rendezvous_port}")
+    }
+}
+
+/// Resolves and validates the effective ICE/STUN server list for the chosen [`StunMode`].
+pub fn resolve_effective_ice_servers(
+    mode: StunMode,
+    public_host: Option<&str>,
+    rendezvous_port: u16,
+    custom_ice_servers: &[String],
+) -> Result<Vec<String>, crate::CoreError> {
+    if mode == StunMode::Disabled {
+        return Ok(Vec::new());
+    }
+
+    let mut validated_custom = Vec::new();
+    for raw in custom_ice_servers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = validate_ice_server_url(trimmed)?;
+        if !validated_custom.contains(&normalized) {
+            validated_custom.push(normalized);
+        }
+    }
+
+    match mode {
+        StunMode::Disabled => Ok(Vec::new()),
+        StunMode::Custom => {
+            if validated_custom.is_empty() {
+                return Err(crate::CoreError::Validation(
+                    "CINDER_STUN_MODE=custom requires at least one valid URL in --ice-servers / CINDER_ICE_SERVERS"
+                        .to_owned(),
+                ));
+            }
+            Ok(validated_custom)
+        }
+        StunMode::Builtin => {
+            let mut out = Vec::with_capacity(1 + validated_custom.len());
+            if let Some(host) = public_host.map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(format_builtin_stun_url(host, rendezvous_port));
+            }
+            for item in validated_custom {
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalConfig {
     pub bind_ip: IpAddr,
@@ -194,6 +368,8 @@ pub struct SignalConfig {
     pub relay_servers: Vec<String>,
     pub rendezvous_servers: Vec<String>,
     pub always_use_relay: bool,
+    #[serde(default)]
+    pub stun_mode: StunMode,
     pub require_key: bool,
     pub presence_ttl: Duration,
     pub intent_ttl: Duration,
@@ -213,6 +389,7 @@ impl Default for SignalConfig {
             relay_servers: Vec::new(),
             rendezvous_servers: Vec::new(),
             always_use_relay: false,
+            stun_mode: StunMode::Builtin,
             require_key: true,
             presence_ttl: Duration::from_secs(90),
             intent_ttl: Duration::from_secs(30),
@@ -389,6 +566,10 @@ pub struct ServerSetupInfo {
     pub api_port: u16,
     pub relay_servers: Vec<String>,
     pub always_use_relay: bool,
+    #[serde(default)]
+    pub stun_mode: StunMode,
+    #[serde(default)]
+    pub stun_servers: Vec<String>,
 }
 
 impl ApiConfig {
@@ -446,5 +627,100 @@ impl Default for AppConfig {
             api: ApiConfig::default(),
             metrics: MetricsConfig::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod stun_config_tests {
+    use super::*;
+
+    #[test]
+    fn stun_mode_parses_all_variants_and_aliases() {
+        assert_eq!("builtin".parse::<StunMode>().unwrap(), StunMode::Builtin);
+        assert_eq!("ON".parse::<StunMode>().unwrap(), StunMode::Builtin);
+        assert_eq!("disabled".parse::<StunMode>().unwrap(), StunMode::Disabled);
+        assert_eq!("none".parse::<StunMode>().unwrap(), StunMode::Disabled);
+        assert_eq!("off".parse::<StunMode>().unwrap(), StunMode::Disabled);
+        assert_eq!("custom".parse::<StunMode>().unwrap(), StunMode::Custom);
+        assert!("bogus".parse::<StunMode>().is_err());
+    }
+
+    #[test]
+    fn ice_server_validation_and_redaction() {
+        assert_eq!(
+            validate_ice_server_url("stun://rd.example.com:21116").unwrap(),
+            "stun:rd.example.com:21116"
+        );
+        assert_eq!(
+            validate_ice_server_url("STUN:203.0.113.10:3478").unwrap(),
+            "stun:203.0.113.10:3478"
+        );
+        assert_eq!(
+            validate_ice_server_url("turn:alice:s3cr3t@turn.example.com:3478?transport=tcp")
+                .unwrap(),
+            "turn:alice:s3cr3t@turn.example.com:3478?transport=tcp"
+        );
+        assert_eq!(
+            redact_ice_server_url("turn:alice:s3cr3t@turn.example.com:3478?transport=tcp"),
+            "turn:turn.example.com:3478?transport=tcp"
+        );
+        assert!(validate_ice_server_url("https://example.com").is_err());
+        assert!(validate_ice_server_url("stun:rd.example.com/badpath").is_err());
+        assert!(validate_ice_server_url("stun:bad host:3478").is_err());
+    }
+
+    #[test]
+    fn resolve_effective_ice_servers_covers_builtin_disabled_and_custom() {
+        // Builtin with public host
+        let builtin =
+            resolve_effective_ice_servers(StunMode::Builtin, Some("rd.example.com"), 21116, &[])
+                .unwrap();
+        assert_eq!(builtin, vec!["stun:rd.example.com:21116"]);
+
+        // Builtin with IPv6 host brackets correctly
+        let builtin_v6 =
+            resolve_effective_ice_servers(StunMode::Builtin, Some("2001:db8::1"), 21116, &[])
+                .unwrap();
+        assert_eq!(builtin_v6, vec!["stun:[2001:db8::1]:21116"]);
+
+        // Builtin + optional custom TURN add-on
+        let builtin_plus = resolve_effective_ice_servers(
+            StunMode::Builtin,
+            Some("rd.example.com"),
+            21116,
+            &["turn:u:p@turn.example.com:3478".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(
+            builtin_plus,
+            vec![
+                "stun:rd.example.com:21116",
+                "turn:u:p@turn.example.com:3478"
+            ]
+        );
+
+        // Disabled returns empty even if custom list is populated
+        let disabled = resolve_effective_ice_servers(
+            StunMode::Disabled,
+            Some("rd.example.com"),
+            21116,
+            &["stun:ignored.example.com:3478".to_owned()],
+        )
+        .unwrap();
+        assert!(disabled.is_empty());
+
+        // Custom requires at least one valid URL
+        assert!(
+            resolve_effective_ice_servers(StunMode::Custom, Some("rd.example.com"), 21116, &[])
+                .is_err()
+        );
+        let custom = resolve_effective_ice_servers(
+            StunMode::Custom,
+            Some("rd.example.com"),
+            21116,
+            &["stun://custom.example.com:3478".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(custom, vec!["stun:custom.example.com:3478"]);
     }
 }

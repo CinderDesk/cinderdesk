@@ -120,6 +120,7 @@ fn build_app_with_limiter(
             api_port: 21114,
             relay_servers: vec!["rd.example.com:21117".to_owned()],
             always_use_relay: false,
+            ..ServerSetupInfo::default()
         },
         CancellationToken::new(),
     )

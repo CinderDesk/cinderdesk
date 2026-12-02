@@ -224,6 +224,7 @@ fn build_app_for_store(store: Store, transport: Arc<AuditMockOidcTransport>) -> 
             api_port: 21114,
             relay_servers: vec!["rd.example.com:21117".to_owned()],
             always_use_relay: false,
+            ..ServerSetupInfo::default()
         },
         CancellationToken::new(),
     )

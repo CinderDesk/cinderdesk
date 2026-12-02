@@ -1102,6 +1102,7 @@ async fn verify_p3_1_contracts(store: &Store, envelope: &cinder_core::CryptoEnve
                 api_port: 21114,
                 relay_servers: Vec::new(),
                 always_use_relay: false,
+                ..ServerSetupInfo::default()
             },
             shutdown,
         )

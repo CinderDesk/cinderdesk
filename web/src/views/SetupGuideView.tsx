@@ -82,6 +82,20 @@ export default function SetupGuideView() {
   const relayServerValue = s
     ? formatRelayEndpoint(s.relay_servers[0], host, s.relay_port, 21117)
     : host;
+  const stunMode = s?.stun_mode ?? "builtin";
+  const stunServers =
+    s?.stun_servers && s.stun_servers.length > 0
+      ? s.stun_servers
+      : stunMode === "builtin"
+        ? [`stun:${formatHostPort(host, s?.rendezvous_port ?? 21116, 0)}`]
+        : [];
+  const stunValue = stunServers.join(",");
+  const stunModeLabel =
+    stunMode === "builtin"
+      ? t("setup.stunModeBuiltin")
+      : stunMode === "custom"
+        ? t("setup.stunModeCustom")
+        : t("setup.stunModeDisabled");
 
   return (
     <div className="mx-auto max-w-5xl space-y-5">
@@ -102,11 +116,35 @@ export default function SetupGuideView() {
         {setupQuery.isLoading || !s ? (
           <div className="cinder-muted py-4 text-xs">{t("setup.loading")}</div>
         ) : (
-          <div className="grid gap-3 sm:grid-cols-2">
-            <CopyRow label={t("setup.idServer")} value={idServerValue} />
-            <CopyRow label={t("setup.relayServer")} value={relayServerValue} />
-            <CopyRow label={t("setup.apiServer")} value={apiUrl} />
-            <CopyRow label={t("setup.publicKey")} value={s.public_key} />
+          <div className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <CopyRow label={t("setup.idServer")} value={idServerValue} />
+              <CopyRow label={t("setup.relayServer")} value={relayServerValue} />
+              <CopyRow label={t("setup.apiServer")} value={apiUrl} />
+              <CopyRow label={t("setup.publicKey")} value={s.public_key} />
+            </div>
+            {stunValue ? (
+              <div className="space-y-1">
+                <CopyRow
+                  label={`${t("setup.stunServer")} · ${stunModeLabel}`}
+                  value={stunValue}
+                />
+                <p className="cinder-muted px-1 text-[11px]">
+                  {t("setup.stunHint")}
+                </p>
+              </div>
+            ) : (
+              <div className="cinder-elevated flex items-center justify-between gap-3 rounded-lg px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <div className="cinder-muted text-[11px] font-medium">
+                    {t("setup.stunServer")}
+                  </div>
+                  <div className="cinder-muted mt-0.5 text-xs">
+                    {stunModeLabel}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

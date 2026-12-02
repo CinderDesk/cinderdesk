@@ -247,6 +247,8 @@ export interface SetupInfoResponse {
   api_port: number;
   relay_servers: string[];
   always_use_relay: boolean;
+  stun_mode?: "builtin" | "disabled" | "custom";
+  stun_servers?: string[];
 }
 
 export interface AbPeerItem {

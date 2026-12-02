@@ -34,6 +34,8 @@ All commands accept `--data-dir` (or `CINDER_DATA_DIR`), `--database-url` (or `C
 | `CINDER_PUBLIC_WEB_URL` | *(unset)* | Public `https://` base URL of the Web Console (required for OIDC SSO callbacks and WebClient Origin checks). |
 | `CINDER_RELAY_SERVERS` | `<public-host>:21117` | Comma-separated allowlisted relay `host:port` endpoints. |
 | `CINDER_ALWAYS_USE_RELAY` | `false` | Force all RustDesk peer connections through the relay server. |
+| `CINDER_STUN_MODE` | `builtin` | Built-in RFC 5389 STUN responder on `:21116/udp`: `builtin` (default, zero third-party traffic), `disabled`, or `custom`. |
+| `CINDER_ICE_SERVERS` | *(unset)* | Comma-separated custom STUN/TURN URLs (required when `CINDER_STUN_MODE=custom`; optional TURN add-on in `builtin` mode). |
 | `CINDER_RELAY_ARRIVAL_GRACE_MS` | `500` | Relay ticket pairing arrival grace window (milliseconds). |
 | `CINDER_BIND_IP` | `0.0.0.0` | Bind IP for RustDesk native ports (`21115`, `21116`, `21117`). |
 | `CINDER_NAT_PORT` | `21115` | NAT test & online query TCP port. |

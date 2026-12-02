@@ -209,6 +209,7 @@ async fn run_p3_2_webclient_suite(store: Store) {
         api_port: 21114,
         relay_servers: vec!["127.0.0.1:21117".to_owned()],
         always_use_relay: false,
+        ..ServerSetupInfo::default()
     };
 
     let api_state = ApiState::new(

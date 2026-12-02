@@ -49,6 +49,7 @@ pub async fn run_udp_loop<P, A>(
     let is_ipv6_socket = socket.local_addr().is_ok_and(|addr| addr.is_ipv6());
     let concurrency = Arc::new(Semaphore::new(UDP_MAX_CONCURRENT_HANDLERS));
     let mut handlers = JoinSet::new();
+    let mut stun_limiter = crate::stun::StunRateLimiter::default();
     let mut buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
 
     loop {
@@ -71,6 +72,26 @@ pub async fn run_udp_loop<P, A>(
                         continue;
                     }
                 };
+                if crate::stun::is_stun_binding_request(&buf[..len]) {
+                    if state.config().stun_mode != cinder_core::StunMode::Builtin {
+                        metrics::counter!("cinderdesk_stun_requests_total", "result" => "disabled")
+                            .increment(1);
+                        continue;
+                    }
+                    if !stun_limiter.allow(from_addr.ip(), tokio::time::Instant::now()) {
+                        metrics::counter!("cinderdesk_stun_requests_total", "result" => "rate_limited")
+                            .increment(1);
+                        continue;
+                    }
+                    if let Some(reply) =
+                        crate::stun::build_binding_success_response(&buf[..len], from_addr)
+                    {
+                        metrics::counter!("cinderdesk_stun_requests_total", "result" => "ok")
+                            .increment(1);
+                        send_udp_datagram(&socket, is_ipv6_socket, &reply, from_addr).await;
+                    }
+                    continue;
+                }
                 let Ok(msg) = RendezvousMessage::decode(&buf[..len]) else {
                     debug!(%from_addr, len, "ignoring malformed UDP datagram");
                     continue;
