@@ -1625,3 +1625,148 @@ test("R4-P2-03: AuditsView exposes udp_direct/tcp_direct/lan_direct filters, p2p
   assert.match(auditsSrc, /s\.webclientCorrelationId/);
   assert.match(auditsSrc, /corr:\{session\.webclientCorrelationId\}/);
 });
+
+test("v1.0.1: Reconnect reusing the same session_id with a new conn_id does not orphan pre-auth new row as phantom active", () => {
+  const raw = [
+    // First connection (conn_id = 1305)
+    {
+      id: "r1-new",
+      conn_id: "1305",
+      session_id: "0",
+      source: "client_report",
+      conn_type: 0,
+      action: "new",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "203.0.113.10",
+      target_peer_id: "185669937",
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T03:00:00.000Z",
+      closed_at: null,
+      duration_ms: null,
+    },
+    {
+      id: "r1-auth",
+      conn_id: "1305",
+      session_id: "17775246068720078710",
+      source: "client_report",
+      conn_type: 0,
+      action: "",
+      source_peer_id: "271429826",
+      source_name: "nie",
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_display: "nie",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T03:00:01.000Z",
+      closed_at: "2026-12-02T03:01:00.000Z",
+      duration_ms: 59_000,
+    },
+    {
+      id: "r1-close",
+      conn_id: "1305",
+      session_id: "17775246068720078710",
+      source: "client_report",
+      conn_type: 0,
+      action: "close",
+      source_peer_id: "271429826",
+      source_name: "nie",
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_display: "nie",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T03:00:01.000Z",
+      closed_at: "2026-12-02T03:01:00.000Z",
+      duration_ms: 59_000,
+    },
+    // Reconnect inside same RustDesk tab (conn_id = 1308, SAME session_id!)
+    {
+      id: "r2-new",
+      conn_id: "1308",
+      session_id: "0",
+      source: "client_report",
+      conn_type: 0,
+      action: "new",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "203.0.113.10",
+      target_peer_id: "185669937",
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T03:02:00.000Z",
+      closed_at: null,
+      duration_ms: null,
+    },
+    {
+      id: "r2-auth",
+      conn_id: "1308",
+      session_id: "17775246068720078710",
+      source: "client_report",
+      conn_type: 0,
+      action: "",
+      source_peer_id: "271429826",
+      source_name: "nie",
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_display: "nie",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T03:02:01.000Z",
+      closed_at: "2026-12-02T03:03:00.000Z",
+      duration_ms: 59_000,
+    },
+    {
+      id: "r2-close",
+      conn_id: "1308",
+      session_id: "17775246068720078710",
+      source: "client_report",
+      conn_type: 0,
+      action: "close",
+      source_peer_id: "271429826",
+      source_name: "nie",
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_display: "nie",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T03:02:01.000Z",
+      closed_at: "2026-12-02T03:03:00.000Z",
+      duration_ms: 59_000,
+    },
+  ];
+
+  const sessions = aggregateConnAuditsToSessions(raw);
+  assert.equal(sessions.length, 2, "Should produce exactly 2 closed sessions, not 2 + 1 phantom active");
+  assert.equal(
+    sessions.filter((s) => s.status === "active").length,
+    0,
+    "Zero phantom active sessions",
+  );
+  assert.deepEqual(
+    Array.from(sessions, (s) => s.connId).sort(),
+    ["1305", "1308"],
+  );
+  for (const s of sessions) {
+    assert.equal(s.status, "closed");
+    assert.equal(s.transportMode, "webrtc");
+    assert.equal(s.sourceIp, "203.0.113.10");
+    assert.equal(s.sourcePeerId, "271429826");
+  }
+});

@@ -1,10 +1,11 @@
+use crate::config::{StunMode, StunSettingsConfig};
 use crate::ids::{AttemptId, SessionId};
 use crate::traits::VerifiedUserToken;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
@@ -906,6 +907,9 @@ pub struct RuntimeHub {
     completed_sessions: RwLock<VecDeque<CompletedSession>>,
     pending_audits: RwLock<VecDeque<CompletedSession>>,
     audit_notify: Arc<Notify>,
+    stun_mode: AtomicU8,
+    stun_configured: AtomicBool,
+    stun_settings: RwLock<StunSettingsConfig>,
 }
 
 impl std::fmt::Debug for RuntimeHub {
@@ -946,6 +950,64 @@ impl RuntimeHub {
             completed_sessions: RwLock::new(VecDeque::new()),
             pending_audits: RwLock::new(VecDeque::new()),
             audit_notify: Arc::new(Notify::new()),
+            stun_mode: AtomicU8::new(StunMode::Builtin.to_u8()),
+            stun_configured: AtomicBool::new(false),
+            stun_settings: RwLock::new(StunSettingsConfig::default()),
+        }
+    }
+
+    /// Lock-free read of the active STUN mode for the `:21116/udp` hot packet loop.
+    #[must_use]
+    pub fn stun_mode(&self) -> StunMode {
+        StunMode::from_u8(self.stun_mode.load(Ordering::Relaxed))
+    }
+
+    /// Returns a snapshot of the active STUN / ICE settings (mode + configured custom ICE URLs).
+    #[must_use]
+    pub fn stun_settings(&self) -> StunSettingsConfig {
+        self.stun_settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Hot-reloads the active STUN / ICE settings (immediately observed by `:21116/udp` and
+    /// `GET /admin/api/setup` with zero server restart).
+    pub fn set_stun_settings(&self, settings: StunSettingsConfig) {
+        self.stun_mode
+            .store(settings.mode.to_u8(), Ordering::Release);
+        self.stun_configured.store(true, Ordering::Release);
+        let mut guard = self
+            .stun_settings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = settings;
+    }
+
+    /// Initializes the hub STUN mode from static `SignalConfig` only if `set_stun_settings`
+    /// has not already been called (preserves compatibility for direct `SignalServer::bind` callers).
+    pub fn init_stun_mode_if_unset(&self, mode: StunMode) {
+        self.init_stun_settings_if_unset(StunSettingsConfig {
+            mode,
+            ice_servers: Vec::new(),
+        });
+    }
+
+    /// Initializes the hub STUN settings only if not already configured (used by `SignalServer::bind`
+    /// and `ApiState::new` so direct test harnesses inherit `ServerSetupInfo` / `SignalConfig`).
+    pub fn init_stun_settings_if_unset(&self, settings: StunSettingsConfig) {
+        if self
+            .stun_configured
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.stun_mode
+                .store(settings.mode.to_u8(), Ordering::Release);
+            let mut guard = self
+                .stun_settings
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = settings;
         }
     }
 

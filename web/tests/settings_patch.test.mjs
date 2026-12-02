@@ -265,3 +265,49 @@ test("N01 + N03: UsersView locks must_change_password for generated temp passwor
   assert.equal(policyDraft.min_length, 16, "first saved sub-field must be preserved in second PATCH");
   assert.equal(policyDraft.min_char_classes, 4);
 });
+
+test("v1.0.1: SettingsPatch tracks stun.mode and stun.ice_servers independently and reconciles array equality", () => {
+  const server = {
+    "admission.policy_mode": "open",
+    "admission.default_device_status": "approved",
+    "audit.retention_days": 90,
+    "auth.password_policy": {
+      min_length: 12,
+      max_length: 128,
+      min_char_classes: 3,
+      forbid_username: true,
+      reject_common_passwords: true,
+    },
+    "stun.mode": "builtin",
+    "stun.ice_servers": [],
+  };
+
+  const draft = {
+    ...server,
+    "stun.mode": "custom",
+    "stun.ice_servers": ["stun:stun.corp.internal:3478"],
+  };
+  const dirty = new Set(["stun.mode", "stun.ice_servers"]);
+  const patch = buildDirtySettingsPatch(draft, dirty);
+  assert.deepEqual(Object.keys(patch).sort(), ["stun.ice_servers", "stun.mode"]);
+  assert.equal(patch["stun.mode"], "custom");
+  assert.deepEqual(Array.from(patch["stun.ice_servers"]), ["stun:stun.corp.internal:3478"]);
+
+  // Clean reconciliation clears both stun keys when unchanged during save
+  const clean = reconcileSavedSettings(draft, draft, dirty, patch);
+  assert.equal(clean.dirtyKeys.size, 0);
+  assert.equal(clean.draft["stun.mode"], "custom");
+  assert.deepEqual(Array.from(clean.draft["stun.ice_servers"]), ["stun:stun.corp.internal:3478"]);
+
+  // In-flight edit to stun.ice_servers during save keeps stun.ice_servers dirty
+  const inFlight = {
+    ...draft,
+    "stun.ice_servers": [
+      "stun:stun.corp.internal:3478",
+      "turn:turn.corp.internal:3478",
+    ],
+  };
+  const keepDirty = reconcileSavedSettings(draft, inFlight, dirty, patch);
+  assert.deepEqual(Array.from(keepDirty.dirtyKeys), ["stun.ice_servers"]);
+  assert.equal(keepDirty.draft["stun.ice_servers"].length, 2);
+});

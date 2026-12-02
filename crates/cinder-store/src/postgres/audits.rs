@@ -207,6 +207,7 @@ impl PgStore {
         let mut closed_at = if is_close { Some(now) } else { None };
         let mut duration_ms: Option<i64> = None;
         let mut correlated_open_id: Option<Uuid> = None;
+        let mut correlated_opened_at: Option<OffsetDateTime> = None;
         let close_sid = input
             .session_id
             .as_deref()
@@ -299,6 +300,7 @@ impl PgStore {
                         .unwrap_or(i64::MAX),
                 );
                 correlated_open_id = Some(orig_id);
+                correlated_opened_at = Some(orig_opened_at);
             }
         }
 
@@ -366,6 +368,35 @@ impl PgStore {
                         .bind(id)
                         .execute(&mut *tx)
                         .await?;
+                        // Also seal the correlated pre-auth `action = 'new'` row (whose RustDesk
+                        // client reports `session_id = "0"` or NULL before authentication) on the
+                        // exact same `(target_peer_id, conn_id)` within a bounded handshake window
+                        // so page-boundary splits never leave an unclosed phantom active row.
+                        if let Some(orig_opened_at) = correlated_opened_at {
+                            let window_start = orig_opened_at - time::Duration::seconds(180);
+                            let window_end = orig_opened_at + time::Duration::seconds(5);
+                            sqlx::query(
+                                "UPDATE connection_audits
+                                 SET closed_at = $1
+                                 WHERE source = 'client_report'
+                                   AND target_peer_id = $2
+                                   AND conn_id = $3
+                                   AND action = 'new'
+                                   AND (session_id IS NULL OR session_id = '' OR session_id = '0')
+                                   AND closed_at IS NULL
+                                   AND opened_at >= $4
+                                   AND opened_at <= $5
+                                   AND id != $6",
+                            )
+                            .bind(c_at)
+                            .bind(&input.target_peer_id)
+                            .bind(cid)
+                            .bind(window_start)
+                            .bind(window_end)
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
                     } else if !sessionless_seal_ids.is_empty() {
                         sqlx::query(
                             "UPDATE connection_audits

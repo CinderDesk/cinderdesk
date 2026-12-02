@@ -93,6 +93,10 @@ impl ApiState {
         setup_info: ServerSetupInfo,
         shutdown: CancellationToken,
     ) -> Self {
+        hub.init_stun_settings_if_unset(cinder_core::StunSettingsConfig {
+            mode: setup_info.stun_mode,
+            ice_servers: setup_info.stun_servers.clone(),
+        });
         let oidc_client = Arc::new(OidcClient::new_default_or_unavailable(
             config.oidc_allow_private_hosts.clone(),
         ));

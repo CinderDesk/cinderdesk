@@ -124,3 +124,70 @@ async fn disabled_and_custom_stun_modes_do_not_answer_stun_probes() {
         let _ = handle.await;
     }
 }
+
+#[tokio::test]
+async fn stun_mode_hot_reloads_at_runtime_via_runtime_hub() {
+    let keys = ServerKeys::generate();
+    let store = Arc::new(InMemoryPeerStore::new());
+    let hub = Arc::new(RuntimeHub::new());
+    let cfg = SignalConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        nat_port: 0,
+        rendezvous_port: 0,
+        stun_mode: StunMode::Builtin,
+        ..SignalConfig::default()
+    };
+    let server = SignalServer::bind(cfg, keys, Arc::clone(&hub), store, Arc::new(AllowAllHook))
+        .await
+        .expect("bind signal server");
+    let udp_addr = server.udp_addr().expect("udp addr");
+    let shutdown = CancellationToken::new();
+    let handle = tokio::spawn(server.run(shutdown.clone()));
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 256];
+
+    // 1. Initially Builtin -> answers STUN
+    client
+        .send_to(&make_stun_request([0x11u8; 12]), udp_addr)
+        .await
+        .unwrap();
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .expect("initial Builtin STUN response")
+        .unwrap();
+    assert_eq!(len, 32);
+
+    // 2. Hot-flip to Disabled -> drops STUN without restart
+    hub.set_stun_settings(cinder_core::StunSettingsConfig {
+        mode: StunMode::Disabled,
+        ice_servers: Vec::new(),
+    });
+    client
+        .send_to(&make_stun_request([0x22u8; 12]), udp_addr)
+        .await
+        .unwrap();
+    let res = tokio::time::timeout(Duration::from_millis(250), client.recv_from(&mut buf)).await;
+    assert!(
+        res.is_err(),
+        "hot-disabled STUN must immediately stop answering probes"
+    );
+
+    // 3. Hot-flip back to Builtin -> immediately answers STUN again
+    hub.set_stun_settings(cinder_core::StunSettingsConfig {
+        mode: StunMode::Builtin,
+        ice_servers: Vec::new(),
+    });
+    client
+        .send_to(&make_stun_request([0x33u8; 12]), udp_addr)
+        .await
+        .unwrap();
+    let (len2, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .expect("re-enabled Builtin STUN response")
+        .unwrap();
+    assert_eq!(len2, 32);
+
+    shutdown.cancel();
+    let _ = handle.await;
+}

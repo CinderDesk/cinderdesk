@@ -4673,3 +4673,169 @@ async fn r4_p1_01_setup_endpoint_surfaces_stun_mode_and_servers() {
         store.close().await;
     }
 }
+
+#[tokio::test]
+async fn v1_0_1_stun_settings_hot_reload_and_setup_sync() {
+    let tmp = NamedTempFile::new().unwrap();
+    let master_key = MasterKey::generate();
+    let store = Store::connect_sqlite_file(tmp.path(), master_key.db_envelope().unwrap())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.ensure_default_system_settings().await.unwrap();
+    store
+        .create_user(CreateUserInput {
+            username: "stun_admin".to_owned(),
+            email: None,
+            display_name: None,
+            password_hash: Some(hash_password("StunAdminPass123!").unwrap()),
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let hub = Arc::new(RuntimeHub::new());
+    hub.set_stun_settings(cinder_core::StunSettingsConfig {
+        mode: cinder_core::StunMode::Builtin,
+        ice_servers: Vec::new(),
+    });
+    let state = ApiState::new(
+        ApiConfig::default(),
+        store.clone(),
+        Arc::clone(&hub),
+        master_key.admin_jwt_signer().unwrap(),
+        Duration::from_secs(90),
+        ServerSetupInfo {
+            public_host: Some("rd.example.com".to_owned()),
+            public_key: "PUBKEY".to_owned(),
+            nat_port: 21115,
+            rendezvous_port: 21116,
+            relay_port: 21117,
+            api_port: 21114,
+            relay_servers: vec!["rd.example.com:21117".to_owned()],
+            always_use_relay: false,
+            stun_mode: cinder_core::StunMode::Builtin,
+            stun_servers: vec!["stun:rd.example.com:21116".to_owned()],
+        },
+        CancellationToken::new(),
+    );
+    let app = build_router(state);
+
+    let (st, _, login_body) = req_full(
+        &app,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[],
+        json!({"username": "stun_admin", "password": "StunAdminPass123!"}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = serde_json::from_str::<Value>(&login_body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Default GET /admin/api/settings reports builtin + empty custom servers
+    let (st, _, body) = req_full(
+        &app,
+        Method::GET,
+        "/admin/api/settings",
+        Some(&token),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cur: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cur["stun.mode"], "builtin");
+    assert_eq!(cur["stun.ice_servers"], json!([]));
+    assert_eq!(hub.stun_mode(), cinder_core::StunMode::Builtin);
+
+    // 2. Switching to custom with no servers is rejected 400 before writing
+    let (st, _, _) = req_full(
+        &app,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&token),
+        &[],
+        json!({"stun.mode": "custom"}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(hub.stun_mode(), cinder_core::StunMode::Builtin);
+
+    // 3. Hot-disable STUN -> hub updates immediately and /admin/api/setup reflects disabled + []
+    let (st, _, body) = req_full(
+        &app,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&token),
+        &[],
+        json!({"stun.mode": "disabled"}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let patched: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patched["stun.mode"], "disabled");
+    assert_eq!(hub.stun_mode(), cinder_core::StunMode::Disabled);
+
+    let (st, _, body) = req_full(
+        &app,
+        Method::GET,
+        "/admin/api/setup",
+        Some(&token),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let setup: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(setup["stun_mode"], "disabled");
+    assert_eq!(setup["stun_servers"], json!([]));
+
+    // 4. Switch to custom with a TURN credential URL -> persisted, hub updated, /setup redacts password
+    let (st, _, body) = req_full(
+        &app,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&token),
+        &[],
+        json!({
+            "stun.mode": "custom",
+            "stun.ice_servers": [
+                "stun:stun.corp.internal:3478",
+                "turn:alice:supersecret@turn.corp.internal:3478?transport=tcp"
+            ]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let patched: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patched["stun.mode"], "custom");
+    assert_eq!(hub.stun_mode(), cinder_core::StunMode::Custom);
+
+    let (st, _, body) = req_full(
+        &app,
+        Method::GET,
+        "/admin/api/setup",
+        Some(&token),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let setup: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(setup["stun_mode"], "custom");
+    assert_eq!(
+        setup["stun_servers"],
+        json!([
+            "stun:stun.corp.internal:3478",
+            "turn:turn.corp.internal:3478?transport=tcp"
+        ])
+    );
+
+    store.close().await;
+}

@@ -20,9 +20,10 @@ use axum::routing::{delete, get, patch, post};
 use cinder_core::{
     AdminAction, AdminJwtClaims, AdmissionPolicyMode, AuthzEvent, DefaultDeviceStatus,
     DeviceAclPermission, PasswordPolicy, PeerBinding, Principal, Role, RuntimeEvent, SessionId,
-    build_otpauth_uri, generate_opaque_token, generate_pkce_verifier, generate_temporary_password,
-    generate_totp_secret, hash_token_sha256, pkce_s256_challenge, validate_long_term_password,
-    validate_oidc_https_url, validate_temporary_password,
+    StunMode, StunSettingsConfig, build_otpauth_uri, generate_opaque_token, generate_pkce_verifier,
+    generate_temporary_password, generate_totp_secret, hash_token_sha256, pkce_s256_challenge,
+    redact_ice_server_url, resolve_effective_ice_servers, validate_ice_server_url,
+    validate_long_term_password, validate_oidc_https_url, validate_temporary_password,
 };
 use cinder_store::{
     ActorAuthGuard, AddAbPeerInput, AddressBookPeer, AuditCursor, AuditExportFormat, AuditKind,
@@ -32,8 +33,9 @@ use cinder_store::{
     Device, DisableTotpInput, ExpectedDeviceBinding, MAX_AUDIT_RETENTION_DAYS, MfaVerifyOutcome,
     RegenerateTotpRecoveryCodesInput, SETTING_ADMISSION_DEFAULT_DEVICE_STATUS,
     SETTING_ADMISSION_POLICY_MODE, SETTING_AUDIT_RETENTION_DAYS, SETTING_AUTH_PASSWORD_POLICY,
-    SecurityAuditInput, UpdateAbPeerInput, UpdateDeviceAdminInput, UpdateOidcProviderInput,
-    UpdateUserAdminInput, User, VerifyMfaChallengeInput, WriteAuthGuard, is_internal_setting_key,
+    SETTING_STUN_ICE_SERVERS, SETTING_STUN_MODE, SecurityAuditInput, UpdateAbPeerInput,
+    UpdateDeviceAdminInput, UpdateOidcProviderInput, UpdateUserAdminInput, User,
+    VerifyMfaChallengeInput, WriteAuthGuard, is_internal_setting_key,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
@@ -2825,7 +2827,21 @@ async fn setup_info(
     auth: AdminAuth,
 ) -> Result<Json<cinder_core::ServerSetupInfo>, ApiError> {
     auth.require(&state, AdminAction::ReadSetup)?;
-    Ok(Json(state.setup_info.clone()))
+    let mut info = state.setup_info.clone();
+    let live_stun = state.hub.stun_settings();
+    let effective_servers = resolve_effective_ice_servers(
+        live_stun.mode,
+        info.public_host.as_deref(),
+        info.rendezvous_port,
+        &live_stun.ice_servers,
+    )
+    .unwrap_or_default();
+    info.stun_mode = live_stun.mode;
+    info.stun_servers = effective_servers
+        .iter()
+        .map(|u| redact_ice_server_url(u))
+        .collect();
+    Ok(Json(info))
 }
 
 // ---------------------------------------------------------------------------
@@ -3311,6 +3327,27 @@ async fn reset_user_2fa(
 // Typed Whitelisted System Settings (Admin only; internal keys strictly isolated)
 // ---------------------------------------------------------------------------
 
+const MAX_CUSTOM_ICE_SERVERS: usize = 16;
+
+async fn read_effective_stun_settings(state: &ApiState) -> Result<StunSettingsConfig, ApiError> {
+    let hub_fallback = state.hub.stun_settings();
+    let stored = state
+        .store
+        .get_system_settings_whitelisted(&[SETTING_STUN_MODE, SETTING_STUN_ICE_SERVERS])
+        .await?;
+    let mode = match stored.get(SETTING_STUN_MODE) {
+        Some(val) => serde_json::from_value::<StunMode>(val.clone()).unwrap_or(hub_fallback.mode),
+        None => hub_fallback.mode,
+    };
+    let ice_servers = match stored.get(SETTING_STUN_ICE_SERVERS) {
+        Some(val) => {
+            serde_json::from_value::<Vec<String>>(val.clone()).unwrap_or(hub_fallback.ice_servers)
+        }
+        None => hub_fallback.ice_servers,
+    };
+    Ok(StunSettingsConfig { mode, ice_servers })
+}
+
 async fn get_settings(
     State(state): State<ApiState>,
     auth: AdminAuth,
@@ -3323,12 +3360,15 @@ async fn get_settings(
         .get_system_settings_whitelisted(&[SETTING_AUDIT_RETENTION_DAYS])
         .await?;
     let retention_days = whitelisted.get(SETTING_AUDIT_RETENTION_DAYS).cloned();
+    let stun = read_effective_stun_settings(&state).await?;
 
     Ok(Json(json!({
         SETTING_AUTH_PASSWORD_POLICY: policy,
         SETTING_ADMISSION_POLICY_MODE: admission.policy_mode,
         SETTING_ADMISSION_DEFAULT_DEVICE_STATUS: admission.default_device_status,
         SETTING_AUDIT_RETENTION_DAYS: retention_days,
+        SETTING_STUN_MODE: stun.mode,
+        SETTING_STUN_ICE_SERVERS: stun.ice_servers,
     })))
 }
 
@@ -3350,6 +3390,8 @@ async fn patch_settings(
     // internal keys -> 403 Forbidden; unknown/unregistered keys or invalid schemas -> 400 Bad Request.
     let mut validated_updates: Vec<(String, Value)> = Vec::with_capacity(body.len());
     let mut admission_policy_changed = false;
+    let mut pending_stun_mode: Option<StunMode> = None;
+    let mut pending_stun_servers: Option<Vec<String>> = None;
     for (key, raw_val) in body {
         if is_internal_setting_key(&key) {
             return Err(ApiError::Forbidden(format!(
@@ -3401,6 +3443,41 @@ async fn patch_settings(
                 }
                 validated_updates.push((key, json!(days)));
             }
+            SETTING_STUN_MODE => {
+                let mode: StunMode = serde_json::from_value(raw_val).map_err(|err| {
+                    ApiError::BadRequest(format!(
+                        "invalid '{SETTING_STUN_MODE}' (expected builtin|disabled|custom): {err}"
+                    ))
+                })?;
+                validated_updates.push((key, json!(mode)));
+                pending_stun_mode = Some(mode);
+            }
+            SETTING_STUN_ICE_SERVERS => {
+                let raw_list: Vec<String> = serde_json::from_value(raw_val).map_err(|err| {
+                    ApiError::BadRequest(format!(
+                        "invalid '{SETTING_STUN_ICE_SERVERS}': expected array of STUN/TURN URLs ({err})"
+                    ))
+                })?;
+                if raw_list.len() > MAX_CUSTOM_ICE_SERVERS {
+                    return Err(ApiError::BadRequest(format!(
+                        "invalid '{SETTING_STUN_ICE_SERVERS}': at most {MAX_CUSTOM_ICE_SERVERS} URLs are allowed"
+                    )));
+                }
+                let mut normalized = Vec::with_capacity(raw_list.len());
+                for item in raw_list {
+                    let trimmed = item.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let valid = validate_ice_server_url(trimmed)
+                        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+                    if !normalized.contains(&valid) {
+                        normalized.push(valid);
+                    }
+                }
+                validated_updates.push((key, json!(&normalized)));
+                pending_stun_servers = Some(normalized);
+            }
             _ => {
                 return Err(ApiError::BadRequest(format!(
                     "unknown or unsupported setting key '{key}'"
@@ -3408,6 +3485,26 @@ async fn patch_settings(
             }
         }
     }
+
+    // Cross-validate effective `(stun.mode, stun.ice_servers)` before committing any setting.
+    let updated_stun: Option<StunSettingsConfig> =
+        if pending_stun_mode.is_some() || pending_stun_servers.is_some() {
+            let current = read_effective_stun_settings(&state).await?;
+            let next = StunSettingsConfig {
+                mode: pending_stun_mode.unwrap_or(current.mode),
+                ice_servers: pending_stun_servers.unwrap_or(current.ice_servers),
+            };
+            resolve_effective_ice_servers(
+                next.mode,
+                state.setup_info.public_host.as_deref(),
+                state.setup_info.rendezvous_port,
+                &next.ice_servers,
+            )
+            .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+            Some(next)
+        } else {
+            None
+        };
 
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
     state
@@ -3420,6 +3517,10 @@ async fn patch_settings(
             Some(auth.actor_guard(cinder_store::ActorAuthGuard::ADMIN_ONLY)),
         )
         .await?;
+
+    if let Some(next_stun) = updated_stun {
+        state.hub.set_stun_settings(next_stun);
+    }
 
     if admission_policy_changed {
         state.hub.emit_authz(AuthzEvent::SystemPolicyChanged);

@@ -2015,3 +2015,73 @@ async fn wave2_p1_12_p1_13_p1_14_and_perf_02_05_regressions() {
     let stored_sessions = store.list_conn_audits(Some("920100002"), 20).await.unwrap();
     assert_eq!(stored_sessions.len(), 2);
 }
+
+#[tokio::test]
+async fn v1_0_1_close_audit_seals_pre_auth_session_zero_new_row() {
+    let (_file, store) = temp_store().await;
+
+    // 1. Pre-auth `action = "new"` with `session_id = "0"` (standard RustDesk Desktop lifecycle)
+    store
+        .record_conn_audit(ConnAuditInput {
+            target_peer_id: "185669937".to_owned(),
+            target_hw_uuid: None,
+            conn_id: Some("1308".to_owned()),
+            session_id: Some("0".to_owned()),
+            client_nonce: Some("nonce-1308-new".to_owned()),
+            conn_type: Some(0),
+            action: Some("new".to_owned()),
+            source_peer_id: None,
+            source_name: None,
+            source_ip: Some("203.0.113.10".to_owned()),
+            info_json: None,
+        })
+        .await
+        .unwrap();
+
+    // 2. Authenticated stage row with real `session_id`
+    store
+        .record_conn_audit(ConnAuditInput {
+            target_peer_id: "185669937".to_owned(),
+            target_hw_uuid: None,
+            conn_id: Some("1308".to_owned()),
+            session_id: Some("17775246068720078710".to_owned()),
+            client_nonce: Some("nonce-1308-auth".to_owned()),
+            conn_type: Some(0),
+            action: Some(String::new()),
+            source_peer_id: Some("271429826".to_owned()),
+            source_name: Some("nie".to_owned()),
+            source_ip: None,
+            info_json: None,
+        })
+        .await
+        .unwrap();
+
+    // 3. Close event with real `session_id`
+    store
+        .record_conn_audit(ConnAuditInput {
+            target_peer_id: "185669937".to_owned(),
+            target_hw_uuid: None,
+            conn_id: Some("1308".to_owned()),
+            session_id: Some("17775246068720078710".to_owned()),
+            client_nonce: Some("nonce-1308-close".to_owned()),
+            conn_type: Some(0),
+            action: Some("close".to_owned()),
+            source_peer_id: Some("271429826".to_owned()),
+            source_name: Some("nie".to_owned()),
+            source_ip: None,
+            info_json: None,
+        })
+        .await
+        .unwrap();
+
+    let rows = store.list_conn_audits(Some("185669937"), 10).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert!(
+            row.closed_at.is_some(),
+            "all lifecycle rows including pre-auth session_id=0 new row must be sealed on close (action={:?}, sid={:?})",
+            row.action,
+            row.session_id
+        );
+    }
+}

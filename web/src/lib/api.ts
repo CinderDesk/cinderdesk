@@ -98,11 +98,15 @@ export type AdmissionPolicyMode =
 
 export type DefaultDeviceStatus = "approved" | "pending";
 
+export type StunMode = "builtin" | "disabled" | "custom";
+
 export interface AdminSettingsResponse {
   "auth.password_policy": PasswordPolicy;
   "admission.policy_mode": AdmissionPolicyMode;
   "admission.default_device_status": DefaultDeviceStatus;
   "audit.retention_days": number | null;
+  "stun.mode": StunMode;
+  "stun.ice_servers": string[];
 }
 
 export interface KickSessionResponse {
@@ -1382,6 +1386,8 @@ export const adminApi = {
     "admission.policy_mode"?: AdmissionPolicyMode;
     "admission.default_device_status"?: DefaultDeviceStatus;
     "audit.retention_days"?: number;
+    "stun.mode"?: StunMode;
+    "stun.ice_servers"?: string[];
   }) =>
     apiFetch<AdminSettingsResponse>("/admin/api/settings", {
       method: "PATCH",

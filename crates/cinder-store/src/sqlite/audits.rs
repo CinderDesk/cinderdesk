@@ -222,6 +222,7 @@ impl SqliteStore {
         let mut closed_at = if is_close { Some(now) } else { None };
         let mut duration_ms: Option<i64> = None;
         let mut correlated_open_id: Option<String> = None;
+        let mut correlated_opened_at: Option<i64> = None;
         let close_sid = input
             .session_id
             .as_deref()
@@ -296,6 +297,7 @@ impl SqliteStore {
                 closed_at = Some(now);
                 duration_ms = Some(now.saturating_sub(orig_opened_at).max(0));
                 correlated_open_id = Some(orig_id);
+                correlated_opened_at = Some(orig_opened_at);
             }
         }
 
@@ -363,6 +365,35 @@ impl SqliteStore {
                         .bind(&id)
                         .execute(&mut *tx)
                         .await?;
+                        // Also seal the correlated pre-auth `action = 'new'` row (whose RustDesk
+                        // client reports `session_id = "0"` or NULL before authentication) on the
+                        // exact same `(target_peer_id, conn_id)` within a bounded handshake window
+                        // so page-boundary splits never leave an unclosed phantom active row.
+                        if let Some(orig_opened_at) = correlated_opened_at {
+                            let window_start = orig_opened_at.saturating_sub(180_000);
+                            let window_end = orig_opened_at.saturating_add(5_000);
+                            sqlx::query(
+                                "UPDATE connection_audits
+                                 SET closed_at = ?
+                                 WHERE source = 'client_report'
+                                   AND target_peer_id = ?
+                                   AND conn_id = ?
+                                   AND action = 'new'
+                                   AND (session_id IS NULL OR session_id = '' OR session_id = '0')
+                                   AND closed_at IS NULL
+                                   AND opened_at >= ?
+                                   AND opened_at <= ?
+                                   AND id != ?",
+                            )
+                            .bind(c_at)
+                            .bind(&input.target_peer_id)
+                            .bind(cid)
+                            .bind(window_start)
+                            .bind(window_end)
+                            .bind(&id)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
                     } else if !sessionless_seal_ids.is_empty() {
                         for seal_id in &sessionless_seal_ids {
                             sqlx::query(

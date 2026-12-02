@@ -280,7 +280,13 @@ export function aggregateConnAuditsToSessions(
     }
     if (hasTrustedSessionId(row)) {
       const sid = row.session_id!.trim();
-      const key = `${row.target_peer_id}::sess::${sid}`;
+      // Include `conn_id` when present: RustDesk Desktop reuses the same `session_id`
+      // across reconnects within an open tab while incrementing `conn_id` (e.g. 1305 -> 1308).
+      // Keying without `conn_id` collapses distinct reconnects into one group and orphans the
+      // later reconnect's pre-auth `action="new"` (`session_id="0"`) row as a phantom active session.
+      const key = row.conn_id
+        ? `${row.target_peer_id}::conn::${row.conn_id}::sess::${sid}`
+        : `${row.target_peer_id}::sess::${sid}`;
       const openedMs = Date.parse(row.opened_at);
       const closedMs = row.closed_at ? Date.parse(row.closed_at) : openedMs;
       let grp = sessionGroups.get(key);

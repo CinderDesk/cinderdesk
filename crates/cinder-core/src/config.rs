@@ -197,6 +197,35 @@ pub enum StunMode {
     Custom,
 }
 
+impl StunMode {
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Builtin => 0,
+            Self::Disabled => 1,
+            Self::Custom => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Disabled,
+            2 => Self::Custom,
+            _ => Self::Builtin,
+        }
+    }
+}
+
+/// Runtime STUN / WebRTC ICE settings stored in `RuntimeHub` and persisted via `system_settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StunSettingsConfig {
+    #[serde(default)]
+    pub mode: StunMode,
+    #[serde(default)]
+    pub ice_servers: Vec<String>,
+}
+
 impl FromStr for StunMode {
     type Err = String;
 

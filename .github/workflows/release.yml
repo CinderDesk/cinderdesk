@@ -207,6 +207,8 @@ jobs:
     name: Build macOS (aarch64-apple-darwin) Binary
     needs: resolve-tag
     runs-on: macos-latest
+    timeout-minutes: 45
+    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -351,16 +353,16 @@ jobs:
           docker buildx imagetools create ${TAGS} ${SOURCES}
           docker buildx imagetools inspect "${DH_IMAGE}:${VERSION}"
 
-  publish-github-release:
-    name: Publish GitHub Release Assets
-    needs: [resolve-tag, build-linux-and-docker, build-macos]
+  publish-linux-release:
+    name: Publish GitHub Release (Linux Binaries)
+    needs: [resolve-tag, build-linux-and-docker]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: release-tarball-*
+          pattern: release-tarball-*-linux-musl
           path: release-assets
           merge-multiple: true
 
@@ -368,10 +370,10 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum cinderdesk-*.tar.gz > SHA256SUMS.txt
+          LC_ALL=C sha256sum cinderdesk-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create or update GitHub Release with binary assets
+      - name: Create or update GitHub Release with Linux binary assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.resolve-tag.outputs.tag }}
@@ -394,4 +396,38 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             release-assets/cinderdesk-*.tar.gz \
             release-assets/SHA256SUMS.txt \
+            --clobber
+
+  publish-macos-release:
+    name: Attach macOS Binary to GitHub Release (Best-Effort)
+    needs: [resolve-tag, build-linux-and-docker, build-macos, publish-linux-release]
+    if: ${{ needs.build-macos.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-tarball-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Refresh SHA256SUMS.txt and attach macOS asset (if built)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          MAC_ASSET="cinderdesk-${TAG}-aarch64-apple-darwin.tar.gz"
+          if [ ! -f "${MAC_ASSET}" ]; then
+            echo "macOS artifact not produced (hosted runner unavailable); skipping macOS upload."
+            exit 0
+          fi
+          LC_ALL=C sha256sum cinderdesk-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            "${MAC_ASSET}" \
+            SHA256SUMS.txt \
             --clobber

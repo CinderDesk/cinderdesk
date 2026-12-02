@@ -78,7 +78,7 @@ pub async fn run_udp_loop<P, A>(
                             .increment(1);
                         continue;
                     }
-                    if state.config().stun_mode != cinder_core::StunMode::Builtin {
+                    if state.hub().stun_mode() != cinder_core::StunMode::Builtin {
                         metrics::counter!("cinder_stun_requests_total", "result" => "disabled")
                             .increment(1);
                         continue;

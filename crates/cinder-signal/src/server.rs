@@ -3154,6 +3154,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalServer<P, A> {
             "cinder-signal listening"
         );
 
+        hub.init_stun_mode_if_unset(config.stun_mode);
         let (mut state, udp_rx) = SignalState::new(config, keys, hub, peer_store, admission);
         state.set_bound_local_addr(tcp_local);
         Ok(Self {

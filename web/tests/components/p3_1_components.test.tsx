@@ -48,6 +48,8 @@ function makeSettings(
       forbid_username: true,
       reject_common_passwords: true,
     },
+    "stun.mode": "builtin",
+    "stun.ice_servers": [],
     ...overrides,
   };
 }

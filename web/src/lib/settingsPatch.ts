@@ -1,17 +1,25 @@
-import type { AdmissionPolicyMode, DefaultDeviceStatus } from "./api";
+import type {
+  AdmissionPolicyMode,
+  DefaultDeviceStatus,
+  StunMode,
+} from "./api";
 import type { PasswordPolicy } from "./passwordPolicy";
 
 export type SettingKey =
   | "admission.policy_mode"
   | "admission.default_device_status"
   | "audit.retention_days"
-  | "auth.password_policy";
+  | "auth.password_policy"
+  | "stun.mode"
+  | "stun.ice_servers";
 
 export interface SettingsDraft {
   "admission.policy_mode": AdmissionPolicyMode;
   "admission.default_device_status": DefaultDeviceStatus;
   "audit.retention_days": number;
   "auth.password_policy": PasswordPolicy;
+  "stun.mode": StunMode;
+  "stun.ice_servers": string[];
 }
 
 export type SettingsPatchPayload = Partial<SettingsDraft>;
@@ -38,6 +46,12 @@ export function buildDirtySettingsPatch(
   if (dirtyKeys.has("auth.password_policy")) {
     patch["auth.password_policy"] = draft["auth.password_policy"];
   }
+  if (dirtyKeys.has("stun.mode")) {
+    patch["stun.mode"] = draft["stun.mode"];
+  }
+  if (dirtyKeys.has("stun.ice_servers")) {
+    patch["stun.ice_servers"] = [...draft["stun.ice_servers"]];
+  }
   return patch;
 }
 
@@ -49,6 +63,8 @@ export function mergeServerSettingsIntoDraft(
   current: SettingsDraft | null,
   dirtyKeys: ReadonlySet<SettingKey>,
 ): SettingsDraft {
+  const serverStunMode = server["stun.mode"] ?? "builtin";
+  const serverStunServers = server["stun.ice_servers"] ?? [];
   if (!current || dirtyKeys.size === 0) {
     return {
       "admission.policy_mode": server["admission.policy_mode"],
@@ -56,6 +72,8 @@ export function mergeServerSettingsIntoDraft(
         server["admission.default_device_status"],
       "audit.retention_days": server["audit.retention_days"],
       "auth.password_policy": { ...server["auth.password_policy"] },
+      "stun.mode": serverStunMode,
+      "stun.ice_servers": [...serverStunServers],
     };
   }
   return {
@@ -73,6 +91,12 @@ export function mergeServerSettingsIntoDraft(
     "auth.password_policy": dirtyKeys.has("auth.password_policy")
       ? current["auth.password_policy"]
       : { ...server["auth.password_policy"] },
+    "stun.mode": dirtyKeys.has("stun.mode")
+      ? current["stun.mode"]
+      : serverStunMode,
+    "stun.ice_servers": dirtyKeys.has("stun.ice_servers")
+      ? [...current["stun.ice_servers"]]
+      : [...serverStunServers],
   };
 }
 
@@ -91,6 +115,15 @@ function settingValuesEqual<K extends SettingKey>(
       pa.forbid_username === pb.forbid_username &&
       pa.reject_common_passwords === pb.reject_common_passwords
     );
+  }
+  if (key === "stun.ice_servers") {
+    const arrA = a as string[];
+    const arrB = b as string[];
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i++) {
+      if (arrA[i] !== arrB[i]) return false;
+    }
+    return true;
   }
   return a === b;
 }

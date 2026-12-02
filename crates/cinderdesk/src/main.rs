@@ -900,17 +900,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 relay_port,
                 validated_public_web_url.as_deref(),
             );
-            // Validate STUN / ICE server configuration fail-fast before acquiring DB/PG locks.
+            // Validate CLI/env STUN / ICE server configuration fail-fast before acquiring DB/PG locks.
             let effective_ice_servers = cinder_core::resolve_effective_ice_servers(
                 stun_mode,
                 public_host.as_deref(),
                 rendezvous_port,
                 &ice_servers,
             )?;
-            let redacted_stun_servers: Vec<String> = effective_ice_servers
-                .iter()
-                .map(|u| cinder_core::redact_ice_server_url(u))
-                .collect();
 
             // N11: Install Prometheus recorder BEFORE acquiring PG leader lock so initial
             // `cinder_pg_leader_lock_held=1` is captured immediately from startup.
@@ -952,6 +948,47 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             // on fresh/empty DBs) strictly AFTER migrations and BEFORE bootstrap/pruner.
             store.ensure_default_system_settings().await?;
 
+            // Load persisted admin STUN/ICE settings from DB if present, falling back to CLI/env defaults.
+            let persisted_stun = store
+                .get_system_settings_whitelisted(&[
+                    cinder_store::SETTING_STUN_MODE,
+                    cinder_store::SETTING_STUN_ICE_SERVERS,
+                ])
+                .await?;
+            let db_stun_mode = persisted_stun
+                .get(cinder_store::SETTING_STUN_MODE)
+                .and_then(|v| serde_json::from_value::<cinder_core::StunMode>(v.clone()).ok());
+            let db_ice_servers = persisted_stun
+                .get(cinder_store::SETTING_STUN_ICE_SERVERS)
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+            let stun_persisted_in_db = db_stun_mode.is_some() || db_ice_servers.is_some();
+            let (effective_stun_mode, effective_custom_ice_servers, effective_ice_servers) =
+                if stun_persisted_in_db {
+                    let cand_mode = db_stun_mode.unwrap_or(stun_mode);
+                    let cand_servers = db_ice_servers.unwrap_or_else(|| ice_servers.clone());
+                    match cinder_core::resolve_effective_ice_servers(
+                        cand_mode,
+                        public_host.as_deref(),
+                        rendezvous_port,
+                        &cand_servers,
+                    ) {
+                        Ok(resolved) => (cand_mode, cand_servers, resolved),
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "persisted STUN/ICE settings are invalid; falling back to CLI/env defaults"
+                            );
+                            (stun_mode, ice_servers.clone(), effective_ice_servers)
+                        }
+                    }
+                } else {
+                    (stun_mode, ice_servers.clone(), effective_ice_servers)
+                };
+            let redacted_stun_servers: Vec<String> = effective_ice_servers
+                .iter()
+                .map(|u| cinder_core::redact_ice_server_url(u))
+                .collect();
+
             if let (Some(user), Some(pass)) = (
                 bootstrap_admin_user
                     .as_deref()
@@ -985,9 +1022,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             info!(
-                stun_mode = %stun_mode,
+                stun_mode = %effective_stun_mode,
                 stun_servers = ?redacted_stun_servers,
                 rendezvous_udp_port = rendezvous_port,
+                persisted_in_db = stun_persisted_in_db,
                 "configured STUN / WebRTC ICE mode"
             );
 
@@ -1000,7 +1038,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 api_port,
                 relay_servers: effective_relays.clone(),
                 always_use_relay,
-                stun_mode,
+                stun_mode: effective_stun_mode,
                 stun_servers: redacted_stun_servers,
             };
 
@@ -1011,7 +1049,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 relay_port,
                 relay_servers: effective_relays,
                 always_use_relay,
-                stun_mode,
+                stun_mode: effective_stun_mode,
                 ..SignalConfig::default()
             };
             let presence_ttl = signal_cfg.presence_ttl;
@@ -1071,6 +1109,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let hub = Arc::new(RuntimeHub::new());
+            hub.set_stun_settings(cinder_core::StunSettingsConfig {
+                mode: effective_stun_mode,
+                ice_servers: effective_custom_ice_servers,
+            });
             let peer_store = Arc::new(store.clone());
             let admission = Arc::new(cinder_store::PolicyAdmissionHook::new(store.clone()));
             let shutdown = CancellationToken::new();

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   Clock,
+  Radio,
   RefreshCw,
   Settings,
   Shield,
@@ -14,6 +15,7 @@ import {
   type AdmissionPolicyMode,
   ApiError,
   type DefaultDeviceStatus,
+  type StunMode,
   adminApi,
 } from "../lib/api";
 import {
@@ -26,17 +28,34 @@ import {
 } from "../lib/settingsPatch";
 import { useAuthStore } from "../store/auth";
 
+function parseIceServerLines(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\r\n,]+/)) {
+    const trimmed = part.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
 function toDraft(data: {
   "admission.policy_mode": AdmissionPolicyMode;
   "admission.default_device_status": DefaultDeviceStatus;
   "audit.retention_days": number | null;
   "auth.password_policy": SettingsDraft["auth.password_policy"];
+  "stun.mode"?: StunMode;
+  "stun.ice_servers"?: string[];
 }): SettingsDraft {
   return {
     "admission.policy_mode": data["admission.policy_mode"],
     "admission.default_device_status": data["admission.default_device_status"],
     "audit.retention_days": data["audit.retention_days"] ?? 0,
     "auth.password_policy": data["auth.password_policy"],
+    "stun.mode": data["stun.mode"] ?? "builtin",
+    "stun.ice_servers": data["stun.ice_servers"] ?? [],
   };
 }
 
@@ -56,6 +75,7 @@ export default function SettingsView() {
   // track per-key dirty state so PATCH only sends modified keys, and reconcile in-flight edits
   // against the exact submitted patch snapshot so edits during save are never lost.
   const [draft, setDraft] = useState<SettingsDraft | null>(null);
+  const [stunServersText, setStunServersText] = useState<string>("");
   const [dirtyKeys, setDirtyKeys] = useState<Set<SettingKey>>(() => new Set());
   const draftRef = useRef<SettingsDraft | null>(null);
   const dirtyKeysRef = useRef<Set<SettingKey>>(new Set());
@@ -81,6 +101,9 @@ export default function SettingsView() {
       draftRef.current = next;
       return next;
     });
+    if (!dirtyKeys.has("stun.ice_servers")) {
+      setStunServersText(serverDraft["stun.ice_servers"].join("\n"));
+    }
   }, [settingsQuery.data, dirtyKeys]);
 
   const markDirty = <K extends SettingKey>(key: K, value: SettingsDraft[K]) => {
@@ -120,6 +143,9 @@ export default function SettingsView() {
       dirtyKeysRef.current = reconciled.dirtyKeys;
       setDirtyKeys(reconciled.dirtyKeys);
       setDraft(reconciled.draft);
+      if (!reconciled.dirtyKeys.has("stun.ice_servers")) {
+        setStunServersText(reconciled.draft["stun.ice_servers"].join("\n"));
+      }
       setMessage({
         kind: "ok",
         text:
@@ -128,6 +154,7 @@ export default function SettingsView() {
             : t("settings.savedAll"),
       });
       void queryClient.invalidateQueries({ queryKey: ["settings", userId] });
+      void queryClient.invalidateQueries({ queryKey: ["setup"] });
       void queryClient.invalidateQueries({
         queryKey: ["auth-password-policy"],
       });
@@ -155,6 +182,10 @@ export default function SettingsView() {
       retentionDays >= 0 &&
       retentionDays <= 3650);
 
+  const stunMode = draft?.["stun.mode"] ?? "builtin";
+  const stunCustomValid =
+    stunMode !== "custom" || (draft?.["stun.ice_servers"].length ?? 0) > 0;
+
   const handleSave = (e: FormEvent) => {
     e.preventDefault();
     setMessage(null);
@@ -163,6 +194,13 @@ export default function SettingsView() {
       setMessage({
         kind: "err",
         text: t("settings.retentionInvalid"),
+      });
+      return;
+    }
+    if (!stunCustomValid) {
+      setMessage({
+        kind: "err",
+        text: t("settings.stunCustomRequired"),
       });
       return;
     }
@@ -278,6 +316,83 @@ export default function SettingsView() {
                 </select>
               </div>
             </div>
+          </div>
+
+          {/* STUN / WebRTC ICE Service */}
+          <div className="cinder-surface space-y-4 rounded-xl p-5">
+            <div className="flex items-center gap-2">
+              <Radio className="h-4 w-4 text-amber-500" />
+              <div>
+                <h2 className="text-sm font-semibold">
+                  {t("settings.stunTitle")}
+                </h2>
+                <p className="cinder-muted text-[11px]">
+                  {t("settings.stunDesc")}
+                </p>
+              </div>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="settings-stun-mode"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  {t("settings.stunModeLabel")}
+                </label>
+                <select
+                  id="settings-stun-mode"
+                  value={draft["stun.mode"]}
+                  onChange={(e) =>
+                    markDirty("stun.mode", e.target.value as StunMode)
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none"
+                >
+                  <option value="builtin">
+                    {t("settings.stunModeBuiltinOpt")}
+                  </option>
+                  <option value="disabled">
+                    {t("settings.stunModeDisabledOpt")}
+                  </option>
+                  <option value="custom">
+                    {t("settings.stunModeCustomOpt")}
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            {draft["stun.mode"] !== "disabled" && (
+              <div>
+                <label
+                  htmlFor="settings-stun-servers"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  {t("settings.stunServersLabel")}
+                </label>
+                <textarea
+                  id="settings-stun-servers"
+                  rows={3}
+                  value={stunServersText}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setStunServersText(raw);
+                    markDirty("stun.ice_servers", parseIceServerLines(raw));
+                  }}
+                  placeholder={t("settings.stunServersPlaceholder")}
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
+                />
+                <p className="cinder-muted mt-1 text-[11px]">
+                  {draft["stun.mode"] === "custom"
+                    ? t("settings.stunServersHintCustom")
+                    : t("settings.stunServersHintBuiltin")}
+                </p>
+                {!stunCustomValid && (
+                  <p className="mt-1 text-[11px] text-rose-500">
+                    {t("settings.stunCustomRequired")}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Audit Retention */}
@@ -435,7 +550,10 @@ export default function SettingsView() {
             <button
               type="submit"
               disabled={
-                dirtyKeys.size === 0 || !retentionValid || saveMut.isPending
+                dirtyKeys.size === 0 ||
+                !retentionValid ||
+                !stunCustomValid ||
+                saveMut.isPending
               }
               className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
             >

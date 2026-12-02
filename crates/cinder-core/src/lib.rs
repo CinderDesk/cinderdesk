@@ -19,8 +19,8 @@ pub use ab_names::disambiguate_shared_ab_names;
 pub use auth::{AdminAction, Authorizer, DefaultAuthorizer, DeviceAclPermission, Principal, Role};
 pub use config::{
     ApiConfig, AppConfig, MetricsConfig, RelayConfig, ServerSetupInfo, SignalConfig, StunMode,
-    TrustedProxyNet, format_builtin_stun_url, redact_ice_server_url, resolve_effective_ice_servers,
-    validate_ice_server_url, validate_public_web_url,
+    StunSettingsConfig, TrustedProxyNet, format_builtin_stun_url, redact_ice_server_url,
+    resolve_effective_ice_servers, validate_ice_server_url, validate_public_web_url,
 };
 pub use error::CoreError;
 pub use hub::{
