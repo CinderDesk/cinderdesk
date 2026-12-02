@@ -3,6 +3,7 @@
  * unit-testable with mock WebSockets & WebCodecs in Node/Vitest).
  */
 
+import { deriveWebClientSessionId } from "../lib/webclientSessionId";
 import {
   KX_VERSION_LATEST,
   type StreamCipher,
@@ -385,7 +386,13 @@ export class WebClientSessionEngine {
       : computeLoginPasswordHash(password, this.lastHash.salt, this.lastHash.challenge);
 
     try {
-      const sessionId = BigInt(this.nowMs()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
+      // R4-P1-03: Derive deterministic non-zero `LoginRequest.sessionId` from the server-issued
+      // `session_correlation_id` UUID so host audit reports (`wc-host-auth` / `wc-host-close`)
+      // correlate 1:1 with `server_relay` rows even under same-NAT concurrency.
+      const corrId = this.params.sessionCorrelationId?.trim();
+      const sessionId = corrId
+        ? BigInt(deriveWebClientSessionId(corrId))
+        : BigInt(Math.max(1, this.nowMs())) * 1000n + BigInt(Math.floor(Math.random() * 1000));
       this.sendEncryptedPeerMessage({
         type: "login_request",
         value: {
@@ -402,9 +409,9 @@ export class WebClientSessionEngine {
               ? BoolOption.Yes
               : BoolOption.No,
             disableAudio: BoolOption.Yes,
-            disableClipboard: this.remoteOptions.clipboardSync
-              ? BoolOption.No
-              : BoolOption.Yes,
+            // R4-P1-06: Always keep the host clipboard channel open (`BoolOption.No`) even when
+            // browser Clipboard Auto-Sync is unchecked, so manual Clipboard Send/Copy still works.
+            disableClipboard: BoolOption.No,
             enableFileTransfer: BoolOption.No,
             customFps:
               this.remoteOptions.customFps > 0 ? this.remoteOptions.customFps : undefined,
@@ -507,10 +514,8 @@ export class WebClientSessionEngine {
       delta.showRemoteCursor = partial.showRemoteCursor ? BoolOption.Yes : BoolOption.No;
       hasDelta = true;
     }
-    if (partial.clipboardSync !== undefined) {
-      delta.disableClipboard = partial.clipboardSync ? BoolOption.No : BoolOption.Yes;
-      hasDelta = true;
-    }
+    // R4-P1-06: `clipboardSync` toggles browser-side auto-sync only; do NOT send
+    // `disableClipboard: BoolOption.Yes` so the manual Clipboard popover remains usable.
     if (partial.lockAfterSessionEnd !== undefined) {
       delta.lockAfterSessionEnd = partial.lockAfterSessionEnd
         ? BoolOption.Yes
@@ -821,9 +826,15 @@ export class WebClientSessionEngine {
             this.deps.postMessage({ type: "permissions", permissions: this.permissions });
           } else if (m.value.permission === Permission.BlockInput) {
             this.permissions = { ...this.permissions, blockInput: m.value.enabled };
+            if (!m.value.enabled) {
+              this.remoteOptions = { ...this.remoteOptions, blockInput: false };
+            }
             this.deps.postMessage({ type: "permissions", permissions: this.permissions });
           } else if (m.value.permission === Permission.PrivacyMode) {
             this.permissions = { ...this.permissions, privacyMode: m.value.enabled };
+            if (!m.value.enabled) {
+              this.remoteOptions = { ...this.remoteOptions, privacyMode: false };
+            }
             this.deps.postMessage({ type: "permissions", permissions: this.permissions });
           }
         } else if (m.type === "back_notification") {

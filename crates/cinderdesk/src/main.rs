@@ -253,6 +253,15 @@ enum Command {
         #[arg(long, env = "CINDER_ALLOW_INSECURE_COOKIES", default_value_t = false)]
         allow_insecure_cookies: bool,
 
+        #[arg(long, env = "CINDER_PUBLIC_HOST")]
+        public_host: Option<String>,
+
+        #[arg(long, env = "CINDER_STUN_MODE", default_value = "builtin")]
+        stun_mode: cinder_core::StunMode,
+
+        #[arg(long, env = "CINDER_ICE_SERVERS", value_delimiter = ',')]
+        ice_servers: Vec<String>,
+
         /// Skip binding port availability probes (useful when checking an already-running node)
         #[arg(long, default_value_t = false)]
         skip_port_checks: bool,
@@ -649,6 +658,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             metrics_port,
             disable_metrics,
             allow_insecure_cookies,
+            public_host,
+            stun_mode,
+            ice_servers,
             skip_port_checks,
             json,
         } => {
@@ -666,6 +678,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 metrics_bind_ip,
                 metrics_port,
                 allow_insecure_cookies,
+                public_host: public_host.as_deref(),
+                stun_mode,
+                ice_servers: &ice_servers,
                 check_ports: !skip_port_checks,
                 json_output: json,
             })
@@ -1938,7 +1953,14 @@ async fn read_cli_password(
             .stdin(std::process::Stdio::inherit())
             .status()
             .is_ok_and(|s| s.success());
-        EchoRestoreGuard { disabled: ok }
+        if !ok {
+            let _ = writeln!(stderr);
+            return Err(
+                "unable to disable TTY echo (POSIX stty unavailable in minimal/distroless container); pass --password-stdin instead"
+                    .into(),
+            );
+        }
+        EchoRestoreGuard { disabled: true }
     };
 
     let read_task = tokio::task::spawn_blocking(|| -> Result<String, std::io::Error> {
@@ -2082,6 +2104,9 @@ mod tests {
             metrics_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             metrics_port: 9090,
             allow_insecure_cookies: false,
+            public_host: None,
+            stun_mode: cinder_core::StunMode::Builtin,
+            ice_servers: &[],
             check_ports: false,
             json_output: true,
         };
@@ -2158,6 +2183,9 @@ mod tests {
             metrics_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             metrics_port: 9090,
             allow_insecure_cookies: false,
+            public_host: None,
+            stun_mode: cinder_core::StunMode::Builtin,
+            ice_servers: &[],
             check_ports: false,
             json_output: true,
         };
@@ -2192,6 +2220,9 @@ mod tests {
             metrics_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             metrics_port: 0,
             allow_insecure_cookies: false,
+            public_host: None,
+            stun_mode: cinder_core::StunMode::Builtin,
+            ice_servers: &[],
             check_ports: true,
             json_output: true,
         };
@@ -2862,6 +2893,9 @@ mod tests {
             metrics_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             metrics_port: 9090,
             allow_insecure_cookies: false,
+            public_host: None,
+            stun_mode: cinder_core::StunMode::Builtin,
+            ice_servers: &[],
             check_ports: false,
             json_output: false,
         };

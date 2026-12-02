@@ -931,6 +931,7 @@ describe("P3-4 real DOM mount tests (WebClientView & Console integration)", () =
     const startMsg = workers[1]!.posted[0];
     expect(startMsg?.type).toBe("start");
     if (startMsg?.type === "start") {
+      expect(startMsg.params.sessionCorrelationId).toBe(SAMPLE_SESSION.session_correlation_id);
       expect(startMsg.params.initialOptions).toMatchObject({
         imageQuality: "best",
         customFps: 60,
@@ -942,5 +943,141 @@ describe("P3-4 real DOM mount tests (WebClientView & Console integration)", () =
       });
     }
     unmount2();
+  });
+
+  it("R4-P1-07 / R4-P2-02 / R4-P3-02: Escape & outside pointerdown close popovers from toolbar focus, auto-close on disconnect/error, permission revocation & Reset Defaults clear toggles, and unsupported preferCodec normalizes to auto", async () => {
+    const user = userEvent.setup();
+    // Seed localStorage with an unsupported codec ("h265") before mount
+    window.localStorage.setItem(
+      "cinderdesk.webclient.prefs.v1",
+      JSON.stringify({ preferCodec: "h265" }),
+    );
+    const workers: MockWebClientWorker[] = [];
+    const { unmount } = render(
+      <WebClientView
+        peerId="185669937"
+        onExit={vi.fn()}
+        browserSupportOverride={{ supported: true, missing: [] }}
+        issueSession={async () => SAMPLE_SESSION}
+        createWorker={() => {
+          const w = new MockWebClientWorker();
+          workers.push(w);
+          return w;
+        }}
+        transferCanvas={makeFakeOffscreenCanvas}
+      />,
+    );
+
+    await waitFor(() => expect(workers).toHaveLength(1));
+    const w = workers[0]!;
+    act(() => {
+      w.emit({ type: "capabilities", supportedCodecs: ["vp9", "h264"] });
+      w.emit({
+        type: "peer_info",
+        peerInfo: {
+          username: "alice",
+          hostname: "studio-mac",
+          platform: "Windows",
+          version: "1.5.0",
+          currentDisplay: 0,
+          sasEnabled: true,
+          privacyModeSupported: true,
+          displays: [
+            { index: 0, x: 0, y: 0, width: 1920, height: 1080, name: "Main", online: true, cursorEmbedded: true, scale: 1 },
+          ],
+        },
+      });
+      w.emit({ type: "phase", phase: "connected" });
+    });
+
+    const optionsBtn = screen.getByRole("button", { name: /Options/i });
+    const imeTarget = screen.getByTestId("remote-input-target") as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(imeTarget);
+
+    // 1. Open Options popover -> blurs IME input, Escape closes even while focus stays on toolbar button!
+    await user.click(optionsBtn);
+    expect(document.activeElement).not.toBe(imeTarget);
+    expect(screen.getByRole("region", { name: /Session options/i })).toBeTruthy();
+
+    // R4-P3-02: Unsupported saved "h265" normalizes select value to "auto"
+    const codecSelect = screen.getByLabelText(/Preferred Video Codec/i) as HTMLSelectElement;
+    expect(codecSelect.value).toBe("auto");
+
+    // R4-P2-04: Quality buttons use truncate + px-1.5 so long localized labels never overflow
+    const balancedBtn = screen.getByRole("button", { name: /^Balanced$/i });
+    expect(balancedBtn.className).toContain("truncate");
+    expect(balancedBtn.className).toContain("px-1.5");
+
+    // Focus toolbar button explicitly and press Escape -> popover MUST close!
+    optionsBtn.focus();
+    fireEvent.keyDown(optionsBtn, { key: "Escape", code: "Escape" });
+    expect(screen.queryByRole("region", { name: /Session options/i })).toBeNull();
+
+    // 2. Outside pointerdown closes open popover
+    await user.click(optionsBtn);
+    expect(screen.getByRole("region", { name: /Session options/i })).toBeTruthy();
+    fireEvent.pointerDown(screen.getByRole("button", { name: /Back to Console/i }));
+    expect(screen.queryByRole("region", { name: /Session options/i })).toBeNull();
+
+    // 3. R4-P2-02: Host PermissionInfo revoking blockInput/privacyMode resets local toggles;
+    //    Reset Defaults while connected sends blockInput=false & privacyMode=false when active!
+    await user.click(optionsBtn);
+    const blockCb = screen.getByLabelText(/Block Remote Input/i) as HTMLInputElement;
+    const privacyCb = screen.getByLabelText(/Privacy Mode/i) as HTMLInputElement;
+    await user.click(blockCb);
+    await user.click(privacyCb);
+    expect(blockCb.checked).toBe(true);
+    expect(privacyCb.checked).toBe(true);
+
+    // Clicking Reset Defaults disables both active host toggles and posts false to worker
+    w.posted.length = 0;
+    await user.click(screen.getByRole("button", { name: /Reset Defaults/i }));
+    expect(blockCb.checked).toBe(false);
+    expect(privacyCb.checked).toBe(false);
+    expect(w.posted).toContainEqual({
+      type: "update_options",
+      options: expect.objectContaining({
+        blockInput: false,
+        privacyMode: false,
+      }),
+    });
+
+    // Re-enable both, then simulate host revoking both permissions mid-session -> toggles MUST reset to false
+    await user.click(blockCb);
+    await user.click(privacyCb);
+    expect(blockCb.checked).toBe(true);
+    expect(privacyCb.checked).toBe(true);
+    act(() => {
+      w.emit({
+        type: "permissions",
+        permissions: { keyboard: true, clipboard: true, blockInput: false, privacyMode: false },
+      });
+    });
+    expect(blockCb.checked).toBe(false);
+    expect(privacyCb.checked).toBe(false);
+    expect(blockCb.disabled).toBe(true);
+    expect(privacyCb.disabled).toBe(true);
+
+    // 4. R4-P1-07: Popover auto-closes when session transitions to disconnected/error so z-20 modal is never covered
+    expect(screen.getByRole("region", { name: /Session options/i })).toBeTruthy();
+    act(() => {
+      w.emit({ type: "disconnected", reason: "Host closed connection" });
+    });
+    expect(screen.queryByRole("region", { name: /Session options/i })).toBeNull();
+    expect(screen.getByText(/Host closed connection/i)).toBeTruthy();
+
+    // Reconnect -> open Clipboard popover -> error auto-closes it too
+    await user.click(screen.getByRole("button", { name: /Reconnect/i }));
+    await waitFor(() => expect(workers).toHaveLength(2));
+    const w2 = workers[1]!;
+    await user.click(screen.getByRole("button", { name: /Clipboard/i }));
+    expect(screen.getByRole("region", { name: /Clipboard synchronization/i })).toBeTruthy();
+    act(() => {
+      w2.emit({ type: "error", message: "Relay connection lost" });
+    });
+    expect(screen.queryByRole("region", { name: /Clipboard synchronization/i })).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("Relay connection lost");
+
+    unmount();
   });
 });

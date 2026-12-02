@@ -134,46 +134,77 @@ const initialLocale = resolveInitialLocale();
 applyDocumentLang(initialLocale);
 
 let localeLoadSeq = 0;
+let lastLoadedLocale: LocaleCode = "en";
 
-export const useI18nStore = create<I18nState>((set) => ({
+function persistLocale(locale: LocaleCode): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    }
+  } catch {
+    // Ignore storage failures
+  }
+}
+
+async function loadLocale(
+  next: LocaleCode,
+  options: { persist: boolean },
+): Promise<void> {
+  const reqId = ++localeLoadSeq;
+  const fallbackLocale = lastLoadedLocale;
+  const fallbackMessages = loadedDicts[fallbackLocale] ?? en;
+
+  const cached = loadedDicts[next];
+  if (cached) {
+    lastLoadedLocale = next;
+    if (options.persist) {
+      persistLocale(next);
+    }
+    applyDocumentLang(next);
+    useI18nStore.setState({ locale: next, messages: cached, loading: false });
+    return;
+  }
+
+  applyDocumentLang(next);
+  useI18nStore.setState({ locale: next, loading: true });
+  try {
+    const mod = await LOCALE_LOADERS[next as Exclude<LocaleCode, "en">]();
+    loadedDicts[next] = mod.default;
+    if (reqId === localeLoadSeq) {
+      lastLoadedLocale = next;
+      if (options.persist) {
+        persistLocale(next);
+      }
+      applyDocumentLang(next);
+      useI18nStore.setState({
+        locale: next,
+        messages: mod.default,
+        loading: false,
+      });
+    }
+  } catch {
+    if (reqId === localeLoadSeq) {
+      applyDocumentLang(fallbackLocale);
+      useI18nStore.setState({
+        locale: fallbackLocale,
+        messages: fallbackMessages,
+        loading: false,
+      });
+    }
+  }
+}
+
+export const useI18nStore = create<I18nState>(() => ({
   locale: initialLocale,
   messages: loadedDicts[initialLocale] ?? en,
   loading: initialLocale !== "en",
-  setLocale: async (next: LocaleCode) => {
-    const reqId = ++localeLoadSeq;
-    try {
-      if (typeof window !== "undefined" && window.localStorage) {
-        window.localStorage.setItem(LOCALE_STORAGE_KEY, next);
-      }
-    } catch {
-      // Ignore storage failures
-    }
-    applyDocumentLang(next);
-
-    const cached = loadedDicts[next];
-    if (cached) {
-      set({ locale: next, messages: cached, loading: false });
-      return;
-    }
-
-    set({ locale: next, loading: true });
-    try {
-      const mod = await LOCALE_LOADERS[next as Exclude<LocaleCode, "en">]();
-      loadedDicts[next] = mod.default;
-      if (reqId === localeLoadSeq) {
-        set({ locale: next, messages: mod.default, loading: false });
-      }
-    } catch {
-      if (reqId === localeLoadSeq) {
-        set({ locale: "en", messages: en, loading: false });
-      }
-    }
-  },
+  setLocale: (next: LocaleCode) => loadLocale(next, { persist: true }),
 }));
 
 // Kick off lazy load immediately when initial resolved locale is non-English
+// without persisting to localStorage so auto-detected browser locale stays dynamic.
 if (initialLocale !== "en") {
-  void useI18nStore.getState().setLocale(initialLocale);
+  void loadLocale(initialLocale, { persist: false });
 }
 
 export function translate(key: TranslationKey, vars?: TranslationVars): string {

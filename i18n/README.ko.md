@@ -161,8 +161,9 @@ curl -fsS https://rd.example.com/readyz && echo
 3. *(선택 사항)* 최초 로그인 후 `deploy/.env`에서 `CINDER_BOOTSTRAP_ADMIN_PASSWORD`를 삭제하세요. 언제든 수동으로 사용자를 생성하거나 재설정하려면 다음 명령을 실행합니다.
 
 ```bash
-docker compose -f deploy/docker-compose.yml exec cinderdesk \
-  cinderdesk user create --data-dir /data --username alice --role operator
+printf '%s\n' 'Strong-User-Pass-2026!' | \
+  docker compose -f deploy/docker-compose.yml exec -T cinderdesk \
+  cinderdesk user create --data-dir /data --username alice --role operator --password-stdin
 ```
 
 ---
@@ -250,7 +251,7 @@ mkdir -p ./data
 
 ## 첫 번째 RustDesk 클라이언트 연결
 
-CinderDesk가 실행되면 웹 콘솔(`https://rd.example.com`)의 **설정 가이드(Setup Guide)** 페이지를 여세요. 정확한 서버 설정 값과 클릭 한 번으로 복사할 수 있는 RustDesk 설정 문자열을 바로 확인할 수 있습니다.
+CinderDesk가 실행되면 웹 콘솔(`https://rd.example.com`)의 **설정 가이드(Setup Guide)** 페이지를 여세요. 각 서버 설정 항목별로 원클릭 복사 버튼과 함께 정확한 값이 표시됩니다.
 
 또는 **RustDesk → 설정 → 네트워크 → ID/릴레이 서버**에 다음 네 가지 항목을 직접 입력할 수도 있습니다.
 
@@ -327,6 +328,8 @@ CinderDesk의 웹 콘솔, 로그인 플로우, 브라우저 원격 데스크톱 
 | `CINDER_PUBLIC_WEB_URL` | *(미설정)* | 웹 콘솔의 공개 `https://` 기본 URL(**OIDC SSO 콜백** 및 WebClient Origin 검증에 필수). |
 | `CINDER_RELAY_SERVERS` | `<public-host>:21117` | 쉼표로 구분된 허용 릴레이 `host:port` 엔드포인트 목록. |
 | `CINDER_ALWAYS_USE_RELAY` | `false` | 모든 RustDesk 피어 연결이 강제로 릴레이 서버를 거치도록 설정. |
+| `CINDER_STUN_MODE` | `builtin` | `:21116/udp` 내장 RFC 5389 STUN 모드: `builtin`(기본값, 제3자 트래픽 없음), `disabled`, `custom`. |
+| `CINDER_ICE_SERVERS` | *(미설정)* | 쉼표로 구분된 사용자 지정 STUN/TURN URL (`CINDER_STUN_MODE=custom` 시 필수). |
 | `CINDER_TRUSTED_PROXIES` | `127.0.0.1,::1` | 가장 오른쪽의 신뢰할 수 없는(rightmost-untrusted) `X-Forwarded-For` 및 `X-Forwarded-Proto` 해석 시 신뢰할 리버스 프록시 IP 또는 CIDR 목록(쉼표 구분). |
 | `CINDER_BIND_IP` | `0.0.0.0` | RustDesk 네이티브 포트(`21115`/`21116`/`21117`) 바인딩 주소. |
 | `CINDER_API_BIND_IP` | `127.0.0.1` | HTTP/WS API(`21114`) 바인딩 주소. |

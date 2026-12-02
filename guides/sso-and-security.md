@@ -24,15 +24,22 @@ Configure your fleet's admission mode in **Web Console → Settings → Access &
 - **`operator`**: Can view fleet status, connect to permitted devices, manage devices/groups/address books within granted permissions, and inspect operational data without modifying global security settings.
 - **`user`**: Can sign in to RustDesk clients and Web Console, manage personal account/2FA/address books, and connect only to devices allowed by admission mode and ACLs.
 
-### ACL Access Levels
+### ACL Access Levels (Device Groups vs. Shared Address Books)
 
-When creating ACL rules (mapping a **User** or **User Group** → a **Device** or **Device Group**):
+CinderDesk distinguishes between **Device Group ACLs** (controlling fleet visibility and connection admission) and **Shared Address Book rules** (controlling address book collaboration):
 
-| Level | Permitted Actions |
-|---|---|
-| **`ro`** (Read-Only) | View remote desktop screen only (keyboard/mouse/clipboard/file control blocked by server-enforced `ControlPermissions`). |
-| **`rw`** (Read-Write) | Interactive remote control (keyboard, mouse, clipboard, file transfer) without destructive host management actions. |
-| **`full`** (Full Control) | Complete remote desktop and administrative control capabilities. |
+- **Device Group ACLs** (`user > user_group > everyone` precedence):
+  - Grant signed-in users or **User Groups** visibility and connection admission to target **Device Groups** (ACLs are scoped to Device Groups, not individual standalone devices).
+  - Because remote desktop sessions are end-to-end encrypted (`XSalsa20Poly1305`) directly between endpoints and CinderDesk does not inject server-side `ControlPermissions`, **in-session capabilities** (keyboard/mouse input, clipboard, file transfer, privacy mode, block input) are enforced by the **remote RustDesk host's local security settings**—not by the server's device-group ACL level.
+- **Shared Address Book Permissions (`ro` / `rw` / `full`)**:
+  - **`ro`** (Read-Only): View and connect to entries in the shared address book; cannot add, edit, or delete entries.
+  - **`rw`** (Read-Write): View, connect, add, edit, and remove entries in the shared address book.
+  - **`full`**: Full management control over the shared address book entries and sharing rules.
+
+### Browser WebClient & New-Device Approval Guardrails
+
+- **WebClient Least-Privilege Enforcement**: Even when the global admission mode is `open` or `authenticated_only`, standard `user`-role accounts initiating a **Browser WebClient** session are always strictly checked for device ownership or an explicit Device Group ACL.
+- **New-Device Approval (`admission.default_device_status`)**: Admins can set newly registered devices to `pending` so devices cannot accept connections until explicitly approved in **Fleet**.
 
 ---
 
@@ -61,12 +68,12 @@ Register **both** callback URLs in your Identity Provider application:
 
 1. Open **Web Console → Settings → OIDC SSO Providers → Add Provider**.
 2. Fill in:
-   - **Name & Slug**: display label shown on login screens (e.g., `Company SSO` / `company`).
-   - **Issuer URL**: the provider's OIDC issuer (must serve `<issuer>/.well-known/openid-configuration` over HTTPS).
-   - **Client ID** & **Client Secret** *(secret is encrypted at rest with `master.key`)*.
+   - **Display Name**: label shown on the login screen (e.g., `Company SSO`).
+   - **Issuer URL**: the provider's OIDC issuer (must serve `<issuer>/.well-known/openid-configuration` over HTTPS; validated automatically together with JWKS when saving).
+   - **Client ID**, **Client Secret** *(encrypted at rest with `master.key`)*, and **Token Endpoint Auth Method** (`client_secret_basic`, `client_secret_post`, or `none` for public PKCE clients).
    - **Scopes**: typically `openid profile email`.
-   - **JIT Provisioning & Default Role**: enable to automatically create local user records on first OIDC sign-in (with `user`, `operator`, or `admin` default role, or claim-based role mapping).
-3. Click **Test Discovery** to verify metadata & JWKS reachability, then **Enable**.
+   - **Auto-Register (JIT Provisioning)**: enable to automatically create a least-privilege local `user`-role account on first OIDC sign-in (with email-takeover protection).
+3. Save and enable the provider—CinderDesk automatically fetches and validates OIDC Discovery metadata and JWKS before activating it.
 
 ### Internal / Private-Network Corporate IdPs (SSRF Protection)
 
@@ -85,25 +92,30 @@ CINDER_OIDC_ALLOW_PRIVATE_HOSTS=auth.corp.internal
 - **Password Policy**: Configurable in **Web Console → Settings** (minimum length, character classes, Unicode-aware validation, and username-similarity checks). Passwords are hashed with **Argon2id**.
 - **TOTP 2FA (RFC 6238)**:
   - Every user can enroll an authenticator app (1Password, Bitwarden, Google Authenticator, Authy, etc.) from **Account → Security**.
-  - On enrollment, CinderDesk generates single-use **Recovery Codes** stored as salted one-way Argon2id hashes.
-  - Admins can enforce 2FA policies and inspect 2FA status per user.
+  - On enrollment, CinderDesk generates 10 single-use **Recovery Codes** stored as salted one-way Argon2id hashes.
+  - Admins can inspect each user's 2FA status and reset a user's 2FA in **Users** or via CLI.
 
 ### Emergency CLI Account Recovery
 
 If an admin loses their password or authenticator device, run the CLI directly on the server (automatically revokes all prior sessions and refresh tokens):
 
 ```bash
-# Reset a user's password (hidden interactive prompt)
+# Bare-metal Linux (interactive hidden prompt via POSIX stty)
 cinderdesk user set-password --data-dir /var/lib/cinderdesk --username admin
 
+# Docker Compose (distroless image has no stty — pass via --password-stdin!)
+printf '%s\n' 'New-Strong-Pass-2026!' | \
+  docker compose -f deploy/docker-compose.yml exec -T cinderdesk \
+  cinderdesk user set-password --data-dir /data --username admin --password-stdin
+
 # Reset password and force change on next login
-cinderdesk user set-password --data-dir /var/lib/cinderdesk --username alice --must-change-password
+printf '%s\n' 'Temp-Pass-2026!' | \
+  docker compose -f deploy/docker-compose.yml exec -T cinderdesk \
+  cinderdesk user set-password --data-dir /data --username alice --password-stdin --must-change-password
 
 # Disable / reset a user's TOTP 2FA
 cinderdesk user reset-2fa --data-dir /var/lib/cinderdesk --username admin
 ```
-
-For Docker deployments, prefix with `docker compose -f deploy/docker-compose.yml exec cinderdesk ...`.
 
 ---
 

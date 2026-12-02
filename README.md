@@ -158,11 +158,12 @@ curl -fsS https://rd.example.com/readyz && echo
 
 1. Open `https://rd.example.com` in your browser and sign in with `CINDER_BOOTSTRAP_ADMIN_USER` / `CINDER_BOOTSTRAP_ADMIN_PASSWORD`.
 2. Switch the UI language at any time from the top-right globe menu (10 languages supported).
-3. *(Optional)* Remove `CINDER_BOOTSTRAP_ADMIN_PASSWORD` from `deploy/.env` after your first login. To create or reset users manually at any time:
+3. *(Optional)* Remove `CINDER_BOOTSTRAP_ADMIN_PASSWORD` from `deploy/.env` after your first login. To create users manually at any time inside the distroless container (pass passwords via `--password-stdin` to avoid TTY echo):
 
 ```bash
-docker compose -f deploy/docker-compose.yml exec cinderdesk \
-  cinderdesk user create --data-dir /data --username alice --role operator
+printf '%s\n' 'Strong-User-Pass-2026!' | \
+  docker compose -f deploy/docker-compose.yml exec -T cinderdesk \
+  cinderdesk user create --data-dir /data --username alice --role operator --password-stdin
 ```
 
 ---
@@ -250,9 +251,9 @@ Then open `http://127.0.0.1:21114`.
 
 ## Connecting Your First RustDesk Client
 
-Once CinderDesk is running, open the **Setup Guide** page in the Web Console (`https://rd.example.com`)—it displays your exact server values and a one-click copyable RustDesk config string.
+Once CinderDesk is running, open the **Setup Guide** page in the Web Console (`https://rd.example.com`)—it displays your exact server parameters with one-click **Copy** buttons.
 
-Alternatively, enter these four fields manually in **RustDesk → Settings → Network → ID/Relay Server**:
+Enter these four fields in **RustDesk → Settings → Network → ID/Relay Server**:
 
 | RustDesk Client Field | Value |
 |---|---|

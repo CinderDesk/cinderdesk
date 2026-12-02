@@ -338,6 +338,7 @@ export default function DeviceDetailView({
             <dd className="mt-0.5 font-medium">
               {formatRelativeTime(
                 live?.observed_at || d.last_seen_at || d.http_last_seen_at,
+                t,
               )}
             </dd>
           </div>
@@ -567,7 +568,7 @@ export default function DeviceDetailView({
                         {formatDurationMs(a.duration_ms)}
                       </td>
                       <td className="cinder-muted px-4 py-2">
-                        {formatRelativeTime(a.opened_at)}
+                        {formatRelativeTime(a.opened_at, t)}
                       </td>
                     </tr>
                   ))}

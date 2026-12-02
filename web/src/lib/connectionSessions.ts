@@ -1,4 +1,5 @@
 import type { ConnectionAuditItem } from "./api";
+import { deriveWebClientSessionId } from "./webclientSessionId";
 
 export type TransportMode =
   | "p2p"
@@ -48,6 +49,7 @@ export interface ConnectionSessionRecord {
   sessionId: string | null;
   recordOrigin: SessionRecordOrigin;
   isShortProbe?: boolean;
+  unverifiedWebClientReport?: boolean;
   status: SessionStatus;
   sessionKind: SessionKind;
   transportMode: TransportMode;
@@ -459,6 +461,7 @@ export function aggregateConnAuditsToSessions(
     sorted: ConnectionAuditItem[];
     first: ConnectionAuditItem;
     hasAuthenticatedRow: boolean;
+    sessionId: string | null;
     openedMs: number;
     closedMs: number | null;
     closedRow: ConnectionAuditItem | undefined;
@@ -516,6 +519,7 @@ export function aggregateConnAuditsToSessions(
       sorted,
       first,
       hasAuthenticatedRow,
+      sessionId: sorted.find((r) => hasTrustedSessionId(r))?.session_id?.trim() ?? null,
       openedMs: Date.parse(first.opened_at),
       closedMs,
       closedRow,
@@ -527,98 +531,201 @@ export function aggregateConnAuditsToSessions(
     });
   }
 
-  // Pass 3 (R11 + Audit #13): Deterministic, order-independent relay attribution.
-  // - WebClient `server_relay` rows (`webclient_correlation_id` present) NEVER merge into native
-  //   desktop `client_report` sessions (whose `source_peer_id` is a native peer ID), preserving
-  //   same-NAT multi-user isolation. They DO merge into their own host `client_report` when it
-  //   explicitly identifies `source_peer_id === "cinderdesk-web"`, or when an unauthenticated
-  //   pre-auth host report (`source_peer_id == null`) tightly aligns on target, source IP, and
-  //   open/close timestamps.
-  // - Native `server_relay` rows never merge into `"cinderdesk-web"` sessions and require unique
-  //   non-conflicting attribution.
+  // Pass 3 (R11 + Audit #13 + R4-P1-03 + R4-P1-04): Deterministic, order-independent relay attribution.
+  // - Sub-pass 3a: Deterministic 1:1 WebClient correlation via `deriveWebClientSessionId(webclient_correlation_id)`
+  //   matching exact `sessionId` on the same `target_peer_id`, resolving same-NAT concurrent WebClient
+  //   sessions deterministically without heuristic guesswork.
+  // - Sub-pass 3b/3c: Fallback heuristic matching for legacy/pre-auth WebClient rows strictly enforces:
+  //   (a) state parity `(relClosedMs == null) === (sess.closedMs == null)`,
+  //   (b) non-empty equal `source_ip`, and
+  //   (c) bidirectional 1:1 uniqueness (eliminating greedy order-dependent claiming).
+  // - Sub-pass 3d: Native `server_relay` rows never merge into `"cinderdesk-web"` sessions; substantive
+  //   relays match across password-entry delays via lifecycle overlap + `closedMs` alignment.
   const attributedRelayIds = new Set<string>();
   const ambiguousRelayIds = new Set<string>();
   const claimedWebClientSessionIds = new Set<string>();
 
-  for (const rel of relayRows) {
+  const webClientRelays = relayRows.filter((rel) =>
+    Boolean(rel.webclient_correlation_id?.trim()),
+  );
+  const nativeRelays = relayRows.filter(
+    (rel) => !rel.webclient_correlation_id?.trim(),
+  );
+
+  // Sub-pass 3a: Deterministic 1:1 WebClient correlation using derived `LoginRequest.sessionId`
+  const detRelToSessions = new Map<string, PreparedClientSession[]>();
+  const detSessionToRels = new Map<string, ConnectionAuditItem[]>();
+  for (const rel of webClientRelays) {
+    const corrId = rel.webclient_correlation_id!.trim();
+    const expectedSessionId = String(deriveWebClientSessionId(corrId));
+    const matches = preparedSessions.filter((sess) => {
+      if (sess.first.target_peer_id !== rel.target_peer_id) return false;
+      if (sess.sessionId !== expectedSessionId) return false;
+      if (sess.sourcePeerId != null && sess.sourcePeerId !== "cinderdesk-web") {
+        return false;
+      }
+      if (
+        rel.actor_user_id &&
+        sess.actorUserId &&
+        rel.actor_user_id !== sess.actorUserId
+      ) {
+        return false;
+      }
+      return true;
+    });
+    detRelToSessions.set(rel.id, matches);
+    for (const sess of matches) {
+      const list = detSessionToRels.get(sess.id) ?? [];
+      list.push(rel);
+      detSessionToRels.set(sess.id, list);
+    }
+  }
+  for (const rel of webClientRelays) {
+    const matches = detRelToSessions.get(rel.id) ?? [];
+    if (matches.length !== 1) continue;
+    const target = matches[0]!;
+    if ((detSessionToRels.get(target.id)?.length ?? 0) !== 1) continue;
+    target.matchedRelays.push(rel);
+    attributedRelayIds.add(rel.id);
+    claimedWebClientSessionIds.add(target.id);
+  }
+
+  // Sub-pass 3b: Fallback heuristic for legacy `"cinderdesk-web"` host reports
+  const remainingWebClientRelays = webClientRelays.filter(
+    (rel) => !attributedRelayIds.has(rel.id),
+  );
+  const heurRelToSessions = new Map<string, PreparedClientSession[]>();
+  const heurSessionToRels = new Map<string, ConnectionAuditItem[]>();
+  const hadWebIdCandidates = new Set<string>();
+
+  for (const rel of remainingWebClientRelays) {
     const relMs = Date.parse(rel.opened_at);
     const relClosedMs = rel.closed_at ? Date.parse(rel.closed_at) : null;
-    const isWebClientRelay = Boolean(rel.webclient_correlation_id?.trim());
+    const relEndMs = relClosedMs ?? relMs + 180_000;
+    const matches = preparedSessions.filter((sess) => {
+      if (claimedWebClientSessionIds.has(sess.id)) return false;
+      if (sess.sourcePeerId !== "cinderdesk-web") return false;
+      if (sess.first.target_peer_id !== rel.target_peer_id) return false;
+      // Invariant (a): state parity — closed relay MUST NEVER merge into an active session
+      if ((relClosedMs == null) !== (sess.closedMs == null)) return false;
+      // Invariant (b): non-empty equal source IP
+      if (!rel.source_ip || !sess.sourceIp || rel.source_ip !== sess.sourceIp) {
+        return false;
+      }
+      if (
+        rel.actor_user_id &&
+        sess.actorUserId &&
+        rel.actor_user_id !== sess.actorUserId
+      ) {
+        return false;
+      }
+      // Account for host password-entry delay between relay open and LoginResponse
+      if (sess.openedMs < relMs - 15_000 || sess.openedMs > relEndMs + 15_000) {
+        return false;
+      }
+      if (
+        relClosedMs != null &&
+        sess.closedMs != null &&
+        Math.abs(relClosedMs - sess.closedMs) > 15_000
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (matches.length > 0) hadWebIdCandidates.add(rel.id);
+    heurRelToSessions.set(rel.id, matches);
+    for (const sess of matches) {
+      const list = heurSessionToRels.get(sess.id) ?? [];
+      list.push(rel);
+      heurSessionToRels.set(sess.id, list);
+    }
+  }
+  for (const rel of remainingWebClientRelays) {
+    const matches = heurRelToSessions.get(rel.id) ?? [];
+    // Invariant (c): strict bidirectional uniqueness
+    if (matches.length !== 1) continue;
+    const target = matches[0]!;
+    if ((heurSessionToRels.get(target.id)?.length ?? 0) !== 1) continue;
+    target.matchedRelays.push(rel);
+    attributedRelayIds.add(rel.id);
+    claimedWebClientSessionIds.add(target.id);
+  }
 
-    if (isWebClientRelay) {
-      const relEndMs = relClosedMs ?? relMs + 180_000;
-      const webIdCandidates = preparedSessions.filter((sess) => {
-        if (claimedWebClientSessionIds.has(sess.id)) return false;
-        if (sess.sourcePeerId !== "cinderdesk-web") return false;
-        if (sess.first.target_peer_id !== rel.target_peer_id) return false;
-        if (rel.source_ip && sess.sourceIp && rel.source_ip !== sess.sourceIp) {
-          return false;
-        }
-        if (
-          rel.actor_user_id &&
-          sess.actorUserId &&
-          rel.actor_user_id !== sess.actorUserId
-        ) {
-          return false;
-        }
-        // Account for host password-entry delay between relay open and LoginResponse
-        if (sess.openedMs < relMs - 15_000 || sess.openedMs > relEndMs + 15_000) {
+  // Sub-pass 3c: Fallback strictly for pre-auth cancelled WebClient host reports (`source_peer_id == null`)
+  const preAuthWebClientRelays = remainingWebClientRelays.filter(
+    (rel) => !attributedRelayIds.has(rel.id) && !hadWebIdCandidates.has(rel.id),
+  );
+  const preRelToSessions = new Map<string, PreparedClientSession[]>();
+  const preSessionToRels = new Map<string, ConnectionAuditItem[]>();
+
+  for (const rel of preAuthWebClientRelays) {
+    const relMs = Date.parse(rel.opened_at);
+    const relClosedMs = rel.closed_at ? Date.parse(rel.closed_at) : null;
+    const matches = preparedSessions.filter((sess) => {
+      if (claimedWebClientSessionIds.has(sess.id)) return false;
+      if (sess.sourcePeerId != null) return false;
+      if (sess.first.target_peer_id !== rel.target_peer_id) return false;
+      // Invariant (a): state parity
+      if ((relClosedMs == null) !== (sess.closedMs == null)) return false;
+      // Invariant (b): non-empty equal source IP
+      if (!rel.source_ip || !sess.sourceIp || rel.source_ip !== sess.sourceIp) {
+        return false;
+      }
+      if (Math.abs(relMs - sess.openedMs) > 5_000) {
+        return false;
+      }
+      if (
+        relClosedMs != null &&
+        sess.closedMs != null &&
+        Math.abs(relClosedMs - sess.closedMs) > 5_000
+      ) {
+        return false;
+      }
+      return true;
+    });
+    preRelToSessions.set(rel.id, matches);
+    for (const sess of matches) {
+      const list = preSessionToRels.get(sess.id) ?? [];
+      list.push(rel);
+      preSessionToRels.set(sess.id, list);
+    }
+  }
+  for (const rel of preAuthWebClientRelays) {
+    const matches = preRelToSessions.get(rel.id) ?? [];
+    // Invariant (c): strict bidirectional uniqueness
+    if (matches.length !== 1) continue;
+    const target = matches[0]!;
+    if ((preSessionToRels.get(target.id)?.length ?? 0) !== 1) continue;
+    target.matchedRelays.push(rel);
+    attributedRelayIds.add(rel.id);
+    claimedWebClientSessionIds.add(target.id);
+  }
+
+  // Sub-pass 3d: Native `server_relay` rows
+  for (const rel of nativeRelays) {
+    const relMs = Date.parse(rel.opened_at);
+    const relClosedMs = rel.closed_at ? Date.parse(rel.closed_at) : null;
+    const relEndMs = relClosedMs ?? relMs + 180_000;
+    const isProbe = isDiscardedRaceProbeRelay(rel);
+
+    const candidates = preparedSessions.filter((sess) => {
+      if (sess.sourcePeerId === "cinderdesk-web") return false;
+      if (sess.first.target_peer_id !== rel.target_peer_id) return false;
+      if (isProbe) {
+        if (Math.abs(relMs - sess.openedMs) > 10_000) return false;
+      } else {
+        const sessEndMs = sess.closedMs ?? sess.openedMs + 180_000;
+        if (sess.openedMs > relEndMs + 10_000 || sessEndMs < relMs - 10_000) {
           return false;
         }
         if (
           relClosedMs != null &&
           sess.closedMs != null &&
-          Math.abs(relClosedMs - sess.closedMs) > 15_000
+          Math.abs(sess.closedMs - relClosedMs) > 15_000
         ) {
           return false;
         }
-        return true;
-      });
-
-      if (webIdCandidates.length === 1) {
-        const target = webIdCandidates[0]!;
-        target.matchedRelays.push(rel);
-        attributedRelayIds.add(rel.id);
-        claimedWebClientSessionIds.add(target.id);
-        continue;
       }
-
-      if (webIdCandidates.length === 0) {
-        // Fallback strictly for pre-auth cancelled WebClient host reports (`source_peer_id == null`)
-        // that never authenticated as a native peer ID and align tightly on open & close time.
-        const preAuthCandidates = preparedSessions.filter((sess) => {
-          if (claimedWebClientSessionIds.has(sess.id)) return false;
-          if (sess.sourcePeerId != null) return false;
-          if (sess.first.target_peer_id !== rel.target_peer_id) return false;
-          if (!rel.source_ip || !sess.sourceIp || rel.source_ip !== sess.sourceIp) {
-            return false;
-          }
-          if (Math.abs(relMs - sess.openedMs) > 5_000) {
-            return false;
-          }
-          if (
-            relClosedMs != null &&
-            sess.closedMs != null &&
-            Math.abs(relClosedMs - sess.closedMs) > 5_000
-          ) {
-            return false;
-          }
-          return true;
-        });
-        if (preAuthCandidates.length === 1) {
-          const target = preAuthCandidates[0]!;
-          target.matchedRelays.push(rel);
-          attributedRelayIds.add(rel.id);
-          claimedWebClientSessionIds.add(target.id);
-        }
-      }
-      continue;
-    }
-
-    const candidates = preparedSessions.filter((sess) => {
-      if (sess.sourcePeerId === "cinderdesk-web") return false;
-      if (sess.first.target_peer_id !== rel.target_peer_id) return false;
-      if (Math.abs(relMs - sess.openedMs) > 10_000) return false;
       if (rel.source_ip && sess.sourceIp && rel.source_ip !== sess.sourceIp) {
         return false;
       }
@@ -662,8 +769,9 @@ export function aggregateConnAuditsToSessions(
     const { sorted, first, closedRow, durationMs, matchedRelays } = prep;
     const matchedWebClientRelay =
       matchedRelays.find((r) => Boolean(r.webclient_correlation_id?.trim())) ?? null;
-    const isWebClientSession =
-      matchedWebClientRelay != null || prep.sourcePeerId === "cinderdesk-web";
+    const isVerifiedWebClientSession = matchedWebClientRelay != null;
+    const isUnverifiedWebClientReport =
+      !isVerifiedWebClientSession && prep.sourcePeerId === "cinderdesk-web";
     const probeRelays: FoldedProbeRelay[] = [];
     let mainRelay: ConnectionAuditItem | null = matchedWebClientRelay;
 
@@ -703,6 +811,8 @@ export function aggregateConnAuditsToSessions(
       sorted.find((r) => r.target_platform)?.target_platform ??
       mainRelay?.target_platform ??
       null;
+    // R4-P1-03: Never trust client-reported `sourceName` as an authenticated operator on
+    // bare `"cinderdesk-web"` host reports that lack server-side `matchedWebClientRelay` proof.
     const actorDisplay =
       (matchedWebClientRelay?.actor_display &&
       matchedWebClientRelay.actor_display !== "Anonymous"
@@ -710,11 +820,11 @@ export function aggregateConnAuditsToSessions(
         : null) ??
       sorted.find((r) => r.actor_display && r.actor_display !== "Anonymous")
         ?.actor_display ??
-      sourceName ??
+      (isUnverifiedWebClientReport ? null : sourceName) ??
       "Anonymous";
     const connType = sorted.find((r) => r.conn_type != null)?.conn_type ?? null;
     const sessionId =
-      sorted.find((r) => hasTrustedSessionId(r))?.session_id ??
+      prep.sessionId ??
       mainRelay?.session_id ??
       null;
     const openedAt =
@@ -730,18 +840,21 @@ export function aggregateConnAuditsToSessions(
     const status: SessionStatus = closedAt ? "closed" : "active";
 
     // Infer transport mode:
-    // - Browser Web Client sessions always traverse server `/ws/relay` (`relay`), ignoring any
-    //   stale native signaling hint from the same NAT IP.
+    // - Verified Browser Web Client sessions always traverse server `/ws/relay` (`relay`),
+    //   ignoring any stale native signaling hint from the same NAT IP.
+    // - Unverified bare `"cinderdesk-web"` client_reports without a matching `server_relay`
+    //   stay `unknown` (never promoted to direct or counted as verified WebClient relay).
     // - Substantive `mainRelay` (> 1 KB) or explicit `"relay"` confirms Relay.
     // - Explicit confirmed direct modes (`p2p`, `webrtc`, `udp_direct`, `tcp_direct`, `lan_direct`)
     //   take precedence.
-    // - For authenticated native sessions with observed direct signaling (`observed_webrtc`/`udp`/
-    //   `tcp`/`lan`) and NO substantive server relay (and no overlapping unattributed substantive
-    //   relay on the same target/IP), infer the corresponding direct transport because official
-    //   RustDesk `/api/audit/conn` payloads do not transmit a transport field.
+    // - R4-P1-04: For CLOSED authenticated native sessions with observed direct signaling
+    //   (`observed_webrtc`/`udp`/`tcp`/`lan`) and NO substantive server relay (and no overlapping
+    //   unattributed substantive relay on the same target/IP), infer the corresponding direct
+    //   transport. Active sessions (`!closedAt`) remain `unknown` with `observedSignaling` preserved
+    //   until close so active `:21117` relay sessions are never mislabeled as Direct before flush.
     let confirmedExplicitMode: string | null = null;
     let observedSignaling: ObservedSignalingKind | null = null;
-    if (!isWebClientSession) {
+    if (!isVerifiedWebClientSession && !isUnverifiedWebClientReport) {
       for (const r of sorted) {
         const obsFromField = parseObservedSignaling(r.observed_signaling);
         if (obsFromField && !observedSignaling) {
@@ -758,22 +871,41 @@ export function aggregateConnAuditsToSessions(
       }
     }
 
+    const sessEndMs = prep.closedMs ?? prep.openedMs + 180_000;
     const hasOverlappingUnattributedRelay =
-      !isWebClientSession &&
+      !isVerifiedWebClientSession &&
+      !isUnverifiedWebClientReport &&
       unattributedSubstantiveRelays.some((rel) => {
         if (rel.target_peer_id !== first.target_peer_id) return false;
         if (rel.source_ip && sourceIp && rel.source_ip !== sourceIp) return false;
         const relMs = Date.parse(rel.opened_at);
-        return Math.abs(relMs - prep.openedMs) <= 15_000;
+        const relClosedMs = rel.closed_at ? Date.parse(rel.closed_at) : null;
+        const relEndMs = relClosedMs ?? relMs + 180_000;
+        if (prep.openedMs > relEndMs + 10_000 || sessEndMs < relMs - 10_000) {
+          return false;
+        }
+        if (
+          relClosedMs != null &&
+          prep.closedMs != null &&
+          Math.abs(prep.closedMs - relClosedMs) > 15_000
+        ) {
+          return false;
+        }
+        return true;
       });
 
     let transportMode: TransportMode = "unknown";
     let transportDetail = "Transport unknown (no confirmed data-plane transport)";
 
-    if (isWebClientSession) {
+    if (isVerifiedWebClientSession) {
       transportMode = "relay";
       observedSignaling = null;
       transportDetail = "Browser Web Client relayed desktop session (/ws/relay)";
+    } else if (isUnverifiedWebClientReport) {
+      transportMode = "unknown";
+      observedSignaling = null;
+      transportDetail =
+        "Unverified Web Client host report (no matching /ws/relay server record)";
     } else if (mainRelay) {
       transportMode = "relay";
       transportDetail = observedSignaling
@@ -806,6 +938,7 @@ export function aggregateConnAuditsToSessions(
     } else if (
       observedSignaling &&
       prep.hasAuthenticatedRow &&
+      Boolean(closedAt) &&
       !hasOverlappingUnattributedRelay
     ) {
       switch (observedSignaling) {
@@ -833,9 +966,11 @@ export function aggregateConnAuditsToSessions(
       transportMode = "unknown";
       transportDetail = hasOverlappingUnattributedRelay
         ? `Unconfirmed transport (${formatObservedSignalingLabel(observedSignaling)} observed; concurrent unattributed relay leg present)`
-        : probeRelays.length > 0
-          ? `Unconfirmed transport (${formatObservedSignalingLabel(observedSignaling)} observed; ${probeRelays.length} short <=1 KB relay probe${probeRelays.length > 1 ? "s" : ""} folded)`
-          : `Unconfirmed transport (${formatObservedSignalingLabel(observedSignaling)} observed; no >1 KB server relay)`;
+        : !closedAt
+          ? `Active session (${formatObservedSignalingLabel(observedSignaling)} observed; transport confirmed after session closes)`
+          : probeRelays.length > 0
+            ? `Unconfirmed transport (${formatObservedSignalingLabel(observedSignaling)} observed; ${probeRelays.length} short <=1 KB relay probe${probeRelays.length > 1 ? "s" : ""} folded)`
+            : `Unconfirmed transport (${formatObservedSignalingLabel(observedSignaling)} observed; no >1 KB server relay)`;
     } else if (probeRelays.length > 0) {
       transportMode = "unknown";
       transportDetail = `Transport unknown (${probeRelays.length} short <=1 KB relay probe${probeRelays.length > 1 ? "s" : ""} observed; direct path unconfirmed)`;
@@ -849,11 +984,13 @@ export function aggregateConnAuditsToSessions(
     const signalingSteps: SignalingStep[] = [
       {
         offsetMs: 0,
-        stage: isWebClientSession ? "Web Client Relay (/ws/relay)" : "Session Opened",
-        detail: isWebClientSession
+        stage: isVerifiedWebClientSession
+          ? "Web Client Relay (/ws/relay)"
+          : "Session Opened",
+        detail: isVerifiedWebClientSession
           ? `Browser Web Client initiated ${formatSessionKindLabel(mapConnTypeToKind(connType))} to ${first.target_peer_id}`
           : `Client initiated ${formatSessionKindLabel(mapConnTypeToKind(connType))} to ${first.target_peer_id}`,
-        tone: isWebClientSession ? "ok" : "info",
+        tone: isVerifiedWebClientSession ? "ok" : "info",
       },
     ];
     if (observedSignaling) {
@@ -878,9 +1015,11 @@ export function aggregateConnAuditsToSessions(
     if (mainRelay) {
       signalingSteps.push({
         offsetMs: 120,
-        stage: isWebClientSession ? "Web Client Relay Traffic (/ws/relay)" : "Relay Active (:21117)",
+        stage: isVerifiedWebClientSession
+          ? "Web Client Relay Traffic (/ws/relay)"
+          : "Relay Active (:21117)",
         detail: `Session carried over relay server (${((mainRelay.bytes_tx ?? 0) + (mainRelay.bytes_rx ?? 0)).toLocaleString()} bytes)`,
-        tone: isWebClientSession ? "ok" : "warn",
+        tone: isVerifiedWebClientSession ? "ok" : "warn",
       });
     }
     if (closedAt) {
@@ -896,7 +1035,10 @@ export function aggregateConnAuditsToSessions(
       id: first.id,
       connId: first.conn_id,
       sessionId,
-      recordOrigin: isWebClientSession ? "webclient_session" : "client_session",
+      recordOrigin: isVerifiedWebClientSession
+        ? "webclient_session"
+        : "client_session",
+      ...(isUnverifiedWebClientReport ? { unverifiedWebClientReport: true } : {}),
       status,
       sessionKind: mapConnTypeToKind(connType),
       transportMode,
@@ -1022,6 +1164,14 @@ export function computeSessionStats(
       if (s.bytesTx != null || s.bytesRx != null) {
         totalRelayBytes += (s.bytesTx ?? 0) + (s.bytesRx ?? 0);
       }
+      continue;
+    }
+
+    // R4-P1-03: Bare `"cinderdesk-web"` client_report rows lacking a verified `server_relay`
+    // match remain visible in the table for inspection, but are excluded from aggregate totals
+    // to prevent forged `/api/audit/conn` spoofing and 2x double-counting alongside unmatched
+    // `server_relay` WebClient rows.
+    if (s.unverifiedWebClientReport) {
       continue;
     }
 

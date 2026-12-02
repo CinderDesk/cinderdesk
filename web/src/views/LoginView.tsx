@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { LanguageSelector } from "../components/LanguageSelector";
 import { PasswordStrengthMeter } from "../components/PasswordStrengthMeter";
-import { type TranslationKey, translate, useI18n } from "../i18n";
+import { type TranslationKey, useI18n } from "../i18n";
 import { ApiError, type PublicOidcProvider, adminApi } from "../lib/api";
 import type { PasswordPolicy } from "../lib/passwordPolicy";
 import { useAuthStore } from "../store/auth";
@@ -27,6 +27,10 @@ interface MfaChallenge {
   challengeToken: string;
   username: string;
 }
+
+type LoginError =
+  | { kind: "key"; key: TranslationKey }
+  | { kind: "raw"; text: string };
 
 const OIDC_ERROR_KEYS: Record<string, TranslationKey> = {
   account_not_found: "login.oidc.account_not_found",
@@ -46,7 +50,7 @@ export function LoginView({
   const { t } = useI18n();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<LoginError | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const [mfaChallenge, setMfaChallenge] = useState<MfaChallenge | null>(null);
@@ -70,7 +74,7 @@ export function LoginView({
     const oidcErr = params.get("oidc_error");
     if (oidcErr) {
       const errKey = OIDC_ERROR_KEYS[oidcErr];
-      setError(errKey ? translate(errKey) : translate("login.errSsoGeneric"));
+      setError({ kind: "key", key: errKey ?? "login.errSsoGeneric" });
       params.delete("oidc_error");
       const nextSearch = params.toString();
       window.history.replaceState(
@@ -124,9 +128,9 @@ export function LoginView({
       }
     } catch (err) {
       if (err instanceof ApiError) {
-        setError(err.message);
+        setError({ kind: "raw", text: err.message });
       } else {
-        setError(t("login.errNetwork"));
+        setError({ kind: "key", key: "login.errNetwork" });
       }
     } finally {
       setSubmitting(false);
@@ -159,9 +163,9 @@ export function LoginView({
       }
     } catch (err) {
       if (err instanceof ApiError) {
-        setError(err.message);
+        setError({ kind: "raw", text: err.message });
       } else {
-        setError(t("login.errMfaNetwork"));
+        setError({ kind: "key", key: "login.errMfaNetwork" });
       }
     } finally {
       setSubmitting(false);
@@ -176,7 +180,9 @@ export function LoginView({
       window.location.assign(authorization_url);
     } catch (err) {
       setError(
-        err instanceof ApiError ? err.message : t("login.errSsoStart"),
+        err instanceof ApiError
+          ? { kind: "raw", text: err.message }
+          : { kind: "key", key: "login.errSsoStart" },
       );
       setOidcBusyId(null);
     }
@@ -191,11 +197,11 @@ export function LoginView({
     setError(null);
 
     if (!newPassword) {
-      setError(t("login.errEnterNewPw"));
+      setError({ kind: "key", key: "login.errEnterNewPw" });
       return;
     }
     if (!confirmMatches) {
-      setError(t("login.errConfirmMismatch"));
+      setError({ kind: "key", key: "login.errConfirmMismatch" });
       return;
     }
 
@@ -211,14 +217,20 @@ export function LoginView({
       }
     } catch (err) {
       if (err instanceof ApiError) {
-        setError(err.message);
+        setError({ kind: "raw", text: err.message });
       } else {
-        setError(t("login.errUpdatePwNetwork"));
+        setError({ kind: "key", key: "login.errUpdatePwNetwork" });
       }
     } finally {
       setSubmitting(false);
     }
   };
+
+  const errorText = error
+    ? error.kind === "key"
+      ? t(error.key)
+      : error.text
+    : null;
 
   return (
     <div className="relative flex min-h-screen items-center justify-center p-4">
@@ -283,12 +295,12 @@ export function LoginView({
               </div>
             </div>
 
-            {error && (
+            {errorText && (
               <div
                 role="alert"
                 className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
               >
-                {error}
+                {errorText}
               </div>
             )}
 
@@ -382,12 +394,12 @@ export function LoginView({
               )}
             </div>
 
-            {error && (
+            {errorText && (
               <div
                 role="alert"
                 className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
               >
-                {error}
+                {errorText}
               </div>
             )}
 
@@ -463,12 +475,12 @@ export function LoginView({
                 </div>
               </div>
 
-              {error && (
+              {errorText && (
                 <div
                   role="alert"
                   className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
                 >
-                  {error}
+                  {errorText}
                 </div>
               )}
 

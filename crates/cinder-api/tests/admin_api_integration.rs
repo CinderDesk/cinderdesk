@@ -411,10 +411,10 @@ async fn admin_rbac_sse_single_use_ticket_snapshot_and_crud_lifecycle() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap()["public_key"],
-        "TEST_PUBLIC_KEY_BASE64"
-    );
+    let setup_json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(setup_json["public_key"], "TEST_PUBLIC_KEY_BASE64");
+    assert_eq!(setup_json["stun_mode"], "builtin");
+    assert!(setup_json["stun_servers"].is_array());
 
     let (st, _, _) = req_full(
         &router,
@@ -4583,4 +4583,93 @@ async fn postgres_p2_3_admission_settings_and_live_kick_audit_contracts() {
     .await
     .expect("drop isolated P2-3 schema");
     admin_store.close().await;
+}
+
+#[tokio::test]
+async fn r4_p1_01_setup_endpoint_surfaces_stun_mode_and_servers() {
+    for (mode, servers, expected_mode) in [
+        (
+            cinder_core::StunMode::Builtin,
+            vec!["stun:rd.example.com:21116".to_owned()],
+            "builtin",
+        ),
+        (cinder_core::StunMode::Disabled, vec![], "disabled"),
+        (
+            cinder_core::StunMode::Custom,
+            vec![
+                "stun:turn.corp.internal:3478".to_owned(),
+                "turn:turn.corp.internal:3478".to_owned(),
+            ],
+            "custom",
+        ),
+    ] {
+        let tmp = NamedTempFile::new().unwrap();
+        let key = MasterKey::generate();
+        let store = Store::connect_sqlite_file(tmp.path(), key.db_envelope().unwrap())
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let hub = Arc::new(RuntimeHub::new());
+        let jwt = key.admin_jwt_signer().unwrap();
+        store
+            .create_user(CreateUserInput {
+                username: "setup_admin".to_owned(),
+                email: None,
+                display_name: None,
+                password_hash: Some(hash_password("SetupTestPass123!").unwrap()),
+                role: "admin".to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+        let state = ApiState::new(
+            ApiConfig::default(),
+            store.clone(),
+            hub,
+            jwt,
+            Duration::from_secs(90),
+            ServerSetupInfo {
+                public_host: Some("rd.example.com".to_owned()),
+                public_key: "PUBKEY".to_owned(),
+                nat_port: 21115,
+                rendezvous_port: 21116,
+                relay_port: 21117,
+                api_port: 21114,
+                relay_servers: vec!["rd.example.com:21117".to_owned()],
+                always_use_relay: false,
+                stun_mode: mode,
+                stun_servers: servers.clone(),
+            },
+            CancellationToken::new(),
+        );
+        let router = build_router(state);
+        let (login_st, _, login_body) = req_full(
+            &router,
+            Method::POST,
+            "/admin/api/auth/login",
+            None,
+            &[],
+            json!({"username": "setup_admin", "password": "SetupTestPass123!"}).to_string(),
+        )
+        .await;
+        assert_eq!(login_st, StatusCode::OK);
+        let token = serde_json::from_str::<Value>(&login_body).unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, _, body) = req_full(
+            &router,
+            Method::GET,
+            "/admin/api/setup",
+            Some(&token),
+            &[],
+            String::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let payload: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(payload["stun_mode"], expected_mode);
+        assert_eq!(payload["stun_servers"], json!(servers));
+        store.close().await;
+    }
 }

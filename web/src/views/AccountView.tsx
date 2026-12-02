@@ -12,7 +12,7 @@ import {
   Unlink,
 } from "lucide-react";
 import { PasswordStrengthMeter } from "../components/PasswordStrengthMeter";
-import { translate, useI18n } from "../i18n";
+import { useI18n } from "../i18n";
 import {
   ApiError,
   type TotpSetupResponse,
@@ -21,6 +21,14 @@ import {
 import { formatRelativeTime } from "../lib/format";
 import { DEFAULT_PASSWORD_POLICY } from "../lib/passwordPolicy";
 import { useAuthStore } from "../store/auth";
+
+type LinkBanner =
+  | { kind: "ok"; code: "oidc_linked" }
+  | { kind: "ok"; code: "unlinked" }
+  | { kind: "err"; code: "oidc_link_err"; reason: string }
+  | { kind: "err"; code: "unlink_err" }
+  | { kind: "err"; code: "start_oidc_link_err" }
+  | { kind: "err"; code: "raw"; text: string };
 
 export default function AccountView() {
   const { t } = useI18n();
@@ -45,10 +53,7 @@ export default function AccountView() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // OIDC Linked Identities state
-  const [linkBanner, setLinkBanner] = useState<{
-    kind: "ok" | "err";
-    text: string;
-  } | null>(null);
+  const [linkBanner, setLinkBanner] = useState<LinkBanner | null>(null);
   const [linkingProviderId, setLinkingProviderId] = useState<string | null>(
     null,
   );
@@ -62,15 +67,14 @@ export default function AccountView() {
     if (linked === "1") {
       setLinkBanner({
         kind: "ok",
-        text: translate("account.oidcLinkedOk"),
+        code: "oidc_linked",
       });
       params.delete("oidc_linked");
     } else if (oidcErr) {
       setLinkBanner({
         kind: "err",
-        text: translate("account.oidcLinkErr", {
-          reason: oidcErr.replaceAll("_", " "),
-        }),
+        code: "oidc_link_err",
+        reason: oidcErr.replaceAll("_", " "),
       });
       params.delete("oidc_error");
     }
@@ -107,17 +111,18 @@ export default function AccountView() {
     onSuccess: () => {
       setLinkBanner({
         kind: "ok",
-        text: t("account.unlinkedOk"),
+        code: "unlinked",
       });
       void queryClient.invalidateQueries({
         queryKey: ["auth-identities", user?.id ?? "anon"],
       });
     },
     onError: (err) => {
-      setLinkBanner({
-        kind: "err",
-        text: err instanceof ApiError ? err.message : t("account.unlinkErr"),
-      });
+      setLinkBanner(
+        err instanceof ApiError
+          ? { kind: "err", code: "raw", text: err.message }
+          : { kind: "err", code: "unlink_err" },
+      );
     },
   });
 
@@ -249,13 +254,11 @@ export default function AccountView() {
       );
       window.location.assign(authorization_url);
     } catch (err) {
-      setLinkBanner({
-        kind: "err",
-        text:
-          err instanceof ApiError
-            ? err.message
-            : t("account.errStartOidcLink"),
-      });
+      setLinkBanner(
+        err instanceof ApiError
+          ? { kind: "err", code: "raw", text: err.message }
+          : { kind: "err", code: "start_oidc_link_err" },
+      );
       setLinkBusy(false);
     }
   };
@@ -269,6 +272,20 @@ export default function AccountView() {
   const linkableProviders = (publicOidcQuery.data?.providers ?? []).filter(
     (p) => !linkedProviderIds.has(p.id),
   );
+  const linkBannerText = !linkBanner
+    ? null
+    : linkBanner.code === "oidc_linked"
+      ? t("account.oidcLinkedOk")
+      : linkBanner.code === "unlinked"
+        ? t("account.unlinkedOk")
+        : linkBanner.code === "oidc_link_err"
+          ? t("account.oidcLinkErr", { reason: linkBanner.reason })
+          : linkBanner.code === "unlink_err"
+            ? t("account.unlinkErr")
+            : linkBanner.code === "start_oidc_link_err"
+              ? t("account.errStartOidcLink")
+              : linkBanner.text;
+
   const roleLabel =
     user.role === "admin"
       ? t("common.roleAdmin")
@@ -321,7 +338,7 @@ export default function AccountView() {
             <dt className="cinder-muted">{t("account.lastPasswordChange")}</dt>
             <dd className="mt-0.5 font-medium">
               {user.password_changed_at
-                ? formatRelativeTime(user.password_changed_at)
+                ? formatRelativeTime(user.password_changed_at, t)
                 : t("account.neverRecorded")}
             </dd>
           </div>
@@ -537,7 +554,7 @@ export default function AccountView() {
           </h2>
         </div>
 
-        {linkBanner && (
+        {linkBanner && linkBannerText && (
           <div
             role={linkBanner.kind === "err" ? "alert" : "status"}
             className={`rounded-lg border px-3 py-2 text-xs ${
@@ -546,7 +563,7 @@ export default function AccountView() {
                 : "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300"
             }`}
           >
-            {linkBanner.text}
+            {linkBannerText}
           </div>
         )}
 

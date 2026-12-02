@@ -83,12 +83,15 @@ export default function SetupGuideView() {
     ? formatRelayEndpoint(s.relay_servers[0], host, s.relay_port, 21117)
     : host;
   const stunMode = s?.stun_mode ?? "builtin";
+  const serverStunList = s?.stun_servers ?? [];
+  const builtinStunHost = formatHostPort(host, s?.rendezvous_port ?? 21116, 0);
+  const builtinStun = builtinStunHost ? `stun:${builtinStunHost}` : null;
   const stunServers =
-    s?.stun_servers && s.stun_servers.length > 0
-      ? s.stun_servers
-      : stunMode === "builtin"
-        ? [`stun:${formatHostPort(host, s?.rendezvous_port ?? 21116, 0)}`]
-        : [];
+    stunMode === "builtin" &&
+    builtinStun &&
+    (!s?.public_host || serverStunList.length === 0)
+      ? [builtinStun, ...serverStunList.filter((entry) => entry !== builtinStun)]
+      : serverStunList;
   const stunValue = stunServers.join(",");
   const stunModeLabel =
     stunMode === "builtin"
@@ -197,7 +200,7 @@ export default function SetupGuideView() {
                         {formatBytes(sess.bytes_tx)} / {formatBytes(sess.bytes_rx)}
                       </td>
                       <td className="cinder-muted px-4 py-2.5">
-                        {formatRelativeTime(sess.started_at)}
+                        {formatRelativeTime(sess.started_at, t)}
                       </td>
                     </tr>
                   ))}
@@ -253,7 +256,7 @@ export default function SetupGuideView() {
                         {ev.target_id || "—"}
                       </td>
                       <td className="cinder-muted px-4 py-2">
-                        {formatRelativeTime(ev.created_at)}
+                        {formatRelativeTime(ev.created_at, t)}
                       </td>
                     </tr>
                   ))}

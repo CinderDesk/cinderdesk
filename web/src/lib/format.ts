@@ -13,19 +13,23 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${value >= 10 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
 }
 
-export function formatRelativeTime(iso: string | null | undefined): string {
-  if (!iso) return translate("time.never");
+export function formatRelativeTime(
+  iso: string | null | undefined,
+  tFn?: typeof translate,
+): string {
+  const tr = tFn ?? translate;
+  if (!iso) return tr("time.never");
   const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return translate("time.never");
+  if (Number.isNaN(ts)) return tr("time.never");
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 10) return translate("time.justNow");
-  if (diffSec < 60) return translate("time.secondsAgo", { n: diffSec });
+  if (diffSec < 10) return tr("time.justNow");
+  if (diffSec < 60) return tr("time.secondsAgo", { n: diffSec });
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return translate("time.minutesAgo", { n: diffMin });
+  if (diffMin < 60) return tr("time.minutesAgo", { n: diffMin });
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return translate("time.hoursAgo", { n: diffHr });
+  if (diffHr < 24) return tr("time.hoursAgo", { n: diffHr });
   const diffDays = Math.floor(diffHr / 24);
-  return translate("time.daysAgo", { n: diffDays });
+  return tr("time.daysAgo", { n: diffDays });
 }
 
 export function formatDurationMs(ms: number | null | undefined): string {

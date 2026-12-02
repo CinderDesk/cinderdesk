@@ -128,7 +128,7 @@ function FleetRow({
         <div className="hidden w-32 shrink-0 font-mono text-xs md:block">
           <div className="truncate">{displayIp}</div>
           <div className="cinder-muted text-[11px]">
-            {formatRelativeTime(lastSeen)}
+            {formatRelativeTime(lastSeen, t)}
           </div>
         </div>
 
@@ -889,7 +889,7 @@ export function FleetView({
                 aria-pressed={onlineFilter === mode}
                 data-online-filter={mode}
                 onClick={() => setOnlineFilter(mode)}
-                className={`rounded-md px-2.5 py-1 font-medium capitalize transition-colors ${
+                className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
                   onlineFilter === mode
                     ? "bg-amber-500 text-slate-950"
                     : "cinder-muted hover:text-[var(--text-primary)]"

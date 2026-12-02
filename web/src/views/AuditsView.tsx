@@ -330,6 +330,18 @@ function ConnectionDetailDrawer({
               Session {session.sessionId ?? session.id}
               {session.connId ? ` · conn #${session.connId}` : ""}
             </p>
+            {session.webclientCorrelationId && (
+              <div className="pt-0.5">
+                <span
+                  className="inline-flex max-w-full items-center rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-600 dark:text-amber-300"
+                  title={session.webclientCorrelationId}
+                >
+                  <span className="truncate">
+                    corr:{session.webclientCorrelationId}
+                  </span>
+                </span>
+              </div>
+            )}
           </div>
           <button
             type="button"
@@ -723,8 +735,19 @@ export default function AuditsView() {
     const fromMs = fromIso ? Date.parse(fromIso) : null;
     const toMs = toIso ? Date.parse(toIso) : null;
     return baseSessions.filter((s) => {
-      if (transportFilter !== "all" && s.transportMode !== transportFilter) {
-        return false;
+      if (transportFilter !== "all") {
+        if (transportFilter === "p2p") {
+          if (
+            s.transportMode !== "p2p" &&
+            s.transportMode !== "udp_direct" &&
+            s.transportMode !== "tcp_direct" &&
+            s.transportMode !== "lan_direct"
+          ) {
+            return false;
+          }
+        } else if (s.transportMode !== transportFilter) {
+          return false;
+        }
       }
       if (statusFilter !== "all" && s.status !== statusFilter) {
         return false;
@@ -738,6 +761,8 @@ export default function AuditsView() {
           s.sourceIp,
           s.actorDisplay,
           s.sessionId,
+          s.webclientCorrelationId,
+          s.webclientCorrelationId ? `corr:${s.webclientCorrelationId}` : null,
         ]
           .filter(Boolean)
           .join(" ")
@@ -1163,6 +1188,9 @@ export default function AuditsView() {
               <option value="all">{t("audits.allTransports")}</option>
               <option value="p2p">{t("audits.transportDirectP2P")}</option>
               <option value="webrtc">{t("audits.transportWebrtc")}</option>
+              <option value="udp_direct">{t("audits.transportUdp")}</option>
+              <option value="tcp_direct">{t("audits.transportTcp")}</option>
+              <option value="lan_direct">{t("audits.transportLan")}</option>
               <option value="relay">{t("audits.relayPort")}</option>
               <option value="unknown">{t("common.unknown")}</option>
             </select>

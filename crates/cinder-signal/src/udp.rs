@@ -73,20 +73,25 @@ pub async fn run_udp_loop<P, A>(
                     }
                 };
                 if crate::stun::is_stun_binding_request(&buf[..len]) {
+                    if !crate::stun::is_valid_stun_source(from_addr) {
+                        metrics::counter!("cinder_stun_requests_total", "result" => "invalid_source")
+                            .increment(1);
+                        continue;
+                    }
                     if state.config().stun_mode != cinder_core::StunMode::Builtin {
-                        metrics::counter!("cinderdesk_stun_requests_total", "result" => "disabled")
+                        metrics::counter!("cinder_stun_requests_total", "result" => "disabled")
                             .increment(1);
                         continue;
                     }
                     if !stun_limiter.allow(from_addr.ip(), tokio::time::Instant::now()) {
-                        metrics::counter!("cinderdesk_stun_requests_total", "result" => "rate_limited")
+                        metrics::counter!("cinder_stun_requests_total", "result" => "rate_limited")
                             .increment(1);
                         continue;
                     }
                     if let Some(reply) =
                         crate::stun::build_binding_success_response(&buf[..len], from_addr)
                     {
-                        metrics::counter!("cinderdesk_stun_requests_total", "result" => "ok")
+                        metrics::counter!("cinder_stun_requests_total", "result" => "ok")
                             .increment(1);
                         send_udp_datagram(&socket, is_ipv6_socket, &reply, from_addr).await;
                     }

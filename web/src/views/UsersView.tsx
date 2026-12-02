@@ -541,7 +541,7 @@ export default function UsersView() {
                         </div>
                       </td>
                       <td className="cinder-muted px-4 py-3">
-                        {formatRelativeTime(u.last_login_at)}
+                        {formatRelativeTime(u.last_login_at, t)}
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center gap-2">

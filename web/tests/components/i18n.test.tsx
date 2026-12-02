@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LanguageSelector } from "../../src/components/LanguageSelector";
+import { formatRelativeTime } from "../../src/lib/format";
 import {
   LOCALE_STORAGE_KEY,
   SUPPORTED_LOCALES,
@@ -48,6 +49,7 @@ function SampleConsumer() {
       <span data-testid="active-locale">{locale}</span>
       <span data-testid="sample-nav">{t("nav.fleet")}</span>
       <span data-testid="sample-wheel">{t("wc.invertWheel")}</span>
+      <span data-testid="sample-reltime">{formatRelativeTime(null, t)}</span>
     </div>
   );
 }
@@ -147,5 +149,90 @@ describe("i18n 10-language parity, browser matching, and runtime switching", () 
       expect(screen.getByTestId("sample-nav").textContent).toBe(ja["nav.fleet"]);
     });
     expect(document.documentElement.lang).toBe("ja");
+  });
+
+  it("re-renders formatRelativeTime(null, t) immediately when switching locales", async () => {
+    render(<SampleConsumer />);
+    expect(screen.getByTestId("sample-reltime").textContent).toBe(en["time.never"]);
+
+    await act(async () => {
+      await useI18nStore.getState().setLocale("zh-CN");
+    });
+    expect(screen.getByTestId("sample-reltime").textContent).toBe(zhCN["time.never"]);
+
+    await act(async () => {
+      await useI18nStore.getState().setLocale("ja");
+    });
+    expect(screen.getByTestId("sample-reltime").textContent).toBe(ja["time.never"]);
+  });
+
+  it("does not write localStorage during initial auto-detected locale load, only on explicit setLocale", async () => {
+    const origLanguages = Object.getOwnPropertyDescriptor(navigator, "languages");
+    const origLanguage = Object.getOwnPropertyDescriptor(navigator, "language");
+    try {
+      window.localStorage.clear();
+      Object.defineProperty(navigator, "languages", {
+        value: ["ja-JP"],
+        configurable: true,
+      });
+      Object.defineProperty(navigator, "language", {
+        value: "ja-JP",
+        configurable: true,
+      });
+
+      vi.resetModules();
+      const freshI18n = await import("../../src/i18n");
+
+      await waitFor(() => {
+        expect(freshI18n.useI18nStore.getState().loading).toBe(false);
+        expect(freshI18n.useI18nStore.getState().locale).toBe("ja");
+      });
+      expect(freshI18n.useI18nStore.getState().messages["nav.fleet"]).toBe(ja["nav.fleet"]);
+      expect(document.documentElement.lang).toBe("ja");
+      expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBeNull();
+
+      await freshI18n.useI18nStore.getState().setLocale("de");
+      expect(freshI18n.useI18nStore.getState().locale).toBe("de");
+      expect(document.documentElement.lang).toBe("de");
+      expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe("de");
+    } finally {
+      if (origLanguages) {
+        Object.defineProperty(navigator, "languages", origLanguages);
+      } else {
+        delete (navigator as { languages?: readonly string[] }).languages;
+      }
+      if (origLanguage) {
+        Object.defineProperty(navigator, "language", origLanguage);
+      } else {
+        delete (navigator as { language?: string }).language;
+      }
+      vi.resetModules();
+    }
+  });
+
+  it("restores previously loaded locale and <html lang> when dynamic locale load fails", async () => {
+    try {
+      window.localStorage.clear();
+      vi.resetModules();
+      vi.doMock("../../src/i18n/locales/de", () => {
+        throw new Error("Simulated chunk load failure");
+      });
+
+      const freshI18n = await import("../../src/i18n");
+      await freshI18n.useI18nStore.getState().setLocale("zh-CN");
+      expect(freshI18n.useI18nStore.getState().locale).toBe("zh-CN");
+      expect(document.documentElement.lang).toBe("zh-CN");
+      expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe("zh-CN");
+
+      await freshI18n.useI18nStore.getState().setLocale("de");
+      expect(freshI18n.useI18nStore.getState().locale).toBe("zh-CN");
+      expect(freshI18n.useI18nStore.getState().loading).toBe(false);
+      expect(freshI18n.useI18nStore.getState().messages["nav.fleet"]).toBe(zhCN["nav.fleet"]);
+      expect(document.documentElement.lang).toBe("zh-CN");
+      expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe("zh-CN");
+    } finally {
+      vi.doUnmock("../../src/i18n/locales/de");
+      vi.resetModules();
+    }
   });
 });

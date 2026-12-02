@@ -33,9 +33,7 @@ You can copy all values directly from the **Setup Guide** tab inside the CinderD
 5. Click **Apply**.
 6. Return to the RustDesk home screen and wait 2–5 seconds. The status bar at the bottom should display a green dot and **"Ready"**.
 
-### Fast One-Click Import (Config String)
-
-In the CinderDesk Web Console → **Setup Guide**, click **Copy Config String** to copy the encoded RustDesk server configuration string. On the RustDesk client, open **Settings → Network → ID/Relay Server** and click **Import Server Config** (clipboard icon) to populate all four fields automatically.
+> **Tip (One-Click Copy in Web Console)**: In **Web Console → Setup Guide**, every parameter (`ID Server`, `Relay Server`, `API Server`, `Key`, and optional `STUN / ICE Server` for RustDesk 1.5.x) has a dedicated **Copy** button for fast paste into RustDesk settings.
 
 ---
 
@@ -43,9 +41,7 @@ In the CinderDesk Web Console → **Setup Guide**, click **Copy Config String** 
 
 1. Open the **RustDesk** mobile app.
 2. Tap **Settings** (bottom navigation bar) → **ID/Relay Server**.
-3. Either:
-   - Enter **ID Server**, **Relay Server**, **API Server**, and **Key** manually, **or**
-   - Paste the config string copied from the CinderDesk Web Console **Setup Guide**.
+3. Copy and paste **ID Server**, **Relay Server**, **API Server**, and **Key** from the CinderDesk Web Console **Setup Guide**.
 4. Tap **Confirm / Apply**. Return to the home tab and confirm the status changes to **Ready**.
 
 ---
@@ -72,7 +68,9 @@ Depending on your server's **Admission Mode** (configured in Web Console → **S
 |---|---|---|
 | **`open`** *(default)* | Any client with the matching **Key** can register and appear online. | Any client with the matching **Key** can connect (standard RustDesk behavior). |
 | **`authenticated_only`** | Any client with the matching **Key** can register. | Only signed-in CinderDesk users (or WebClient sessions) can initiate connections. |
-| **`strict_acl`** | Devices must be registered and authorized via Device Groups / ACLs. | Connections are permitted **only** when an explicit `ro`, `rw`, or `full` ACL grants the signed-in user (or their User Group) access to the target device (or its Device Group). |
+| **`strict_acl`** | Devices register under your fleet (and require approval if `admission.default_device_status=pending`). | Connections are permitted **only** when an explicit **Device Group ACL** grants the signed-in user (or their User Group) admission to the target device's **Device Group** (in-session control permissions remain governed by the remote host's RustDesk settings). |
+
+*(Note: Standard `user`-role accounts launching Browser WebClient sessions always require device ownership or a Device Group ACL regardless of admission mode.)*
 
 See [guides/sso-and-security.md](./sso-and-security.md) for a full walkthrough of groups, ACLs, and OIDC SSO.
 
@@ -82,10 +80,6 @@ See [guides/sso-and-security.md](./sso-and-security.md) for a full walkthrough o
 
 For fleet-wide rollouts on Linux/macOS/Windows:
 
-- **RustDesk CLI config import** (supported on recent RustDesk desktop builds):
-  ```bash
-  rustdesk --config "<paste-config-string-from-setup-guide>"
-  ```
 - **Verify connectivity** from an endpoint before troubleshooting client settings:
   ```bash
   # HTTPS API reachable

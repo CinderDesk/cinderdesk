@@ -106,16 +106,6 @@ impl RecentTransportHint {
             .filter(|t| now.saturating_duration_since(*t) <= TRANSPORT_HINT_TTL)
             .max()
     }
-
-    fn fresh_kinds_into(&self, now: Instant, out: &mut [bool; 4]) {
-        for kind in TransportHintKind::ALL {
-            if let Some(ts) = self.seen_at[kind.index()]
-                && now.saturating_duration_since(ts) <= TRANSPORT_HINT_TTL
-            {
-                out[kind.index()] = true;
-            }
-        }
-    }
 }
 
 /// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 so cross-socket
@@ -3434,10 +3424,15 @@ impl RuntimeHub {
         }
 
         let now = Instant::now();
+        // R4-P1-04: Require a concrete source IP before matching active WebClient relays or
+        // signaling hints so IP-less `close` or incomplete reports never cross-contaminate
+        // unrelated sessions targeting the same host from other IPs.
+        let ip = parsed_ip?;
+
         // For pre-auth `action="new"` rows (`source_peer_id == None`), if a Web Client relay
-        // session for `(target_peer_id, source_ip)` just started and no fresher native P2P
-        // signaling hint was recorded after it, classify as `"relay"` rather than leaking an
-        // older native `observed_webrtc` hint from the same NAT IP.
+        // session for `(target_peer_id, ip)` just started and no fresher native P2P signaling hint
+        // was recorded after it, classify as `"relay"` rather than leaking an older native
+        // `observed_webrtc` hint from the same NAT IP.
         if norm_source_peer.is_none() {
             let newest_wc_mono = self
                 .active_sessions
@@ -3447,9 +3442,7 @@ impl RuntimeHub {
                     if s.session_correlation_id.is_none() || s.target_peer_id != target_peer_id {
                         return None;
                     }
-                    if let Some(ip) = parsed_ip
-                        && s.source_remote_addr.ip().to_canonical() != ip
-                    {
+                    if s.source_remote_addr.ip().to_canonical() != ip {
                         return None;
                     }
                     if now.saturating_duration_since(s.started_mono) <= Duration::from_secs(15) {
@@ -3460,54 +3453,21 @@ impl RuntimeHub {
                 })
                 .max();
             if let Some(wc_mono) = newest_wc_mono {
-                let fresher_native_hint = if let Some(ip) = parsed_ip {
-                    self.recent_transport_hints
-                        .get(&(target_peer_id.to_owned(), Some(ip)))
-                        .and_then(|h| h.latest_fresh_instant(now))
-                        .is_some_and(|hint_ts| hint_ts > wc_mono)
-                } else {
-                    self.recent_transport_hints.iter().any(|entry| {
-                        let (pid, _) = entry.key();
-                        pid == target_peer_id
-                            && entry
-                                .value()
-                                .latest_fresh_instant(now)
-                                .is_some_and(|hint_ts| hint_ts > wc_mono)
-                    })
-                };
+                let fresher_native_hint = self
+                    .recent_transport_hints
+                    .get(&(target_peer_id.to_owned(), Some(ip)))
+                    .and_then(|h| h.latest_fresh_instant(now))
+                    .is_some_and(|hint_ts| hint_ts > wc_mono);
                 if !fresher_native_hint {
                     return Some("relay");
                 }
             }
         }
 
-        if let Some(ip) = parsed_ip {
-            return self
-                .recent_transport_hints
-                .get(&(target_peer_id.to_owned(), Some(ip)))
-                .and_then(|hint| hint.unique_fresh_kind(now))
-                .map(TransportHintKind::as_str);
-        }
-        // When `source_ip` is absent on the audit row, only attach an observed hint if all
-        // active non-expired hints for `target_peer_id` agree unambiguously on a single kind.
-        let mut seen = [false; 4];
-        for entry in self.recent_transport_hints.iter() {
-            let (pid, _) = entry.key();
-            if pid != target_peer_id {
-                continue;
-            }
-            entry.value().fresh_kinds_into(now, &mut seen);
-        }
-        let mut unique_kind: Option<TransportHintKind> = None;
-        for kind in TransportHintKind::ALL {
-            if seen[kind.index()] {
-                if unique_kind.is_some() {
-                    return None;
-                }
-                unique_kind = Some(kind);
-            }
-        }
-        unique_kind.map(TransportHintKind::as_str)
+        self.recent_transport_hints
+            .get(&(target_peer_id.to_owned(), Some(ip)))
+            .and_then(|hint| hint.unique_fresh_kind(now))
+            .map(TransportHintKind::as_str)
     }
 
     pub fn prune_expired(&self) {

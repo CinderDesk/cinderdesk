@@ -107,6 +107,15 @@ export function Layout({
     return true;
   });
 
+  const roleLabel =
+    user?.role === "admin"
+      ? t("common.roleAdmin")
+      : user?.role === "operator"
+        ? t("common.roleOperator")
+        : user?.role
+          ? t("common.roleUser")
+          : "";
+
   return (
     <div className="flex h-full min-h-screen flex-col md:flex-row">
       {/* Desktop Sidebar */}
@@ -153,9 +162,9 @@ export function Layout({
             <div className="truncate text-xs font-semibold">
               {user?.display_name || user?.username}
             </div>
-            <div className="cinder-muted flex items-center justify-between text-[11px]">
-              <span>@{user?.username}</span>
-              <span className="uppercase">{user?.role}</span>
+            <div className="cinder-muted flex items-center justify-between gap-2 text-[11px]">
+              <span className="truncate">@{user?.username}</span>
+              <span className="shrink-0 uppercase">{roleLabel}</span>
             </div>
           </div>
           <button

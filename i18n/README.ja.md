@@ -161,8 +161,9 @@ curl -fsS https://rd.example.com/readyz && echo
 3. *（任意）* 初回ログイン後、`deploy/.env` から `CINDER_BOOTSTRAP_ADMIN_PASSWORD` を削除することを推奨します。手動でユーザーを作成・リセットする場合はいつでも以下を実行できます：
 
 ```bash
-docker compose -f deploy/docker-compose.yml exec cinderdesk \
-  cinderdesk user create --data-dir /data --username alice --role operator
+printf '%s\n' 'Strong-User-Pass-2026!' | \
+  docker compose -f deploy/docker-compose.yml exec -T cinderdesk \
+  cinderdesk user create --data-dir /data --username alice --role operator --password-stdin
 ```
 
 ---
@@ -250,7 +251,7 @@ mkdir -p ./data
 
 ## 最初の RustDesk クライアントを接続する
 
-CinderDesk が起動したら、Web コンソール（`https://rd.example.com`）の **セットアップガイド（Setup Guide）** ページを開いてください。お使いのサーバーの正確な設定値と、ワンクリックでコピーできる RustDesk 設定文字列が表示されます。
+CinderDesk が起動したら、Web コンソール（`https://rd.example.com`）の **セットアップガイド（Setup Guide）** ページを開いてください。各パラメーターにワンクリックコピーボタン付きで正確なサーバー設定値が表示されます。
 
 または、**RustDesk → 設定 → ネットワーク → ID/中継サーバー** に以下の 4 項目を手動入力してください：
 
@@ -327,6 +328,8 @@ CinderDesk の Web コンソール、ログインフロー、およびブラウ�
 | `CINDER_PUBLIC_WEB_URL` | *（未設定）* | Web コンソールの公開 `https://` ベース URL（**OIDC SSO コールバックおよび WebClient Origin 検証に必須**）。 |
 | `CINDER_RELAY_SERVERS` | `<public-host>:21117` | 許可するリレー `host:port` エンドポイントのカンマ区切りリスト。 |
 | `CINDER_ALWAYS_USE_RELAY` | `false` | すべての RustDesk ピア接続を強制的にリレーサーバー経由にします。 |
+| `CINDER_STUN_MODE` | `builtin` | `:21116/udp` 内蔵 RFC 5389 STUN モード：`builtin`（既定・外部送信なし）、`disabled`、`custom`。 |
+| `CINDER_ICE_SERVERS` | *（未設定）* | カンマ区切りのカスタム STUN/TURN URL（`CINDER_STUN_MODE=custom` 時に必須、`builtin` で TURN 追加可）。 |
 | `CINDER_TRUSTED_PROXIES` | `127.0.0.1,::1` | 最右非信頼 `X-Forwarded-For` および `X-Forwarded-Proto` の解釈で信頼するリバースプロキシの IP または CIDR（カンマ区切り）。 |
 | `CINDER_BIND_IP` | `0.0.0.0` | RustDesk ネイティブポート（`21115`/`21116`/`21117`）のバインドアドレス。 |
 | `CINDER_API_BIND_IP` | `127.0.0.1` | HTTP/WS API（`21114`）のバインドアドレス。 |

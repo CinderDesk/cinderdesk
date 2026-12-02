@@ -76,6 +76,7 @@ const IMAGE_QUALITY_OPTIONS: readonly { value: ImageQualityPreset; labelKey: Tra
   { value: "best", labelKey: "wc.qualityBest" },
 ];
 const FPS_OPTIONS: readonly CustomFpsPreset[] = [0, 30, 60];
+const ALL_VIDEO_CODECS: readonly VideoCodecKind[] = ["vp9", "h264", "av1", "vp8", "h265"];
 const CODEC_LABELS: Record<CodecPreference, string> = {
   auto: "Auto",
   vp9: "VP9",
@@ -207,7 +208,9 @@ export default function WebClientView({
   const [phase, setPhase] = useState<SessionPhase>(
     support.supported ? "connecting_signal" : "error",
   );
-  const [phaseDetail, setPhaseDetail] = useState(() => translate("wc.issuingTicket"));
+  const [phaseDetail, setPhaseDetail] = useState<
+    { kind: "key"; key: TranslationKey } | { kind: "text"; text: string }
+  >({ kind: "key", key: "wc.issuingTicket" });
   const [targetMeta, setTargetMeta] = useState<{
     hostname: string | null;
     platform: string | null;
@@ -261,6 +264,11 @@ export default function WebClientView({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const optionsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const clipboardPopoverRef = useRef<HTMLDivElement | null>(null);
+  const optionsToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const clipboardToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const moreOptionsBtnRef = useRef<HTMLButtonElement | null>(null);
   const pendingCompCommitRef = useRef("");
   const pendingCompTimerRef = useRef<number | null>(null);
   const lastCompEndAtRef = useRef(0);
@@ -457,6 +465,11 @@ export default function WebClientView({
     syncCursorTransform,
   ]);
 
+  const closePopovers = useCallback(() => {
+    setOptionsOpen(false);
+    setClipboardOpen(false);
+  }, []);
+
   // P1-18 / R2-P1-11: Automatically hand focus to hidden IME input when entering interactive
   // connected state, without stealing focus while the clipboard or options drawer is open.
   useEffect(() => {
@@ -464,6 +477,46 @@ export default function WebClientView({
       imeInputRef.current?.focus({ preventScroll: true });
     }
   }, [canWriteInput, clipboardOpen, optionsOpen]);
+
+  // R4-P1-07: When either floating popover is open, blur the hidden IME textarea so stray keys
+  // never leak to the remote host, dismiss on Escape regardless of focus location, and dismiss
+  // when clicking outside the open popover and its toolbar toggle buttons.
+  useEffect(() => {
+    if (!optionsOpen && !clipboardOpen) return;
+    imeInputRef.current?.blur();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setOptionsOpen(false);
+        setClipboardOpen(false);
+      }
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        optionsPopoverRef.current?.contains(target) ||
+        clipboardPopoverRef.current?.contains(target) ||
+        optionsToggleBtnRef.current?.contains(target) ||
+        clipboardToggleBtnRef.current?.contains(target) ||
+        moreOptionsBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setOptionsOpen(false);
+      setClipboardOpen(false);
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [optionsOpen, clipboardOpen]);
 
   // Clear pending IME deduplication & option feedback timers on unmount
   useEffect(() => {
@@ -542,7 +595,7 @@ export default function WebClientView({
 
     const startSession = async () => {
       setPhase("connecting_signal");
-      setPhaseDetail(translate("wc.authorizingSession"));
+      setPhaseDetail({ kind: "key", key: "wc.authorizingSession" });
       setPasswordError(null);
       setTerminalMessage(null);
       setPeerInfo(null);
@@ -567,6 +620,7 @@ export default function WebClientView({
       } catch (err) {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : "Failed to create Web Client session";
+        closePopovers();
         setPhase("error");
         setTerminalMessage(msg);
         return;
@@ -580,6 +634,7 @@ export default function WebClientView({
 
       const canvasEl = canvasRef.current;
       if (!canvasEl) {
+        closePopovers();
         setPhase("error");
         setTerminalMessage("Canvas surface unavailable");
         return;
@@ -591,6 +646,7 @@ export default function WebClientView({
           ? transferCanvas(canvasEl)
           : canvasEl.transferControlToOffscreen();
       } catch (err) {
+        closePopovers();
         setPhase("error");
         setTerminalMessage(
           err instanceof Error
@@ -606,6 +662,7 @@ export default function WebClientView({
       } catch (err) {
         if (cancelled || sessionGenRef.current !== myGen) return;
         inputCtrl.releaseAll({ sendToRemote: false });
+        closePopovers();
         setPhase("error");
         setTerminalMessage(
           extractErrorMessage(err, "Failed to start Web Client protocol worker"),
@@ -618,6 +675,7 @@ export default function WebClientView({
       worker.onerror = () => {
         if (cancelled || sessionGenRef.current !== myGen) return;
         inputCtrl.releaseAll({ sendToRemote: false });
+        closePopovers();
         setPhase("error");
         setTerminalMessage("Web Client protocol worker encountered an unexpected error");
       };
@@ -628,12 +686,13 @@ export default function WebClientView({
         switch (msg.type) {
           case "phase":
             setPhase(msg.phase);
-            if (msg.detail) setPhaseDetail(msg.detail);
+            if (msg.detail) setPhaseDetail({ kind: "text", text: msg.detail });
             if (msg.phase === "disconnected" || msg.phase === "error") {
               inputCtrl.releaseAll({ sendToRemote: false });
               setPasswordInput("");
               setBlockInput(false);
               setPrivacyMode(false);
+              closePopovers();
             }
             break;
           case "capabilities":
@@ -694,6 +753,12 @@ export default function WebClientView({
           case "permissions":
             if (!msg.permissions.keyboard && phaseRef.current === "connected") {
               inputCtrl.releaseAll({ sendToRemote: true });
+            }
+            if (msg.permissions.blockInput === false) {
+              setBlockInput(false);
+            }
+            if (msg.permissions.privacyMode === false) {
+              setPrivacyMode(false);
             }
             setPermissions(msg.permissions);
             break;
@@ -761,15 +826,21 @@ export default function WebClientView({
             break;
           case "error":
             inputCtrl.releaseAll({ sendToRemote: false });
+            closePopovers();
             setPhase("error");
             setTerminalMessage(msg.message);
             setPasswordInput("");
+            setBlockInput(false);
+            setPrivacyMode(false);
             break;
           case "disconnected":
             inputCtrl.releaseAll({ sendToRemote: false });
+            closePopovers();
             setPhase("disconnected");
             setTerminalMessage(msg.reason);
             setPasswordInput("");
+            setBlockInput(false);
+            setPrivacyMode(false);
             break;
           default:
             break;
@@ -779,6 +850,7 @@ export default function WebClientView({
       const startPayload: MainToWorkerMessage = {
         type: "start",
         params: {
+          sessionCorrelationId: issued.session_correlation_id,
           wsBaseUrl: resolveWsBaseUrl(),
           wsSignalPath: issued.ws_signal_path,
           wsRelayPath: issued.ws_relay_path,
@@ -816,6 +888,7 @@ export default function WebClientView({
         }
         activeWorker = null;
         inputCtrl.releaseAll({ sendToRemote: false });
+        closePopovers();
         setPhase("error");
         setTerminalMessage(
           extractErrorMessage(err, "Failed to initialize Web Client worker session"),
@@ -826,6 +899,7 @@ export default function WebClientView({
     void startSession().catch((err) => {
       if (cancelled || sessionGenRef.current !== myGen) return;
       inputCtrl.releaseAll({ sendToRemote: false });
+      closePopovers();
       setPhase("error");
       setTerminalMessage(
         extractErrorMessage(err, "Unexpected error starting Web Client session"),
@@ -859,6 +933,7 @@ export default function WebClientView({
     issueSession,
     transferCanvas,
     inputCtrl,
+    closePopovers,
     paintCursorBitmap,
     syncCursorTransform,
   ]);
@@ -1029,16 +1104,29 @@ export default function WebClientView({
   const handleResetOptions = useCallback(() => {
     const defaults = { ...DEFAULT_WEBCLIENT_PREFERENCES };
     setPrefs(defaults);
-    postRemoteOptionUpdate({
+    const resetPayload: Partial<WebClientRemoteOptions> = {
       imageQuality: defaults.imageQuality,
       customFps: defaults.customFps,
       preferCodec: defaults.preferCodec,
       showRemoteCursor: defaults.showRemoteCursor,
       clipboardSync: defaults.clipboardSync,
       lockAfterSessionEnd: defaults.lockAfterSessionEnd,
-    });
+    };
+    if (blockInput) {
+      setBlockInput(false);
+      if (phaseRef.current === "connected") {
+        resetPayload.blockInput = false;
+      }
+    }
+    if (privacyMode) {
+      setPrivacyMode(false);
+      if (phaseRef.current === "connected") {
+        resetPayload.privacyMode = false;
+      }
+    }
+    postRemoteOptionUpdate(resetPayload);
     showTransientOptionFeedback(translate("wc.feedbackReset"));
-  }, [postRemoteOptionUpdate, showTransientOptionFeedback]);
+  }, [blockInput, privacyMode, postRemoteOptionUpdate, showTransientOptionFeedback]);
 
   const handleSwitchDisplay = useCallback(
     (displayIndex: number) => {
@@ -1058,6 +1146,7 @@ export default function WebClientView({
         setPasswordError(translate("wc.passwordMissingErr"));
         return;
       }
+      closePopovers();
       setPasswordError(null);
       const pw = passwordInput;
       setPasswordInput("");
@@ -1067,10 +1156,11 @@ export default function WebClientView({
         manualApproval: false,
       });
     },
-    [passwordInput],
+    [passwordInput, closePopovers],
   );
 
   const handleRequestManualApproval = useCallback(() => {
+    closePopovers();
     setPasswordError(null);
     setPasswordInput("");
     workerRef.current?.postMessage({
@@ -1078,7 +1168,7 @@ export default function WebClientView({
       password: "",
       manualApproval: true,
     });
-  }, []);
+  }, [closePopovers]);
 
   const handleDisconnect = useCallback(() => {
     inputCtrl.releaseAll({ sendToRemote: false });
@@ -1203,6 +1293,13 @@ export default function WebClientView({
 
   const displayTitle =
     peerInfo?.hostname || targetMeta.hostname || peerId;
+  const resolvedPhaseDetail =
+    phaseDetail.kind === "key" ? t(phaseDetail.key) : phaseDetail.text;
+  const availableCodecs = supportedCodecs.length > 0 ? supportedCodecs : ALL_VIDEO_CODECS;
+  const effectivePreferCodec: CodecPreference =
+    prefs.preferCodec !== "auto" && availableCodecs.includes(prefs.preferCodec)
+      ? prefs.preferCodec
+      : "auto";
 
   return (
     <div
@@ -1332,6 +1429,7 @@ export default function WebClientView({
           </button>
 
           <button
+            ref={clipboardToggleBtnRef}
             type="button"
             onClick={() => {
               setClipboardOpen((v) => {
@@ -1352,6 +1450,7 @@ export default function WebClientView({
           </button>
 
           <button
+            ref={optionsToggleBtnRef}
             type="button"
             onClick={() => {
               setOptionsOpen((v) => {
@@ -1427,6 +1526,7 @@ export default function WebClientView({
         {/* Options Floating Popover (Input, Display, Host & Session Actions) */}
         {optionsOpen && (
           <div
+            ref={optionsPopoverRef}
             role="region"
             aria-label={t("wc.optionsRegion")}
             onKeyDown={(e) => {
@@ -1552,8 +1652,9 @@ export default function WebClientView({
                           key={opt.value}
                           type="button"
                           aria-pressed={prefs.imageQuality === opt.value}
+                          title={t(opt.labelKey)}
                           onClick={() => updatePref("imageQuality", opt.value)}
-                          className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                          className={`truncate rounded-md px-1.5 py-1 text-[11px] font-medium ${
                             prefs.imageQuality === opt.value
                               ? "bg-amber-500 text-neutral-950"
                               : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
@@ -1574,7 +1675,7 @@ export default function WebClientView({
                           type="button"
                           aria-pressed={prefs.customFps === fpsVal}
                           onClick={() => updatePref("customFps", fpsVal)}
-                          className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                          className={`truncate rounded-md px-1.5 py-1 text-[11px] font-medium ${
                             prefs.customFps === fpsVal
                               ? "bg-amber-500 text-neutral-950"
                               : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
@@ -1590,17 +1691,14 @@ export default function WebClientView({
                     <span className="font-medium text-neutral-300">{t("wc.preferredCodec")}</span>
                     <select
                       aria-label={t("wc.preferredCodec")}
-                      value={prefs.preferCodec}
+                      value={effectivePreferCodec}
                       onChange={(e) =>
                         updatePref("preferCodec", e.target.value as CodecPreference)
                       }
                       className="w-full rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-[11px] text-neutral-200 outline-none focus:border-amber-500"
                     >
                       <option value="auto">{t("common.auto")}</option>
-                      {(supportedCodecs.length > 0
-                        ? supportedCodecs
-                        : (["vp9", "h264", "av1", "vp8", "h265"] as const)
-                      ).map((codec) => (
+                      {availableCodecs.map((codec) => (
                         <option key={codec} value={codec}>
                           {CODEC_LABELS[codec]}
                         </option>
@@ -1766,6 +1864,7 @@ export default function WebClientView({
         {/* Clipboard Floating Popover (Manual Copy / Send Fallback) */}
         {clipboardOpen && (
           <div
+            ref={clipboardPopoverRef}
             role="region"
             aria-label={t("wc.clipboardRegion")}
             onKeyDown={(e) => {
@@ -2107,7 +2206,7 @@ export default function WebClientView({
               <h2 className="mt-3 text-base font-semibold text-white">
                 {t("wc.connectingTo", { target: displayTitle })}
               </h2>
-              <p className="mt-1.5 text-xs text-neutral-400">{phaseDetail}</p>
+              <p className="mt-1.5 text-xs text-neutral-400">{resolvedPhaseDetail}</p>
               <button
                 type="button"
                 onClick={onExit}
@@ -2183,6 +2282,7 @@ export default function WebClientView({
                   </span>
                   <span>·</span>
                   <button
+                    ref={moreOptionsBtnRef}
                     type="button"
                     onClick={() => {
                       setClipboardOpen(false);
@@ -2263,7 +2363,7 @@ export default function WebClientView({
                 </h2>
               </div>
               <p className="mt-2 text-xs text-neutral-300">
-                {terminalMessage || phaseDetail}
+                {terminalMessage || resolvedPhaseDetail}
               </p>
               <div className="mt-5 flex items-center justify-end gap-2">
                 <button

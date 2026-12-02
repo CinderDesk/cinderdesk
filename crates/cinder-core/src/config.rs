@@ -224,6 +224,9 @@ impl fmt::Display for StunMode {
 
 /// Validates and normalizes a single STUN/TURN URL (e.g. `stun:rd.example.com:21116`,
 /// `stun://rd.example.com:21116`, `turn:user:pass@turn.example.com:3478`).
+///
+/// All validation error messages redact embedded `user:pass@` credentials so TURN secrets are
+/// never leaked to startup logs (R4-P2-01).
 pub fn validate_ice_server_url(raw: &str) -> Result<String, crate::CoreError> {
     const MAX_ICE_URL_LEN: usize = 512;
     let trimmed = raw.trim();
@@ -242,10 +245,16 @@ pub fn validate_ice_server_url(raw: &str) -> Result<String, crate::CoreError> {
             "ICE/STUN server URL must not contain whitespace or control characters".to_owned(),
         ));
     }
+    let safe_display = redact_ice_server_url(trimmed);
+    if trimmed.contains('#') {
+        return Err(crate::CoreError::Validation(format!(
+            "ICE/STUN server URL '{safe_display}' must not contain a fragment"
+        )));
+    }
 
     let Some((scheme_raw, rest_raw)) = trimmed.split_once(':') else {
         return Err(crate::CoreError::Validation(format!(
-            "ICE/STUN server URL '{trimmed}' must start with stun:, stuns:, turn:, or turns:"
+            "ICE/STUN server URL '{safe_display}' must start with stun:, stuns:, turn:, or turns:"
         )));
     };
     let scheme = scheme_raw.to_ascii_lowercase();
@@ -257,23 +266,25 @@ pub fn validate_ice_server_url(raw: &str) -> Result<String, crate::CoreError> {
     let rest = rest_raw.strip_prefix("//").unwrap_or(rest_raw);
     if rest.is_empty() {
         return Err(crate::CoreError::Validation(format!(
-            "ICE/STUN server URL '{trimmed}' is missing a host"
+            "ICE/STUN server URL '{safe_display}' is missing a host"
         )));
     }
 
     // Validate authority/host portion using `url::Url` via a temporary `http://` prefix.
     let host_check_part = rest.split('?').next().unwrap_or(rest);
     let parsed = url::Url::parse(&format!("http://{host_check_part}")).map_err(|err| {
-        crate::CoreError::Validation(format!("invalid ICE/STUN server URL '{trimmed}': {err}"))
+        crate::CoreError::Validation(format!(
+            "invalid ICE/STUN server URL '{safe_display}': {err}"
+        ))
     })?;
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(crate::CoreError::Validation(format!(
-            "ICE/STUN server URL '{trimmed}' is missing a valid host"
+            "ICE/STUN server URL '{safe_display}' is missing a valid host"
         )));
     }
     if parsed.path() != "/" && !parsed.path().is_empty() {
         return Err(crate::CoreError::Validation(format!(
-            "ICE/STUN server URL '{trimmed}' must not contain a path"
+            "ICE/STUN server URL '{safe_display}' must not contain a path"
         )));
     }
 
@@ -281,17 +292,27 @@ pub fn validate_ice_server_url(raw: &str) -> Result<String, crate::CoreError> {
 }
 
 /// Strips any embedded `user:pass@` credentials from an ICE/TURN URL before surfacing it in
-/// read-only setup metadata or startup logs.
+/// read-only setup metadata, validation errors, or startup logs (R4-P2-01).
 #[must_use]
 pub fn redact_ice_server_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once(':') else {
-        return url.to_owned();
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let Some((scheme, rest)) = without_fragment.split_once(':') else {
+        return without_fragment
+            .rsplit_once('@')
+            .map_or_else(|| without_fragment.to_owned(), |(_, host)| host.to_owned());
     };
     let clean_rest = rest.strip_prefix("//").unwrap_or(rest);
-    if let Some((_, host_part)) = clean_rest.rsplit_once('@') {
-        format!("{scheme}:{host_part}")
-    } else {
-        format!("{scheme}:{clean_rest}")
+    let (authority_and_path, query_suffix) = match clean_rest.split_once('?') {
+        Some((before_q, q)) => (before_q, Some(q)),
+        None => (clean_rest, None),
+    };
+    let safe_authority = match authority_and_path.rsplit_once('@') {
+        Some((_, host_part)) => host_part,
+        None => authority_and_path,
+    };
+    match query_suffix {
+        Some(q) => format!("{scheme}:{safe_authority}?{q}"),
+        None => format!("{scheme}:{safe_authority}"),
     }
 }
 
@@ -663,6 +684,26 @@ mod stun_config_tests {
         assert_eq!(
             redact_ice_server_url("turn:alice:s3cr3t@turn.example.com:3478?transport=tcp"),
             "turn:turn.example.com:3478?transport=tcp"
+        );
+        // R4-P2-01: Query `@` must not bypass authority redaction; `#fragment` must be rejected
+        // and error messages must never leak TURN credentials.
+        assert_eq!(
+            redact_ice_server_url("turn:alice:s3cr3t@turn.example.com:3478?tag=ops@corp"),
+            "turn:turn.example.com:3478?tag=ops@corp"
+        );
+        let frag_err = validate_ice_server_url("turn:alice:s3cr3t@turn.example.com:3478#frag")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !frag_err.contains("s3cr3t"),
+            "error leaked secret: {frag_err}"
+        );
+        let path_err = validate_ice_server_url("turn:alice:s3cr3t@turn.example.com:3478/badpath")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !path_err.contains("s3cr3t"),
+            "error leaked secret: {path_err}"
         );
         assert!(validate_ice_server_url("https://example.com").is_err());
         assert!(validate_ice_server_url("stun:rd.example.com/badpath").is_err());

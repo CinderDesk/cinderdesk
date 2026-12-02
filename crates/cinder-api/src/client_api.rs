@@ -1926,11 +1926,17 @@ async fn audit_conn(
         )));
     }
 
-    let inferred_mode = state.hub.infer_recent_transport_mode(
-        &target_peer_id,
-        source_ip.as_deref(),
-        source_peer_id.as_deref(),
-    );
+    // R4-P1-04: Official RustDesk `action="close"` reports carry no `ip`/`peer`; transport
+    // negotiation only happens at connection open, so never infer transport on `close`.
+    let inferred_mode = if action.as_deref() == Some("close") {
+        None
+    } else {
+        state.hub.infer_recent_transport_mode(
+            &target_peer_id,
+            source_ip.as_deref(),
+            source_peer_id.as_deref(),
+        )
+    };
 
     state
         .store

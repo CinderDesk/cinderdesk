@@ -1,5 +1,6 @@
 import nacl from "tweetnacl";
 import { describe, expect, it, vi } from "vitest";
+import { deriveWebClientSessionId } from "../../src/lib/webclientSessionId";
 import {
   KX_VERSION_LATEST,
   StreamCipher,
@@ -24,6 +25,7 @@ import {
   MOUSE_TYPE_UP,
   makeMouseMask,
   mapClientPointToDisplay,
+  mapDomKey,
 } from "../../src/webclient/input";
 import {
   BlockInputState,
@@ -1885,8 +1887,10 @@ describe("P3-3 Signaling, WebCodecs Decoder, Session Engine & Input Controller",
       },
     });
 
+    const testCorrelationId = "01950000-0000-7000-8000-000000000042";
     await engine.start(
       {
+        sessionCorrelationId: testCorrelationId,
         wsBaseUrl: "wss://desk.example.com",
         wsSignalPath: "/ws/id",
         wsRelayPath: "/ws/relay",
@@ -1919,16 +1923,18 @@ describe("P3-3 Signaling, WebCodecs Decoder, Session Engine & Input Controller",
       supportedCodecs: ["vp9", "h264"],
     });
 
-    // Submit password -> inspect decoded LoginRequest.option
+    // Submit password -> inspect decoded LoginRequest.option & deterministic sessionId (R4-P1-03 / R4-P1-06)
     engine.submitPassword("secret", false);
     const loginMsg = hostReceivedMsgs.find((m) => m.type === "login_request");
     expect(loginMsg?.type).toBe("login_request");
     if (loginMsg?.type === "login_request") {
+      expect(loginMsg.value.sessionId).toBe(BigInt(deriveWebClientSessionId(testCorrelationId)));
       expect(loginMsg.value.option).toMatchObject({
         imageQuality: ImageQuality.Best,
         customFps: 60,
         showRemoteCursor: BoolOption.No,
-        disableClipboard: BoolOption.Yes,
+        // R4-P1-06: Host clipboard channel stays enabled even when browser auto-sync is unchecked
+        disableClipboard: BoolOption.No,
         lockAfterSessionEnd: BoolOption.Yes,
       });
       expect(loginMsg.value.option?.supportedDecoding?.prefer).toBe(PreferCodec.H264);
@@ -1961,6 +1967,11 @@ describe("P3-3 Signaling, WebCodecs Decoder, Session Engine & Input Controller",
         }),
       ),
     );
+
+    // Live option update: toggling clipboardSync OFF must NOT send disableClipboard=Yes (R4-P1-06)
+    hostReceivedMsgs.length = 0;
+    engine.updateOptions({ clipboardSync: false });
+    expect(hostReceivedMsgs).toHaveLength(0);
 
     // Live option update: change ONLY imageQuality -> minimal Misc::Option delta!
     hostReceivedMsgs.length = 0;
@@ -2035,5 +2046,138 @@ describe("P3-3 Signaling, WebCodecs Decoder, Session Engine & Input Controller",
     });
 
     engine.disconnect();
+  });
+
+  it("R4-P1-07: maps macOS Cmd+Option+<Key> non-ASCII symbols and Dead keys via physical ev.code", () => {
+    expect(
+      mapDomKey({ key: "¬", code: "KeyL", metaKey: true, altKey: true }),
+    ).toEqual({ kind: "chr", charCode: "l".charCodeAt(0) });
+    expect(
+      mapDomKey({ key: "Dead", code: "KeyI", metaKey: true, altKey: true }),
+    ).toEqual({ kind: "chr", charCode: "i".charCodeAt(0) });
+    expect(
+      mapDomKey({ key: "™", code: "Digit2", metaKey: true, altKey: true }),
+    ).toEqual({ kind: "chr", charCode: "2".charCodeAt(0) });
+    expect(
+      mapDomKey({ key: "“", code: "BracketLeft", metaKey: true, altKey: true }),
+    ).toEqual({ kind: "chr", charCode: "[".charCodeAt(0) });
+
+    // With Swap Ctrl/Cmd enabled, macOS Cmd+Option+L and Cmd+Option+I send Ctrl+Alt+l / Ctrl+Alt+i
+    const keyEvents: KeyEventMsg[] = [];
+    const ctrl = new InputSessionController(
+      {
+        sendMouse: () => {},
+        sendKey: (ev) => keyEvents.push(ev),
+      },
+      { swapCtrlMeta: true },
+    );
+
+    ctrl.handleKeyDown({ key: "Meta", code: "MetaLeft", metaKey: true });
+    ctrl.handleKeyDown({ key: "Alt", code: "AltLeft", metaKey: true, altKey: true });
+    ctrl.handleKeyDown({ key: "¬", code: "KeyL", metaKey: true, altKey: true });
+    ctrl.handleKeyDown({ key: "Dead", code: "KeyI", metaKey: true, altKey: true });
+    ctrl.handleKeyUp({ key: "Alt", code: "AltLeft", metaKey: true, altKey: false });
+    ctrl.handleKeyUp({ key: "Meta", code: "MetaLeft", metaKey: false, altKey: false });
+
+    expect(keyEvents).toEqual([
+      { down: true, controlKey: ControlKey.Control, modifiers: undefined, mode: KeyboardMode.Legacy },
+      { down: true, controlKey: ControlKey.Alt, modifiers: undefined, mode: KeyboardMode.Legacy },
+      {
+        down: true,
+        chr: "l".charCodeAt(0),
+        modifiers: [ControlKey.Control, ControlKey.Alt],
+        mode: KeyboardMode.Legacy,
+      },
+      { down: false, chr: "l".charCodeAt(0), mode: KeyboardMode.Legacy },
+      {
+        down: true,
+        chr: "i".charCodeAt(0),
+        modifiers: [ControlKey.Control, ControlKey.Alt],
+        mode: KeyboardMode.Legacy,
+      },
+      { down: false, chr: "i".charCodeAt(0), mode: KeyboardMode.Legacy },
+      { down: false, controlKey: ControlKey.Alt, modifiers: undefined, mode: KeyboardMode.Legacy },
+      { down: false, controlKey: ControlKey.Control, modifiers: undefined, mode: KeyboardMode.Legacy },
+    ]);
+    expect(keyEvents.some((e) => e.seq !== undefined)).toBe(false);
+    expect(ctrl.hasPressedState()).toBe(false);
+  });
+
+  it("R4-P2-02: drops cross-codec delta frames without throwing and recovers on new-codec keyframe", () => {
+    let now = 20_000;
+    let refreshCalls = 0;
+    const decodeErrors: Error[] = [];
+    const decoders: { codec: string; decodedTypes: string[] }[] = [];
+
+    const renderer = new WebCodecsRenderer({
+      canvas: { width: 0, height: 0, getContext: () => ({ drawImage: vi.fn() }) },
+      onRequestRefreshVideo: () => {
+        refreshCalls += 1;
+      },
+      onError: (err) => decodeErrors.push(err),
+      onFatalError: (err) => decodeErrors.push(err),
+      nowMs: () => now,
+      createChunk: (init) => init as unknown as EncodedVideoChunk,
+      createDecoder: () => {
+        const rec = { codec: "", decodedTypes: [] as string[] };
+        decoders.push(rec);
+        return {
+          state: "unconfigured",
+          decodeQueueSize: 0,
+          configure(cfg) {
+            rec.codec = cfg.codec;
+            (this as { state: string }).state = "configured";
+          },
+          decode(chunk) {
+            const c = chunk as unknown as { type: string; data: Uint8Array };
+            // Simulate WebCodecs throwing if H.264 Annex-B data is fed to a VP9 decoder
+            if (rec.codec.startsWith("vp09") && c.data[0] === 0 && c.data[1] === 0) {
+              throw new Error("Cross-codec bitstream fed to VP9 decoder!");
+            }
+            rec.decodedTypes.push(c.type);
+          },
+          close() {
+            (this as { state: string }).state = "closed";
+          },
+        };
+      },
+    });
+
+    // 1. Configure VP9 decoder via keyframe
+    renderer.decodeVideoFrame({
+      codec: "vp9",
+      display: 0,
+      frames: [{ data: new Uint8Array([0x82, 0x49, 0x83, 0x42]), key: true, pts: 10n }],
+    });
+    expect(decoders).toHaveLength(1);
+    expect(decoders[0]!.decodedTypes).toEqual(["key"]);
+    expect(renderer.isAwaitingKeyframe()).toBe(false);
+
+    // 2. Cross-codec H.264 delta arrives before keyframe -> MUST drop safely & request RefreshVideo!
+    renderer.decodeVideoFrame({
+      codec: "h264",
+      display: 0,
+      frames: [{ data: new Uint8Array([0, 0, 0, 1, 0x41, 0x9a]), key: false, pts: 26n }],
+    });
+    expect(decodeErrors).toHaveLength(0);
+    expect(decoders[0]!.decodedTypes).toEqual(["key"]);
+    expect(renderer.isAwaitingKeyframe()).toBe(true);
+    expect(refreshCalls).toBe(1);
+
+    // 3. Fresh H.264 keyframe reconfigures cleanly to avc1.* and decodes
+    now += 100;
+    renderer.decodeVideoFrame({
+      codec: "h264",
+      display: 0,
+      frames: [
+        { data: new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28]), key: true, pts: 42n },
+      ],
+    });
+    expect(decoders).toHaveLength(2);
+    expect(decoders[1]!.codec).toBe("avc1.640028");
+    expect(decoders[1]!.decodedTypes).toEqual(["key"]);
+    expect(renderer.isAwaitingKeyframe()).toBe(false);
+    expect(renderer.sampleTelemetryAndResetFps().droppedDeltaFrames).toBe(1);
+    renderer.close();
   });
 });

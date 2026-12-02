@@ -17,6 +17,7 @@ export type SessionPhase =
   | "error";
 
 export interface WebClientBootstrapParams {
+  sessionCorrelationId?: string;
   wsBaseUrl: string;
   wsSignalPath: string;
   wsRelayPath: string;

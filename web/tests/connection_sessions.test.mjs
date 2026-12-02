@@ -12,8 +12,7 @@ const WEB_DIR = path.resolve(__dirname, "..");
 // (zero extra dependencies, consistent with existing web unit tests).
 const ts = await import("typescript");
 
-function loadConnectionSessionsModule() {
-  const srcPath = path.join(WEB_DIR, "src", "lib", "connectionSessions.ts");
+function loadTsModule(srcPath, extraRequire = {}) {
   const source = fs.readFileSync(srcPath, "utf8");
   const transpiled = ts.default.transpileModule(source, {
     compilerOptions: {
@@ -25,6 +24,12 @@ function loadConnectionSessionsModule() {
   const sandbox = {
     module: mod,
     exports: mod.exports,
+    require: (specifier) => {
+      if (Object.prototype.hasOwnProperty.call(extraRequire, specifier)) {
+        return extraRequire[specifier];
+      }
+      throw new Error(`Unexpected require in test sandbox: ${specifier}`);
+    },
     Date,
     Math,
     Map,
@@ -33,13 +38,21 @@ function loadConnectionSessionsModule() {
     String,
     Array,
     Object,
+    Boolean,
   };
   vm.runInNewContext(transpiled.outputText, sandbox, { filename: srcPath });
   return mod.exports;
 }
 
-const { aggregateConnAuditsToSessions, computeSessionStats } =
-  loadConnectionSessionsModule();
+const webclientSessionIdMod = loadTsModule(
+  path.join(WEB_DIR, "src", "lib", "webclientSessionId.ts"),
+);
+const { deriveWebClientSessionId } = webclientSessionIdMod;
+
+const { aggregateConnAuditsToSessions, computeSessionStats } = loadTsModule(
+  path.join(WEB_DIR, "src", "lib", "connectionSessions.ts"),
+  { "./webclientSessionId": webclientSessionIdMod },
+);
 
 test("merges client_report lifecycle rows and folds sub-1KB race-probe relays into 1 WebRTC session", () => {
   const raw = [
@@ -1107,4 +1120,508 @@ test("WebClient host client_report (cinderdesk-web + pre-auth) merges with serve
   assert.equal(stats.relayCount, 2);
   assert.equal(stats.unknownCount, 0);
   assert.equal(stats.totalRelayBytes, 42_475 + 7_153_524 + 356 + 483);
+});
+
+test("R4-P1-03: deterministic deriveWebClientSessionId merges concurrent same-NAT WebClient sessions 1:1 regardless of order", () => {
+  const corrAlice = "01950000-0000-7000-8000-00000000aaaa";
+  const corrBob = "01950000-0000-7000-8000-00000000bbbb";
+  const sidAlice = String(deriveWebClientSessionId(corrAlice));
+  const sidBob = String(deriveWebClientSessionId(corrBob));
+  assert.notEqual(sidAlice, sidBob);
+
+  const raw = [
+    {
+      id: "wc-srv-alice",
+      conn_id: null,
+      session_id: "relay-alice",
+      source: "server_relay",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "198.51.100.77",
+      target_peer_id: "185669937",
+      actor_user_id: "u-alice",
+      actor_display: "alice",
+      webclient_correlation_id: corrAlice,
+      relay_mode: "relay",
+      bytes_tx: 11_000,
+      bytes_rx: 220_000,
+      opened_at: "2026-12-02T01:00:00.000Z",
+      closed_at: "2026-12-02T01:05:00.000Z",
+      duration_ms: 300_000,
+    },
+    {
+      id: "wc-srv-bob",
+      conn_id: null,
+      session_id: "relay-bob",
+      source: "server_relay",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "198.51.100.77",
+      target_peer_id: "185669937",
+      actor_user_id: "u-bob",
+      actor_display: "bob",
+      webclient_correlation_id: corrBob,
+      relay_mode: "relay",
+      bytes_tx: 33_000,
+      bytes_rx: 440_000,
+      opened_at: "2026-12-02T01:00:01.000Z",
+      closed_at: "2026-12-02T01:05:02.000Z",
+      duration_ms: 301_000,
+    },
+    {
+      id: "wc-host-alice-auth",
+      conn_id: "2001",
+      session_id: sidAlice,
+      source: "client_report",
+      conn_type: 0,
+      action: null,
+      source_peer_id: "cinderdesk-web",
+      source_name: "Alice Browser",
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: null,
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T01:00:04.000Z",
+      closed_at: "2026-12-02T01:05:00.200Z",
+      duration_ms: 296_200,
+    },
+    {
+      id: "wc-host-bob-auth",
+      conn_id: "2002",
+      session_id: sidBob,
+      source: "client_report",
+      conn_type: 0,
+      action: null,
+      source_peer_id: "cinderdesk-web",
+      source_name: "Bob Browser",
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: null,
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T01:00:05.000Z",
+      closed_at: "2026-12-02T01:05:02.100Z",
+      duration_ms: 297_100,
+    },
+  ];
+
+  const outFwd = aggregateConnAuditsToSessions(raw);
+  const outRev = aggregateConnAuditsToSessions([...raw].reverse());
+  assert.equal(outFwd.length, 2);
+  assert.equal(outRev.length, 2);
+
+  const alice = outFwd.find((s) => s.connId === "2001");
+  const bob = outFwd.find((s) => s.connId === "2002");
+  assert.equal(alice?.actorDisplay, "alice");
+  assert.equal(alice?.webclientCorrelationId, corrAlice);
+  assert.equal(alice?.bytesTx, 11_000);
+  assert.equal(alice?.bytesRx, 220_000);
+  assert.equal(alice?.recordOrigin, "webclient_session");
+  assert.equal(alice?.transportMode, "relay");
+
+  assert.equal(bob?.actorDisplay, "bob");
+  assert.equal(bob?.webclientCorrelationId, corrBob);
+  assert.equal(bob?.bytesTx, 33_000);
+  assert.equal(bob?.bytesRx, 440_000);
+  assert.equal(bob?.recordOrigin, "webclient_session");
+  assert.equal(bob?.transportMode, "relay");
+
+  const stats = computeSessionStats(outFwd);
+  assert.equal(stats.total, 2);
+  assert.equal(stats.webclientCount, 2);
+  assert.equal(stats.relayCount, 2);
+});
+
+test("R4-P1-03: closed WebClient server_relay NEVER merges into an active WebClient session (no actor hijack)", () => {
+  const raw = [
+    // Alice is actively controlling host H (no server_relay flushed yet; closed_at is null)
+    {
+      id: "wc-alice-new",
+      conn_id: "3001",
+      session_id: "0",
+      source: "client_report",
+      conn_type: null,
+      action: "new",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "198.51.100.77",
+      target_peer_id: "185669937",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T02:00:00.000Z",
+      closed_at: null,
+      duration_ms: null,
+    },
+    {
+      id: "wc-alice-auth",
+      conn_id: "3001",
+      session_id: "999111222333",
+      source: "client_report",
+      conn_type: 0,
+      action: null,
+      source_peer_id: "cinderdesk-web",
+      source_name: "Alice Browser",
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T02:00:03.000Z",
+      closed_at: null,
+      duration_ms: null,
+    },
+    // Bob behind the same NAT opens WebClient to host H and cancels after 12s -> closed server_relay
+    {
+      id: "wc-bob-cancel-srv",
+      conn_id: null,
+      session_id: "relay-bob-cancel",
+      source: "server_relay",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "198.51.100.77",
+      target_peer_id: "185669937",
+      actor_user_id: "u-bob",
+      actor_display: "bob",
+      webclient_correlation_id: "01950000-0000-7000-8000-00000000c0de",
+      relay_mode: "relay",
+      bytes_tx: 400,
+      bytes_rx: 500,
+      opened_at: "2026-12-02T02:00:02.000Z",
+      closed_at: "2026-12-02T02:00:14.000Z",
+      duration_ms: 12_000,
+    },
+  ];
+
+  const sessions = aggregateConnAuditsToSessions(raw);
+  assert.equal(sessions.length, 2, "Closed Bob relay must stay separate from active Alice session");
+
+  const aliceActive = sessions.find((s) => s.connId === "3001");
+  const bobCancelled = sessions.find((s) => s.id === "wc-bob-cancel-srv");
+
+  assert.equal(aliceActive?.status, "active", "Active session must NOT be marked closed by Bob's relay");
+  assert.equal(aliceActive?.closedAt, null);
+  assert.notEqual(aliceActive?.actorDisplay, "bob", "Active session actor must NOT be hijacked to bob");
+  assert.equal(aliceActive?.actorDisplay, "Anonymous", "Unverified host report must not trust client-supplied sourceName");
+  assert.equal(aliceActive?.recordOrigin, "client_session");
+  assert.equal(aliceActive?.unverifiedWebClientReport, true);
+
+  assert.equal(bobCancelled?.status, "closed");
+  assert.equal(bobCancelled?.actorDisplay, "bob");
+  assert.equal(bobCancelled?.recordOrigin, "webclient_session");
+
+  // Stats count only the verified server_relay WebClient session, no 2x double-count
+  const stats = computeSessionStats(sessions);
+  assert.equal(stats.total, 1);
+  assert.equal(stats.webclientCount, 1);
+  assert.equal(stats.relayCount, 1);
+});
+
+test("R4-P1-03: bare cinderdesk-web client_report without server_relay does not spoof actor or double-count webclientCount", () => {
+  const raw = [
+    // Forged POST /api/audit/conn claiming peer=["cinderdesk-web", "admin"] without server_relay proof
+    {
+      id: "forged-wc-report",
+      conn_id: "4001",
+      session_id: "1234567890123",
+      source: "client_report",
+      conn_type: 0,
+      action: "close",
+      source_peer_id: "cinderdesk-web",
+      source_name: "admin",
+      source_ip: "203.0.113.99",
+      target_peer_id: "185669937",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T03:00:00.000Z",
+      closed_at: "2026-12-02T03:05:00.000Z",
+      duration_ms: 300_000,
+    },
+    // Unmatched genuine server_relay WebClient row (e.g. from another page)
+    {
+      id: "genuine-wc-srv",
+      conn_id: null,
+      session_id: "relay-genuine-1",
+      source: "server_relay",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "198.51.100.55",
+      target_peer_id: "185669937",
+      actor_user_id: "u-ops",
+      actor_display: "ops",
+      webclient_correlation_id: "01950000-0000-7000-8000-00000000f00d",
+      relay_mode: "relay",
+      bytes_tx: 5_000,
+      bytes_rx: 50_000,
+      opened_at: "2026-12-02T03:10:00.000Z",
+      closed_at: "2026-12-02T03:12:00.000Z",
+      duration_ms: 120_000,
+    },
+  ];
+
+  const sessions = aggregateConnAuditsToSessions(raw);
+  assert.equal(sessions.length, 2, "Bare client_report remains visible in table alongside server_relay");
+
+  const forged = sessions.find((s) => s.id === "forged-wc-report");
+  assert.equal(forged?.recordOrigin, "client_session");
+  assert.equal(forged?.unverifiedWebClientReport, true);
+  assert.equal(forged?.actorDisplay, "Anonymous", "Forged source_name='admin' must not be trusted");
+  assert.equal(forged?.transportMode, "unknown", "Unverified bare report must not claim relay or direct");
+  assert.equal(forged?.observedSignaling, null);
+
+  const stats = computeSessionStats(sessions);
+  assert.equal(stats.total, 1, "Unverified bare cinderdesk-web report must not double-count total");
+  assert.equal(stats.webclientCount, 1, "Only verified server_relay counts in webclientCount");
+  assert.equal(stats.relayCount, 1);
+  assert.equal(stats.totalDurationMs, 120_000);
+});
+
+test("R4-P1-03: fallback heuristics enforce non-empty equal sourceIp and bidirectional uniqueness without double-counting", () => {
+  // Two legacy concurrent WebClient relays on the same NAT/host where rel1 matches [sess1] and rel2 matches [sess1, sess2].
+  // Bidirectional uniqueness must refuse greedy stealing regardless of input order, and stats must not double-count.
+  const rel1 = {
+    id: "leg-rel-1",
+    conn_id: null,
+    session_id: "leg-relay-1",
+    source: "server_relay",
+    conn_type: null,
+    action: "close",
+    source_peer_id: null,
+    source_name: null,
+    source_ip: "198.51.100.77",
+    target_peer_id: "185669937",
+    actor_user_id: "u-a",
+    actor_display: "alice",
+    webclient_correlation_id: "01950000-0000-7000-8000-000000001111",
+    relay_mode: "relay",
+    bytes_tx: 2_000,
+    bytes_rx: 20_000,
+    opened_at: "2026-12-02T03:30:00.000Z",
+    closed_at: "2026-12-02T03:31:00.000Z",
+    duration_ms: 60_000,
+  };
+  const rel2 = {
+    id: "leg-rel-2",
+    conn_id: null,
+    session_id: "leg-relay-2",
+    source: "server_relay",
+    conn_type: null,
+    action: "close",
+    source_peer_id: null,
+    source_name: null,
+    source_ip: "198.51.100.77",
+    target_peer_id: "185669937",
+    actor_user_id: "u-b",
+    actor_display: "bob",
+    webclient_correlation_id: "01950000-0000-7000-8000-000000002222",
+    relay_mode: "relay",
+    bytes_tx: 3_000,
+    bytes_rx: 30_000,
+    opened_at: "2026-12-02T03:30:05.000Z",
+    closed_at: "2026-12-02T03:31:10.000Z",
+    duration_ms: 65_000,
+  };
+  // sess1 aligns with BOTH rel1 and rel2
+  const sess1 = {
+    id: "leg-host-1",
+    conn_id: "4101",
+    session_id: "7770001",
+    source: "client_report",
+    conn_type: 0,
+    action: "close",
+    source_peer_id: "cinderdesk-web",
+    source_name: "Legacy A",
+    source_ip: "198.51.100.77",
+    target_peer_id: "185669937",
+    actor_user_id: null,
+    actor_display: "Anonymous",
+    relay_mode: "unknown",
+    bytes_tx: null,
+    bytes_rx: null,
+    opened_at: "2026-12-02T03:30:06.000Z",
+    closed_at: "2026-12-02T03:31:05.000Z",
+    duration_ms: 59_000,
+  };
+  // sess2 aligns only with rel2 (closed 20s after rel1, 10s after rel2)
+  const sess2 = {
+    id: "leg-host-2",
+    conn_id: "4102",
+    session_id: "7770002",
+    source: "client_report",
+    conn_type: 0,
+    action: "close",
+    source_peer_id: "cinderdesk-web",
+    source_name: "Legacy B",
+    source_ip: "198.51.100.77",
+    target_peer_id: "185669937",
+    actor_user_id: null,
+    actor_display: "Anonymous",
+    relay_mode: "unknown",
+    bytes_tx: null,
+    bytes_rx: null,
+    opened_at: "2026-12-02T03:30:10.000Z",
+    closed_at: "2026-12-02T03:31:20.000Z",
+    duration_ms: 70_000,
+  };
+  // Also verify missing source_ip on a host report blocks fallback merge
+  const relNoIp = {
+    ...rel1,
+    id: "leg-rel-noip",
+    session_id: "leg-relay-noip",
+    webclient_correlation_id: "01950000-0000-7000-8000-000000003333",
+    opened_at: "2026-12-02T03:40:00.000Z",
+    closed_at: "2026-12-02T03:41:00.000Z",
+  };
+  const sessNoIp = {
+    ...sess1,
+    id: "leg-host-noip",
+    conn_id: "4103",
+    session_id: "7770003",
+    source_ip: null,
+    opened_at: "2026-12-02T03:40:01.000Z",
+    closed_at: "2026-12-02T03:41:00.000Z",
+  };
+
+  const outFwd = aggregateConnAuditsToSessions([rel1, rel2, sess1, sess2, relNoIp, sessNoIp]);
+  const outRev = aggregateConnAuditsToSessions([sessNoIp, relNoIp, sess2, sess1, rel2, rel1]);
+  assert.equal(outFwd.length, 6, "Ambiguous and missing-IP fallbacks must not merge");
+  assert.deepEqual(
+    outFwd.map((s) => s.id),
+    outRev.map((s) => s.id),
+    "Fallback attribution must be 100% permutation-invariant",
+  );
+
+  const stats = computeSessionStats(outFwd);
+  assert.equal(stats.total, 3, "Only the 3 verified server_relay WebClient sessions count (no 2x double-count)");
+  assert.equal(stats.webclientCount, 3);
+  assert.equal(stats.relayCount, 3);
+});
+
+test("R4-P1-04: active session with observed_webrtc stays unknown until closedAt is set, and native relay matches across password-entry delay", () => {
+  const activeRow = {
+    id: "c-active-obs",
+    conn_id: "5001",
+    session_id: "sess-active-webrtc-or-relay",
+    source: "client_report",
+    conn_type: 0,
+    action: null,
+    source_peer_id: "271429826",
+    source_name: "nie",
+    source_ip: "203.0.113.85",
+    target_peer_id: "185669937",
+    actor_display: "admin",
+    relay_mode: "unknown",
+    observed_signaling: "observed_webrtc",
+    bytes_tx: null,
+    bytes_rx: null,
+    opened_at: "2026-12-02T04:00:00.000Z",
+    closed_at: null,
+    duration_ms: null,
+  };
+
+  // While active (closed_at == null), must stay unknown with observedSignaling preserved
+  const activeSessions = aggregateConnAuditsToSessions([activeRow]);
+  assert.equal(activeSessions.length, 1);
+  assert.equal(activeSessions[0].status, "active");
+  assert.equal(activeSessions[0].transportMode, "unknown");
+  assert.equal(activeSessions[0].observedSignaling, "webrtc");
+
+  const activeStats = computeSessionStats(activeSessions);
+  assert.equal(activeStats.unknownCount, 1);
+  assert.equal(activeStats.observedSignalingCount, 1);
+  assert.equal(activeStats.webrtcCount, 0);
+  assert.equal(activeStats.directRatePct, null);
+
+  // Once closed without a substantive relay, it promotes to webrtc direct
+  const closedRow = {
+    ...activeRow,
+    closed_at: "2026-12-02T04:05:00.000Z",
+    duration_ms: 300_000,
+  };
+  const closedDirect = aggregateConnAuditsToSessions([closedRow]);
+  assert.equal(closedDirect[0].status, "closed");
+  assert.equal(closedDirect[0].transportMode, "webrtc");
+  assert.equal(closedDirect[0].observedSignaling, "webrtc");
+
+  // Native substantive server_relay with 25s password-entry delay (and missing pre-auth `new` row)
+  const delayedAuthClose = {
+    id: "c-delayed-relay-auth",
+    conn_id: "5002",
+    session_id: "sess-delayed-relay",
+    source: "client_report",
+    conn_type: 0,
+    action: "close",
+    source_peer_id: "271429826",
+    source_name: "nie",
+    source_ip: null,
+    target_peer_id: "185669937",
+    actor_display: "admin",
+    relay_mode: "unknown",
+    observed_signaling: "observed_webrtc",
+    bytes_tx: null,
+    bytes_rx: null,
+    opened_at: "2026-12-02T04:10:25.000Z",
+    closed_at: "2026-12-02T04:15:00.500Z",
+    duration_ms: 275_500,
+  };
+  const nativeRelay = {
+    id: "rel-delayed-native",
+    conn_id: null,
+    session_id: "relay-uuid-delayed",
+    source: "server_relay",
+    conn_type: null,
+    action: "close",
+    source_peer_id: null,
+    source_name: null,
+    source_ip: "203.0.113.85",
+    target_peer_id: "185669937",
+    actor_display: "Anonymous",
+    relay_mode: "relay",
+    bytes_tx: 45_000_000,
+    bytes_rx: 180_000,
+    opened_at: "2026-12-02T04:10:00.000Z",
+    closed_at: "2026-12-02T04:15:00.000Z",
+    duration_ms: 300_000,
+  };
+
+  const mergedRelay = aggregateConnAuditsToSessions([delayedAuthClose, nativeRelay]);
+  assert.equal(mergedRelay.length, 1, "Delayed native relay must merge via lifecycle overlap + closedMs alignment");
+  assert.equal(mergedRelay[0].transportMode, "relay");
+  assert.equal(mergedRelay[0].bytesTx, 45_000_000);
+  assert.equal(mergedRelay[0].bytesRx, 180_000);
+});
+
+test("R4-P2-03: AuditsView exposes udp_direct/tcp_direct/lan_direct filters, p2p subtype matching, and webclientCorrelationId search/display", () => {
+  const auditsSrc = fs.readFileSync(
+    path.join(WEB_DIR, "src/views/AuditsView.tsx"),
+    "utf8",
+  );
+  assert.match(auditsSrc, /value="udp_direct"/);
+  assert.match(auditsSrc, /value="tcp_direct"/);
+  assert.match(auditsSrc, /value="lan_direct"/);
+  assert.match(auditsSrc, /s\.webclientCorrelationId/);
+  assert.match(auditsSrc, /corr:\{session\.webclientCorrelationId\}/);
 });

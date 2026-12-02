@@ -161,8 +161,9 @@ curl -fsS https://rd.example.com/readyz && echo
 3. *(Optional)* Entfernen Sie `CINDER_BOOTSTRAP_ADMIN_PASSWORD` nach Ihrer ersten Anmeldung aus `deploy/.env`. Um jederzeit manuell Benutzer anzulegen oder zurückzusetzen:
 
 ```bash
-docker compose -f deploy/docker-compose.yml exec cinderdesk \
-  cinderdesk user create --data-dir /data --username alice --role operator
+printf '%s\n' 'Strong-User-Pass-2026!' | \
+  docker compose -f deploy/docker-compose.yml exec -T cinderdesk \
+  cinderdesk user create --data-dir /data --username alice --role operator --password-stdin
 ```
 
 ---
@@ -250,7 +251,7 @@ mkdir -p ./data
 
 ## Ersten RustDesk-Client verbinden
 
-Sobald CinderDesk läuft, öffnen Sie die Seite **Einrichtungsanleitung** (**Setup Guide**) in der Webkonsole (`https://rd.example.com`) – dort finden Sie Ihre exakten Serverwerte sowie eine per Klick kopierbare RustDesk-Konfigurationszeichenfolge.
+Sobald CinderDesk läuft, öffnen Sie die Seite **Einrichtungsanleitung** (**Setup Guide**) in der Webkonsole (`https://rd.example.com`) – dort finden Sie alle exakten Serverparameter mit Ein-Klick-Kopierschaltflächen.
 
 Alternativ können Sie diese vier Felder manuell unter **RustDesk → Einstellungen → Netzwerk → ID/Relay-Server** eintragen:
 
@@ -327,6 +328,8 @@ Alle nicht-englischen Sprachpakete der Oberfläche werden dynamisch per Code-Spl
 | `CINDER_PUBLIC_WEB_URL` | *(nicht gesetzt)* | Öffentliche `https://`-Basis-URL der Webkonsole (**erforderlich für OIDC-SSO-Callbacks** und WebClient-Origin-Prüfungen). |
 | `CINDER_RELAY_SERVERS` | `<public-host>:21117` | Kommagetrennte Allowlist erlaubter Relay-Endpunkte im Format `host:port`. |
 | `CINDER_ALWAYS_USE_RELAY` | `false` | Erzwingt alle RustDesk-Peer-Verbindungen über den Relay-Server. |
+| `CINDER_STUN_MODE` | `builtin` | Integrierter RFC-5389-STUN-Modus auf `:21116/udp`: `builtin` (Standard, ohne Drittanbieter), `disabled` oder `custom`. |
+| `CINDER_ICE_SERVERS` | *(nicht gesetzt)* | Kommagetrennte benutzerdefinierte STUN/TURN-URLs (erforderlich bei `CINDER_STUN_MODE=custom`). |
 | `CINDER_TRUSTED_PROXIES` | `127.0.0.1,::1` | Kommagetrennte Reverse-Proxy-IPs oder CIDRs, denen für die Rightmost-Untrusted-Auswertung von `X-Forwarded-For` und `X-Forwarded-Proto` vertraut wird. |
 | `CINDER_BIND_IP` | `0.0.0.0` | Bind-Adresse für native RustDesk-Ports (`21115`/`21116`/`21117`). |
 | `CINDER_API_BIND_IP` | `127.0.0.1` | Bind-Adresse für die HTTP/WS-API (`21114`). |

@@ -2823,18 +2823,9 @@ async fn overview(State(state): State<ApiState>, auth: AdminAuth) -> Result<Json
 async fn setup_info(
     State(state): State<ApiState>,
     auth: AdminAuth,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<cinder_core::ServerSetupInfo>, ApiError> {
     auth.require(&state, AdminAction::ReadSetup)?;
-    Ok(Json(json!({
-        "public_host": state.setup_info.public_host,
-        "public_key": state.setup_info.public_key,
-        "nat_port": state.setup_info.nat_port,
-        "rendezvous_port": state.setup_info.rendezvous_port,
-        "relay_port": state.setup_info.relay_port,
-        "api_port": state.setup_info.api_port,
-        "relay_servers": state.setup_info.relay_servers,
-        "always_use_relay": state.setup_info.always_use_relay,
-    })))
+    Ok(Json(state.setup_info.clone()))
 }
 
 // ---------------------------------------------------------------------------

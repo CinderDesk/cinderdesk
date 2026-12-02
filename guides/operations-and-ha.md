@@ -124,7 +124,8 @@ When configured with `CINDER_DATABASE_URL=postgres://...`, CinderDesk coordinate
   - Identical `master.key` (or `CINDER_MASTER_KEY`)
 - **Failover behavior**:
   - The active primary holds the advisory lock and serves traffic (`GET /readyz` returns `200`).
-  - If the primary loses its lock session or database connectivity, it executes a fail-closed graceful drain so split-brain signaling cannot occur, while the standby acquires the lock and takes over.
+  - Standby nodes probe with non-blocking `pg_try_advisory_lock`: when the primary already holds the lock, a standby exits cleanly and is automatically retried on a short backoff by `systemd` (`Restart=on-failure`) or Docker (`restart: unless-stopped`).
+  - If the primary loses its lock session or database connectivity, it executes a fail-closed graceful drain so split-brain signaling cannot occur, while a standby immediately acquires the lock on its next retry and takes over.
 
 ### Upgrading (`v0.5.0` → `v1.0.0` and Future Releases)
 

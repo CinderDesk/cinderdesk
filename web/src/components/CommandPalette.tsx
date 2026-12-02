@@ -208,7 +208,7 @@ export function CommandPalette({
         className="cinder-surface w-full max-w-lg overflow-hidden rounded-xl shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="cinder-border flex items-center gap-2.5 border-b px-4 py-3">
+        <div className="cinder-border flex items-center gap-3 border-b px-4 py-3">
           <Search className="cinder-muted h-4 w-4 shrink-0" />
           <input
             ref={inputRef}
@@ -234,7 +234,7 @@ export function CommandPalette({
             placeholder={t("palette.placeholder")}
             className="w-full bg-transparent text-sm outline-none"
           />
-          <kbd className="cinder-elevated cinder-muted rounded px-1.5 py-0.5 text-[11px]">
+          <kbd className="cinder-elevated cinder-muted shrink-0 rounded px-1.5 py-0.5 text-[11px]">
             ESC
           </kbd>
         </div>
@@ -256,7 +256,7 @@ export function CommandPalette({
                     item.action();
                     onClose();
                   }}
-                  className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition-colors ${
+                  className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2.5 text-left text-sm transition-colors ${
                     active
                       ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
                       : "hover:bg-black/5 dark:hover:bg-white/5"

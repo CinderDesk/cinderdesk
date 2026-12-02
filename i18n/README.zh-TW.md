@@ -161,8 +161,9 @@ curl -fsS https://rd.example.com/readyz && echo
 3. *（選用）* 首次登入後，建議從 `deploy/.env` 移除 `CINDER_BOOTSTRAP_ADMIN_PASSWORD`。如需隨時手動建立或重設使用者，可執行：
 
 ```bash
-docker compose -f deploy/docker-compose.yml exec cinderdesk \
-  cinderdesk user create --data-dir /data --username alice --role operator
+printf '%s\n' 'Strong-User-Pass-2026!' | \
+  docker compose -f deploy/docker-compose.yml exec -T cinderdesk \
+  cinderdesk user create --data-dir /data --username alice --role operator --password-stdin
 ```
 
 ---
@@ -250,7 +251,7 @@ mkdir -p ./data
 
 ## 連線第一台 RustDesk 用戶端
 
-CinderDesk 啟動後，開啟 Web 控制台（`https://rd.example.com`）的 **設定指南（Setup Guide）** 頁面——介面會顯示準確的伺服器參數與可一鍵複製的 RustDesk 組態字串。
+CinderDesk 啟動後，開啟 Web 控制台（`https://rd.example.com`）的 **設定指南（Setup Guide）** 頁面——介面會顯示準確的伺服器參數並提供逐項一鍵複製按鈕。
 
 您亦可在 **RustDesk → 設定 → 網路 → ID/中繼伺服器** 手動填入下列四個欄位：
 
@@ -327,6 +328,8 @@ CinderDesk 的 Web 控制台、登入流程與瀏覽器遠端桌面用戶端原�
 | `CINDER_PUBLIC_WEB_URL` | *（未設定）* | Web 控制台的公開 `https://` 基礎網址（**OIDC SSO 回呼與 WebClient Origin 檢查必填**）。 |
 | `CINDER_RELAY_SERVERS` | `<public-host>:21117` | 以逗號分隔的允許中繼 `host:port` 端點清單。 |
 | `CINDER_ALWAYS_USE_RELAY` | `false` | 強制所有 RustDesk 對等裝置連線一律經由中繼伺服器轉發。 |
+| `CINDER_STUN_MODE` | `builtin` | 內建 `:21116/udp` RFC 5389 STUN 模式：`builtin`（預設，零第三方流量）、`disabled` 或 `custom`。 |
+| `CINDER_ICE_SERVERS` | *（未設定）* | 逗號分隔的自訂 STUN/TURN URL（`CINDER_STUN_MODE=custom` 時必填；`builtin` 模式可附加自建 TURN）。 |
 | `CINDER_TRUSTED_PROXIES` | `127.0.0.1,::1` | 以逗號分隔的受信任反向代理 IP 或 CIDR 清單，用於解析最右側非受信任的 `X-Forwarded-For` 與 `X-Forwarded-Proto`。 |
 | `CINDER_BIND_IP` | `0.0.0.0` | RustDesk 原生連接埠（`21115`/`21116`/`21117`）的繫結位址。 |
 | `CINDER_API_BIND_IP` | `127.0.0.1` | HTTP/WS API（`21114`）的繫結位址。 |

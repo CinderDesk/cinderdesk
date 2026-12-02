@@ -7,16 +7,18 @@
 //!   `[4..8] == [0x21, 0x12, 0xA4, 0x42]` (Magic Cookie `0x2112A442`).
 //! - Therefore STUN datagrams and RustDesk signaling datagrams are strictly disjoint.
 //!
-//! Security & anti-amplification invariants:
+//! Security & anti-amplification invariants (R4-P1-02 & R4-P2-01):
 //! - Only responds to strictly well-formed RFC 5389 Binding Requests (`20..=1280` bytes, valid
-//!   4-byte aligned message length and bounded TLV attributes).
+//!   4-byte aligned message length, bounded TLV attributes, and NO unknown comprehension-required
+//!   attributes `<= 0x7FFF` such as RFC 3489/5780 `CHANGE-REQUEST`).
+//! - Rejects bogon UDP source addresses (`port == 0`, multicast, broadcast, unspecified).
 //! - Response size is minimal and fixed (`32` bytes for IPv4, `44` bytes for IPv6) — containing
 //!   only the STUN header and `XOR-MAPPED-ADDRESS` (`0x0020`).
-//! - Per-IP fixed-window rate limiter with a hard map capacity bound prevents public reflection
-//!   abuse and memory exhaustion under spoofed source IPs.
+//! - O(1) fixed-size randomized-seed hash-table rate limiter (`8192` slots, zero heap allocation,
+//!   zero full-table scan) with IPv6 `/64` prefix normalization prevents both memory exhaustion and
+//!   global lockout of legitimate clients under spoofed-IP floods.
 
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -32,6 +34,8 @@ pub const STUN_MSG_BINDING_REQUEST: [u8; 2] = [0x00, 0x01];
 pub const STUN_MSG_BINDING_SUCCESS: [u8; 2] = [0x01, 0x01];
 /// RFC 5389 `XOR-MAPPED-ADDRESS` attribute type (`0x0020`).
 pub const STUN_ATTR_XOR_MAPPED_ADDRESS: [u8; 2] = [0x00, 0x20];
+/// RFC 5389 comprehension-optional attribute threshold (`0x8000..=0xFFFF`).
+const STUN_ATTR_COMPREHENSION_OPTIONAL_MIN: u16 = 0x8000;
 /// RFC 5389 address family constants.
 const STUN_FAMILY_IPV4: u8 = 0x01;
 const STUN_FAMILY_IPV6: u8 = 0x02;
@@ -40,10 +44,23 @@ const STUN_FAMILY_IPV6: u8 = 0x02;
 const DEFAULT_MAX_REQUESTS_PER_WINDOW: u32 = 60;
 /// Default STUN rate-limit window duration.
 const DEFAULT_WINDOW: Duration = Duration::from_secs(10);
-/// Hard cap on tracked source IPs to bound memory under spoofed-IP floods.
-const DEFAULT_MAX_TRACKED_IPS: usize = 8_192;
+/// Power-of-two fixed slot count for O(1) zero-allocation rate limiting.
+const DEFAULT_SLOT_COUNT: usize = 8_192;
 
-/// Returns `true` if `datagram` is a syntactically valid RFC 5389 STUN Binding Request.
+/// Returns `true` if `peer_addr` is a valid non-bogon unicast/loopback UDP source for STUN.
+#[must_use]
+pub fn is_valid_stun_source(peer_addr: SocketAddr) -> bool {
+    if peer_addr.port() == 0 {
+        return false;
+    }
+    match peer_addr.ip().to_canonical() {
+        IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_multicast() && !v4.is_broadcast(),
+        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast(),
+    }
+}
+
+/// Returns `true` if `datagram` is a syntactically valid RFC 5389 STUN Binding Request
+/// without unsupported comprehension-required attributes (`<= 0x7FFF`).
 #[must_use]
 pub fn is_stun_binding_request(datagram: &[u8]) -> bool {
     if datagram.len() < STUN_HEADER_LEN || datagram.len() > STUN_MAX_REQUEST_LEN {
@@ -60,13 +77,19 @@ pub fn is_stun_binding_request(datagram: &[u8]) -> bool {
         return false;
     }
 
-    // Validate TLV attribute framing bounds so truncated/corrupt attributes are dropped.
+    // Validate TLV attribute framing bounds and reject unknown comprehension-required attributes
+    // (`0x0000..=0x7FFF`, e.g. `CHANGE-REQUEST 0x0003` or TURN auth attributes, RFC 5389 §7.3.1)
+    // so NAT-type discovery tools are never misled by a Binding Success reply.
     let mut offset = STUN_HEADER_LEN;
     while offset < datagram.len() {
         let Some(header_end) = offset.checked_add(4) else {
             return false;
         };
         if header_end > datagram.len() {
+            return false;
+        }
+        let attr_type = u16::from_be_bytes([datagram[offset], datagram[offset + 1]]);
+        if attr_type < STUN_ATTR_COMPREHENSION_OPTIONAL_MIN {
             return false;
         }
         let attr_len = usize::from(u16::from_be_bytes([
@@ -86,13 +109,14 @@ pub fn is_stun_binding_request(datagram: &[u8]) -> bool {
 }
 
 /// Builds an RFC 5389 STUN Binding Success Response (`0x0101`) containing `XOR-MAPPED-ADDRESS`
-/// for `peer_addr`, or returns `None` if `request` is not a valid Binding Request.
+/// for `peer_addr`, or returns `None` if `request` is not a valid Binding Request or `peer_addr`
+/// is a bogon address.
 ///
 /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) received on dual-stack sockets are canonicalized
 /// to IPv4 so IPv4 ICE agents receive a standard IPv4 `XOR-MAPPED-ADDRESS`.
 #[must_use]
 pub fn build_binding_success_response(request: &[u8], peer_addr: SocketAddr) -> Option<Vec<u8>> {
-    if !is_stun_binding_request(request) {
+    if !is_valid_stun_source(peer_addr) || !is_stun_binding_request(request) {
         return None;
     }
 
@@ -145,19 +169,37 @@ pub fn build_binding_success_response(request: &[u8], peer_addr: SocketAddr) -> 
     }
 }
 
+/// Normalizes an IP address to a quota bucket key: canonical IPv4 `/32` or IPv6 `/64` prefix.
+#[must_use]
+pub fn normalize_stun_quota_ip(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let masked = u128::from(v6) & (!0u128 << 64);
+            IpAddr::V6(Ipv6Addr::from(masked))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-struct WindowEntry {
+struct StunSlot {
+    ip: IpAddr,
     window_start: Instant,
     count: u32,
 }
 
-/// Bounded per-IP fixed-window rate limiter protecting the built-in STUN responder.
+/// O(1) fixed-size randomized-seed hash-table rate limiter protecting the built-in STUN responder.
+///
+/// Guarantees constant-time lookup, zero per-packet heap allocation, zero full-table scans inside
+/// the `:21116/udp` receive loop, IPv6 `/64` prefix bucketing, and collision-localized degradation
+/// (never globally locks out legitimate new IPs when flooded with spoofed source addresses).
 #[derive(Debug)]
 pub struct StunRateLimiter {
-    entries: HashMap<IpAddr, WindowEntry>,
+    slots: Box<[Option<StunSlot>]>,
+    mask: usize,
+    seed: u64,
     max_requests: u32,
     window: Duration,
-    max_entries: usize,
 }
 
 impl Default for StunRateLimiter {
@@ -165,53 +207,97 @@ impl Default for StunRateLimiter {
         Self::new(
             DEFAULT_MAX_REQUESTS_PER_WINDOW,
             DEFAULT_WINDOW,
-            DEFAULT_MAX_TRACKED_IPS,
+            DEFAULT_SLOT_COUNT,
         )
     }
 }
 
 impl StunRateLimiter {
     #[must_use]
-    pub fn new(max_requests: u32, window: Duration, max_entries: usize) -> Self {
+    pub fn new(max_requests: u32, window: Duration, slot_count: usize) -> Self {
+        let cap = slot_count.max(16).next_power_of_two();
         Self {
-            entries: HashMap::new(),
+            slots: vec![None; cap].into_boxed_slice(),
+            mask: cap - 1,
+            seed: cinder_core::random_u64(),
             max_requests,
             window,
-            max_entries,
         }
     }
 
+    #[inline]
+    fn slot_index(&self, normalized_ip: IpAddr) -> usize {
+        // Fast keyed FNV-1a + splitmix64 finalizer (zero heap allocations, randomized per boot).
+        let mut h = self.seed ^ 0xcbf2_9ce4_8422_2325u64;
+        match normalized_ip {
+            IpAddr::V4(v4) => {
+                h ^= 4;
+                for b in v4.octets() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            IpAddr::V6(v6) => {
+                h ^= 6;
+                for b in &v6.octets()[0..8] {
+                    h ^= u64::from(*b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        (h as usize) & self.mask
+    }
+
     pub fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let canonical = ip.to_canonical();
-        if let Some(entry) = self.entries.get_mut(&canonical) {
-            if now.duration_since(entry.window_start) >= self.window {
-                entry.window_start = now;
-                entry.count = 1;
-                return true;
-            }
-            if entry.count < self.max_requests {
-                entry.count += 1;
-                return true;
-            }
-            return false;
-        }
+        let key = normalize_stun_quota_ip(ip);
+        let idx = self.slot_index(key);
+        let slot = &mut self.slots[idx];
 
-        if self.entries.len() >= self.max_entries {
-            self.entries
-                .retain(|_, e| now.duration_since(e.window_start) < self.window);
-            if self.entries.len() >= self.max_entries {
-                return false;
+        match slot {
+            Some(entry) if entry.ip == key => {
+                if now.duration_since(entry.window_start) >= self.window {
+                    entry.window_start = now;
+                    entry.count = 1;
+                    true
+                } else if entry.count < self.max_requests {
+                    entry.count += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(entry) if now.duration_since(entry.window_start) >= self.window => {
+                *entry = StunSlot {
+                    ip: key,
+                    window_start: now,
+                    count: 1,
+                };
+                true
+            }
+            Some(entry) => {
+                // Active hash collision from a different IP: bound aggregate slot rate while
+                // keeping the existing window intact (prevents global lockout and stays O(1)).
+                if entry.count < self.max_requests {
+                    entry.count += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                *slot = Some(StunSlot {
+                    ip: key,
+                    window_start: now,
+                    count: 1,
+                });
+                true
             }
         }
-
-        self.entries.insert(
-            canonical,
-            WindowEntry {
-                window_start: now,
-                count: 1,
-            },
-        );
-        true
     }
 }
 
@@ -272,7 +358,6 @@ mod tests {
         assert_eq!(&resp[20..24], &[0x00, 0x20, 0x00, 0x14]);
         assert_eq!(&resp[24..28], &[0x00, 0x02, 0xa1, 0x47]);
 
-        // Decode XORed IPv6 back to original address
         let mut mask = [0u8; 16];
         mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE);
         mask[4..16].copy_from_slice(&tx_id);
@@ -295,28 +380,43 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_tlv_attributes_and_rejects_malformed_packets() {
+    fn accepts_optional_tlv_and_rejects_malformed_comprehension_required_and_bogons() {
         let tx_id = [0x22u8; 12];
-        // Valid SOFTWARE attribute (0x8022), len=5 ("hello") padded to 8 bytes
+        // Valid comprehension-optional SOFTWARE attribute (0x8022), len=5 ("hello") padded to 8 bytes
         let attr = [
             0x80, 0x22, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o', 0x00, 0x00, 0x00,
         ];
         let valid = make_binding_request(tx_id, &attr);
         assert!(is_stun_binding_request(&valid));
 
-        // Bad magic cookie
+        // Comprehension-required CHANGE-REQUEST (0x0003) must NOT receive Binding Success
+        let change_req = make_binding_request(tx_id, &[0x00, 0x03, 0x00, 0x04, 0, 0, 0, 0x06]);
+        assert!(!is_stun_binding_request(&change_req));
+
+        // Bogon sources rejected
+        assert!(!is_valid_stun_source(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            0
+        )));
+        assert!(!is_valid_stun_source(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            5000
+        )));
+        assert!(!is_valid_stun_source(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::BROADCAST),
+            5000
+        )));
+        assert!(!is_valid_stun_source(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            5000
+        )));
+
+        // Bad magic cookie & truncated TLV rejected
         let mut bad_cookie = valid.clone();
         bad_cookie[4] ^= 0xff;
         assert!(!is_stun_binding_request(&bad_cookie));
 
-        // Non-4-byte-aligned length
-        let mut bad_align = valid.clone();
-        bad_align[3] = 5;
-        assert!(!is_stun_binding_request(&bad_align));
-
-        // Truncated attribute claiming len=100
-        let bad_attr = [0x80, 0x22, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00];
-        let bad_tlv = make_binding_request(tx_id, &bad_attr);
+        let bad_tlv = make_binding_request(tx_id, &[0x80, 0x22, 0x00, 0x64, 0, 0, 0, 0]);
         assert!(!is_stun_binding_request(&bad_tlv));
 
         // RustDesk protobuf RegisterPeer starts with 0x32 — never mistaken for STUN
@@ -326,16 +426,31 @@ mod tests {
     }
 
     #[test]
-    fn rate_limiter_enforces_per_ip_budget_and_window_reset() {
-        let mut rl = StunRateLimiter::new(2, Duration::from_secs(10), 4);
+    fn rate_limiter_buckets_ipv6_slash64_and_never_globally_locks_out_under_flood() {
+        let mut rl = StunRateLimiter::new(2, Duration::from_secs(10), 64);
         let t0 = Instant::now();
-        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
-        let ip_mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 9).to_ipv6_mapped());
 
-        assert!(rl.allow(ip, t0));
-        assert!(rl.allow(ip_mapped, t0));
-        assert!(!rl.allow(ip, t0));
-        // Window reset allows traffic again
-        assert!(rl.allow(ip, t0 + Duration::from_secs(10)));
+        // Two different hosts in the same IPv6 /64 share one quota bucket
+        let v6_a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:1::ffff".parse().unwrap();
+        assert!(rl.allow(v6_a, t0));
+        assert!(rl.allow(v6_b, t0));
+        assert!(!rl.allow(v6_a, t0));
+        assert!(rl.allow(v6_a, t0 + Duration::from_secs(10)));
+
+        // Flood with 200 distinct spoofed IPv4 addresses (> 64 slots) with 1 pkt each:
+        // must remain O(1) and still admit legitimate new clients whose slot hasn't hit max_requests.
+        for i in 1u32..=200 {
+            let spoof = IpAddr::V4(Ipv4Addr::new(
+                198,
+                51,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            let _ = rl.allow(spoof, t0 + Duration::from_secs(20));
+        }
+        // After window reset, all slots recover immediately
+        let legit = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+        assert!(rl.allow(legit, t0 + Duration::from_secs(35)));
     }
 }

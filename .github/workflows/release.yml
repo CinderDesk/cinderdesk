@@ -12,15 +12,14 @@ on:
         type: string
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   GHCR_IMAGE: ghcr.io/cinderdesk/cinderdesk
 
 jobs:
   resolve-tag:
-    name: Resolve Release Tag
+    name: Resolve & Validate Release Tag
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -30,17 +29,26 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
-            TAG="${GITHUB_REF_NAME}"
+            TAG="${REF_NAME}"
+          fi
+          if ! printf '%s' "${TAG}" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: Invalid release tag '${TAG}'. Expected SemVer format vX.Y.Z or vX.Y.Z-prerelease." >&2
+            exit 1
           fi
           VERSION="${TAG#v}"
-          MAJOR_MINOR="$(echo "$VERSION" | awk -F. '{print $1"."$2}')"
-          MAJOR="$(echo "$VERSION" | awk -F. '{print $1}')"
+          MAJOR_MINOR="$(printf '%s' "${VERSION}" | awk -F. '{print $1"."$2}')"
+          MAJOR="$(printf '%s' "${VERSION}" | awk -F. '{print $1}')"
           IS_PRE="false"
-          if echo "$VERSION" | grep -q '-'; then
+          if printf '%s' "${VERSION}" | grep -q '-'; then
             IS_PRE="true"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -53,6 +61,11 @@ jobs:
     name: Build Linux (${{ matrix.arch }}) Binary & Docker Image
     needs: resolve-tag
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -68,26 +81,35 @@ jobs:
         with:
           ref: ${{ needs.resolve-tag.outputs.tag }}
 
+      - name: Resolve checked-out commit SHA & normalized Docker Hub repo
+        id: ctx
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          echo "tag_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "${HAS_DOCKERHUB}" = "true" ]; then
+            DH_USER="$(printf '%s' "${DOCKERHUB_USERNAME}" | tr '[:upper:]' '[:lower:]')"
+            echo "dh_image=docker.io/${DH_USER}/cinderdesk" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to Docker Hub (optional, when secrets configured)
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
-        uses: docker/login-action@v3
+        if: env.HAS_DOCKERHUB == 'true'
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build single-arch image locally for binary extraction & smoke check
+      - name: Build single-arch image locally for binary extraction & version check
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -98,13 +120,20 @@ jobs:
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
 
-      - name: Extract static musl binary and package release tarball
+      - name: Verify binary version, extract static musl binary, and package tarball
         env:
           TAG: ${{ needs.resolve-tag.outputs.tag }}
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
           RUST_TARGET: ${{ matrix.rust_target }}
         run: |
-          docker run --rm cinderdesk:release-${{ matrix.arch }} --version
-          CID=$(docker create cinderdesk:release-${{ matrix.arch }})
+          set -euo pipefail
+          ACTUAL_VERSION="$(docker run --rm cinderdesk:release-${{ matrix.arch }} --version | tr -d '\r\n')"
+          echo "Built binary version: ${ACTUAL_VERSION}"
+          if [ "${ACTUAL_VERSION}" != "cinderdesk ${VERSION}" ]; then
+            echo "ERROR: Binary version '${ACTUAL_VERSION}' does not match release tag 'cinderdesk ${VERSION}'." >&2
+            exit 1
+          fi
+          CID="$(docker create cinderdesk:release-${{ matrix.arch }})"
           trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
           mkdir -p dist
           docker cp "${CID}:/usr/local/bin/cinderdesk" dist/cinderdesk
@@ -130,7 +159,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/CinderDesk/cinderdesk
             org.opencontainers.image.licenses=AGPL-3.0-only
             org.opencontainers.image.version=${{ needs.resolve-tag.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.ctx.outputs.tag_sha }}
 
       - name: Export GHCR digest artifact
         run: |
@@ -146,37 +175,28 @@ jobs:
 
       - name: Push per-arch image digest to Docker Hub (optional)
         id: push_dockerhub
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        if: env.HAS_DOCKERHUB == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=docker.io/${{ secrets.DOCKERHUB_USERNAME }}/cinderdesk,push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ steps.ctx.outputs.dh_image }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/CinderDesk/cinderdesk
             org.opencontainers.image.licenses=AGPL-3.0-only
             org.opencontainers.image.version=${{ needs.resolve-tag.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.ctx.outputs.tag_sha }}
 
       - name: Export Docker Hub digest artifact (optional)
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        if: env.HAS_DOCKERHUB == 'true'
         run: |
           mkdir -p /tmp/digests/dockerhub
           digest="${{ steps.push_dockerhub.outputs.digest }}"
           touch "/tmp/digests/dockerhub/${digest#sha256:}"
 
       - name: Upload Docker Hub digest artifact (optional)
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        if: env.HAS_DOCKERHUB == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: dockerhub-digest-${{ matrix.arch }}
@@ -187,6 +207,8 @@ jobs:
     name: Build macOS (aarch64-apple-darwin) Binary
     needs: resolve-tag
     runs-on: macos-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -202,7 +224,13 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
-      - run: pnpm --dir web install --frozen-lockfile && pnpm --dir web build
+      - name: Build embedded web console and enforce bundle budget
+        run: |
+          set -euo pipefail
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+          node scripts/check_web_bundle_budget.mjs web/dist
+          rm -rf web/dist/.vite
 
       - name: Install protoc
         run: brew install protobuf
@@ -213,12 +241,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build and package macOS binary
+      - name: Build, verify version, and package macOS binary
         env:
           TAG: ${{ needs.resolve-tag.outputs.tag }}
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
         run: |
+          set -euo pipefail
           cargo build --release --locked --target aarch64-apple-darwin -p cinderdesk
-          ./target/aarch64-apple-darwin/release/cinderdesk --version
+          ACTUAL_VERSION="$(./target/aarch64-apple-darwin/release/cinderdesk --version | tr -d '\r\n')"
+          echo "Built macOS binary version: ${ACTUAL_VERSION}"
+          if [ "${ACTUAL_VERSION}" != "cinderdesk ${VERSION}" ]; then
+            echo "ERROR: macOS binary version '${ACTUAL_VERSION}' does not match release tag 'cinderdesk ${VERSION}'." >&2
+            exit 1
+          fi
           tar -C target/aarch64-apple-darwin/release -czf "cinderdesk-${TAG}-aarch64-apple-darwin.tar.gz" cinderdesk
           ls -lh "cinderdesk-${TAG}-aarch64-apple-darwin.tar.gz"
 
@@ -231,11 +266,16 @@ jobs:
     name: Publish Multi-Arch Docker Manifests (GHCR + Docker Hub)
     needs: [resolve-tag, build-linux-and-docker]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -256,6 +296,7 @@ jobs:
           MAJOR: ${{ needs.resolve-tag.outputs.major }}
           IS_PRE: ${{ needs.resolve-tag.outputs.is_prerelease }}
         run: |
+          set -euo pipefail
           cd /tmp/digests/ghcr
           SOURCES=""
           for f in *; do
@@ -270,20 +311,14 @@ jobs:
           docker buildx imagetools inspect "${GHCR_IMAGE}:${VERSION}"
 
       - name: Log in to Docker Hub (optional)
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
-        uses: docker/login-action@v3
+        if: env.HAS_DOCKERHUB == 'true'
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Download Docker Hub digests (optional)
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        if: env.HAS_DOCKERHUB == 'true'
         uses: actions/download-artifact@v8
         with:
           pattern: dockerhub-digest-*
@@ -291,17 +326,18 @@ jobs:
           merge-multiple: true
 
       - name: Create and push Docker Hub multi-arch manifest (optional)
+        if: env.HAS_DOCKERHUB == 'true'
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           TAG: ${{ needs.resolve-tag.outputs.tag }}
           VERSION: ${{ needs.resolve-tag.outputs.version }}
           MAJOR_MINOR: ${{ needs.resolve-tag.outputs.major_minor }}
           MAJOR: ${{ needs.resolve-tag.outputs.major }}
           IS_PRE: ${{ needs.resolve-tag.outputs.is_prerelease }}
-        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         run: |
-          DH_IMAGE="docker.io/${DOCKERHUB_USERNAME}/cinderdesk"
+          set -euo pipefail
+          DH_USER="$(printf '%s' "${DOCKERHUB_USERNAME}" | tr '[:upper:]' '[:lower:]')"
+          DH_IMAGE="docker.io/${DH_USER}/cinderdesk"
           cd /tmp/digests/dockerhub
           SOURCES=""
           for f in *; do
@@ -319,6 +355,8 @@ jobs:
     name: Publish GitHub Release Assets
     needs: [resolve-tag, build-linux-and-docker, build-macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -328,6 +366,7 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         run: |
+          set -euo pipefail
           cd release-assets
           sha256sum cinderdesk-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -338,6 +377,7 @@ jobs:
           TAG: ${{ needs.resolve-tag.outputs.tag }}
           IS_PRE: ${{ needs.resolve-tag.outputs.is_prerelease }}
         run: |
+          set -euo pipefail
           if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             PRE_FLAG=""
             if [ "${IS_PRE}" = "true" ]; then

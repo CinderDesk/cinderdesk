@@ -45,7 +45,7 @@ Both **Options** and **Clipboard** open as non-intrusive floating popovers pinne
 | Option | Behavior |
 |---|---|
 | **Invert Mouse Wheel** | Reverses vertical & horizontal scroll direction (ideal when controlling Windows/Linux from macOS Natural Scroll, or vice versa). |
-| **Wheel Speed** | Scales scroll delta sensitivity (`0.5×`, `0.75×`, `1×`, `1.5×`, `2×`). |
+| **Wheel Speed** | Scales scroll delta sensitivity (`0.5×`, `1×`, `1.5×`, `2×`). |
 | **Swap Ctrl / Cmd** | Swaps `Control` and `Meta` (`⌘` / `Win`) keys for cross-OS shortcuts. |
 | **Show Remote Cursor** | Toggles rendering of the host-supplied cursor bitmap (`CursorData`). |
 | **View Only** | Disables all outbound keyboard, mouse, and clipboard events while continuing to view the remote screen. |

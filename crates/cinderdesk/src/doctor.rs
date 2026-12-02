@@ -27,6 +27,9 @@ pub struct DoctorConfig<'a> {
     pub metrics_bind_ip: IpAddr,
     pub metrics_port: u16,
     pub allow_insecure_cookies: bool,
+    pub public_host: Option<&'a str>,
+    pub stun_mode: cinder_core::StunMode,
+    pub ice_servers: &'a [String],
     pub check_ports: bool,
     pub json_output: bool,
 }
@@ -405,6 +408,37 @@ pub async fn run_doctor(cfg: DoctorConfig<'_>) -> Result<(), Box<dyn std::error:
         )
         .await;
         drop(held_tcp);
+    }
+
+    match cinder_core::resolve_effective_ice_servers(
+        cfg.stun_mode,
+        cfg.public_host,
+        cfg.rendezvous_port,
+        cfg.ice_servers,
+    ) {
+        Ok(servers) => {
+            let redacted: Vec<String> = servers
+                .iter()
+                .map(|u| cinder_core::redact_ice_server_url(u))
+                .collect();
+            let detail = if redacted.is_empty() {
+                format!("mode={} (no STUN/ICE servers advertised)", cfg.stun_mode)
+            } else {
+                format!("mode={}, servers=[{}]", cfg.stun_mode, redacted.join(", "))
+            };
+            checks.push(DoctorCheck {
+                name: "stun_config",
+                status: "ok",
+                detail,
+            });
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "stun_config",
+                status: "fail",
+                detail: err.to_string(),
+            });
+        }
     }
 
     let failed = checks.iter().filter(|c| c.status == "fail").count();

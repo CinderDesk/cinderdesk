@@ -200,7 +200,7 @@ export default function SessionsView() {
                       {formatBytes(sess.bytes_tx)} / {formatBytes(sess.bytes_rx)}
                     </td>
                     <td className="cinder-muted px-4 py-3">
-                      {formatRelativeTime(sess.started_at)}
+                      {formatRelativeTime(sess.started_at, t)}
                     </td>
                     <td className="px-4 py-3 text-right">
                       {sess.can_kick ? (

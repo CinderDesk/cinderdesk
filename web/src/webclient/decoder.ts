@@ -287,6 +287,7 @@ export class WebCodecsRenderer {
 
   private decoder: VideoDecoderLike | null = null;
   private activeConfigKey: string | null = null;
+  private activeCodec: VideoCodecKind | null = null;
   private activeCodecString = "";
   private activeCodecLabel = "";
   private activeDisplay = 0;
@@ -397,7 +398,13 @@ export class WebCodecsRenderer {
         if (!this.ensureConfigured(vf.codec, frame.data)) {
           return;
         }
-      } else if (!this.decoder || this.decoder.state === "closed") {
+      } else if (
+        !this.decoder ||
+        this.decoder.state === "closed" ||
+        (this.activeCodec !== null && this.activeCodec !== vf.codec)
+      ) {
+        // R4-P2-02: Drop cross-codec delta frames (e.g. H.264 delta arriving while VP9 decoder
+        // is active during a live codec switch) and wait for a fresh keyframe for the new codec.
         this.droppedDeltaFrames += 1;
         this.needsKeyframe = true;
         this.maybeRequestRefreshVideo();
@@ -517,6 +524,7 @@ export class WebCodecsRenderer {
     const prev = this.decoder;
     this.decoder = null;
     this.activeConfigKey = null;
+    this.activeCodec = null;
     this.activeCodecString = "";
     this.lastDecodedTsUs = -1;
     if (prev && prev.state !== "closed") {
@@ -634,6 +642,7 @@ export class WebCodecsRenderer {
     }
     this.decoder = decoder;
     this.activeConfigKey = configKey;
+    this.activeCodec = codec;
     this.activeCodecString = effectiveCodecString;
     this.activeCodecLabel = codec.toUpperCase();
     return true;

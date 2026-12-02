@@ -283,6 +283,37 @@ const ALTGR_PUNCTUATION_CODES = new Set<string>([
   "IntlBackslash",
 ]);
 
+const PHYSICAL_CODE_TO_ASCII: Record<string, number> = {
+  Minus: 0x2d, // '-'
+  Equal: 0x3d, // '='
+  BracketLeft: 0x5b, // '['
+  BracketRight: 0x5d, // ']'
+  Backslash: 0x5c, // '\\'
+  Semicolon: 0x3b, // ';'
+  Quote: 0x27, // '\''
+  Comma: 0x2c, // ','
+  Period: 0x2e, // '.'
+  Slash: 0x2f, // '/'
+  Backquote: 0x60, // '`'
+};
+
+function physicalCodeToAsciiCharCode(code: string | undefined): number | null {
+  if (!code) return null;
+  if (code.length === 4 && code.startsWith("Key")) {
+    const ch = code.charCodeAt(3);
+    if (ch >= 0x41 && ch <= 0x5a) {
+      return ch + 32; // 'a'..'z'
+    }
+  }
+  if (code.length === 6 && code.startsWith("Digit")) {
+    const ch = code.charCodeAt(5);
+    if (ch >= 0x30 && ch <= 0x39) {
+      return ch; // '0'..'9'
+    }
+  }
+  return PHYSICAL_CODE_TO_ASCII[code] ?? null;
+}
+
 function isAltGrSymbolForCode(code: string, cp: number): boolean {
   if (code.startsWith("Key")) {
     const isAsciiLetter = (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a);
@@ -402,9 +433,20 @@ export function mapDomKey(
     };
   }
   const chars = Array.from(ev.key);
-  if (chars.length === 1) {
-    const ch = chars[0]!;
-    const cp = ch.codePointAt(0);
+  const singleChar = chars.length === 1 ? chars[0]! : undefined;
+  const singleCp = singleChar?.codePointAt(0);
+  // R4-P1-07: On macOS, `Cmd+Option+<Key>` (and with Swap Ctrl/Cmd -> `Ctrl+Alt+<Key>`) produces
+  // non-ASCII Option-layer symbols (e.g. `"¬"`, `"†"`) or `"Dead"` (e.g. `Cmd+Option+I/E/N/U`).
+  // Physical `metaKey` is always a shortcut chord, never AltGr text entry — fall back to `ev.code`.
+  if (ev.metaKey && (ev.key === "Dead" || (singleCp !== undefined && singleCp > 0x7f))) {
+    const fallbackCharCode = physicalCodeToAsciiCharCode(ev.code);
+    if (fallbackCharCode !== null) {
+      return { kind: "chr", charCode: fallbackCharCode };
+    }
+  }
+  if (singleChar !== undefined) {
+    const ch = singleChar;
+    const cp = singleCp;
     if (cp !== undefined && cp >= 0x21) {
       // P1-21 / R2-P1-10: European AltGr combinations (`AltGraph`, Windows `Ctrl+Alt` producing a
       // symbol / with Right-Alt held, or macOS Option producing a symbol on a letter/digit key)
