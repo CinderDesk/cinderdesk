@@ -98,6 +98,15 @@ impl RecentTransportHint {
         found
     }
 
+    fn latest_fresh_instant(&self, now: Instant) -> Option<Instant> {
+        self.seen_at
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|t| now.saturating_duration_since(*t) <= TRANSPORT_HINT_TTL)
+            .max()
+    }
+
     fn fresh_kinds_into(&self, now: Instant, out: &mut [bool; 4]) {
         for kind in TransportHintKind::ALL {
             if let Some(ts) = self.seen_at[kind.index()]
@@ -843,6 +852,7 @@ pub struct ActiveSession {
     pub source_remote_addr: SocketAddr,
     pub target_peer_id: String,
     pub started_at: OffsetDateTime,
+    pub started_mono: Instant,
     pub bytes_tx: Arc<AtomicU64>,
     pub bytes_rx: Arc<AtomicU64>,
     pub cancel: CancellationToken,
@@ -3391,6 +3401,12 @@ impl RuntimeHub {
             .map(|ip| ip.to_canonical());
         let norm_source_peer = source_peer_id.map(str::trim).filter(|s| !s.is_empty());
 
+        // Browser Web Client sessions always traverse server `/ws/relay` in v1.0 and must never
+        // inherit stale native P2P/WebRTC signaling hints from the same NAT IP.
+        if norm_source_peer == Some("cinderdesk-web") {
+            return Some("relay");
+        }
+
         if let Some(src_peer) = norm_source_peer {
             let mut matched_relay_count = 0usize;
             for entry in self.active_sessions.iter() {
@@ -3402,7 +3418,7 @@ impl RuntimeHub {
                     continue;
                 }
                 if let Some(ip) = parsed_ip
-                    && s.source_remote_addr.ip() != ip
+                    && s.source_remote_addr.ip().to_canonical() != ip
                 {
                     continue;
                 }
@@ -3418,6 +3434,53 @@ impl RuntimeHub {
         }
 
         let now = Instant::now();
+        // For pre-auth `action="new"` rows (`source_peer_id == None`), if a Web Client relay
+        // session for `(target_peer_id, source_ip)` just started and no fresher native P2P
+        // signaling hint was recorded after it, classify as `"relay"` rather than leaking an
+        // older native `observed_webrtc` hint from the same NAT IP.
+        if norm_source_peer.is_none() {
+            let newest_wc_mono = self
+                .active_sessions
+                .iter()
+                .filter_map(|entry| {
+                    let s = entry.value();
+                    if s.session_correlation_id.is_none() || s.target_peer_id != target_peer_id {
+                        return None;
+                    }
+                    if let Some(ip) = parsed_ip
+                        && s.source_remote_addr.ip().to_canonical() != ip
+                    {
+                        return None;
+                    }
+                    if now.saturating_duration_since(s.started_mono) <= Duration::from_secs(15) {
+                        Some(s.started_mono)
+                    } else {
+                        None
+                    }
+                })
+                .max();
+            if let Some(wc_mono) = newest_wc_mono {
+                let fresher_native_hint = if let Some(ip) = parsed_ip {
+                    self.recent_transport_hints
+                        .get(&(target_peer_id.to_owned(), Some(ip)))
+                        .and_then(|h| h.latest_fresh_instant(now))
+                        .is_some_and(|hint_ts| hint_ts > wc_mono)
+                } else {
+                    self.recent_transport_hints.iter().any(|entry| {
+                        let (pid, _) = entry.key();
+                        pid == target_peer_id
+                            && entry
+                                .value()
+                                .latest_fresh_instant(now)
+                                .is_some_and(|hint_ts| hint_ts > wc_mono)
+                    })
+                };
+                if !fresher_native_hint {
+                    return Some("relay");
+                }
+            }
+        }
+
         if let Some(ip) = parsed_ip {
             return self
                 .recent_transport_hints
@@ -3527,6 +3590,7 @@ impl RuntimeHub {
             source_remote_addr: ticket.source_remote_addr,
             target_peer_id: ticket.target_peer_id.clone(),
             started_at,
+            started_mono: Instant::now(),
             bytes_tx: Arc::clone(&bytes_tx),
             bytes_rx: Arc::clone(&bytes_rx),
             cancel: cancel.clone(),
@@ -4375,6 +4439,44 @@ mod tests {
             hub.infer_recent_transport_mode("185669937", Some("203.0.113.85"), None),
             None
         );
+
+        // Web Client sessions always use /ws/relay and must never inherit stale native hints.
+        assert_eq!(
+            hub.infer_recent_transport_mode(
+                "185669937",
+                Some("203.0.113.85"),
+                Some("cinderdesk-web")
+            ),
+            Some("relay")
+        );
+        let wc_corr = Uuid::now_v7();
+        let wc_ticket = RelayTicket {
+            relay_uuid: "webclient-relay-1".to_owned(),
+            attempt_id: AttemptId::new(),
+            source_peer_id: None,
+            source_remote_addr: SocketAddr::new(caller_ip, 51001),
+            target_peer_id: "185669937".to_owned(),
+            target_binding: None,
+            verified_caller: None,
+            checked_epoch: 1,
+            cancel: CancellationToken::new(),
+            created_at: Instant::now(),
+            expires_at: Instant::now() + Duration::from_secs(30),
+            leg_mode: RelayLegMode::WebAndNative {
+                session_correlation_id: wc_corr,
+            },
+            session_correlation_id: Some(wc_corr),
+            actor_user_id: Some("user-admin".to_owned()),
+            session_family_id: None,
+            oidc_identity_id: None,
+            oidc_provider_id: None,
+        };
+        let wc_guard = hub.register_relay_session(&wc_ticket, &parent);
+        assert_eq!(
+            hub.infer_recent_transport_mode("185669937", Some("203.0.113.85"), None),
+            Some("relay")
+        );
+        drop(wc_guard);
     }
 
     #[test]

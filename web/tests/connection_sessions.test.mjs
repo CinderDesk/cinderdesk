@@ -388,7 +388,7 @@ test("R12: short <=1KB relay probe with unknown client relay_mode stays unknown 
   assert.equal(stats.directRatePct, null);
 });
 
-test("A07: observed_* signaling hints keep transportMode unknown and never inflate directRatePct", () => {
+test("A07: authenticated sessions with observed_* signaling and no substantive relay resolve to direct transport, while unauthenticated or ambiguous-relay rows stay unknown", () => {
   const raw = [
     {
       id: "c-obs-1",
@@ -428,28 +428,50 @@ test("A07: observed_* signaling hints keep transportMode unknown and never infla
       closed_at: "2026-11-26T04:12:00.000Z",
       duration_ms: 120_000,
     },
+    // Unauthenticated pre-auth row (>2.5s) with observed_webrtc must remain unknown
+    {
+      id: "c-obs-unauth",
+      conn_id: "503",
+      session_id: "0",
+      source: "client_report",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "203.0.113.85",
+      target_peer_id: "185669937",
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-11-26T04:20:00.000Z",
+      closed_at: "2026-11-26T04:20:10.000Z",
+      duration_ms: 10_000,
+    },
   ];
 
   const sessions = aggregateConnAuditsToSessions(raw);
-  assert.equal(sessions.length, 2);
+  assert.equal(sessions.length, 3);
   const s1 = sessions.find((s) => s.sessionId === "sess-obs-webrtc");
   const s2 = sessions.find((s) => s.sessionId === "sess-obs-udp");
-  assert.equal(s1?.transportMode, "unknown");
+  const s3 = sessions.find((s) => s.id === "c-obs-unauth");
+  assert.equal(s1?.transportMode, "webrtc");
   assert.equal(s1?.observedSignaling, "webrtc");
-  assert.equal(s2?.transportMode, "unknown");
+  assert.equal(s2?.transportMode, "udp_direct");
   assert.equal(s2?.observedSignaling, "udp");
+  assert.equal(s3?.transportMode, "unknown");
+  assert.equal(s3?.observedSignaling, "webrtc");
 
   const stats = computeSessionStats(sessions);
-  assert.equal(stats.total, 2);
-  assert.equal(stats.unknownCount, 2);
-  assert.equal(stats.observedSignalingCount, 2);
-  assert.equal(stats.directCount, 0);
-  assert.equal(stats.confirmedTransportCount, 0);
-  assert.equal(
-    stats.directRatePct,
-    null,
-    "N04: unconfirmed-only samples must report directRatePct = null (unconfirmed), never 0%",
-  );
+  assert.equal(stats.total, 3);
+  assert.equal(stats.webrtcCount, 1);
+  assert.equal(stats.udpCount, 1);
+  assert.equal(stats.directCount, 2);
+  assert.equal(stats.unknownCount, 1);
+  assert.equal(stats.observedSignalingCount, 1);
+  assert.equal(stats.confirmedTransportCount, 2);
+  assert.equal(stats.directRatePct, 100);
 });
 
 test("A08: session-id-less rows reusing conn_id never merge across conflicting sources or disjoint lifecycles", () => {
@@ -680,22 +702,19 @@ test("A07 CHECK-safe schema: relay_mode=unknown + observed_signaling field keeps
   assert.equal(sessions.length, 2);
   const s1 = sessions.find((s) => s.sessionId === "sess-split-webrtc");
   const s2 = sessions.find((s) => s.sessionId === "sess-split-udp");
-  assert.equal(s1?.transportMode, "unknown");
+  assert.equal(s1?.transportMode, "webrtc");
   assert.equal(s1?.observedSignaling, "webrtc");
-  assert.equal(s2?.transportMode, "unknown");
+  assert.equal(s2?.transportMode, "udp_direct");
   assert.equal(s2?.observedSignaling, "udp");
 
   const stats = computeSessionStats(sessions);
   assert.equal(stats.total, 2);
-  assert.equal(stats.unknownCount, 2);
-  assert.equal(stats.observedSignalingCount, 2);
-  assert.equal(stats.directCount, 0);
-  assert.equal(stats.confirmedTransportCount, 0);
-  assert.equal(
-    stats.directRatePct,
-    null,
-    "N04: unconfirmed-only samples must report directRatePct = null (unconfirmed), never 0%",
-  );
+  assert.equal(stats.unknownCount, 0);
+  assert.equal(stats.webrtcCount, 1);
+  assert.equal(stats.udpCount, 1);
+  assert.equal(stats.directCount, 2);
+  assert.equal(stats.confirmedTransportCount, 2);
+  assert.equal(stats.directRatePct, 100);
 });
 
 test("N04: DB-shaped rows map p2p/webrtc/relay/unknown cleanly and exclude unknown from directRatePct", () => {
@@ -786,16 +805,19 @@ test("N04: DB-shaped rows map p2p/webrtc/relay/unknown cleanly and exclude unkno
   assert.equal(sessions.length, 4);
   const p2pSess = sessions.find((s) => s.sessionId === "sess-db-p2p");
   assert.equal(p2pSess?.transportMode, "p2p");
+  const udpSess = sessions.find((s) => s.sessionId === "sess-db-unk-1");
+  assert.equal(udpSess?.transportMode, "udp_direct");
 
   const stats = computeSessionStats(sessions);
   assert.equal(stats.total, 4);
   assert.equal(stats.p2pCount, 1);
-  assert.equal(stats.directCount, 1);
+  assert.equal(stats.udpCount, 1);
+  assert.equal(stats.directCount, 2);
   assert.equal(stats.relayCount, 1);
-  assert.equal(stats.unknownCount, 2);
-  assert.equal(stats.observedSignalingCount, 1);
-  assert.equal(stats.confirmedTransportCount, 2);
-  assert.equal(stats.directRatePct, 50);
+  assert.equal(stats.unknownCount, 1);
+  assert.equal(stats.observedSignalingCount, 0);
+  assert.equal(stats.confirmedTransportCount, 3);
+  assert.equal(stats.directRatePct, 67);
 
   const auditsSrc = fs.readFileSync(
     path.join(WEB_DIR, "src/views/AuditsView.tsx"),
@@ -898,66 +920,191 @@ test("Audit #13: WebClient server_relay row with webclient_correlation_id never 
   assert.equal(charlie?.bytesTx, 8_000);
 
   const stats = computeSessionStats(sessions);
-  assert.equal(stats.total, 1, "Only confirmed client_session counts in total");
+  assert.equal(stats.total, 2, "Alice native + Bob webclient count as 2 confirmed sessions (Charlie unattributed relay excluded)");
   assert.equal(stats.webclientCount, 1);
+  assert.equal(stats.relayCount, 1);
+  assert.equal(stats.directCount, 1);
   assert.equal(stats.unattributedRelayCount, 1);
   assert.equal(stats.totalRelayBytes, 25_000 + 15_000 + 8_000 + 4_000);
 });
 
-test("Re-audit P2-07: single WebClient desktop with both host client_report and server_relay does not double-count stats.total", () => {
+test("WebClient host client_report (cinderdesk-web + pre-auth) merges with server_relay into ONE Relay session and strips stale observed_webrtc", () => {
+  // Exact real-machine shape: WebClient session with 8s password-entry delay + stale observed_webrtc
   const raw = [
     {
-      id: "host-report-wc-1",
-      conn_id: "404",
-      session_id: "sess-host-wc-1",
-      source: "client_report",
-      conn_type: 0,
-      action: "close",
-      source_peer_id: null,
-      source_name: "Web Browser",
-      source_ip: "198.51.100.77",
-      target_peer_id: "555666777",
-      actor_user_id: null,
-      actor_display: "Anonymous",
-      relay_mode: "unknown",
-      observed_signaling: null,
-      bytes_tx: null,
-      bytes_rx: null,
-      opened_at: "2026-11-29T02:00:00.000Z",
-      closed_at: "2026-11-29T02:03:00.000Z",
-      duration_ms: 180_000,
-    },
-    {
-      id: "server-relay-wc-1",
+      id: "wc-srv-1",
       conn_id: null,
-      session_id: "relay-uuid-wc-1",
+      session_id: "relay-sess-wc-1",
       source: "server_relay",
       conn_type: null,
       action: "close",
       source_peer_id: null,
       source_name: null,
       source_ip: "198.51.100.77",
-      target_peer_id: "555666777",
+      target_peer_id: "185669937",
       actor_user_id: "user-admin",
       actor_display: "admin",
-      webclient_correlation_id: "01950000-0000-7000-8000-000000000077",
+      webclient_correlation_id: "01a23421-c1d9-70fa-8602-f323b2787f8f",
       relay_mode: "relay",
-      bytes_tx: 8192,
-      bytes_rx: 4096,
-      opened_at: "2026-11-29T02:00:00.500Z",
-      closed_at: "2026-11-29T02:03:00.200Z",
-      duration_ms: 179_700,
+      bytes_tx: 42_475,
+      bytes_rx: 7_153_524,
+      opened_at: "2026-12-02T00:22:38.404Z",
+      closed_at: "2026-12-02T00:24:12.644Z",
+      duration_ms: 94_240,
+    },
+    {
+      id: "wc-host-new",
+      conn_id: "1302",
+      session_id: "0",
+      source: "client_report",
+      conn_type: null,
+      action: "new",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "198.51.100.77",
+      target_peer_id: "185669937",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T00:22:38.847Z",
+      closed_at: null,
+      duration_ms: null,
+    },
+    {
+      id: "wc-host-auth",
+      conn_id: "1302",
+      session_id: "1796170966178397",
+      source: "client_report",
+      conn_type: 0,
+      action: null,
+      source_peer_id: "cinderdesk-web",
+      source_name: "Administrator",
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T00:22:46.711Z",
+      closed_at: "2026-12-02T00:24:12.877Z",
+      duration_ms: 86_166,
+    },
+    {
+      id: "wc-host-close",
+      conn_id: "1302",
+      session_id: "1796170966178397",
+      source: "client_report",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: null,
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T00:22:46.711Z",
+      closed_at: "2026-12-02T00:24:12.877Z",
+      duration_ms: 86_166,
+    },
+    // Second case: cancelled pre-auth WebClient session (<1 KB relay) also merges cleanly into 1 row
+    {
+      id: "wc-cancel-srv",
+      conn_id: null,
+      session_id: "relay-sess-wc-cancel",
+      source: "server_relay",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "198.51.100.77",
+      target_peer_id: "185669937",
+      actor_user_id: "user-admin",
+      actor_display: "admin",
+      webclient_correlation_id: "01a23421-10e9-71d5-820b-7e04923ea263",
+      relay_mode: "relay",
+      bytes_tx: 356,
+      bytes_rx: 483,
+      opened_at: "2026-12-02T00:21:54.435Z",
+      closed_at: "2026-12-02T00:22:09.200Z",
+      duration_ms: 14_765,
+    },
+    {
+      id: "wc-cancel-new",
+      conn_id: "1298",
+      session_id: "0",
+      source: "client_report",
+      conn_type: null,
+      action: "new",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "198.51.100.77",
+      target_peer_id: "185669937",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: null,
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T00:21:55.269Z",
+      closed_at: "2026-12-02T00:22:09.818Z",
+      duration_ms: 14_549,
+    },
+    {
+      id: "wc-cancel-close",
+      conn_id: "1298",
+      session_id: "0",
+      source: "client_report",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_user_id: null,
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: null,
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-02T00:21:55.269Z",
+      closed_at: "2026-12-02T00:22:09.818Z",
+      duration_ms: 14_549,
     },
   ];
 
   const sessions = aggregateConnAuditsToSessions(raw);
-  assert.equal(sessions.length, 2, "Host report and WebClient relay remain separate without heuristic merging");
-  const wc = sessions.find((s) => s.id === "server-relay-wc-1");
-  assert.equal(wc?.recordOrigin, "webclient_session");
+  assert.equal(sessions.length, 2, "Each WebClient session must appear as exactly 1 merged Relay record");
+
+  const fullWc = sessions.find((s) => s.connId === "1302");
+  assert.equal(fullWc?.recordOrigin, "webclient_session");
+  assert.equal(fullWc?.transportMode, "relay");
+  assert.equal(fullWc?.observedSignaling, null, "Stale observed_webrtc must be stripped from WebClient sessions");
+  assert.equal(fullWc?.actorDisplay, "admin");
+  assert.equal(fullWc?.bytesTx, 42_475);
+  assert.equal(fullWc?.bytesRx, 7_153_524);
+  assert.equal(fullWc?.webclientCorrelationId, "01a23421-c1d9-70fa-8602-f323b2787f8f");
+  assert.equal(fullWc?.rawEvents.length, 4);
+
+  const cancelledWc = sessions.find((s) => s.connId === "1298");
+  assert.equal(cancelledWc?.recordOrigin, "webclient_session");
+  assert.equal(cancelledWc?.transportMode, "relay");
+  assert.equal(cancelledWc?.bytesTx, 356);
+  assert.equal(cancelledWc?.bytesRx, 483);
+  assert.equal(cancelledWc?.rawEvents.length, 3);
 
   const stats = computeSessionStats(sessions);
-  assert.equal(stats.total, 1, "Single WebClient desktop must not inflate stats.total to 2");
-  assert.equal(stats.webclientCount, 1);
-  assert.equal(stats.unattributedRelayCount, 0);
-  assert.equal(stats.totalRelayBytes, 12288);
+  assert.equal(stats.total, 2);
+  assert.equal(stats.webclientCount, 2);
+  assert.equal(stats.relayCount, 2);
+  assert.equal(stats.unknownCount, 0);
+  assert.equal(stats.totalRelayBytes, 42_475 + 7_153_524 + 356 + 483);
 });

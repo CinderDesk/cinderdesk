@@ -882,8 +882,7 @@ export default function AuditsView() {
               {stats.webclientCount > 0 && (
                 <span>
                   {" "}
-                  · +{stats.webclientCount} Web Client relay
-                  {stats.webclientCount === 1 ? "" : "s"}
+                  · {stats.webclientCount} via Web Client
                 </span>
               )}
               {stats.unattributedRelayCount > 0 && (
