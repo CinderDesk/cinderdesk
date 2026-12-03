@@ -1148,6 +1148,37 @@ impl Store {
         delegate_store!(self, issue_webclient_session_guarded(guard, input))
     }
 
+    pub async fn get_webclient_saved_password(
+        &self,
+        user_id: &str,
+        peer_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        delegate_store!(self, get_webclient_saved_password(user_id, peer_id))
+    }
+
+    pub async fn upsert_webclient_saved_password_guarded(
+        &self,
+        guard: &ActorAuthGuard<'_>,
+        peer_id: &str,
+        password_plain: &str,
+    ) -> Result<(), StoreError> {
+        delegate_store!(
+            self,
+            upsert_webclient_saved_password_guarded(guard, peer_id, password_plain)
+        )
+    }
+
+    pub async fn delete_webclient_saved_password_guarded(
+        &self,
+        guard: &ActorAuthGuard<'_>,
+        peer_id: &str,
+    ) -> Result<bool, StoreError> {
+        delegate_store!(
+            self,
+            delete_webclient_saved_password_guarded(guard, peer_id)
+        )
+    }
+
     pub async fn revoke_admin_refresh_family_by_hash_with_info(
         &self,
         token_hash: &str,

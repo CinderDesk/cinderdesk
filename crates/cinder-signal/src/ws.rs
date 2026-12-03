@@ -133,6 +133,9 @@ where
     );
 
     let mut request_relay_count = 0u32;
+    let mut punch_hole_count = 0u32;
+    let mut ice_candidate_count = 0u32;
+    const MAX_WS_ICE_CANDIDATES: u32 = 64;
     let mut last_inbound_at = tokio::time::Instant::now();
 
     loop {
@@ -172,6 +175,58 @@ where
                     break;
                 };
                 match msg.union {
+                    Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
+                        punch_hole_count = punch_hole_count.saturating_add(1);
+                        if punch_hole_count > 1 {
+                            warn!(
+                                %norm_addr,
+                                correlation_id = %ws_ctx.session_correlation_id,
+                                "rejecting duplicate PunchHoleRequest on single /ws/id connection"
+                            );
+                            let _ = send_message_bounded(
+                                &mut framed,
+                                &RendezvousMessage {
+                                    union: Some(rendezvous_message::Union::PunchHoleResponse(
+                                        cinder_proto::pb::PunchHoleResponse {
+                                            other_failure:
+                                                "Multiple PunchHoleRequest messages are not permitted on a single Web Client signaling connection"
+                                                    .to_owned(),
+                                            ..Default::default()
+                                        },
+                                    )),
+                                },
+                                &conn_cancel,
+                            )
+                            .await;
+                            break;
+                        }
+                        if let Some(immediate_reply) = state
+                            .handle_ws_punch_hole_request(
+                                ph,
+                                norm_addr,
+                                cleanup.conn_id,
+                                &ws_ctx,
+                                &mut cleanup.pinned_target,
+                            )
+                            .await
+                        {
+                            let _ = send_message_bounded(&mut framed, &immediate_reply, &conn_cancel).await?;
+                        }
+                    }
+                    Some(rendezvous_message::Union::IceCandidate(ice)) => {
+                        ice_candidate_count = ice_candidate_count.saturating_add(1);
+                        if ice_candidate_count <= MAX_WS_ICE_CANDIDATES {
+                            state
+                                .handle_ws_ice_candidate(
+                                    ice,
+                                    norm_addr,
+                                    cleanup.conn_id,
+                                    &ws_ctx,
+                                    cleanup.pinned_target.as_ref(),
+                                )
+                                .await;
+                        }
+                    }
                     Some(rendezvous_message::Union::RequestRelay(rf)) => {
                         request_relay_count = request_relay_count.saturating_add(1);
                         if request_relay_count > 1 {

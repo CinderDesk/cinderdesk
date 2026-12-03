@@ -1048,6 +1048,62 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         }
     }
 
+    /// Reverse-reply verifier for `/ws/id` WebRTC signaling (`PunchHoleSent` and `IceCandidate`).
+    async fn verify_ws_reverse_signal_intent(
+        &self,
+        controller_addr: SocketAddr,
+        host_id: Option<&str>,
+        host_addr: Option<SocketAddr>,
+        kind: ReverseReplyKind<'_>,
+    ) -> Option<(
+        PendingConnectionIntent,
+        (
+            mpsc::Sender<RendezvousMessage>,
+            CancellationToken,
+            SocketAddr,
+            u64,
+        ),
+    )> {
+        let intent = self.hub.match_ws_intent(controller_addr, host_id)?;
+        if intent.terminated {
+            return None;
+        }
+        if !self.verify_reverse_host_source(&intent.target_peer_id, host_addr, false) {
+            return None;
+        }
+        let record = self
+            .peer_store
+            .get_peer(&intent.target_peer_id)
+            .await
+            .ok()
+            .flatten()?;
+        if (intent.target_binding.is_some() && record.binding != intent.target_binding)
+            || record.pk != intent.target_pk
+        {
+            return None;
+        }
+        let tx = self.resolve_ws_controller_delivery(&intent)?;
+        match self.hub.accept_or_quarantine_ws_reverse_reply(
+            controller_addr,
+            intent.controller_conn_id,
+            intent.intent_gen,
+            kind,
+        ) {
+            ReverseReplyAction::Accept => Some((intent, tx)),
+            ReverseReplyAction::DropInvalid
+            | ReverseReplyAction::DropQuarantined
+            | ReverseReplyAction::DropProtocolMismatch => {
+                debug!(
+                    %controller_addr,
+                    target_peer_id = %intent.target_peer_id,
+                    intent_gen = intent.intent_gen,
+                    "dropping reverse WS WebRTC reply: invalidated, quarantined, or protocol mismatch"
+                );
+                None
+            }
+        }
+    }
+
     pub async fn handle_register_peer(
         &self,
         rp: RegisterPeer,
@@ -1891,6 +1947,234 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
     /// - Immutable device binding `(device_id, binding_version)` & `pk` match HTTP issuance
     /// - Mints a `RelayLegMode::WebAndNative { session_correlation_id }` ticket
     /// - Forces `relay_server = self.pick_relay_server()` and forwards real client IP + allocated port
+    pub(crate) async fn handle_ws_punch_hole_request(
+        &self,
+        ph: PunchHoleRequest,
+        ws_addr: SocketAddr,
+        conn_id: u64,
+        ws_ctx: &WsSignalSessionContext,
+        pinned_target: &mut Option<PinnedTargetIdentity>,
+    ) -> Option<RendezvousMessage> {
+        let refuse = |reason: &str| {
+            Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleResponse(
+                    PunchHoleResponse {
+                        other_failure: reason.to_owned(),
+                        ..Default::default()
+                    },
+                )),
+            })
+        };
+
+        if self.config.always_use_relay {
+            return refuse("Direct WebRTC P2P is disabled by server policy (always_use_relay)");
+        }
+        if ph.id.is_empty() || ph.id != ws_ctx.bound_target_peer_id {
+            return refuse("Target peer does not match bound Web Client session");
+        }
+        if ph.conn_type != 0 {
+            return refuse("Only desktop sessions (conn_type=0) are permitted on Web Client");
+        }
+        if ph.token.is_empty() || hash_token_sha256(&ph.token) != ws_ctx.webclient_token_hash {
+            return refuse("Invalid Web Client signaling auth token");
+        }
+        if !ph.webrtc_sdp_offer.starts_with("webrtc://") || ph.webrtc_sdp_offer.len() > 32 * 1024 {
+            return refuse("Invalid WebRTC SDP offer on Web Client signaling");
+        }
+
+        let norm_caller = try_into_v4(ws_addr);
+        let attempt_id = AttemptId::new();
+        let caller = CallerIdentity::Anonymous {
+            remote_addr: norm_caller,
+        };
+        let ctx = ConnectionRequestContext {
+            attempt_id,
+            caller,
+            target_peer_id: ph.id.clone(),
+            conn_type: 0,
+            force_relay: false,
+            has_webrtc_offer: true,
+            token: Some(ph.token.clone()),
+            allowed_credential_kind: AllowedCredentialKind::WebClientOnly,
+        };
+        let checked_epoch = self.hub.policy_epoch();
+        let verified_caller = match self.admission.admit(&ctx).await {
+            AdmissionDecision::Allow { verified_caller } => verified_caller,
+            AdmissionDecision::Deny { reason } => return refuse(&reason),
+        };
+
+        let Some(ref vc) = verified_caller else {
+            return refuse("Web Client authentication required");
+        };
+        if !vc.is_webclient()
+            || vc.token_id != ws_ctx.webclient_token_id
+            || vc.user_id != ws_ctx.user_id
+            || vc.session_family_id.as_deref() != Some(ws_ctx.session_family_id.as_str())
+        {
+            return refuse("Web Client token does not match bound session principal");
+        }
+
+        if !self.check_early_ws_target_pin(
+            conn_id,
+            pinned_target,
+            norm_caller,
+            &ph.id,
+            Instant::now(),
+        ) {
+            return refuse("Remote desktop is offline");
+        }
+
+        let Some(peer_record) = self.peer_store.get_peer(&ph.id).await.ok().flatten() else {
+            return refuse("Remote desktop is offline");
+        };
+        if peer_record.binding.as_ref() != Some(&ws_ctx.bound_target_binding)
+            || peer_record.pk != ws_ctx.bound_target_pk
+        {
+            return refuse("Target device identity binding changed");
+        }
+
+        let Some(presence) = self.hub.get_peer_presence(&ph.id) else {
+            return refuse("Remote desktop is offline");
+        };
+        if !presence.online
+            || presence.last_seen_mono.elapsed() >= self.config.presence_ttl
+            || presence.binding.as_ref() != Some(&ws_ctx.bound_target_binding)
+        {
+            return refuse("Remote desktop is offline");
+        }
+
+        let now = Instant::now();
+        let Some(active_intent) = self.bind_or_verify_ws_negotiation_target(
+            conn_id,
+            pinned_target,
+            norm_caller,
+            attempt_id,
+            &ph.id,
+            &peer_record,
+            verified_caller,
+            checked_epoch,
+            now,
+        ) else {
+            return refuse("Remote desktop is offline");
+        };
+
+        if let Err(reason) = self.revalidate_ws_intent_live(&active_intent).await {
+            return refuse(&reason);
+        }
+
+        let Some(punch_token) = self.hub.record_ws_outbound_punch_hole_with_offer(
+            norm_caller,
+            active_intent.controller_conn_id,
+            active_intent.intent_gen,
+            true,
+            &ph.webrtc_sdp_offer,
+        ) else {
+            return refuse("Remote desktop is offline");
+        };
+
+        let target_id = ph.id;
+        let msg = RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHole(PunchHole {
+                socket_addr: Bytes::from(AddrMangle::encode(norm_caller)),
+                relay_server: self.pick_relay_server_with_local(self.peer_local_addr(&target_id)),
+                nat_type: ph.nat_type,
+                udp_port: 0,
+                force_relay: false,
+                upnp_port: 0,
+                socket_addr_v6: Bytes::new(),
+                control_permissions: None,
+                controlled_context: None,
+                webrtc_sdp_offer: ph.webrtc_sdp_offer,
+            })),
+        };
+
+        let sent = self
+            .send_to_peer_bound(
+                &target_id,
+                active_intent.target_binding.as_ref(),
+                Some(active_intent.target_pk.as_slice()),
+                msg,
+            )
+            .await;
+        self.hub.settle_ws_outbound_punch_hole(
+            norm_caller,
+            active_intent.controller_conn_id,
+            active_intent.intent_gen,
+            punch_token,
+            sent,
+        );
+        if !sent {
+            return refuse("Remote desktop is offline");
+        }
+        None
+    }
+
+    pub(crate) async fn handle_ws_ice_candidate(
+        &self,
+        ice: IceCandidate,
+        ws_addr: SocketAddr,
+        conn_id: u64,
+        ws_ctx: &WsSignalSessionContext,
+        pinned_target: Option<&PinnedTargetIdentity>,
+    ) {
+        if ice.id != ws_ctx.bound_target_peer_id
+            || ice.candidate.len() > 4096
+            || ice.session_key.is_empty()
+            || ice.session_key.len() > 256
+        {
+            return;
+        }
+        let norm_sender = try_into_v4(ws_addr);
+        if let Some(pin) = pinned_target
+            && (pin.terminated || pin.target_peer_id != ice.id)
+        {
+            return;
+        }
+        let Some(intent) = self.hub.match_ws_intent(norm_sender, Some(&ice.id)) else {
+            return;
+        };
+        if intent.terminated || intent.controller_conn_id != Some(conn_id) {
+            return;
+        }
+        if let Some(pin) = pinned_target
+            && (pin.target_binding != intent.target_binding || pin.target_pk != intent.target_pk)
+        {
+            return;
+        }
+        if self.revalidate_ws_intent_live(&intent).await.is_err() {
+            return;
+        }
+        let Some(ice_token) = self.hub.record_ws_outbound_ice_session_key(
+            norm_sender,
+            intent.controller_conn_id,
+            intent.intent_gen,
+            &ice.session_key,
+        ) else {
+            return;
+        };
+        self.hub
+            .record_transport_hint(&ice.id, Some(norm_sender.ip()), TransportHintKind::WebRtc);
+        let target_id = ice.id.clone();
+        let msg = RendezvousMessage {
+            union: Some(rendezvous_message::Union::IceCandidate(ice)),
+        };
+        let sent = self
+            .send_to_peer_bound(
+                &target_id,
+                intent.target_binding.as_ref(),
+                Some(intent.target_pk.as_slice()),
+                msg,
+            )
+            .await;
+        self.hub.settle_ws_outbound_ice_session_key(
+            norm_sender,
+            intent.controller_conn_id,
+            intent.intent_gen,
+            ice_token,
+            sent,
+        );
+    }
+
     pub(crate) async fn handle_ws_request_relay(
         &self,
         rf: RequestRelay,
@@ -2643,17 +2927,36 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
     ) {
         let controller_addr = try_into_v4(AddrMangle::decode(&phs.socket_addr));
         let host_id = (!phs.id.is_empty()).then_some(phs.id.as_str());
-        let Some((intent, delivery)) = self
-            .verify_reverse_intent(
-                controller_addr,
-                host_id,
-                Some(host_addr),
-                ReverseReplyKind::PunchHoleOrLocalAddr {
-                    has_host_id: host_id.is_some(),
-                },
-            )
+        let reverse_kind = ReverseReplyKind::PunchHoleOrLocalAddr {
+            has_host_id: host_id.is_some(),
+        };
+        enum PunchDelivery {
+            Native(ControllerDelivery),
+            Ws(
+                (
+                    mpsc::Sender<RendezvousMessage>,
+                    CancellationToken,
+                    SocketAddr,
+                    u64,
+                ),
+            ),
+        }
+        let resolved = match self
+            .verify_reverse_intent(controller_addr, host_id, Some(host_addr), reverse_kind)
             .await
-        else {
+        {
+            Some((intent, delivery)) => Some((intent, PunchDelivery::Native(delivery))),
+            None => self
+                .verify_ws_reverse_signal_intent(
+                    controller_addr,
+                    host_id,
+                    Some(host_addr),
+                    reverse_kind,
+                )
+                .await
+                .map(|(intent, ws_delivery)| (intent, PunchDelivery::Ws(ws_delivery))),
+        };
+        let Some((intent, delivery)) = resolved else {
             debug!(
                 %host_addr,
                 %controller_addr,
@@ -2662,7 +2965,11 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             );
             return;
         };
-        if let Err(reason) = self.revalidate_intent_live(&intent).await {
+        let reval = match &delivery {
+            PunchDelivery::Ws(_) => self.revalidate_ws_intent_live(&intent).await,
+            PunchDelivery::Native(_) => self.revalidate_intent_live(&intent).await,
+        };
+        if let Err(reason) = reval {
             debug!(
                 %host_addr,
                 %controller_addr,
@@ -2705,9 +3012,18 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 },
             )),
         };
-        let _ = self
-            .deliver_to_controller_for_intent(&intent, delivery, msg_out)
-            .await;
+        match delivery {
+            PunchDelivery::Ws(ws_delivery) => {
+                let _ = self
+                    .deliver_to_ws_controller_for_intent(&intent, ws_delivery, msg_out)
+                    .await;
+            }
+            PunchDelivery::Native(native_delivery) => {
+                let _ = self
+                    .deliver_to_controller_for_intent(&intent, native_delivery, msg_out)
+                    .await;
+            }
+        }
     }
 
     pub async fn handle_local_addr_from(
@@ -2909,17 +3225,36 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             // & public key still match negotiation start, passes ICE session_key handover
             // quarantine checks, and routes strictly to the owning transport instance.
             let controller_addr = try_into_v4(AddrMangle::decode(&ice.socket_addr));
-            let Some((intent, delivery)) = self
-                .verify_reverse_intent(
-                    controller_addr,
-                    None,
-                    Some(norm_sender),
-                    ReverseReplyKind::IceCandidate {
-                        session_key: &ice.session_key,
-                    },
-                )
+            let reverse_kind = ReverseReplyKind::IceCandidate {
+                session_key: &ice.session_key,
+            };
+            enum IceDelivery {
+                Native(ControllerDelivery),
+                Ws(
+                    (
+                        mpsc::Sender<RendezvousMessage>,
+                        CancellationToken,
+                        SocketAddr,
+                        u64,
+                    ),
+                ),
+            }
+            let resolved = match self
+                .verify_reverse_intent(controller_addr, None, Some(norm_sender), reverse_kind)
                 .await
-            else {
+            {
+                Some((intent, delivery)) => Some((intent, IceDelivery::Native(delivery))),
+                None => self
+                    .verify_ws_reverse_signal_intent(
+                        controller_addr,
+                        None,
+                        Some(norm_sender),
+                        reverse_kind,
+                    )
+                    .await
+                    .map(|(intent, ws_delivery)| (intent, IceDelivery::Ws(ws_delivery))),
+            };
+            let Some((intent, delivery)) = resolved else {
                 debug!(
                     %controller_addr,
                     session_key = %ice.session_key,
@@ -2927,7 +3262,11 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 );
                 return;
             };
-            if let Err(reason) = self.revalidate_intent_live(&intent).await {
+            let reval = match &delivery {
+                IceDelivery::Ws(_) => self.revalidate_ws_intent_live(&intent).await,
+                IceDelivery::Native(_) => self.revalidate_intent_live(&intent).await,
+            };
+            if let Err(reason) = reval {
                 debug!(
                     %controller_addr,
                     target_peer_id = %intent.target_peer_id,
@@ -2950,9 +3289,18 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             let msg = RendezvousMessage {
                 union: Some(rendezvous_message::Union::IceCandidate(ice)),
             };
-            let _ = self
-                .deliver_to_controller_for_intent(&intent, delivery, msg)
-                .await;
+            match delivery {
+                IceDelivery::Ws(ws_delivery) => {
+                    let _ = self
+                        .deliver_to_ws_controller_for_intent(&intent, ws_delivery, msg)
+                        .await;
+                }
+                IceDelivery::Native(native_delivery) => {
+                    let _ = self
+                        .deliver_to_controller_for_intent(&intent, native_delivery, msg)
+                        .await;
+                }
+            }
         }
     }
 

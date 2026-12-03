@@ -9,8 +9,8 @@ use cinder_core::{
     WsTransportBridge, hash_password, hash_token_sha256,
 };
 use cinder_proto::pb::{
-    PunchHoleRequest, RegisterPk, RelayResponse, RendezvousMessage, RequestRelay, relay_response,
-    rendezvous_message,
+    IceCandidate, PunchHoleRequest, PunchHoleSent, RegisterPk, RelayResponse, RendezvousMessage,
+    RequestRelay, relay_response, rendezvous_message,
 };
 use cinder_proto::{
     AddrMangle, Encrypt, FramedStream, KX_VERSION_LATEST, client_respond_key_exchange, verify_id_pk,
@@ -923,14 +923,43 @@ async fn run_p3_2_webclient_suite(store: Store) {
     let (mut ws_bad, _) = tokio_tungstenite::connect_async(bad_sig_req).await.unwrap();
     let mut bad_enc = client_complete_kx_v1(&mut ws_bad, &keys).await;
 
-    // Sending PunchHoleRequest on `/ws/id` MUST be refused & closed!
-    let forbidden_msg = RendezvousMessage {
+    // v1.1.0: Non-WebRTC PunchHoleRequest (missing token/webrtc:// offer) MUST be refused cleanly,
+    // while keeping /ws/id usable for fallback or closing on forbidden RegisterPeer.
+    let bad_ph = RendezvousMessage {
         union: Some(rendezvous_message::Union::PunchHoleRequest(
             PunchHoleRequest {
                 id: target_peer_id.clone(),
                 ..Default::default()
             },
         )),
+    };
+    ws_bad
+        .send(WsMsg::Binary(Bytes::from(
+            bad_enc.encrypt_frame(&bad_ph.encode_to_vec()).unwrap(),
+        )))
+        .await
+        .unwrap();
+    let ph_reply = tokio::time::timeout(Duration::from_secs(2), ws_bad.next())
+        .await
+        .expect("punch refuse reply")
+        .unwrap()
+        .unwrap();
+    let WsMsg::Binary(ph_reply_enc) = ph_reply else {
+        panic!("expected PunchHoleResponse refuse binary frame");
+    };
+    let ph_reply_msg =
+        RendezvousMessage::decode(&decrypt_ws_frame(&mut bad_enc, &ph_reply_enc)[..]).unwrap();
+    let Some(rendezvous_message::Union::PunchHoleResponse(phr)) = ph_reply_msg.union else {
+        panic!("expected PunchHoleResponse refuse");
+    };
+    assert!(!phr.other_failure.is_empty());
+
+    // Sending forbidden RegisterPk on `/ws/id` MUST be refused & closed!
+    let forbidden_msg = RendezvousMessage {
+        union: Some(rendezvous_message::Union::RegisterPk(RegisterPk {
+            id: target_peer_id.clone(),
+            ..Default::default()
+        })),
     };
     ws_bad
         .send(WsMsg::Binary(Bytes::from(
@@ -2409,6 +2438,320 @@ async fn run_p3_2_webclient_suite(store: Store) {
             cinder_api::webclient::verify_ws_origin(&bad_headers, None, &sub_state).is_err(),
             "Re-audit P3-10: Origin header echoing subpath must be rejected"
         );
+    }
+
+    // v1.1.0: Saved WebClient device passwords (encrypted XChaCha20-Poly1305, per-user isolated)
+    // + /ws/id WebRTC P2P signaling (PunchHoleRequest -> PunchHole -> PunchHoleSent -> PunchHoleResponse
+    // + bidirectional IceCandidate + seamless RequestRelay fallback on same /ws/id).
+    {
+        let (owner_jwt_v11, _, _) = create_web_session_token(
+            &store,
+            &jwt_signer,
+            &owner.id,
+            &owner.username,
+            Role::User,
+            owner.token_version,
+        )
+        .await;
+        let (admin_jwt_v11, _, _) = create_web_session_token(
+            &store,
+            &jwt_signer,
+            &admin.id,
+            &admin.username,
+            Role::Admin,
+            admin.token_version,
+        )
+        .await;
+
+        // Save password for owner on target_peer_id
+        let save_resp = build_router(api_state.clone())
+            .oneshot(
+                http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/admin/api/webclient/credentials/{target_peer_id}"))
+                    .header("authorization", format!("Bearer {owner_jwt_v11}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({ "password": "MyFixedHostPassword!1" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+
+        // Update password (verifies AAD row_id re-encryption on ON CONFLICT DO UPDATE)
+        let update_resp = build_router(api_state.clone())
+            .oneshot(
+                http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/admin/api/webclient/credentials/{target_peer_id}"))
+                    .header("authorization", format!("Bearer {owner_jwt_v11}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({ "password": "UpdatedHostPassword!2" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_resp.status(), StatusCode::OK);
+
+        // Unauthorized outsider MUST be forbidden from saving credentials for target_peer_id
+        let outsider_save = build_router(api_state.clone())
+            .oneshot(
+                http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/admin/api/webclient/credentials/{target_peer_id}"))
+                    .header("authorization", format!("Bearer {outsider_jwt}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({ "password": "stolen" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outsider_save.status(), StatusCode::FORBIDDEN);
+
+        // Owner session issuance returns decrypted saved_password + webrtc_enabled + ice_servers
+        let owner_sess = build_router(api_state.clone())
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/webclient/sessions")
+                    .header("authorization", format!("Bearer {owner_jwt_v11}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({ "target_peer_id": target_peer_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner_sess.status(), StatusCode::OK);
+        let owner_sess_v: Value = serde_json::from_slice(
+            &axum::body::to_bytes(owner_sess.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(owner_sess_v["has_saved_password"], json!(true));
+        assert_eq!(
+            owner_sess_v["saved_password"],
+            json!("UpdatedHostPassword!2")
+        );
+        assert_eq!(owner_sess_v["webrtc_enabled"], json!(true));
+        assert!(owner_sess_v["ice_servers"].is_array());
+
+        // Admin MUST NOT see owner's saved password (strict per-user isolation)
+        let admin_sess = build_router(api_state.clone())
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/webclient/sessions")
+                    .header("authorization", format!("Bearer {admin_jwt_v11}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({ "target_peer_id": target_peer_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_sess.status(), StatusCode::OK);
+        let admin_sess_v: Value = serde_json::from_slice(
+            &axum::body::to_bytes(admin_sess.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(admin_sess_v["has_saved_password"], json!(false));
+        assert!(admin_sess_v["saved_password"].is_null());
+
+        // Delete owner's saved password and verify cleared
+        let del_resp = build_router(api_state.clone())
+            .oneshot(
+                http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/api/webclient/credentials/{target_peer_id}"))
+                    .header("authorization", format!("Bearer {owner_jwt_v11}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_v: Value = serde_json::from_slice(
+            &axum::body::to_bytes(del_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_v["deleted"], json!(true));
+
+        // WebRTC P2P signaling over /ws/id (PunchHoleRequest + PunchHoleSent + bidirectional IceCandidate + fallback RequestRelay)
+        let rtc_ticket = owner_sess_v["ws_signal_ticket"].as_str().unwrap();
+        let rtc_token = owner_sess_v["relay_auth_token"].as_str().unwrap();
+        let mut rtc_req = format!("ws://{api_addr}/ws/id?ticket={rtc_ticket}")
+            .into_client_request()
+            .unwrap();
+        rtc_req
+            .headers_mut()
+            .insert("Origin", origin.parse().unwrap());
+        let (mut ws_rtc, _) = tokio_tungstenite::connect_async(rtc_req).await.unwrap();
+        let mut rtc_enc = client_complete_kx_v1(&mut ws_rtc, &keys).await;
+
+        let sdp_offer = "webrtc://eyJ0eXBlIjoib2ZmZXIiLCJzZHAiOiJ2PTBcclxuIn0=";
+        let ph_req = RendezvousMessage {
+            union: Some(rendezvous_message::Union::PunchHoleRequest(
+                PunchHoleRequest {
+                    id: target_peer_id.clone(),
+                    nat_type: 1,
+                    conn_type: 0,
+                    token: rtc_token.to_owned(),
+                    webrtc_sdp_offer: sdp_offer.to_owned(),
+                    ..Default::default()
+                },
+            )),
+        };
+        ws_rtc
+            .send(WsMsg::Binary(Bytes::from(
+                rtc_enc.encrypt_frame(&ph_req.encode_to_vec()).unwrap(),
+            )))
+            .await
+            .unwrap();
+
+        // Host receives PunchHole with webrtc_sdp_offer intact and token scrubbed
+        let host_ph = tokio::time::timeout(Duration::from_secs(2), host_framed.recv_message())
+            .await
+            .expect("host must receive PunchHole for WebRTC")
+            .unwrap()
+            .unwrap();
+        let Some(rendezvous_message::Union::PunchHole(ph)) = host_ph.union else {
+            panic!("expected PunchHole at host, got: {host_ph:?}");
+        };
+        assert_eq!(ph.webrtc_sdp_offer, sdp_offer);
+
+        // Host sends PunchHoleSent with webrtc_sdp_answer -> WS receives PunchHoleResponse with signed IdPk
+        let sdp_answer = "webrtc://eyJ0eXBlIjoiYW5zd2VyIiwic2RwIjoidj0wXHJcbiJ9";
+        signal_state
+            .handle_punch_hole_sent(
+                PunchHoleSent {
+                    socket_addr: ph.socket_addr.clone(),
+                    id: target_peer_id.clone(),
+                    relay_server: String::new(),
+                    nat_type: 1,
+                    version: "1.5.3".to_owned(),
+                    webrtc_sdp_answer: sdp_answer.to_owned(),
+                    ..Default::default()
+                },
+                host_sig_addr,
+                true,
+            )
+            .await;
+
+        let ws_phr_frame = tokio::time::timeout(Duration::from_secs(2), ws_rtc.next())
+            .await
+            .expect("WS must receive PunchHoleResponse")
+            .unwrap()
+            .unwrap();
+        let WsMsg::Binary(phr_enc) = ws_phr_frame else {
+            panic!("expected binary PunchHoleResponse");
+        };
+        let phr_msg =
+            RendezvousMessage::decode(&decrypt_ws_frame(&mut rtc_enc, &phr_enc)[..]).unwrap();
+        let Some(rendezvous_message::Union::PunchHoleResponse(phr)) = phr_msg.union else {
+            panic!("expected PunchHoleResponse, got: {phr_msg:?}");
+        };
+        assert_eq!(phr.webrtc_sdp_answer, sdp_answer);
+        let verified_pk = verify_id_pk(&phr.pk, &keys.verifying_key()).unwrap();
+        assert_eq!(verified_pk.id, target_peer_id);
+
+        // Browser -> Host IceCandidate
+        let session_key = "sha-256 AA:BB:CC:DD";
+        let browser_ice = RendezvousMessage {
+            union: Some(rendezvous_message::Union::IceCandidate(IceCandidate {
+                id: target_peer_id.clone(),
+                socket_addr: Bytes::new(),
+                candidate: r#"{"candidate":"candidate:1 1 UDP 2122252543 192.0.2.1 50000 typ host","sdpMid":"0","sdpMLineIndex":0}"#.to_owned(),
+                session_key: session_key.to_owned(),
+            })),
+        };
+        ws_rtc
+            .send(WsMsg::Binary(Bytes::from(
+                rtc_enc.encrypt_frame(&browser_ice.encode_to_vec()).unwrap(),
+            )))
+            .await
+            .unwrap();
+        let host_ice = tokio::time::timeout(Duration::from_secs(2), host_framed.recv_message())
+            .await
+            .expect("host must receive browser IceCandidate")
+            .unwrap()
+            .unwrap();
+        let Some(rendezvous_message::Union::IceCandidate(hic)) = host_ice.union else {
+            panic!("expected IceCandidate at host, got: {host_ice:?}");
+        };
+        assert_eq!(hic.session_key, session_key);
+        assert!(hic.candidate.contains("typ host"));
+
+        // Host -> Browser reverse IceCandidate (host sets empty `id` and mangled controller `socket_addr`)
+        signal_state
+            .handle_ice_candidate(
+                IceCandidate {
+                    id: String::new(),
+                    socket_addr: ph.socket_addr.clone(),
+                    candidate: r#"{"candidate":"candidate:2 1 UDP 2122252543 198.51.100.2 51000 typ srflx","sdpMid":"0","sdpMLineIndex":0}"#.to_owned(),
+                    session_key: session_key.to_owned(),
+                },
+                host_sig_addr,
+            )
+            .await;
+        let ws_ice_frame = tokio::time::timeout(Duration::from_secs(2), ws_rtc.next())
+            .await
+            .expect("WS must receive host IceCandidate")
+            .unwrap()
+            .unwrap();
+        let WsMsg::Binary(ice_enc) = ws_ice_frame else {
+            panic!("expected binary IceCandidate");
+        };
+        let ice_msg =
+            RendezvousMessage::decode(&decrypt_ws_frame(&mut rtc_enc, &ice_enc)[..]).unwrap();
+        let Some(rendezvous_message::Union::IceCandidate(wic)) = ice_msg.union else {
+            panic!("expected IceCandidate on WS, got: {ice_msg:?}");
+        };
+        assert_eq!(wic.session_key, session_key);
+        assert!(wic.candidate.contains("srflx"));
+
+        // Seamless RequestRelay fallback on the SAME /ws/id connection!
+        let fallback_uuid = Uuid::now_v7().to_string();
+        let fallback_rr = RendezvousMessage {
+            union: Some(rendezvous_message::Union::RequestRelay(RequestRelay {
+                id: target_peer_id.clone(),
+                uuid: fallback_uuid.clone(),
+                secure: true,
+                conn_type: 0,
+                token: rtc_token.to_owned(),
+                ..Default::default()
+            })),
+        };
+        ws_rtc
+            .send(WsMsg::Binary(Bytes::from(
+                rtc_enc.encrypt_frame(&fallback_rr.encode_to_vec()).unwrap(),
+            )))
+            .await
+            .unwrap();
+        let host_fb = tokio::time::timeout(Duration::from_secs(2), host_framed.recv_message())
+            .await
+            .expect("host must receive fallback RequestRelay on same /ws/id")
+            .unwrap()
+            .unwrap();
+        let Some(rendezvous_message::Union::RequestRelay(hfb)) = host_fb.union else {
+            panic!("expected fallback RequestRelay at host, got: {host_fb:?}");
+        };
+        assert_eq!(hfb.uuid, fallback_uuid);
+
+        let _ = ws_rtc.close(None).await;
     }
 
     let _ = target_binding;

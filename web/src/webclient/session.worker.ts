@@ -1,5 +1,5 @@
 /**
- * Dedicated Web Worker entrypoint running the RustDesk signaling/relay protocol state machine,
+ * Dedicated Web Worker entrypoint running the RustDesk signaling/relay/WebRTC protocol state machine,
  * E2EE cryptography, and WebCodecs OffscreenCanvas rendering off the main UI thread.
  */
 
@@ -8,13 +8,19 @@ import { WebClientSessionEngine } from "./sessionEngine";
 
 interface DedicatedWorkerScopeLike {
   onmessage: ((ev: MessageEvent<MainToWorkerMessage>) => void) | null;
-  postMessage(msg: WorkerToMainMessage): void;
+  postMessage(msg: WorkerToMainMessage, transfer?: Transferable[]): void;
 }
 
 const workerSelf = self as unknown as DedicatedWorkerScopeLike;
 
 const engine = new WebClientSessionEngine({
-  postMessage: (msg) => workerSelf.postMessage(msg),
+  postMessage: (msg, transfer) => {
+    if (transfer && transfer.length > 0) {
+      workerSelf.postMessage(msg, transfer);
+    } else {
+      workerSelf.postMessage(msg);
+    }
+  },
 });
 
 workerSelf.onmessage = (ev: MessageEvent<MainToWorkerMessage>) => {
@@ -54,6 +60,30 @@ workerSelf.onmessage = (ev: MessageEvent<MainToWorkerMessage>) => {
       break;
     case "disconnect":
       engine.disconnect("Disconnected by user");
+      break;
+    case "webrtc_offer_ready":
+      engine.handleWebRtcOfferReady(msg.offerEndpoint, msg.sessionKey);
+      break;
+    case "webrtc_offer_failed":
+      engine.handleWebRtcOfferFailed(msg.reason);
+      break;
+    case "webrtc_local_ice":
+      engine.handleWebRtcLocalIce(msg.candidate, msg.sessionKey);
+      break;
+    case "webrtc_open":
+      engine.handleWebRtcOpen(msg.remoteDtlsFingerprint);
+      break;
+    case "webrtc_failed":
+      engine.handleWebRtcFailed(msg.reason);
+      break;
+    case "webrtc_closed":
+      engine.handleWebRtcClosed(msg.reason);
+      break;
+    case "webrtc_rx_frame":
+      engine.handleWebRtcRxFrame(new Uint8Array(msg.frame));
+      break;
+    case "webrtc_stats":
+      engine.handleWebRtcStats(msg.candidateType, msg.rttMs);
       break;
   }
 };

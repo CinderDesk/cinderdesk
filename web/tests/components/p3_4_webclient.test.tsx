@@ -245,15 +245,16 @@ describe("P3-4 real DOM mount tests (WebClientView & Console integration)", () =
     const ctrlBlurUp = worker.posted
       .slice(beforeCtrlBlur)
       .filter((m) => m.type === "key_event" && m.event.down === false);
+    // v1.1.0: Defaults to KeyboardMode.Map (mode=1) using macOS Carbon hardware keycode (ControlLeft = 0x3b = 59)
     expect(ctrlBlurUp).toEqual([
-      { type: "key_event", event: { down: false, controlKey: ControlKey.Control, mode: 0 } },
+      { type: "key_event", event: { down: false, chr: 0x3b, mode: 1 } },
     ]);
 
     imeTarget.focus();
     const beforeTab = worker.posted.length;
     fireEvent.keyDown(imeTarget, { key: "Tab", code: "Tab" });
     expect(worker.posted.slice(beforeTab)).toEqual([
-      { type: "key_event", event: { down: true, controlKey: ControlKey.Tab, modifiers: [], mode: 0 } },
+      { type: "key_event", event: { down: true, chr: 0x30, mode: 1 } },
     ]);
     fireEvent.keyDown(imeTarget, {
       key: "Escape",
@@ -1077,6 +1078,139 @@ describe("P3-4 real DOM mount tests (WebClientView & Console integration)", () =
     });
     expect(screen.queryByRole("region", { name: /Clipboard synchronization/i })).toBeNull();
     expect(screen.getByRole("alert").textContent).toContain("Relay connection lost");
+
+    unmount();
+  });
+
+  it("v1.1.0: Keyboard Map/Legacy toggle, encrypted remember/forget password (only saved after auth succeeds), and live WebRTC/Relay transport badge + Quality Monitor", async () => {
+    const user = userEvent.setup();
+    const worker = new MockWebClientWorker();
+    const issueSession = vi.fn(async () => ({
+      ...SAMPLE_SESSION,
+      webrtc_enabled: true,
+      ice_servers: [{ urls: "stun:cudev.ztoy.me:21116" }],
+      has_saved_password: false,
+      saved_password: null,
+    }));
+    const saveCredential = vi.fn(async () => ({ saved: true }));
+    const deleteCredential = vi.fn(async () => ({ deleted: true }));
+
+    const { unmount } = render(
+      <WebClientView
+        peerId="185669937"
+        onExit={vi.fn()}
+        browserSupportOverride={{ supported: true, missing: [] }}
+        issueSession={issueSession}
+        saveCredential={saveCredential}
+        deleteCredential={deleteCredential}
+        createWorker={() => worker}
+        transferCanvas={makeFakeOffscreenCanvas}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(worker.posted[0]?.type).toBe("start");
+    });
+
+    // 1. Submit WRONG password with Remember checked -> password_error MUST NOT save credential!
+    act(() => {
+      worker.emit({ type: "phase", phase: "awaiting_password" });
+    });
+    const pwInput = screen.getByLabelText(/Connection Password/i);
+    await user.type(pwInput, "wrong-pw");
+    await user.click(screen.getByRole("button", { name: /^Connect$/i }));
+    act(() => {
+      worker.emit({ type: "password_error", message: "Wrong Password" });
+    });
+    expect(saveCredential).not.toHaveBeenCalled();
+
+    // 2. Submit CORRECT password with Remember checked -> peer_info triggers saveCredential!
+    await user.type(pwInput, "good-fixed-pw");
+    await user.click(screen.getByRole("button", { name: /^Connect$/i }));
+    act(() => {
+      worker.emit({
+        type: "transport",
+        transport: "webrtc",
+        iceCandidateType: "srflx",
+      });
+      worker.emit({
+        type: "peer_info",
+        peerInfo: {
+          username: "alice",
+          hostname: "studio-mac",
+          platform: "macOS",
+          version: "1.5.3",
+          currentDisplay: 0,
+          sasEnabled: false,
+          displays: [
+            {
+              index: 0,
+              x: 0,
+              y: 0,
+              width: 1920,
+              height: 1080,
+              name: "Built-in",
+              online: true,
+              cursorEmbedded: true,
+              scale: 1,
+            },
+          ],
+        },
+      });
+      worker.emit({ type: "phase", phase: "connected" });
+      worker.emit({
+        type: "telemetry",
+        telemetry: {
+          codec: "vp9",
+          width: 1920,
+          height: 1080,
+          fps: 60,
+          rttMs: 14,
+          kbps: 2450,
+          decodeQueueSize: 0,
+          signalingKxVersion: 1,
+          peerKxVersion: 0,
+          hostVersion: "1.5.3",
+          transport: "webrtc",
+          iceCandidateType: "srflx",
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(saveCredential).toHaveBeenCalledWith("185669937", "good-fixed-pw");
+    });
+
+    // 3. Always-visible Transport Badge shows WebRTC P2P + live RTT & opens Quality Monitor popover
+    const badge = screen.getByTestId("webclient-telemetry");
+    expect(badge.textContent).toContain("WebRTC P2P");
+    expect(badge.textContent).toContain("14 ms");
+    await user.click(badge);
+    const monitor = screen.getByTestId("webclient-quality-monitor");
+    expect(monitor.textContent).toContain("STUN P2P (srflx)");
+    expect(monitor.textContent).toContain("60 fps");
+    expect(monitor.textContent).toContain("2450 kbps");
+
+    // 4. Options popover: switch Keyboard Mode from Map -> Legacy & Forget Saved Password
+    await user.click(screen.getByRole("button", { name: /Options/i }));
+    await user.click(screen.getByRole("button", { name: /Legacy \(Local IME\)/i }));
+    await user.click(screen.getByRole("button", { name: /Forget saved password/i }));
+    await waitFor(() => {
+      expect(deleteCredential).toHaveBeenCalledWith("185669937");
+    });
+
+    // Close Options -> Tab key now sends Legacy ControlKey (mode=0) instead of Map (mode=1)
+    await user.click(screen.getByRole("button", { name: /Close options/i }));
+    const imeTarget = screen.getByTestId("remote-input-target");
+    imeTarget.focus();
+    const beforeLegacyTab = worker.posted.length;
+    fireEvent.keyDown(imeTarget, { key: "Tab", code: "Tab" });
+    expect(worker.posted.slice(beforeLegacyTab)).toEqual([
+      {
+        type: "key_event",
+        event: { down: true, controlKey: ControlKey.Tab, modifiers: [], mode: 0 },
+      },
+    ]);
 
     unmount();
   });

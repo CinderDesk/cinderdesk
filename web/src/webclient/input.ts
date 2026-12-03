@@ -10,6 +10,11 @@ import {
   type KeyEventMsg,
   type MouseEventMsg,
 } from "./proto";
+import {
+  type KeyboardInputMode,
+  type TargetKeyPlatform,
+  mapDomCodeToPlatformKeycode,
+} from "./keymap";
 import type { RemoteDisplay } from "./protocol";
 
 // Official RustDesk `MouseEvent.mask` constants: `mask = (button << 3) | eventType`
@@ -496,6 +501,8 @@ export class InputSessionController {
   private readonly pressedControlKeys = new Set<number>();
   private readonly pressedChrKeys = new Set<number>();
   private readonly pressedByCode = new Map<string, MappedKeyTarget>();
+  private readonly pressedMapKeys = new Map<string, { keycode: number; isModifier: boolean }>();
+  private readonly pressedMapKeycodes = new Map<number, boolean>();
   private readonly pressedMouseButtons = new Map<number, { x: number; y: number }>();
 
   private composing = false;
@@ -504,6 +511,8 @@ export class InputSessionController {
   private invertWheel = false;
   private wheelSpeed = 1;
   private swapCtrlMeta = false;
+  private keyboardMode: KeyboardInputMode = "legacy";
+  private targetPlatform: TargetKeyPlatform = "linux";
   private pendingMove: MouseEventMsg | null = null;
   private moveRafId: number | null = null;
   private hasSentMove = false;
@@ -520,6 +529,8 @@ export class InputSessionController {
       invertWheel?: boolean;
       wheelSpeed?: number;
       swapCtrlMeta?: boolean;
+      keyboardMode?: KeyboardInputMode;
+      targetPlatform?: TargetKeyPlatform;
     },
   ) {
     this.transport = transport;
@@ -529,6 +540,8 @@ export class InputSessionController {
         ? Math.max(0.25, Math.min(4, opts.wheelSpeed))
         : 1;
     this.swapCtrlMeta = Boolean(opts?.swapCtrlMeta);
+    this.keyboardMode = opts?.keyboardMode ?? "legacy";
+    this.targetPlatform = opts?.targetPlatform ?? "linux";
     this.requestFrame =
       opts?.requestFrame ??
       ((cb) =>
@@ -571,10 +584,27 @@ export class InputSessionController {
     this.swapCtrlMeta = next;
   }
 
+  setKeyboardMode(mode: KeyboardInputMode, opts?: { sendToRemote?: boolean }): void {
+    if (this.keyboardMode === mode) return;
+    if (this.hasPressedState()) {
+      this.releaseAll({ sendToRemote: Boolean(opts?.sendToRemote) });
+    }
+    this.keyboardMode = mode;
+  }
+
+  setTargetPlatform(platform: TargetKeyPlatform, opts?: { sendToRemote?: boolean }): void {
+    if (this.targetPlatform === platform) return;
+    if (this.hasPressedState()) {
+      this.releaseAll({ sendToRemote: Boolean(opts?.sendToRemote) });
+    }
+    this.targetPlatform = platform;
+  }
+
   hasPressedState(): boolean {
     return (
       this.pressedControlKeys.size > 0 ||
       this.pressedChrKeys.size > 0 ||
+      this.pressedMapKeycodes.size > 0 ||
       this.pressedMouseButtons.size > 0
     );
   }
@@ -758,6 +788,49 @@ export class InputSessionController {
     if (ev.code === "MetaLeft" || ev.code === "MetaRight") {
       this.physicalMetaCodesHeld.add(ev.code);
     }
+
+    const metaHeld = Boolean(
+      ev.metaKey ||
+        this.physicalMetaCodesHeld.size > 0 ||
+        (!this.swapCtrlMeta &&
+          (this.pressedControlKeys.has(ControlKey.Meta) ||
+            this.pressedControlKeys.has(ControlKey.RWin))),
+    );
+
+    // v1.1.0: `KeyboardMode.Map` sends physical platform hardware keycodes (Windows ScanCode,
+    // macOS Carbon VirtualKeycode, Linux Xorg keycode) so remote OS IMEs work natively.
+    if (this.keyboardMode === "map" && ev.code) {
+      const mappedHw = mapDomCodeToPlatformKeycode(
+        ev.code,
+        this.targetPlatform,
+        this.swapCtrlMeta,
+      );
+      if (mappedHw) {
+        if (metaHeld && !mappedHw.isModifier) {
+          this.releaseNonModifierKeys();
+          this.transport.sendKey({
+            down: true,
+            chr: mappedHw.keycode,
+            mode: KeyboardMode.Map,
+          });
+          this.transport.sendKey({
+            down: false,
+            chr: mappedHw.keycode,
+            mode: KeyboardMode.Map,
+          });
+          return;
+        }
+        this.pressedMapKeys.set(ev.code, mappedHw);
+        this.pressedMapKeycodes.set(mappedHw.keycode, mappedHw.isModifier);
+        this.transport.sendKey({
+          down: true,
+          chr: mappedHw.keycode,
+          mode: KeyboardMode.Map,
+        });
+        return;
+      }
+    }
+
     const mapped = mapDomKey(ev, {
       altRightHeld:
         this.altRightPhysicallyHeld || this.pressedControlKeys.has(ControlKey.RAlt),
@@ -766,13 +839,6 @@ export class InputSessionController {
     if (!mapped) return;
 
     const modifiers = extractModifiers(ev, { swapCtrlMeta: this.swapCtrlMeta });
-    const metaHeld = Boolean(
-      ev.metaKey ||
-        this.physicalMetaCodesHeld.size > 0 ||
-        (!this.swapCtrlMeta &&
-          (this.pressedControlKeys.has(ControlKey.Meta) ||
-            this.pressedControlKeys.has(ControlKey.RWin))),
-    );
 
     if (mapped.kind === "control") {
       // R2-P1-11: macOS Cocoa suppresses `keyup` for non-modifier keys pressed while Meta (Cmd)
@@ -891,6 +957,22 @@ export class InputSessionController {
         this.pressedByCode.delete(code);
       }
     }
+
+    for (const [keycode, isModifier] of Array.from(this.pressedMapKeycodes.entries())) {
+      if (!isModifier) {
+        this.pressedMapKeycodes.delete(keycode);
+        this.transport.sendKey({
+          down: false,
+          chr: keycode,
+          mode: KeyboardMode.Map,
+        });
+      }
+    }
+    for (const [code, target] of this.pressedMapKeys.entries()) {
+      if (!target.isModifier) {
+        this.pressedMapKeys.delete(code);
+      }
+    }
   }
 
   handleKeyUp(ev: KeyboardEventLike): void {
@@ -903,6 +985,22 @@ export class InputSessionController {
     }
     if (this.composing || ev.isComposing || ev.key === "Process" || ev.keyCode === 229) {
       return;
+    }
+    if (ev.code) {
+      const mappedHw = this.pressedMapKeys.get(ev.code);
+      if (mappedHw) {
+        this.pressedMapKeys.delete(ev.code);
+        if (liftedPhysicalMeta && this.physicalMetaCodesHeld.size === 0) {
+          this.releaseNonModifierKeys();
+        }
+        this.pressedMapKeycodes.delete(mappedHw.keycode);
+        this.transport.sendKey({
+          down: false,
+          chr: mappedHw.keycode,
+          mode: KeyboardMode.Map,
+        });
+        return;
+      }
     }
     // P1-18: Only emit `down: false` for keys actually tracked as pressed so IME candidate
     // confirmation keyups (Enter/Space/Digit) or already-compensated Meta chords never leak.
@@ -997,6 +1095,8 @@ export class InputSessionController {
       this.pressedChrKeys.clear();
       this.pressedControlKeys.clear();
       this.pressedByCode.clear();
+      this.pressedMapKeys.clear();
+      this.pressedMapKeycodes.clear();
       this.hasSentMove = false;
       return;
     }
@@ -1041,5 +1141,25 @@ export class InputSessionController {
     }
     this.pressedControlKeys.clear();
     this.pressedByCode.clear();
+
+    // 4. Release any held `KeyboardMode.Map` keys (non-modifiers first, modifiers last)
+    const mapNonModifiers: number[] = [];
+    const mapModifiers: number[] = [];
+    for (const [kc, isMod] of this.pressedMapKeycodes.entries()) {
+      if (isMod) {
+        mapModifiers.push(kc);
+      } else {
+        mapNonModifiers.push(kc);
+      }
+    }
+    for (const kc of [...mapNonModifiers, ...mapModifiers]) {
+      this.transport.sendKey({
+        down: false,
+        chr: kc,
+        mode: KeyboardMode.Map,
+      });
+    }
+    this.pressedMapKeycodes.clear();
+    this.pressedMapKeys.clear();
   }
 }

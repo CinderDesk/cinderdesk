@@ -534,10 +534,44 @@ export interface RelayResponse {
   feedback: number;
 }
 
+export interface PunchHoleRequest {
+  id: string;
+  natType?: number;
+  licenceKey?: string;
+  connType?: number;
+  token?: string;
+  version?: string;
+  forceRelay?: boolean;
+  webrtcSdpOffer?: string;
+}
+
+export interface PunchHoleResponse {
+  socketAddr: Uint8Array;
+  pk: Uint8Array;
+  failure: number;
+  relayServer: string;
+  natType?: number;
+  isLocal?: boolean;
+  otherFailure: string;
+  feedback: number;
+  isUdp: boolean;
+  webrtcSdpAnswer: string;
+}
+
+export interface IceCandidateMsg {
+  id: string;
+  socketAddr?: Uint8Array;
+  sessionKey: string;
+  candidate: string;
+}
+
 export type RendezvousMessage =
   | { type: "key_exchange"; value: KeyExchange }
+  | { type: "punch_hole_request"; value: PunchHoleRequest }
+  | { type: "punch_hole_response"; value: PunchHoleResponse }
   | { type: "request_relay"; value: RequestRelay }
   | { type: "relay_response"; value: RelayResponse }
+  | { type: "ice_candidate"; value: IceCandidateMsg }
   | { type: "unknown" };
 
 export function encodeIdPk(msg: IdPk): Uint8Array {
@@ -665,14 +699,119 @@ function decodeRelayResponseReader(r: ProtoReader): RelayResponse {
   return out;
 }
 
+function encodePunchHoleRequest(msg: PunchHoleRequest): Uint8Array {
+  const w = new ProtoWriter();
+  w.writeStringField(1, msg.id);
+  w.writeInt32Field(2, msg.natType);
+  w.writeStringField(3, msg.licenceKey);
+  w.writeInt32Field(4, msg.connType);
+  w.writeStringField(5, msg.token);
+  w.writeStringField(6, msg.version);
+  w.writeBool(8, msg.forceRelay);
+  w.writeStringField(12, msg.webrtcSdpOffer);
+  return w.finish();
+}
+
+function decodePunchHoleRequestReader(r: ProtoReader): PunchHoleRequest {
+  const out: PunchHoleRequest = { id: "" };
+  while (!r.eof()) {
+    const { field, wireType } = r.readTag();
+    if (field === 1 && wireType === WIRE_BYTES) out.id = r.readString();
+    else if (field === 2 && wireType === WIRE_VARINT) out.natType = r.readInt32();
+    else if (field === 3 && wireType === WIRE_BYTES) out.licenceKey = r.readString();
+    else if (field === 4 && wireType === WIRE_VARINT) out.connType = r.readInt32();
+    else if (field === 5 && wireType === WIRE_BYTES) out.token = r.readString();
+    else if (field === 6 && wireType === WIRE_BYTES) out.version = r.readString();
+    else if (field === 8 && wireType === WIRE_VARINT) out.forceRelay = r.readBool();
+    else if (field === 12 && wireType === WIRE_BYTES) out.webrtcSdpOffer = r.readString();
+    else r.skip(wireType);
+  }
+  return out;
+}
+
+function decodePunchHoleResponseReader(r: ProtoReader): PunchHoleResponse {
+  const out: PunchHoleResponse = {
+    socketAddr: new Uint8Array(0),
+    pk: new Uint8Array(0),
+    failure: 0,
+    relayServer: "",
+    otherFailure: "",
+    feedback: 0,
+    isUdp: false,
+    webrtcSdpAnswer: "",
+  };
+  while (!r.eof()) {
+    const { field, wireType } = r.readTag();
+    if (field === 1 && wireType === WIRE_BYTES) out.socketAddr = r.readBytes();
+    else if (field === 2 && wireType === WIRE_BYTES) out.pk = r.readBytes();
+    else if (field === 3 && wireType === WIRE_VARINT) out.failure = r.readInt32();
+    else if (field === 4 && wireType === WIRE_BYTES) out.relayServer = r.readString();
+    else if (field === 5 && wireType === WIRE_VARINT) out.natType = r.readInt32();
+    else if (field === 6 && wireType === WIRE_VARINT) out.isLocal = r.readBool();
+    else if (field === 7 && wireType === WIRE_BYTES) out.otherFailure = r.readString();
+    else if (field === 8 && wireType === WIRE_VARINT) out.feedback = r.readInt32();
+    else if (field === 9 && wireType === WIRE_VARINT) out.isUdp = r.readBool();
+    else if (field === 12 && wireType === WIRE_BYTES) out.webrtcSdpAnswer = r.readString();
+    else r.skip(wireType);
+  }
+  return out;
+}
+
+function encodeIceCandidate(msg: IceCandidateMsg): Uint8Array {
+  const w = new ProtoWriter();
+  w.writeStringField(1, msg.id);
+  w.writeBytesField(2, msg.socketAddr);
+  w.writeStringField(3, msg.sessionKey);
+  w.writeStringField(4, msg.candidate);
+  return w.finish();
+}
+
+function decodeIceCandidateReader(r: ProtoReader): IceCandidateMsg {
+  const out: IceCandidateMsg = {
+    id: "",
+    sessionKey: "",
+    candidate: "",
+  };
+  while (!r.eof()) {
+    const { field, wireType } = r.readTag();
+    if (field === 1 && wireType === WIRE_BYTES) out.id = r.readString();
+    else if (field === 2 && wireType === WIRE_BYTES) out.socketAddr = r.readBytes();
+    else if (field === 3 && wireType === WIRE_BYTES) out.sessionKey = r.readString();
+    else if (field === 4 && wireType === WIRE_BYTES) out.candidate = r.readString();
+    else r.skip(wireType);
+  }
+  return out;
+}
+
 export function encodeRendezvousMessage(msg: RendezvousMessage): Uint8Array {
   const w = new ProtoWriter();
   switch (msg.type) {
+    case "punch_hole_request":
+      w.writeEmbeddedMessage(8, encodePunchHoleRequest(msg.value));
+      break;
+    case "punch_hole_response": {
+      const sub = new ProtoWriter();
+      sub.writeBytesField(1, msg.value.socketAddr);
+      sub.writeBytesField(2, msg.value.pk);
+      sub.writeInt32Field(3, msg.value.failure);
+      sub.writeStringField(4, msg.value.relayServer);
+      if (msg.value.natType !== undefined) sub.writeInt32Field(5, msg.value.natType);
+      if (msg.value.isLocal !== undefined) sub.writeBool(6, msg.value.isLocal);
+      sub.writeStringField(7, msg.value.otherFailure);
+      sub.writeInt32Field(8, msg.value.feedback);
+      sub.writeBool(9, msg.value.isUdp);
+      sub.writeStringField(12, msg.value.webrtcSdpAnswer);
+      w.writeEmbeddedMessage(11, sub.finish());
+      break;
+    }
     case "request_relay":
       w.writeEmbeddedMessage(18, encodeRequestRelay(msg.value));
       break;
     case "key_exchange":
       w.writeEmbeddedMessage(25, encodeKeyExchange(msg.value));
+      break;
+    case "ice_candidate":
+      w.writeEmbeddedMessage(29, encodeIceCandidate(msg.value));
       break;
     case "relay_response": {
       const sub = new ProtoWriter();
@@ -698,12 +837,24 @@ export function decodeRendezvousMessage(data: Uint8Array): RendezvousMessage {
   let res: RendezvousMessage = { type: "unknown" };
   while (!r.eof()) {
     const { field, wireType } = r.readTag();
-    if (field === 18 && wireType === WIRE_BYTES) {
+    if (field === 8 && wireType === WIRE_BYTES) {
+      res = {
+        type: "punch_hole_request",
+        value: decodePunchHoleRequestReader(r.readSubReader()),
+      };
+    } else if (field === 11 && wireType === WIRE_BYTES) {
+      res = {
+        type: "punch_hole_response",
+        value: decodePunchHoleResponseReader(r.readSubReader()),
+      };
+    } else if (field === 18 && wireType === WIRE_BYTES) {
       res = { type: "request_relay", value: decodeRequestRelayReader(r.readSubReader()) };
     } else if (field === 19 && wireType === WIRE_BYTES) {
       res = { type: "relay_response", value: decodeRelayResponseReader(r.readSubReader()) };
     } else if (field === 25 && wireType === WIRE_BYTES) {
       res = { type: "key_exchange", value: decodeKeyExchangeReader(r.readSubReader()) };
+    } else if (field === 29 && wireType === WIRE_BYTES) {
+      res = { type: "ice_candidate", value: decodeIceCandidateReader(r.readSubReader()) };
     } else {
       r.skip(wireType);
     }

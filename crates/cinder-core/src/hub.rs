@@ -2372,9 +2372,46 @@ impl RuntimeHub {
         has_webrtc_offer: bool,
         webrtc_sdp_offer: &str,
     ) -> Option<OutboundPunchToken> {
+        self.record_outbound_punch_hole_with_offer_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            has_webrtc_offer,
+            webrtc_sdp_offer,
+            false,
+        )
+    }
+
+    pub fn record_ws_outbound_punch_hole_with_offer(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        has_webrtc_offer: bool,
+        webrtc_sdp_offer: &str,
+    ) -> Option<OutboundPunchToken> {
+        self.record_outbound_punch_hole_with_offer_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            has_webrtc_offer,
+            webrtc_sdp_offer,
+            true,
+        )
+    }
+
+    fn record_outbound_punch_hole_with_offer_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        has_webrtc_offer: bool,
+        webrtc_sdp_offer: &str,
+        is_ws: bool,
+    ) -> Option<OutboundPunchToken> {
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let mut state = self.controller_states.get_mut(&key)?;
+        let mut state = self.controller_map(is_ws).get_mut(&key)?;
         if let Some(cid) = expected_conn_id
             && state.active_tcp_conn_id != Some(cid)
         {
@@ -2433,11 +2470,48 @@ impl RuntimeHub {
         token: OutboundPunchToken,
         succeeded: bool,
     ) {
+        self.settle_outbound_punch_hole_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            token,
+            succeeded,
+            false,
+        );
+    }
+
+    pub fn settle_ws_outbound_punch_hole(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        token: OutboundPunchToken,
+        succeeded: bool,
+    ) {
+        self.settle_outbound_punch_hole_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            token,
+            succeeded,
+            true,
+        );
+    }
+
+    fn settle_outbound_punch_hole_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        token: OutboundPunchToken,
+        succeeded: bool,
+        is_ws: bool,
+    ) {
         use dashmap::mapref::entry::Entry;
 
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+        let Entry::Occupied(mut occ) = self.controller_map(is_ws).entry(key) else {
             return;
         };
         let state = occ.get_mut();
@@ -2702,9 +2776,42 @@ impl RuntimeHub {
         expected_gen: u64,
         session_key: &str,
     ) -> Option<OutboundIceToken> {
+        self.record_outbound_ice_session_key_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            session_key,
+            false,
+        )
+    }
+
+    pub fn record_ws_outbound_ice_session_key(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        session_key: &str,
+    ) -> Option<OutboundIceToken> {
+        self.record_outbound_ice_session_key_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            session_key,
+            true,
+        )
+    }
+
+    fn record_outbound_ice_session_key_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        session_key: &str,
+        is_ws: bool,
+    ) -> Option<OutboundIceToken> {
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let mut state = self.controller_states.get_mut(&key)?;
+        let mut state = self.controller_map(is_ws).get_mut(&key)?;
         if let Some(cid) = expected_conn_id
             && state.active_tcp_conn_id != Some(cid)
         {
@@ -2747,11 +2854,48 @@ impl RuntimeHub {
         token: OutboundIceToken,
         succeeded: bool,
     ) {
+        self.settle_outbound_ice_session_key_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            token,
+            succeeded,
+            false,
+        );
+    }
+
+    pub fn settle_ws_outbound_ice_session_key(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        token: OutboundIceToken,
+        succeeded: bool,
+    ) {
+        self.settle_outbound_ice_session_key_in(
+            controller_addr,
+            expected_conn_id,
+            expected_gen,
+            token,
+            succeeded,
+            true,
+        );
+    }
+
+    fn settle_outbound_ice_session_key_in(
+        &self,
+        controller_addr: SocketAddr,
+        expected_conn_id: Option<u64>,
+        expected_gen: u64,
+        token: OutboundIceToken,
+        succeeded: bool,
+        is_ws: bool,
+    ) {
         use dashmap::mapref::entry::Entry;
 
         let key = normalize_socket_addr(controller_addr);
         let now = Instant::now();
-        let Entry::Occupied(mut occ) = self.controller_states.entry(key) else {
+        let Entry::Occupied(mut occ) = self.controller_map(is_ws).entry(key) else {
             return;
         };
         let state = occ.get_mut();

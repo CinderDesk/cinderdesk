@@ -10,6 +10,7 @@ import {
   computeLoginPasswordHash,
   decodeBase64,
   respondPeerSignedId,
+  respondWebRtcPeerSignedId,
   zeroize,
 } from "./crypto";
 import {
@@ -52,28 +53,31 @@ import type {
   RemotePermissions,
   RemotePeerSummary,
   SessionPhase,
+  TransportKind,
   WebClientBootstrapParams,
   WorkerToMainMessage,
 } from "./protocol";
 import {
   type BinaryWebSocketLike,
+  type WebRtcSignalingBridge,
   type WebSocketFactory,
   buildWsUrl,
   normalizeBinaryData,
-  performWebClientSignaling,
+  performWebClientSignalingWithWebRtc,
 } from "./signaling";
+import type { IceCandidateKind } from "./webrtcTransport";
 import { MAX_CLIPBOARD_DECOMPRESSED_BYTES, decompressZstdBounded } from "./zstd";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
 const utf8Encoder = new TextEncoder();
 
-const TEST_DELAY_INTERVAL_MS = 3000;
+const TEST_DELAY_INTERVAL_MS = 2000;
 const TELEMETRY_INTERVAL_MS = 1000;
 const PRE_AUTH_KEEPALIVE_INTERVAL_MS = 15_000;
 const RELAY_HANDSHAKE_TIMEOUT_MS = 20_000;
 
 export interface SessionEngineDeps {
-  postMessage: (msg: WorkerToMainMessage) => void;
+  postMessage: (msg: WorkerToMainMessage, transfer?: Transferable[]) => void;
   createWebSocket?: WebSocketFactory;
   isConfigSupported?: IsConfigSupportedFn;
   createDecoder?: VideoDecoderFactory;
@@ -221,6 +225,22 @@ export class WebClientSessionEngine {
   private lastRttMs: number | null = null;
   private bytesReceivedThisSec = 0;
 
+  // v1.1.0 WebRTC P2P transport & saved password state
+  private activeTransport: TransportKind = "relay";
+  private iceCandidateType: IceCandidateKind | null = null;
+  private webrtcRemoteDtlsFingerprint: string | null = null;
+  private webrtcHandshakeComplete = false;
+  private webrtcActive = false;
+  private pendingOfferResolve:
+    | ((v: { offerEndpoint: string; sessionKey: string }) => void)
+    | null = null;
+  private pendingOfferReject: ((err: Error) => void) | null = null;
+  private pendingWebRtcOpenResolve: ((remoteFp: string) => void) | null = null;
+  private pendingWebRtcOpenReject: ((err: Error) => void) | null = null;
+  private webrtcLocalIceListener: ((candidate: string, sessionKey: string) => void) | null = null;
+  private triedSavedPassword = false;
+  private submittingSavedPassword = false;
+
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private preAuthKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private delayTimer: ReturnType<typeof setInterval> | null = null;
@@ -291,9 +311,15 @@ export class WebClientSessionEngine {
         nowMs: this.nowMs,
       });
 
-      // Leg A: Encrypted signaling over /ws/id
+      // Leg A: Encrypted signaling over /ws/id (WebRTC-first when enabled + auto mode, with seamless fallback to Relay)
       this.setPhase("connecting_signal", "Establishing encrypted signaling...");
-      const sigRes = await performWebClientSignaling(
+      const tryWebRtc =
+        Boolean(params.webrtcEnabled) && params.transportMode !== "relay";
+      const webrtcBridge: WebRtcSignalingBridge | undefined = tryWebRtc
+        ? this.createWebRtcSignalingBridge(params.iceServers ?? [])
+        : undefined;
+
+      const sigRes = await performWebClientSignalingWithWebRtc(
         {
           wsBaseUrl: params.wsBaseUrl,
           wsSignalPath: params.wsSignalPath,
@@ -302,9 +328,11 @@ export class WebClientSessionEngine {
           serverPublicKey: params.serverPublicKey,
           targetPeerId: params.targetPeerId,
           targetPublicKey: params.targetPublicKey,
+          tryWebRtc,
           createWebSocket: this.deps.createWebSocket,
           generateUuid: this.deps.generateUuid,
         },
+        webrtcBridge,
         this.abortController.signal,
       );
 
@@ -312,7 +340,34 @@ export class WebClientSessionEngine {
       this.signalingKxVersion = sigRes.signalingKxVersion;
       this.hostVersion = sigRes.hostVersion;
 
+      if (sigRes.mode === "webrtc") {
+        // Direct WebRTC DataChannel is already open! Await SignedId over WebRTC.
+        this.activeTransport = "webrtc";
+        this.webrtcActive = true;
+        this.webrtcRemoteDtlsFingerprint = sigRes.remoteDtlsFingerprint;
+        this.webrtcHandshakeComplete = false;
+        this.deps.postMessage({
+          type: "transport",
+          transport: "webrtc",
+          iceCandidateType: this.iceCandidateType,
+        });
+        this.setPhase("handshaking_peer", "Verifying remote host identity (WebRTC DTLS)...");
+        this.handshakeTimer = setTimeout(() => {
+          if (this.phase === "handshaking_peer") {
+            this.failAndClose("Timed out waiting for remote host WebRTC handshake");
+          }
+        }, RELAY_HANDSHAKE_TIMEOUT_MS);
+        return;
+      }
+
       // Leg B: Connect /ws/relay and send relay pairing RequestRelay handshake
+      this.activeTransport = "relay";
+      this.deps.postMessage({
+        type: "transport",
+        transport: "relay",
+        iceCandidateType: null,
+        fallbackReason: sigRes.fallbackReason,
+      });
       this.setPhase("connecting_relay", "Pairing relay tunnel...");
       const createWs = this.deps.createWebSocket ?? defaultWebSocketFactory;
       const relayUrl = buildWsUrl(params.wsBaseUrl, params.wsRelayPath, params.wsRelayTicket);
@@ -373,7 +428,7 @@ export class WebClientSessionEngine {
   }
 
   submitPassword(password: string, manualApproval: boolean): void {
-    if (this.destroyed || !this.params || !this.peerCipher || !this.lastHash) {
+    if (this.destroyed || !this.params || !this.isTransportReady() || !this.lastHash) {
       return;
     }
     if (this.phase !== "awaiting_password" && this.phase !== "awaiting_approval") {
@@ -561,14 +616,219 @@ export class WebClientSessionEngine {
     this.cleanupSession("disconnected", reason);
   }
 
+  // -------------------------------------------------------------------------
+  // Main-thread WebRTC transport bridge handlers (`v1.1.0`)
+  // -------------------------------------------------------------------------
+
+  handleWebRtcOfferReady(offerEndpoint: string, sessionKey: string): void {
+    const resolve = this.pendingOfferResolve;
+    this.pendingOfferResolve = null;
+    this.pendingOfferReject = null;
+    resolve?.({ offerEndpoint, sessionKey });
+  }
+
+  handleWebRtcOfferFailed(reason: string): void {
+    const reject = this.pendingOfferReject;
+    this.pendingOfferResolve = null;
+    this.pendingOfferReject = null;
+    reject?.(new Error(reason));
+  }
+
+  handleWebRtcLocalIce(candidate: string, sessionKey: string): void {
+    this.webrtcLocalIceListener?.(candidate, sessionKey);
+  }
+
+  handleWebRtcOpen(remoteDtlsFingerprint: string): void {
+    if (this.destroyed) return;
+    // Set WebRTC state synchronously BEFORE resolving signaling so an immediate SignedId frame
+    // arriving on the next event-loop tick never races with `start()` continuation.
+    this.activeTransport = "webrtc";
+    this.webrtcActive = true;
+    this.webrtcRemoteDtlsFingerprint = remoteDtlsFingerprint;
+    this.webrtcHandshakeComplete = false;
+
+    const resolve = this.pendingWebRtcOpenResolve;
+    this.pendingWebRtcOpenResolve = null;
+    this.pendingWebRtcOpenReject = null;
+    resolve?.(remoteDtlsFingerprint);
+  }
+
+  handleWebRtcFailed(reason: string): void {
+    this.webrtcActive = false;
+    const reject = this.pendingWebRtcOpenReject;
+    this.pendingWebRtcOpenResolve = null;
+    this.pendingWebRtcOpenReject = null;
+    if (reject) {
+      reject(new Error(reason));
+    } else if (!this.destroyed && this.activeTransport === "webrtc") {
+      this.failAndClose(reason || "WebRTC connection failed");
+    }
+  }
+
+  handleWebRtcClosed(reason: string): void {
+    this.webrtcActive = false;
+    const reject = this.pendingWebRtcOpenReject;
+    this.pendingWebRtcOpenResolve = null;
+    this.pendingWebRtcOpenReject = null;
+    if (reject) {
+      reject(new Error(reason || "WebRTC closed before open"));
+      return;
+    }
+    if (
+      !this.destroyed &&
+      this.activeTransport === "webrtc" &&
+      this.phase !== "error" &&
+      this.phase !== "disconnected"
+    ) {
+      this.cleanupSession("disconnected", reason || "Remote WebRTC session closed");
+    }
+  }
+
+  handleWebRtcStats(candidateType: IceCandidateKind | null, rttMs: number | null): void {
+    if (this.destroyed || this.activeTransport !== "webrtc") return;
+    const changed = candidateType !== null && candidateType !== this.iceCandidateType;
+    if (candidateType !== null) {
+      this.iceCandidateType = candidateType;
+    }
+    if (rttMs !== null && this.lastRttMs === null) {
+      this.lastRttMs = rttMs;
+    }
+    if (changed) {
+      this.deps.postMessage({
+        type: "transport",
+        transport: "webrtc",
+        iceCandidateType: this.iceCandidateType,
+      });
+    }
+  }
+
+  handleWebRtcRxFrame(raw: Uint8Array): void {
+    if (this.destroyed || !this.webrtcActive || this.activeTransport !== "webrtc") return;
+    this.bytesReceivedThisSec += raw.byteLength;
+    try {
+      if (raw.byteLength === 0) return;
+
+      if (!this.webrtcHandshakeComplete) {
+        const msg = decodePeerMessage(raw);
+        if (msg.type !== "signed_id") {
+          this.failAndClose("Expected SignedId from remote host over WebRTC");
+          return;
+        }
+        if (!this.params || !this.targetPkBytes || !this.webrtcRemoteDtlsFingerprint) {
+          this.failAndClose("Missing target public key or DTLS fingerprint anchor");
+          return;
+        }
+        const kx = respondWebRtcPeerSignedId(
+          msg.value,
+          this.params.targetPeerId,
+          this.targetPkBytes,
+          this.webrtcRemoteDtlsFingerprint,
+        );
+        this.webrtcHandshakeComplete = true;
+        this.peerKxVersion = 0; // DTLS encrypts the WebRTC DataChannel
+        this.sendRawWebRtcFrame(encodePeerMessage(kx.reply));
+        return;
+      }
+
+      if (this.phase !== "connected" && raw.byteLength > 64 * 1024) {
+        this.failAndClose("Pre-authentication WebRTC frame exceeded 64 KiB limit");
+        return;
+      }
+
+      const msg = decodePeerMessage(raw);
+      this.handleDecryptedPeerMessage(msg);
+    } catch (err) {
+      this.failAndClose(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private createWebRtcSignalingBridge(iceServers: RTCIceServer[]): WebRtcSignalingBridge {
+    return {
+      createOffer: () =>
+        new Promise<{ offerEndpoint: string; sessionKey: string }>((resolve, reject) => {
+          this.pendingOfferResolve = resolve;
+          this.pendingOfferReject = reject;
+          this.deps.postMessage({ type: "webrtc_create_offer", iceServers });
+        }),
+      applyAnswer: (answerEndpoint: string) => {
+        this.deps.postMessage({ type: "webrtc_set_answer", answerEndpoint });
+      },
+      addRemoteIce: (candidate: string) => {
+        this.deps.postMessage({ type: "webrtc_add_ice", candidate });
+      },
+      onLocalIceCandidate: (cb) => {
+        this.webrtcLocalIceListener = cb;
+        return () => {
+          if (this.webrtcLocalIceListener === cb) {
+            this.webrtcLocalIceListener = null;
+          }
+        };
+      },
+      waitForOpenOrFail: (timeoutMs: number) =>
+        new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            if (this.pendingWebRtcOpenReject) {
+              this.pendingWebRtcOpenResolve = null;
+              this.pendingWebRtcOpenReject = null;
+              reject(new Error("WebRTC direct P2P timed out"));
+            }
+          }, timeoutMs);
+          this.pendingWebRtcOpenResolve = (fp) => {
+            clearTimeout(timer);
+            resolve(fp);
+          };
+          this.pendingWebRtcOpenReject = (err) => {
+            clearTimeout(timer);
+            reject(err);
+          };
+        }),
+      closeWebRtc: () => {
+        this.pendingOfferResolve = null;
+        this.pendingOfferReject = null;
+        this.pendingWebRtcOpenResolve = null;
+        this.pendingWebRtcOpenReject = null;
+        this.webrtcLocalIceListener = null;
+        this.webrtcActive = false;
+        this.webrtcRemoteDtlsFingerprint = null;
+        this.webrtcHandshakeComplete = false;
+        this.deps.postMessage({ type: "webrtc_close" });
+      },
+      onPhaseChange: (phase, detail) => {
+        if (!this.destroyed) {
+          this.setPhase(phase, detail);
+        }
+      },
+    };
+  }
+
+  private isTransportReady(): boolean {
+    if (this.activeTransport === "webrtc") {
+      return this.webrtcActive && this.webrtcHandshakeComplete;
+    }
+    return this.relayWs !== null && this.peerCipher !== null;
+  }
+
+  private sendRawWebRtcFrame(wire: Uint8Array): void {
+    if (!this.webrtcActive) return;
+    const copy = new Uint8Array(wire.byteLength);
+    copy.set(wire);
+    const buf = copy.buffer;
+    this.deps.postMessage({ type: "webrtc_tx_frame", frame: buf }, [buf]);
+  }
+
   private setPhase(phase: SessionPhase, detail?: string): void {
     this.phase = phase;
     this.deps.postMessage({ type: "phase", phase, detail });
   }
 
   private sendEncryptedPeerMessage(msg: PeerMessage): void {
-    if (!this.relayWs || !this.peerCipher) return;
     const wire = encodePeerMessage(msg);
+    if (this.activeTransport === "webrtc") {
+      if (!this.webrtcActive || !this.webrtcHandshakeComplete) return;
+      this.sendRawWebRtcFrame(wire);
+      return;
+    }
+    if (!this.relayWs || !this.peerCipher) return;
     const sealed = this.peerCipher.encryptFrame(wire);
     this.relayWs.send(sealed);
   }
@@ -629,6 +889,12 @@ export class WebClientSessionEngine {
         this.lastHash = msg.value;
         this.setPhase("awaiting_password", "Authentication required");
         this.startPreAuthKeepalive();
+        // v1.1.0: Automatically authenticate once using the user's encrypted saved password
+        if (this.params?.savedPassword && !this.triedSavedPassword) {
+          this.triedSavedPassword = true;
+          this.submittingSavedPassword = true;
+          this.submitPassword(this.params.savedPassword, false);
+        }
         break;
       }
       case "peer_info": {
@@ -698,7 +964,13 @@ export class WebClientSessionEngine {
             return;
           }
           if (this.phase === "awaiting_password" && isRetryablePasswordError(lr.error)) {
-            this.deps.postMessage({ type: "password_error", message: lr.error });
+            const wasSaved = this.submittingSavedPassword;
+            this.submittingSavedPassword = false;
+            this.deps.postMessage({
+              type: "password_error",
+              message: lr.error,
+              savedPasswordInvalid: wasSaved || undefined,
+            });
             return;
           }
           if (
@@ -706,15 +978,18 @@ export class WebClientSessionEngine {
             this.lastHash !== null &&
             isRetryablePasswordError(lr.error)
           ) {
+            this.submittingSavedPassword = false;
             // Password-only host rejected manual approval -> fall back to password modal without disconnecting.
             this.setPhase("awaiting_password", "Authentication required");
             this.deps.postMessage({ type: "password_error", message: lr.error });
             return;
           }
+          this.submittingSavedPassword = false;
           this.failAndClose(lr.error);
           return;
         }
         if (lr.peerInfo) {
+          this.submittingSavedPassword = false;
           this.clearHandshakeTimer();
           this.stopPreAuthKeepalive();
           const pi = lr.peerInfo;
@@ -1001,18 +1276,24 @@ export class WebClientSessionEngine {
     }
   }
 
+  private sendTestDelayProbe(): void {
+    if (this.phase !== "connected") return;
+    this.sendEncryptedPeerMessage({
+      type: "test_delay",
+      value: {
+        time: BigInt(this.nowMs()),
+        fromClient: true,
+        lastDelay: this.lastRttMs ?? 0,
+      },
+    });
+  }
+
   private startConnectedTimers(): void {
     this.stopConnectedTimers();
+    // Send an immediate RTT probe upon connecting so the toolbar latency badge populates quickly.
+    this.sendTestDelayProbe();
     this.delayTimer = setInterval(() => {
-      if (this.phase !== "connected") return;
-      this.sendEncryptedPeerMessage({
-        type: "test_delay",
-        value: {
-          time: BigInt(this.nowMs()),
-          fromClient: true,
-          lastDelay: this.lastRttMs ?? 0,
-        },
-      });
+      this.sendTestDelayProbe();
     }, TEST_DELAY_INTERVAL_MS);
 
     this.telemetryTimer = setInterval(() => {
@@ -1033,12 +1314,15 @@ export class WebClientSessionEngine {
           signalingKxVersion: this.signalingKxVersion,
           peerKxVersion: this.peerKxVersion,
           hostVersion: this.hostVersion,
+          transport: this.activeTransport,
+          iceCandidateType: this.iceCandidateType,
         },
       });
     }, TELEMETRY_INTERVAL_MS);
   }
 
   private startPreAuthKeepalive(): void {
+    if (this.activeTransport === "webrtc") return;
     if (this.preAuthKeepaliveTimer !== null) return;
     this.preAuthKeepaliveTimer = setInterval(() => {
       if (
@@ -1097,6 +1381,26 @@ export class WebClientSessionEngine {
     this.stopConnectedTimers();
     this.abortController?.abort();
     this.abortController = null;
+
+    if (this.pendingOfferReject) {
+      const r = this.pendingOfferReject;
+      this.pendingOfferResolve = null;
+      this.pendingOfferReject = null;
+      r(new Error(reason));
+    }
+    if (this.pendingWebRtcOpenReject) {
+      const r = this.pendingWebRtcOpenReject;
+      this.pendingWebRtcOpenResolve = null;
+      this.pendingWebRtcOpenReject = null;
+      r(new Error(reason));
+    }
+    this.webrtcLocalIceListener = null;
+    if (this.webrtcActive) {
+      this.webrtcActive = false;
+      this.deps.postMessage({ type: "webrtc_close" });
+    }
+    this.webrtcRemoteDtlsFingerprint = null;
+    this.webrtcHandshakeComplete = false;
 
     if (this.relayWs) {
       const ws = this.relayWs;

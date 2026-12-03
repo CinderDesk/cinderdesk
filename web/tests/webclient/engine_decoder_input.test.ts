@@ -2180,4 +2180,63 @@ describe("P3-3 Signaling, WebCodecs Decoder, Session Engine & Input Controller",
     expect(renderer.sampleTelemetryAndResetFps().droppedDeltaFrames).toBe(1);
     renderer.close();
   });
+
+  it("v1.1.0: KeyboardMode.Map sends platform hardware keycodes for macOS/Windows/Linux IMEs, honors swapCtrlMeta, and releases cleanly", () => {
+    const keys: KeyEventMsg[] = [];
+    const ctrl = new InputSessionController(
+      {
+        sendMouse: () => {},
+        sendKey: (ev) => keys.push(ev),
+      },
+      {
+        keyboardMode: "map",
+        targetPlatform: "macos",
+      },
+    );
+
+    // macOS: KeyN (kVK_ANSI_N = 0x2d), Space (0x31) -> KeyboardMode.Map
+    ctrl.handleKeyDown({ key: "n", code: "KeyN" });
+    ctrl.handleKeyUp({ key: "n", code: "KeyN" });
+    ctrl.handleKeyDown({ key: " ", code: "Space" });
+    ctrl.handleKeyUp({ key: " ", code: "Space" });
+    expect(keys).toEqual([
+      { down: true, chr: 0x2d, mode: KeyboardMode.Map },
+      { down: false, chr: 0x2d, mode: KeyboardMode.Map },
+      { down: true, chr: 0x31, mode: KeyboardMode.Map },
+      { down: false, chr: 0x31, mode: KeyboardMode.Map },
+    ]);
+
+    // Windows: ArrowUp (extended 0xE048), KeyA (0x1e), swapCtrlMeta MetaLeft -> ControlLeft (0x1d)
+    keys.length = 0;
+    ctrl.setTargetPlatform("windows", { sendToRemote: true });
+    ctrl.setSwapCtrlMeta(true, { sendToRemote: true });
+    ctrl.handleKeyDown({ key: "ArrowUp", code: "ArrowUp" });
+    ctrl.handleKeyUp({ key: "ArrowUp", code: "ArrowUp" });
+    ctrl.handleKeyDown({ key: "Meta", code: "MetaLeft", metaKey: true });
+    ctrl.handleKeyDown({ key: "c", code: "KeyC", metaKey: true });
+    ctrl.handleKeyUp({ key: "Meta", code: "MetaLeft", metaKey: false });
+    expect(keys).toEqual([
+      { down: true, chr: 0xe048, mode: KeyboardMode.Map },
+      { down: false, chr: 0xe048, mode: KeyboardMode.Map },
+      { down: true, chr: 0x1d, mode: KeyboardMode.Map },
+      // Atomic Meta+C non-modifier chord prevents macOS Cocoa stuck keys
+      { down: true, chr: 0x2e, mode: KeyboardMode.Map },
+      { down: false, chr: 0x2e, mode: KeyboardMode.Map },
+      { down: false, chr: 0x1d, mode: KeyboardMode.Map },
+    ]);
+
+    // Linux + releaseAll releases non-modifiers BEFORE modifiers
+    keys.length = 0;
+    ctrl.setTargetPlatform("linux", { sendToRemote: true });
+    ctrl.setSwapCtrlMeta(false, { sendToRemote: true });
+    ctrl.handleKeyDown({ key: "Shift", code: "ShiftLeft", shiftKey: true });
+    ctrl.handleKeyDown({ key: "A", code: "KeyA", shiftKey: true });
+    ctrl.releaseAll({ sendToRemote: true });
+    expect(keys).toEqual([
+      { down: true, chr: 50, mode: KeyboardMode.Map },
+      { down: true, chr: 38, mode: KeyboardMode.Map },
+      { down: false, chr: 38, mode: KeyboardMode.Map },
+      { down: false, chr: 50, mode: KeyboardMode.Map },
+    ]);
+  });
 });

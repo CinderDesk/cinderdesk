@@ -359,6 +359,73 @@ export function respondPeerSignedId(
 }
 
 /**
+ * WebRTC DataChannel peer identity verification (`v1.1.0`):
+ * - Verifies `SignedId` Ed25519 signature against `expectedHostPk`
+ * - Verifies `IdPk.id === expectedPeerId`
+ * - **Fail-closed DTLS pinning**: verifies `IdPk.dtlsFingerprint` is non-empty and matches
+ *   `expectedRemoteDtlsFingerprint` (extracted from the remote SDP answer's `a=fingerprint:`)
+ * - Replies with a `PublicKey` message (`kxVersion: 0`); no application-layer NaCl `StreamCipher`
+ *   is installed because WebRTC DTLS encrypts the entire DataChannel (matching official RustDesk
+ *   `client.rs:1706-1731`).
+ */
+export function respondWebRtcPeerSignedId(
+  signedId: SignedId,
+  expectedPeerId: string,
+  expectedHostPk: Uint8Array,
+  expectedRemoteDtlsFingerprint: string,
+  deterministic?: { ephemeralSk: Uint8Array; symKey: Uint8Array },
+): {
+  reply: PeerMessage;
+  dtlsFingerprint: string;
+} {
+  const expectedFp = expectedRemoteDtlsFingerprint.trim().toLowerCase();
+  if (!expectedFp) {
+    throw new Error("Missing remote WebRTC DTLS fingerprint anchor");
+  }
+  const idPk = verifyIdPk(signedId.id, expectedHostPk);
+  if (idPk.id !== expectedPeerId) {
+    throw new Error(
+      `Host identity mismatch: expected peer '${expectedPeerId}', got '${idPk.id}'`,
+    );
+  }
+  const signedFp = idPk.dtlsFingerprint.trim().toLowerCase();
+  if (!signedFp || signedFp !== expectedFp) {
+    throw new Error(
+      "WebRTC DTLS fingerprint mismatch: remote host identity is not bound to this DTLS channel",
+    );
+  }
+  if (idPk.pk.byteLength !== KEY_BYTES) {
+    throw new Error(`Invalid host ephemeral X25519 public key length: ${idPk.pk.byteLength}`);
+  }
+
+  const pair = deterministic
+    ? nacl.box.keyPair.fromSecretKey(deterministic.ephemeralSk)
+    : nacl.box.keyPair();
+  const symKey = deterministic ? deterministic.symKey.slice() : nacl.randomBytes(KEY_BYTES);
+
+  try {
+    const sealed = nacl.box(
+      toLocalU8(symKey),
+      ZERO_NONCE,
+      toLocalU8(idPk.pk),
+      toLocalU8(pair.secretKey),
+    );
+    const reply: PeerMessage = {
+      type: "public_key",
+      value: {
+        asymmetricValue: pair.publicKey,
+        symmetricValue: sealed,
+        kxVersion: 0,
+      },
+    };
+    return { reply, dtlsFingerprint: idPk.dtlsFingerprint };
+  } finally {
+    zeroize(pair.secretKey);
+    zeroize(symKey);
+  }
+}
+
+/**
  * Official RustDesk peer login password digest: `SHA256(SHA256(password || salt) || challenge)`.
  * Note: For manual host approval without a password, callers must send a 0-byte `Uint8Array(0)`
  * rather than calling this function on an empty string.

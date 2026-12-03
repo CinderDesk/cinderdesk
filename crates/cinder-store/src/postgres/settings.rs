@@ -1238,4 +1238,150 @@ impl PgStore {
         .await?;
         Ok(row.map(|(tid, uid)| (tid.to_string(), uid.to_string())))
     }
+
+    pub async fn get_webclient_saved_password(
+        &self,
+        user_id: &str,
+        peer_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let uid = parse_uuid(user_id, "user_id")?;
+        let peer_id = crate::models::validate_peer_id(peer_id)?;
+        let row: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, password_enc
+             FROM user_device_credentials
+             WHERE user_id = $1 AND peer_id = $2
+             LIMIT 1",
+        )
+        .bind(uid)
+        .bind(peer_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((row_id, enc)) = row {
+            let plain = self
+                .envelope
+                .decrypt(
+                    "user_device_credentials",
+                    &row_id.to_string(),
+                    "password_enc",
+                    &enc,
+                )
+                .map_err(|e| {
+                    StoreError::Crypto(format!(
+                        "failed to decrypt saved webclient password for peer '{peer_id}': {e}"
+                    ))
+                })?;
+            let text = String::from_utf8(plain.to_vec()).map_err(|e| {
+                StoreError::CorruptData(format!(
+                    "saved webclient password for peer '{peer_id}' is not valid UTF-8: {e}"
+                ))
+            })?;
+            return Ok(Some(text));
+        }
+
+        let ab_row: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT p.id, p.password_enc
+             FROM address_book_peers p
+             INNER JOIN address_books b ON b.id = p.ab_id
+             WHERE b.owner_user_id = $1
+               AND b.kind = 'personal'
+               AND p.peer_id = $2
+               AND p.password_enc IS NOT NULL
+               AND p.password_enc != ''
+             LIMIT 1",
+        )
+        .bind(uid)
+        .bind(peer_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((row_id, enc)) = ab_row {
+            let plain = self
+                .envelope
+                .decrypt(
+                    "address_book_peers",
+                    &row_id.to_string(),
+                    "password_enc",
+                    &enc,
+                )
+                .map_err(|e| {
+                    StoreError::Crypto(format!(
+                        "failed to decrypt personal address book password for peer '{peer_id}': {e}"
+                    ))
+                })?;
+            let text = String::from_utf8(plain.to_vec()).map_err(|e| {
+                StoreError::CorruptData(format!(
+                    "personal address book password for peer '{peer_id}' is not valid UTF-8: {e}"
+                ))
+            })?;
+            return Ok(Some(text));
+        }
+        Ok(None)
+    }
+
+    pub async fn upsert_webclient_saved_password_guarded(
+        &self,
+        guard: &crate::models::ActorAuthGuard<'_>,
+        peer_id: &str,
+        password_plain: &str,
+    ) -> Result<(), StoreError> {
+        let uid = parse_uuid(guard.user_id, "user_id")?;
+        let peer_id = crate::models::validate_peer_id(peer_id)?;
+        if password_plain.is_empty() || password_plain.len() > 512 {
+            return Err(StoreError::Validation(
+                "saved device password must be between 1 and 512 bytes".to_owned(),
+            ));
+        }
+        let now = OffsetDateTime::now_utc();
+        let row_id = Uuid::now_v7();
+        let password_enc = self
+            .envelope
+            .encrypt(
+                "user_device_credentials",
+                &row_id.to_string(),
+                "password_enc",
+                password_plain.as_bytes(),
+            )
+            .map_err(|e| {
+                StoreError::Crypto(format!("failed to encrypt saved device password: {e}"))
+            })?;
+
+        let mut tx = self.pool.begin().await?;
+        Self::verify_actor_guard_pg_tx(&mut tx, *guard).await?;
+        sqlx::query(
+            "INSERT INTO user_device_credentials (id, user_id, peer_id, password_enc, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (user_id, peer_id) DO UPDATE SET
+                 id = EXCLUDED.id,
+                 password_enc = EXCLUDED.password_enc,
+                 updated_at = EXCLUDED.updated_at",
+        )
+        .bind(row_id)
+        .bind(uid)
+        .bind(peer_id)
+        .bind(&password_enc)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn delete_webclient_saved_password_guarded(
+        &self,
+        guard: &crate::models::ActorAuthGuard<'_>,
+        peer_id: &str,
+    ) -> Result<bool, StoreError> {
+        let uid = parse_uuid(guard.user_id, "user_id")?;
+        let peer_id = crate::models::validate_peer_id(peer_id)?;
+        let mut tx = self.pool.begin().await?;
+        Self::verify_actor_guard_pg_tx(&mut tx, *guard).await?;
+        let res =
+            sqlx::query("DELETE FROM user_device_credentials WHERE user_id = $1 AND peer_id = $2")
+                .bind(uid)
+                .bind(peer_id)
+                .execute(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
 }

@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   Clipboard as ClipboardIcon,
@@ -21,12 +22,15 @@ import {
   Minimize2,
   Monitor,
   Power,
+  Radio,
   RefreshCw,
   RotateCcw,
   Send,
   ShieldAlert,
   SlidersHorizontal,
+  Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { LanguageSelector } from "../components/LanguageSelector";
 import { type TranslationKey, translate, useI18n } from "../i18n";
@@ -40,6 +44,7 @@ import {
   mapClientPointToDisplay,
   mapDisplayPointToCanvasCss,
 } from "./input";
+import { normalizeTargetPlatform } from "./keymap";
 import {
   DEFAULT_WEBCLIENT_PREFERENCES,
   type CodecPreference,
@@ -61,8 +66,10 @@ import type {
   RemotePermissions,
   SessionPhase,
   SessionTelemetry,
+  TransportKind,
   WorkerToMainMessage,
 } from "./protocol";
+import { type IceCandidateKind, WebRtcTransportHost } from "./webrtcTransport";
 
 const MAX_CLIPBOARD_SEND_UTF8_BYTES = 1024 * 1024; // 1 MiB (matches worker ceiling, #16)
 const MAX_CACHED_CURSORS = 64;
@@ -168,6 +175,10 @@ export interface WebClientViewProps {
   createWorker?: () => WebClientWorkerLike;
   /** Test seam: override session issuance API call. */
   issueSession?: (targetPeerId: string) => Promise<WebClientSessionResponse>;
+  /** Test seam: override saved credential PUT API call. */
+  saveCredential?: (targetPeerId: string, password: string) => Promise<{ saved: boolean }>;
+  /** Test seam: override saved credential DELETE API call. */
+  deleteCredential?: (targetPeerId: string) => Promise<{ deleted: boolean }>;
   /** Test seam: override OffscreenCanvas creation for jsdom tests. */
   transferCanvas?: (canvas: HTMLCanvasElement) => OffscreenCanvas;
 }
@@ -189,6 +200,8 @@ export default function WebClientView({
   browserSupportOverride,
   createWorker = defaultCreateWorker,
   issueSession = adminApi.createWebClientSession,
+  saveCredential = adminApi.saveWebClientCredential,
+  deleteCredential = adminApi.deleteWebClientCredential,
   transferCanvas,
 }: WebClientViewProps) {
   const { t } = useI18n();
@@ -224,6 +237,9 @@ export default function WebClientView({
     privacyMode: true,
   });
   const [telemetry, setTelemetry] = useState<SessionTelemetry | null>(null);
+  const [activeTransport, setActiveTransport] = useState<TransportKind | null>(null);
+  const [iceCandidateType, setIceCandidateType] = useState<IceCandidateKind | null>(null);
+  const [monitorOpen, setMonitorOpen] = useState(false);
   const [supportedCodecs, setSupportedCodecs] = useState<VideoCodecKind[]>([]);
   const [viewOnly, setViewOnly] = useState(false);
   const [prefs, setPrefs] = useState<WebClientPreferences>(() => loadWebClientPreferences());
@@ -242,6 +258,10 @@ export default function WebClientView({
 
   // Ephemeral in-memory password state (cleared on submit, disconnect, and unmount).
   const [passwordInput, setPasswordInput] = useState("");
+  const [rememberPassword, setRememberPassword] = useState(true);
+  const [hasSavedPassword, setHasSavedPassword] = useState(false);
+  const [clearingSavedPassword, setClearingSavedPassword] = useState(false);
+  const pendingSavePasswordRef = useRef<string | null>(null);
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [terminalMessage, setTerminalMessage] = useState<string | null>(null);
 
@@ -266,8 +286,10 @@ export default function WebClientView({
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const optionsPopoverRef = useRef<HTMLDivElement | null>(null);
   const clipboardPopoverRef = useRef<HTMLDivElement | null>(null);
+  const monitorPopoverRef = useRef<HTMLDivElement | null>(null);
   const optionsToggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const clipboardToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const monitorToggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const moreOptionsBtnRef = useRef<HTMLButtonElement | null>(null);
   const pendingCompCommitRef = useRef("");
   const pendingCompTimerRef = useRef<number | null>(null);
@@ -324,6 +346,7 @@ export default function WebClientView({
           invertWheel: prefsRef.current.invertWheel,
           wheelSpeed: prefsRef.current.wheelSpeed,
           swapCtrlMeta: prefsRef.current.swapCtrlMeta,
+          keyboardMode: prefsRef.current.keyboardMode,
         },
       ),
     [],
@@ -344,6 +367,20 @@ export default function WebClientView({
       permissionsRef.current.keyboard;
     inputCtrl.setSwapCtrlMeta(prefs.swapCtrlMeta, { sendToRemote: online });
   }, [inputCtrl, prefs.swapCtrlMeta]);
+
+  useEffect(() => {
+    const online =
+      phaseRef.current === "connected" &&
+      !viewOnlyRef.current &&
+      permissionsRef.current.keyboard;
+    inputCtrl.setKeyboardMode(prefs.keyboardMode, { sendToRemote: online });
+  }, [inputCtrl, prefs.keyboardMode]);
+
+  useEffect(() => {
+    inputCtrl.setTargetPlatform(
+      normalizeTargetPlatform(peerInfo?.platform ?? targetMeta.platform),
+    );
+  }, [inputCtrl, peerInfo?.platform, targetMeta.platform]);
 
   const activeDisplay: RemoteDisplay = useMemo(() => {
     const found = peerInfo?.displays.find((d) => d.index === activeDisplayIdx);
@@ -468,21 +505,22 @@ export default function WebClientView({
   const closePopovers = useCallback(() => {
     setOptionsOpen(false);
     setClipboardOpen(false);
+    setMonitorOpen(false);
   }, []);
 
   // P1-18 / R2-P1-11: Automatically hand focus to hidden IME input when entering interactive
-  // connected state, without stealing focus while the clipboard or options drawer is open.
+  // connected state, without stealing focus while any floating popover is open.
   useEffect(() => {
-    if (canWriteInput && !clipboardOpen && !optionsOpen) {
+    if (canWriteInput && !clipboardOpen && !optionsOpen && !monitorOpen) {
       imeInputRef.current?.focus({ preventScroll: true });
     }
-  }, [canWriteInput, clipboardOpen, optionsOpen]);
+  }, [canWriteInput, clipboardOpen, optionsOpen, monitorOpen]);
 
-  // R4-P1-07: When either floating popover is open, blur the hidden IME textarea so stray keys
+  // R4-P1-07: When any floating popover is open, blur the hidden IME textarea so stray keys
   // never leak to the remote host, dismiss on Escape regardless of focus location, and dismiss
   // when clicking outside the open popover and its toolbar toggle buttons.
   useEffect(() => {
-    if (!optionsOpen && !clipboardOpen) return;
+    if (!optionsOpen && !clipboardOpen && !monitorOpen) return;
     imeInputRef.current?.blur();
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -491,6 +529,7 @@ export default function WebClientView({
         e.stopPropagation();
         setOptionsOpen(false);
         setClipboardOpen(false);
+        setMonitorOpen(false);
       }
     };
 
@@ -500,14 +539,17 @@ export default function WebClientView({
       if (
         optionsPopoverRef.current?.contains(target) ||
         clipboardPopoverRef.current?.contains(target) ||
+        monitorPopoverRef.current?.contains(target) ||
         optionsToggleBtnRef.current?.contains(target) ||
         clipboardToggleBtnRef.current?.contains(target) ||
+        monitorToggleBtnRef.current?.contains(target) ||
         moreOptionsBtnRef.current?.contains(target)
       ) {
         return;
       }
       setOptionsOpen(false);
       setClipboardOpen(false);
+      setMonitorOpen(false);
     };
 
     window.addEventListener("keydown", onKeyDown, true);
@@ -516,7 +558,7 @@ export default function WebClientView({
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("pointerdown", onPointerDown, true);
     };
-  }, [optionsOpen, clipboardOpen]);
+  }, [optionsOpen, clipboardOpen, monitorOpen]);
 
   // Clear pending IME deduplication & option feedback timers on unmount
   useEffect(() => {
@@ -585,13 +627,22 @@ export default function WebClientView({
 
     let cancelled = false;
     let activeWorker: WebClientWorkerLike | null = null;
+    let activeWebRtc: WebRtcTransportHost | null = null;
     const myGen = ++sessionGenRef.current;
     const clipCtrl = clipboardCtrlRef.current;
+
+    const closeActiveWebRtc = () => {
+      if (activeWebRtc) {
+        activeWebRtc.close();
+        activeWebRtc = null;
+      }
+    };
 
     // #08 & #12: Cleanly reset per-session UI, permissions, clipboard, and cursor state
     clipCtrl.reset();
     cursorCacheRef.current.clear();
     inputCtrl.releaseAll({ sendToRemote: false });
+    pendingSavePasswordRef.current = null;
 
     const startSession = async () => {
       setPhase("connecting_signal");
@@ -600,6 +651,9 @@ export default function WebClientView({
       setTerminalMessage(null);
       setPeerInfo(null);
       setTelemetry(null);
+      setActiveTransport(null);
+      setIceCandidateType(null);
+      setHasSavedPassword(false);
       setSupportedCodecs([]);
       setPermissions({ keyboard: true, clipboard: true, blockInput: true, privacyMode: true });
       setBlockInput(false);
@@ -631,6 +685,7 @@ export default function WebClientView({
         hostname: issued.target_hostname,
         platform: issued.target_platform,
       });
+      setHasSavedPassword(Boolean(issued.has_saved_password));
 
       const canvasEl = canvasRef.current;
       if (!canvasEl) {
@@ -688,13 +743,107 @@ export default function WebClientView({
             setPhase(msg.phase);
             if (msg.detail) setPhaseDetail({ kind: "text", text: msg.detail });
             if (msg.phase === "disconnected" || msg.phase === "error") {
+              closeActiveWebRtc();
               inputCtrl.releaseAll({ sendToRemote: false });
+              pendingSavePasswordRef.current = null;
               setPasswordInput("");
               setBlockInput(false);
               setPrivacyMode(false);
               closePopovers();
             }
             break;
+          case "transport":
+            setActiveTransport(msg.transport);
+            setIceCandidateType(msg.iceCandidateType);
+            break;
+          case "webrtc_create_offer": {
+            closeActiveWebRtc();
+            const host = new WebRtcTransportHost({
+              iceServers: msg.iceServers,
+              onLocalIceCandidate: (candidate, sessionKey) => {
+                if (cancelled || sessionGenRef.current !== myGen || activeWebRtc !== host) return;
+                worker.postMessage({ type: "webrtc_local_ice", candidate, sessionKey });
+              },
+              onOpen: (remoteDtlsFingerprint) => {
+                if (cancelled || sessionGenRef.current !== myGen || activeWebRtc !== host) return;
+                worker.postMessage({ type: "webrtc_open", remoteDtlsFingerprint });
+              },
+              onMessage: (frame) => {
+                if (cancelled || sessionGenRef.current !== myGen || activeWebRtc !== host) return;
+                const copy = new Uint8Array(frame.byteLength);
+                copy.set(frame);
+                const buf = copy.buffer;
+                worker.postMessage({ type: "webrtc_rx_frame", frame: buf }, [buf]);
+              },
+              onStats: (stats) => {
+                if (cancelled || sessionGenRef.current !== myGen || activeWebRtc !== host) return;
+                worker.postMessage({
+                  type: "webrtc_stats",
+                  candidateType: stats.candidateType,
+                  rttMs: stats.rttMs,
+                });
+              },
+              onFailed: (reason) => {
+                if (cancelled || sessionGenRef.current !== myGen || activeWebRtc !== host) return;
+                activeWebRtc = null;
+                worker.postMessage({ type: "webrtc_failed", reason });
+              },
+              onClose: (reason) => {
+                if (cancelled || sessionGenRef.current !== myGen || activeWebRtc !== host) return;
+                activeWebRtc = null;
+                worker.postMessage({ type: "webrtc_closed", reason });
+              },
+            });
+            activeWebRtc = host;
+            void host
+              .createOffer()
+              .then(({ offerEndpoint, sessionKey }) => {
+                if (cancelled || sessionGenRef.current !== myGen || activeWebRtc !== host) {
+                  host.close();
+                  return;
+                }
+                worker.postMessage({ type: "webrtc_offer_ready", offerEndpoint, sessionKey });
+              })
+              .catch((err) => {
+                if (cancelled || sessionGenRef.current !== myGen || activeWebRtc !== host) {
+                  host.close();
+                  return;
+                }
+                activeWebRtc = null;
+                host.close();
+                worker.postMessage({
+                  type: "webrtc_offer_failed",
+                  reason: err instanceof Error ? err.message : "WebRTC offer failed",
+                });
+              });
+            break;
+          }
+          case "webrtc_set_answer": {
+            const host = activeWebRtc;
+            if (!host) break;
+            void host.applyAnswer(msg.answerEndpoint).catch((err) => {
+              if (cancelled || sessionGenRef.current !== myGen || activeWebRtc !== host) return;
+              activeWebRtc = null;
+              host.close();
+              worker.postMessage({
+                type: "webrtc_failed",
+                reason: err instanceof Error ? err.message : "Invalid WebRTC SDP answer",
+              });
+            });
+            break;
+          }
+          case "webrtc_add_ice": {
+            void activeWebRtc?.addRemoteIceCandidate(msg.candidate);
+            break;
+          }
+          case "webrtc_tx_frame": {
+            activeWebRtc?.sendFrame(new Uint8Array(msg.frame));
+            break;
+          }
+          case "webrtc_close": {
+            closeActiveWebRtc();
+            break;
+          }
           case "capabilities":
             setSupportedCodecs(msg.supportedCodecs);
             break;
@@ -718,6 +867,19 @@ export default function WebClientView({
             setActiveDisplayIdx(msg.peerInfo.currentDisplay);
             setPasswordInput("");
             setPasswordError(null);
+            // v1.1.0: Only persist device password AFTER host authentication succeeds.
+            if (pendingSavePasswordRef.current) {
+              const pwToSave = pendingSavePasswordRef.current;
+              pendingSavePasswordRef.current = null;
+              void saveCredential(peerId, pwToSave)
+                .then(() => {
+                  if (cancelled || sessionGenRef.current !== myGen) return;
+                  setHasSavedPassword(true);
+                })
+                .catch(() => {
+                  // Non-fatal: active remote desktop session remains unaffected
+                });
+            }
             break;
           case "display_switched":
             setActiveDisplayIdx(msg.display.display);
@@ -819,13 +981,22 @@ export default function WebClientView({
             break;
           case "telemetry":
             setTelemetry(msg.telemetry);
+            setActiveTransport(msg.telemetry.transport);
+            setIceCandidateType(msg.telemetry.iceCandidateType);
             break;
           case "password_error":
-            setPasswordError(msg.message);
+            pendingSavePasswordRef.current = null;
+            setPasswordError(
+              msg.savedPasswordInvalid
+                ? translate("wc.savedPasswordInvalid")
+                : msg.message,
+            );
             setPasswordInput("");
             break;
           case "error":
+            closeActiveWebRtc();
             inputCtrl.releaseAll({ sendToRemote: false });
+            pendingSavePasswordRef.current = null;
             closePopovers();
             setPhase("error");
             setTerminalMessage(msg.message);
@@ -834,7 +1005,9 @@ export default function WebClientView({
             setPrivacyMode(false);
             break;
           case "disconnected":
+            closeActiveWebRtc();
             inputCtrl.releaseAll({ sendToRemote: false });
+            pendingSavePasswordRef.current = null;
             closePopovers();
             setPhase("disconnected");
             setTerminalMessage(msg.reason);
@@ -861,6 +1034,10 @@ export default function WebClientView({
           targetPeerId: issued.target_peer_id,
           targetPublicKey: issued.target_public_key,
           myName: myNameRef.current,
+          webrtcEnabled: Boolean(issued.webrtc_enabled),
+          iceServers: issued.ice_servers ?? [],
+          transportMode: prefsRef.current.transportMode,
+          savedPassword: issued.saved_password ?? null,
           initialOptions: toInitialRemoteOptions(prefsRef.current),
         },
         canvas: offscreen,
@@ -909,7 +1086,9 @@ export default function WebClientView({
     return () => {
       cancelled = true;
       sessionGenRef.current += 1;
+      closeActiveWebRtc();
       inputCtrl.releaseAll({ sendToRemote: false });
+      pendingSavePasswordRef.current = null;
       setPasswordInput("");
       if (activeWorker) {
         try {
@@ -931,6 +1110,7 @@ export default function WebClientView({
     support.supported,
     createWorker,
     issueSession,
+    saveCredential,
     transferCanvas,
     inputCtrl,
     closePopovers,
@@ -1149,6 +1329,7 @@ export default function WebClientView({
       closePopovers();
       setPasswordError(null);
       const pw = passwordInput;
+      pendingSavePasswordRef.current = rememberPassword ? pw : null;
       setPasswordInput("");
       workerRef.current?.postMessage({
         type: "submit_password",
@@ -1156,12 +1337,13 @@ export default function WebClientView({
         manualApproval: false,
       });
     },
-    [passwordInput, closePopovers],
+    [passwordInput, rememberPassword, closePopovers],
   );
 
   const handleRequestManualApproval = useCallback(() => {
     closePopovers();
     setPasswordError(null);
+    pendingSavePasswordRef.current = null;
     setPasswordInput("");
     workerRef.current?.postMessage({
       type: "submit_password",
@@ -1169,6 +1351,20 @@ export default function WebClientView({
       manualApproval: true,
     });
   }, [closePopovers]);
+
+  const handleForgetSavedPassword = useCallback(async () => {
+    if (clearingSavedPassword) return;
+    setClearingSavedPassword(true);
+    try {
+      await deleteCredential(peerId);
+      setHasSavedPassword(false);
+      showTransientOptionFeedback(translate("wc.feedbackPasswordForgot"));
+    } catch {
+      showTransientOptionFeedback(translate("wc.feedbackPasswordClearFailed"), true);
+    } finally {
+      setClearingSavedPassword(false);
+    }
+  }, [clearingSavedPassword, deleteCredential, peerId, showTransientOptionFeedback]);
 
   const handleDisconnect = useCallback(() => {
     inputCtrl.releaseAll({ sendToRemote: false });
@@ -1364,27 +1560,60 @@ export default function WebClientView({
 
         {/* Right Controls & Telemetry */}
         <div className="flex flex-wrap items-center gap-1.5">
-          {telemetry && phase === "connected" && (
-            <div
+          {phase === "connected" && (activeTransport || telemetry) && (
+            <button
+              ref={monitorToggleBtnRef}
+              type="button"
               data-testid="webclient-telemetry"
-              className="hidden items-center gap-1.5 rounded-md border border-neutral-800 bg-neutral-950 px-2 py-1 font-mono text-[10px] text-neutral-300 lg:flex"
+              aria-expanded={monitorOpen}
+              aria-label={t("wc.qualityMonitorToggle")}
+              onClick={() => {
+                setMonitorOpen((v) => {
+                  const next = !v;
+                  if (next) {
+                    setOptionsOpen(false);
+                    setClipboardOpen(false);
+                  }
+                  return next;
+                });
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[10px] font-medium transition-colors ${
+                (telemetry?.transport ?? activeTransport) === "webrtc"
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400/70"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-300 hover:border-amber-400/70"
+              }`}
             >
-              <span>{telemetry.codec || "—"}</span>
-              <span>·</span>
-              <span>
-                {telemetry.width}×{telemetry.height}
+              {(telemetry?.transport ?? activeTransport) === "webrtc" ? (
+                <Zap className="h-3 w-3 shrink-0" />
+              ) : (
+                <Radio className="h-3 w-3 shrink-0" />
+              )}
+              <span data-testid="webclient-transport-label">
+                {(telemetry?.transport ?? activeTransport) === "webrtc"
+                  ? t("wc.transportWebRtc")
+                  : t("wc.transportRelay")}
               </span>
-              <span>·</span>
-              <span>{telemetry.fps} fps</span>
-              {telemetry.rttMs !== null && (
+              {telemetry && telemetry.rttMs !== null && (
                 <>
-                  <span>·</span>
+                  <span className="opacity-40">·</span>
                   <span>{telemetry.rttMs} ms</span>
                 </>
               )}
-              <span>·</span>
-              <span>{telemetry.kbps} kbps</span>
-            </div>
+              {telemetry && (
+                <>
+                  <span className="hidden opacity-40 sm:inline">·</span>
+                  <span className="hidden sm:inline">{telemetry.fps} fps</span>
+                  <span className="hidden opacity-40 lg:inline">·</span>
+                  <span className="hidden lg:inline">{telemetry.codec || "—"}</span>
+                  <span className="hidden opacity-40 xl:inline">·</span>
+                  <span className="hidden xl:inline">
+                    {telemetry.width}×{telemetry.height}
+                  </span>
+                  <span className="hidden opacity-40 xl:inline">·</span>
+                  <span className="hidden xl:inline">{telemetry.kbps} kbps</span>
+                </>
+              )}
+            </button>
           )}
 
           {canWriteInput && (
@@ -1434,7 +1663,10 @@ export default function WebClientView({
             onClick={() => {
               setClipboardOpen((v) => {
                 const next = !v;
-                if (next) setOptionsOpen(false);
+                if (next) {
+                  setOptionsOpen(false);
+                  setMonitorOpen(false);
+                }
                 return next;
               });
             }}
@@ -1455,7 +1687,10 @@ export default function WebClientView({
             onClick={() => {
               setOptionsOpen((v) => {
                 const next = !v;
-                if (next) setClipboardOpen(false);
+                if (next) {
+                  setClipboardOpen(false);
+                  setMonitorOpen(false);
+                }
                 return next;
               });
             }}
@@ -1523,6 +1758,90 @@ export default function WebClientView({
 
       {/* Viewport Wrapper (keeps floating popovers pinned without compressing remote canvas) */}
       <div className="relative flex min-h-0 flex-1 flex-col">
+        {/* Connection & Quality Monitor Floating Popover (v1.1.0) */}
+        {monitorOpen && phase === "connected" && (
+          <div
+            ref={monitorPopoverRef}
+            role="region"
+            aria-label={t("wc.qualityMonitor")}
+            data-testid="webclient-quality-monitor"
+            className="absolute right-3 top-3 z-30 w-72 rounded-2xl border border-neutral-700/80 bg-neutral-900/95 p-3.5 text-xs shadow-2xl backdrop-blur-md"
+          >
+            <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-neutral-800 pb-2">
+              <div className="flex items-center gap-1.5">
+                <Activity className="h-3.5 w-3.5 text-amber-400" />
+                <span className="font-semibold text-white">{t("wc.qualityMonitor")}</span>
+              </div>
+              <button
+                type="button"
+                aria-label={t("common.close")}
+                onClick={() => setMonitorOpen(false)}
+                className="rounded-md border border-neutral-700 bg-neutral-800 p-1 text-neutral-300 hover:border-amber-500/50 hover:text-white"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+            <dl className="space-y-1.5 font-mono text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <dt className="font-sans text-neutral-400">{t("wc.metricTransport")}</dt>
+                <dd
+                  className={
+                    (telemetry?.transport ?? activeTransport) === "webrtc"
+                      ? "font-semibold text-emerald-300"
+                      : "font-semibold text-amber-300"
+                  }
+                >
+                  {(telemetry?.transport ?? activeTransport) === "webrtc"
+                    ? t("wc.transportWebRtc")
+                    : t("wc.transportRelay")}
+                </dd>
+              </div>
+              {(telemetry?.transport ?? activeTransport) === "webrtc" && (
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="font-sans text-neutral-400">{t("wc.metricIcePath")}</dt>
+                  <dd className="text-neutral-200">
+                    {iceCandidateType === "host"
+                      ? t("wc.iceHost")
+                      : iceCandidateType === "srflx"
+                        ? t("wc.iceSrflx")
+                        : iceCandidateType === "prflx"
+                          ? t("wc.icePrflx")
+                          : iceCandidateType === "relay"
+                            ? t("wc.iceRelay")
+                            : "—"}
+                  </dd>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <dt className="font-sans text-neutral-400">{t("wc.metricLatency")}</dt>
+                <dd className="text-neutral-200">
+                  {telemetry && telemetry.rttMs !== null ? `${telemetry.rttMs} ms` : "—"}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="font-sans text-neutral-400">{t("wc.metricFps")}</dt>
+                <dd className="text-neutral-200">{telemetry ? `${telemetry.fps} fps` : "—"}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="font-sans text-neutral-400">{t("wc.metricBitrate")}</dt>
+                <dd className="text-neutral-200">
+                  {telemetry ? `${telemetry.kbps} kbps` : "—"}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="font-sans text-neutral-400">{t("wc.metricResolution")}</dt>
+                <dd className="text-neutral-200">
+                  {telemetry ? `${telemetry.width}×${telemetry.height}` : "—"}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="font-sans text-neutral-400">{t("wc.metricCodec")}</dt>
+                <dd className="uppercase text-neutral-200">{telemetry?.codec || "—"}</dd>
+              </div>
+            </dl>
+          </div>
+        )}
+
         {/* Options Floating Popover (Input, Display, Host & Session Actions) */}
         {optionsOpen && (
           <div
@@ -1561,6 +1880,43 @@ export default function WebClientView({
                 <div className="space-y-2.5 rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
                     {t("wc.sectionInput")}
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="font-medium text-neutral-200">{t("wc.keyboardMode")}</div>
+                    <div
+                      className="grid grid-cols-2 gap-1"
+                      role="group"
+                      aria-label={t("wc.keyboardModeGroup")}
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={prefs.keyboardMode === "map"}
+                        onClick={() => updatePref("keyboardMode", "map")}
+                        className={`truncate rounded-md px-1.5 py-1 text-[11px] font-medium ${
+                          prefs.keyboardMode === "map"
+                            ? "bg-amber-500 text-neutral-950"
+                            : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                        }`}
+                      >
+                        {t("wc.keyboardModeMap")}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={prefs.keyboardMode === "legacy"}
+                        onClick={() => updatePref("keyboardMode", "legacy")}
+                        className={`truncate rounded-md px-1.5 py-1 text-[11px] font-medium ${
+                          prefs.keyboardMode === "legacy"
+                            ? "bg-amber-500 text-neutral-950"
+                            : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                        }`}
+                      >
+                        {t("wc.keyboardModeLegacy")}
+                      </button>
+                    </div>
+                    <div className="text-[10px] leading-snug text-neutral-400">
+                      {t("wc.keyboardModeDesc")}
+                    </div>
                   </div>
 
                   <label className="flex cursor-pointer items-center justify-between gap-2">
@@ -1713,6 +2069,43 @@ export default function WebClientView({
                     {t("wc.sectionHost")}
                   </div>
 
+                  <div className="space-y-1">
+                    <div className="font-medium text-neutral-200">{t("wc.connectionMode")}</div>
+                    <div
+                      className="grid grid-cols-2 gap-1"
+                      role="group"
+                      aria-label={t("wc.connectionModeGroup")}
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={prefs.transportMode === "auto"}
+                        onClick={() => updatePref("transportMode", "auto")}
+                        className={`truncate rounded-md px-1.5 py-1 text-[11px] font-medium ${
+                          prefs.transportMode === "auto"
+                            ? "bg-amber-500 text-neutral-950"
+                            : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                        }`}
+                      >
+                        {t("wc.connectionModeAuto")}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={prefs.transportMode === "relay"}
+                        onClick={() => updatePref("transportMode", "relay")}
+                        className={`truncate rounded-md px-1.5 py-1 text-[11px] font-medium ${
+                          prefs.transportMode === "relay"
+                            ? "bg-amber-500 text-neutral-950"
+                            : "border border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-amber-500/50"
+                        }`}
+                      >
+                        {t("wc.connectionModeRelay")}
+                      </button>
+                    </div>
+                    <div className="text-[10px] leading-snug text-neutral-400">
+                      {t("wc.connectionModeDesc")}
+                    </div>
+                  </div>
+
                   <label className="flex cursor-pointer items-center justify-between gap-2">
                     <div>
                       <div className="font-medium text-neutral-200">{t("wc.clipboardAutoSync")}</div>
@@ -1835,6 +2228,17 @@ export default function WebClientView({
                     <Keyboard className="h-3 w-3" />
                     <span>{t("wc.releaseStuckKeys")}</span>
                   </button>
+                  {hasSavedPassword && (
+                    <button
+                      type="button"
+                      disabled={clearingSavedPassword}
+                      onClick={() => void handleForgetSavedPassword()}
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>{t("wc.forgetSavedPassword")}</span>
+                    </button>
+                  )}
                 </div>
 
                 <button
@@ -2153,6 +2557,7 @@ export default function WebClientView({
               e.preventDefault();
               if (optionsOpen) setOptionsOpen(false);
               if (clipboardOpen) setClipboardOpen(false);
+              if (monitorOpen) setMonitorOpen(false);
               imeInputRef.current?.focus({ preventScroll: true });
               if (!canWriteInput) return;
               const pt = computePoint(e.clientX, e.clientY);
@@ -2198,6 +2603,7 @@ export default function WebClientView({
 
         {/* Connecting / Handshaking Overlay */}
         {(phase === "connecting_signal" ||
+          phase === "connecting_webrtc" ||
           phase === "connecting_relay" ||
           phase === "handshaking_peer") && (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-neutral-950/85 backdrop-blur-sm">
@@ -2256,6 +2662,29 @@ export default function WebClientView({
                   className="mt-1.5 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-white outline-none focus:border-amber-500 select-text"
                 />
               </label>
+
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-300">
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={rememberPassword}
+                    onChange={(e) => setRememberPassword(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-amber-500"
+                  />
+                  <span>{t("wc.rememberPassword")}</span>
+                </label>
+                {hasSavedPassword && (
+                  <button
+                    type="button"
+                    disabled={clearingSavedPassword}
+                    onClick={() => void handleForgetSavedPassword()}
+                    className="inline-flex items-center gap-1 text-[11px] text-rose-300 hover:text-rose-200 disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>{t("wc.forgetSavedPassword")}</span>
+                  </button>
+                )}
+              </div>
 
               {/* Quick Pre-Connect Options Summary */}
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-950/70 px-3 py-2 text-[11px] text-neutral-300">

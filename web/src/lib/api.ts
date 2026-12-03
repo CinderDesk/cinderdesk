@@ -1111,6 +1111,10 @@ export interface WebClientSessionResponse {
   target_hostname: string | null;
   target_platform: string | null;
   target_online: boolean;
+  webrtc_enabled?: boolean;
+  ice_servers?: RTCIceServer[];
+  has_saved_password?: boolean;
+  saved_password?: string | null;
   ticket_expires_in_secs: number;
   token_expires_in_secs: number;
 }
@@ -1935,4 +1939,19 @@ export const adminApi = {
       method: "POST",
       body: JSON.stringify({ target_peer_id: targetPeerId }),
     }),
+  saveWebClientCredential: (targetPeerId: string, password: string) =>
+    apiFetch<{ saved: boolean }>(
+      `/admin/api/webclient/credentials/${encodeURIComponent(targetPeerId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ password }),
+      },
+    ),
+  deleteWebClientCredential: (targetPeerId: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/admin/api/webclient/credentials/${encodeURIComponent(targetPeerId)}`,
+      {
+        method: "DELETE",
+      },
+    ),
 };

@@ -5,6 +5,7 @@
  */
 
 import type { ScaleMode } from "./input";
+import type { KeyboardInputMode } from "./keymap";
 import { ImageQuality, PreferCodec, type VideoCodecKind } from "./proto";
 
 export const WEBCLIENT_PREFS_STORAGE_KEY = "cinderdesk.webclient.prefs.v1";
@@ -13,11 +14,14 @@ export type ImageQualityPreset = "low" | "balanced" | "best";
 export type CustomFpsPreset = 0 | 30 | 60;
 export type CodecPreference = "auto" | VideoCodecKind;
 export type WheelSpeedPreset = 0.5 | 1 | 1.5 | 2;
+export type ConnectionTransportMode = "auto" | "relay";
 
 export interface WebClientPreferences {
   invertWheel: boolean;
   wheelSpeed: WheelSpeedPreset;
   swapCtrlMeta: boolean;
+  keyboardMode: KeyboardInputMode;
+  transportMode: ConnectionTransportMode;
   scaleMode: ScaleMode;
   imageQuality: ImageQualityPreset;
   customFps: CustomFpsPreset;
@@ -49,6 +53,8 @@ export const DEFAULT_WEBCLIENT_PREFERENCES: WebClientPreferences = {
   invertWheel: false,
   wheelSpeed: 1,
   swapCtrlMeta: false,
+  keyboardMode: "map",
+  transportMode: "auto",
   scaleMode: "fit",
   imageQuality: "balanced",
   customFps: 0,
@@ -63,6 +69,8 @@ const VALID_FPS: readonly CustomFpsPreset[] = [0, 30, 60];
 const VALID_QUALITIES: readonly ImageQualityPreset[] = ["low", "balanced", "best"];
 const VALID_CODECS: readonly CodecPreference[] = ["auto", "vp9", "h264", "av1", "vp8", "h265"];
 const VALID_SCALES: readonly ScaleMode[] = ["fit", "actual"];
+const VALID_KEYBOARD_MODES: readonly KeyboardInputMode[] = ["map", "legacy"];
+const VALID_TRANSPORT_MODES: readonly ConnectionTransportMode[] = ["auto", "relay"];
 
 export function imageQualityPresetToProto(preset: ImageQualityPreset): number {
   switch (preset) {
@@ -110,6 +118,14 @@ export function sanitizeWebClientPreferences(raw: unknown): WebClientPreferences
     typeof obj.swapCtrlMeta === "boolean"
       ? obj.swapCtrlMeta
       : DEFAULT_WEBCLIENT_PREFERENCES.swapCtrlMeta;
+  const keyboardMode = VALID_KEYBOARD_MODES.includes(obj.keyboardMode as KeyboardInputMode)
+    ? (obj.keyboardMode as KeyboardInputMode)
+    : DEFAULT_WEBCLIENT_PREFERENCES.keyboardMode;
+  const transportMode = VALID_TRANSPORT_MODES.includes(
+    obj.transportMode as ConnectionTransportMode,
+  )
+    ? (obj.transportMode as ConnectionTransportMode)
+    : DEFAULT_WEBCLIENT_PREFERENCES.transportMode;
   const scaleMode = VALID_SCALES.includes(obj.scaleMode as ScaleMode)
     ? (obj.scaleMode as ScaleMode)
     : DEFAULT_WEBCLIENT_PREFERENCES.scaleMode;
@@ -139,6 +155,8 @@ export function sanitizeWebClientPreferences(raw: unknown): WebClientPreferences
     invertWheel,
     wheelSpeed,
     swapCtrlMeta,
+    keyboardMode,
+    transportMode,
     scaleMode,
     imageQuality,
     customFps,

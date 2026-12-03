@@ -205,6 +205,11 @@ pub fn admin_api_router() -> Router<ApiState> {
             "/webclient/sessions",
             post(crate::webclient::create_webclient_session),
         )
+        .route(
+            "/webclient/credentials/{peer_id}",
+            axum::routing::put(crate::webclient::save_webclient_credential)
+                .delete(crate::webclient::delete_webclient_credential),
+        )
         .route("/audits/connections", get(list_conn_audits))
         .route("/audits/files", get(list_file_audits))
         .route("/audits/security", get(list_security_audits))

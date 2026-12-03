@@ -186,6 +186,14 @@ fn pg_migrator() -> Migrator {
                     .into_sql_str(),
                 false,
             ),
+            Migration::new(
+                7,
+                Cow::Borrowed("webclient_saved_passwords"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/postgres/0007_webclient_saved_passwords.sql")
+                    .into_sql_str(),
+                false,
+            ),
         ]),
         ..Migrator::DEFAULT
     }

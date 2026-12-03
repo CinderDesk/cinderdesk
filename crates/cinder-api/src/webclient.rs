@@ -4,7 +4,7 @@ use crate::extract::{MaybeConnectInfo, extract_client_ip, forwarded_proto_is_htt
 use crate::server::{ApiState, apply_no_store_headers};
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{HOST, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -429,6 +429,24 @@ pub async fn create_webclient_session(
                 && p.binding.as_ref() == Some(&issued.target_binding)
         });
 
+    let live_stun = state.hub.stun_settings();
+    let effective_ice = cinder_core::resolve_effective_ice_servers(
+        live_stun.mode,
+        state.setup_info.public_host.as_deref(),
+        state.setup_info.rendezvous_port,
+        &live_stun.ice_servers,
+    )
+    .unwrap_or_default();
+    let rtc_ice_servers: Vec<serde_json::Value> = effective_ice
+        .iter()
+        .map(|raw| ice_url_to_rtc_ice_server(raw))
+        .collect();
+
+    let saved_password = state
+        .store
+        .get_webclient_saved_password(&auth.principal.user_id, &issued.target_peer_id)
+        .await?;
+
     let body = json!({
         "session_correlation_id": session_correlation_id.to_string(),
         "ws_signal_path": "/ws/id",
@@ -442,11 +460,115 @@ pub async fn create_webclient_session(
         "target_hostname": issued.target_hostname,
         "target_platform": issued.target_platform,
         "target_online": target_online,
+        "webrtc_enabled": !state.setup_info.always_use_relay,
+        "ice_servers": rtc_ice_servers,
+        "has_saved_password": saved_password.is_some(),
+        "saved_password": saved_password,
         "ticket_expires_in_secs": WS_TICKET_TTL.as_secs(),
         "token_expires_in_secs": WEBCLIENT_TOKEN_TTL_SECS,
     });
 
     let mut resp = (StatusCode::OK, Json(body)).into_response();
+    apply_no_store_headers(&mut resp);
+    Ok(resp)
+}
+
+/// Converts a validated `stun:` / `stuns:` / `turn:` / `turns:` URL into a W3C `RTCIceServer`
+/// JSON object, extracting embedded `user:pass@` TURN credentials into `username`/`credential`.
+fn ice_url_to_rtc_ice_server(raw: &str) -> serde_json::Value {
+    if let Some((scheme, rest)) = raw.split_once(':') {
+        let clean_rest = rest.strip_prefix("//").unwrap_or(rest);
+        let (authority, query) = match clean_rest.split_once('?') {
+            Some((a, q)) => (a, Some(q)),
+            None => (clean_rest, None),
+        };
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            let clean_url = match query {
+                Some(q) => format!("{scheme}:{host}?{q}"),
+                None => format!("{scheme}:{host}"),
+            };
+            let (username, credential) = match userinfo.split_once(':') {
+                Some((u, p)) => (u, p),
+                None => (userinfo, ""),
+            };
+            return json!({
+                "urls": clean_url,
+                "username": username,
+                "credential": credential,
+            });
+        }
+    }
+    json!({ "urls": raw })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveWebClientCredentialReq {
+    pub password: String,
+}
+
+/// `PUT /admin/api/webclient/credentials/{peer_id}` — Encrypts and saves the calling user's
+/// fixed connection password for `peer_id` via `XChaCha20-Poly1305` (`MasterKey`).
+pub async fn save_webclient_credential(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
+    auth: AdminAuth,
+    Path(peer_id): Path<String>,
+    Json(req): Json<SaveWebClientCredentialReq>,
+) -> Result<Response, ApiError> {
+    ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
+    let peer_id = peer_id.trim();
+    // Verify the calling user has access to this device before storing a credential.
+    let device = state.store.get_device_by_peer_id(peer_id).await?;
+    let Some(dev) = device else {
+        return Err(ApiError::NotFound(format!("device '{peer_id}' not found")));
+    };
+    if !matches!(
+        auth.principal.role,
+        cinder_core::Role::Admin | cinder_core::Role::Operator
+    ) {
+        let owns = dev.owner_user_id.as_deref() == Some(auth.principal.user_id.as_str());
+        let has_acl = match dev.device_group_id.as_deref() {
+            Some(dg_id) => {
+                state
+                    .store
+                    .user_has_device_acl_access(&auth.principal.user_id, dg_id)
+                    .await?
+            }
+            None => false,
+        };
+        if !owns && !has_acl {
+            return Err(ApiError::Forbidden(
+                "not authorized to store credentials for this device".to_owned(),
+            ));
+        }
+    }
+    let guard = auth.actor_guard(ActorAuthGuard::ANY_ROLE);
+    state
+        .store
+        .upsert_webclient_saved_password_guarded(&guard, peer_id, &req.password)
+        .await?;
+    let mut resp = (StatusCode::OK, Json(json!({ "saved": true }))).into_response();
+    apply_no_store_headers(&mut resp);
+    Ok(resp)
+}
+
+/// `DELETE /admin/api/webclient/credentials/{peer_id}` — Deletes the calling user's saved
+/// WebClient connection password for `peer_id`.
+pub async fn delete_webclient_credential(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
+    auth: AdminAuth,
+    Path(peer_id): Path<String>,
+) -> Result<Response, ApiError> {
+    ensure_secure_admin_auth_transport(&headers, peer_addr, &state)?;
+    let guard = auth.actor_guard(ActorAuthGuard::ANY_ROLE);
+    let deleted = state
+        .store
+        .delete_webclient_saved_password_guarded(&guard, peer_id.trim())
+        .await?;
+    let mut resp = (StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response();
     apply_no_store_headers(&mut resp);
     Ok(resp)
 }

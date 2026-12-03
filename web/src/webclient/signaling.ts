@@ -1,9 +1,11 @@
 /**
  * Leg A WebSocket signaling client (`/ws/id?ticket=...`):
  * - Completes mandatory `KeyExchange v1` against `server_public_key`
- * - Sends desktop `RequestRelay { conn_type: 0, secure: true }`
- * - Validates `RelayResponse` (both server-signed `Pk(IdPk)` branch and HTTPS-anchored empty
- *   union branch) strictly against `target_peer_id` + `target_public_key` (fail-closed, P2-06).
+ * - In `v1.1.0`, optionally attempts WebRTC P2P (`PunchHoleRequest` + `webrtc://` SDP offer +
+ *   trickle `IceCandidate`) first, and seamlessly falls back to `RequestRelay` on the SAME
+ *   encrypted `/ws/id` connection if the host is 1.4.x, behind symmetric NAT, or times out.
+ * - Validates `PunchHoleResponse.pk` and `RelayResponse.pk` strictly against `target_peer_id`
+ *   + `target_public_key` (fail-closed, P2-06).
  */
 
 import {
@@ -34,9 +36,30 @@ export interface BinaryWebSocketLike {
 export type WebSocketFactory = (url: string) => BinaryWebSocketLike;
 
 export interface SignalingResult {
+  mode: "relay";
   relayUuid: string;
   hostVersion: string | null;
   signalingKxVersion: number;
+  fallbackReason?: string;
+}
+
+export interface WebRtcSignalingResult {
+  mode: "webrtc";
+  remoteDtlsFingerprint: string;
+  hostVersion: string | null;
+  signalingKxVersion: number;
+}
+
+export type CombinedSignalingResult = SignalingResult | WebRtcSignalingResult;
+
+export interface WebRtcSignalingBridge {
+  createOffer: () => Promise<{ offerEndpoint: string; sessionKey: string }>;
+  applyAnswer: (answerEndpoint: string) => void;
+  addRemoteIce: (candidateJson: string) => void;
+  onLocalIceCandidate: (cb: (candidateJson: string, sessionKey: string) => void) => () => void;
+  waitForOpenOrFail: (timeoutMs: number) => Promise<string>;
+  closeWebRtc: () => void;
+  onPhaseChange?: (phase: "connecting_webrtc" | "connecting_relay", detail: string) => void;
 }
 
 export interface SignalingParams {
@@ -48,9 +71,13 @@ export interface SignalingParams {
   targetPeerId: string;
   targetPublicKey: string;
   timeoutMs?: number;
+  webrtcTimeoutMs?: number;
+  tryWebRtc?: boolean;
   createWebSocket?: WebSocketFactory;
   generateUuid?: () => string;
 }
+
+const DEFAULT_WEBRTC_TIMEOUT_MS = 4500;
 
 function defaultWebSocketFactory(url: string): BinaryWebSocketLike {
   return new WebSocket(url) as unknown as BinaryWebSocketLike;
@@ -85,18 +112,43 @@ export function buildWsUrl(baseUrl: string, path: string, ticket: string): strin
   return `${normalizedBase}${normalizedPath}?ticket=${encodeURIComponent(ticket)}`;
 }
 
+/**
+ * Legacy relay-only signaling helper (kept for backwards compatibility with existing callers/tests).
+ */
 export async function performWebClientSignaling(
   params: SignalingParams,
   signal?: AbortSignal,
 ): Promise<SignalingResult> {
+  const res = await performWebClientSignalingWithWebRtc(
+    { ...params, tryWebRtc: false },
+    undefined,
+    signal,
+  );
+  if (res.mode !== "relay") {
+    throw new Error("Unexpected WebRTC signaling result in relay-only mode");
+  }
+  return res;
+}
+
+/**
+ * Combined `/ws/id` signaling supporting WebRTC-first P2P negotiation with seamless same-socket
+ * fallback to `RequestRelay` when WebRTC is unavailable, unsupported by host (1.4.x), or times out.
+ */
+export async function performWebClientSignalingWithWebRtc(
+  params: SignalingParams,
+  webrtcBridge?: WebRtcSignalingBridge,
+  signal?: AbortSignal,
+): Promise<CombinedSignalingResult> {
   const serverPk = decodeBase64(params.serverPublicKey);
   const expectedTargetPk = decodeBase64(params.targetPublicKey);
   const relayUuid = (params.generateUuid ?? defaultGenerateUuid)();
   const timeoutMs = params.timeoutMs ?? 15_000;
+  const webrtcTimeoutMs = params.webrtcTimeoutMs ?? DEFAULT_WEBRTC_TIMEOUT_MS;
   const createWs = params.createWebSocket ?? defaultWebSocketFactory;
   const url = buildWsUrl(params.wsBaseUrl, params.wsSignalPath, params.wsSignalTicket);
+  const attemptWebRtc = Boolean(params.tryWebRtc && webrtcBridge);
 
-  return new Promise<SignalingResult>((resolve, reject) => {
+  return new Promise<CombinedSignalingResult>((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error("Signaling aborted"));
       return;
@@ -108,11 +160,24 @@ export async function performWebClientSignaling(
     let cipher: StreamCipher | null = null;
     let signalingKxVersion = 0;
     let settled = false;
+    let relayRequested = false;
+    let webrtcActive = false;
+    let fallbackReason: string | undefined;
+    let unsubscribeLocalIce: (() => void) | null = null;
+    let localIceSent = 0;
 
-    const cleanup = () => {
+    const cleanup = (keepWebRtc: boolean) => {
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
+      }
+      if (unsubscribeLocalIce) {
+        unsubscribeLocalIce();
+        unsubscribeLocalIce = null;
+      }
+      if (!keepWebRtc && webrtcActive) {
+        webrtcActive = false;
+        webrtcBridge?.closeWebRtc();
       }
       signal?.removeEventListener("abort", onAbort);
       ws.onopen = null;
@@ -131,15 +196,119 @@ export async function performWebClientSignaling(
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      cleanup(false);
       reject(err);
     };
 
-    const succeed = (res: SignalingResult) => {
+    const succeed = (res: CombinedSignalingResult) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      cleanup(res.mode === "webrtc");
       resolve(res);
+    };
+
+    const sendEncrypted = (msg: Parameters<typeof encodeRendezvousMessage>[0]) => {
+      if (settled || !cipher) return;
+      try {
+        ws.send(cipher.encryptFrame(encodeRendezvousMessage(msg)));
+      } catch {
+        // socket close/error handler will settle
+      }
+    };
+
+    const sendRelayFallback = (reason?: string) => {
+      if (settled || relayRequested || !cipher) return;
+      relayRequested = true;
+      if (reason && !fallbackReason) {
+        fallbackReason = reason;
+      }
+      if (unsubscribeLocalIce) {
+        unsubscribeLocalIce();
+        unsubscribeLocalIce = null;
+      }
+      if (webrtcActive) {
+        webrtcActive = false;
+        webrtcBridge?.closeWebRtc();
+      }
+      if (reason) {
+        webrtcBridge?.onPhaseChange?.(
+          "connecting_relay",
+          "Direct P2P unavailable; falling back to relay...",
+        );
+      }
+      sendEncrypted({
+        type: "request_relay",
+        value: {
+          id: params.targetPeerId,
+          uuid: relayUuid,
+          secure: true,
+          connType: ConnType.DEFAULT_CONN,
+          token: params.relayAuthToken,
+        },
+      });
+    };
+
+    const startWebRtcAttempt = async () => {
+      if (!webrtcBridge || settled || !cipher) {
+        sendRelayFallback();
+        return;
+      }
+      webrtcActive = true;
+      webrtcBridge.onPhaseChange?.(
+        "connecting_webrtc",
+        "Negotiating direct WebRTC P2P connection...",
+      );
+
+      let offerEndpoint = "";
+      try {
+        unsubscribeLocalIce = webrtcBridge.onLocalIceCandidate((candidate, sessionKey) => {
+          if (settled || !webrtcActive || relayRequested || localIceSent >= 64) return;
+          localIceSent += 1;
+          sendEncrypted({
+            type: "ice_candidate",
+            value: {
+              id: params.targetPeerId,
+              sessionKey,
+              candidate,
+            },
+          });
+        });
+
+        const offer = await webrtcBridge.createOffer();
+        offerEndpoint = offer.offerEndpoint;
+      } catch (err) {
+        sendRelayFallback(err instanceof Error ? err.message : "WebRTC offer failed");
+        return;
+      }
+
+      if (settled || !webrtcActive || relayRequested) return;
+
+      sendEncrypted({
+        type: "punch_hole_request",
+        value: {
+          id: params.targetPeerId,
+          natType: 1, // ASYMMETRIC
+          connType: ConnType.DEFAULT_CONN,
+          token: params.relayAuthToken,
+          version: "1.5.0",
+          webrtcSdpOffer: offerEndpoint,
+        },
+      });
+
+      try {
+        const remoteDtlsFingerprint = await webrtcBridge.waitForOpenOrFail(webrtcTimeoutMs);
+        if (settled || relayRequested) return;
+        succeed({
+          mode: "webrtc",
+          remoteDtlsFingerprint,
+          hostVersion: null,
+          signalingKxVersion,
+        });
+      } catch (err) {
+        if (!settled && !relayRequested) {
+          sendRelayFallback(err instanceof Error ? err.message : "WebRTC P2P timed out");
+        }
+      }
     };
 
     const onAbort = () => fail(new Error("Signaling aborted"));
@@ -202,19 +371,14 @@ export async function performWebClientSignaling(
           cipher = kx.cipher;
           signalingKxVersion = kx.negotiatedVersion;
 
-          // Reply with client KeyExchange, then immediately send encrypted RequestRelay
+          // Reply with client KeyExchange
           ws.send(encodeRendezvousMessage(kx.reply));
-          const reqRelay = encodeRendezvousMessage({
-            type: "request_relay",
-            value: {
-              id: params.targetPeerId,
-              uuid: relayUuid,
-              secure: true,
-              connType: ConnType.DEFAULT_CONN,
-              token: params.relayAuthToken,
-            },
-          });
-          ws.send(cipher.encryptFrame(reqRelay));
+
+          if (attemptWebRtc) {
+            void startWebRtcAttempt();
+          } else {
+            sendRelayFallback();
+          }
           return;
         }
 
@@ -224,6 +388,40 @@ export async function performWebClientSignaling(
         }
         const plain = cipher.decryptFrame(raw);
         const msg = decodeRendezvousMessage(plain);
+
+        if (msg.type === "punch_hole_response" && webrtcActive && !relayRequested) {
+          const phr = msg.value;
+          if (phr.pk.byteLength > 0) {
+            const verifiedIdPk = verifyIdPk(phr.pk, serverPk);
+            if (verifiedIdPk.id !== params.targetPeerId) {
+              fail(
+                new Error(
+                  `Signaling peer ID mismatch: expected '${params.targetPeerId}', got '${verifiedIdPk.id}'`,
+                ),
+              );
+              return;
+            }
+            if (!bytesEqual(verifiedIdPk.pk, expectedTargetPk)) {
+              fail(new Error("Signaling host public key does not match HTTPS session anchor"));
+              return;
+            }
+          }
+          if (phr.webrtcSdpAnswer.startsWith("webrtc://")) {
+            webrtcBridge?.applyAnswer(phr.webrtcSdpAnswer);
+            return;
+          }
+          // Host did not return a WebRTC answer (e.g. RustDesk 1.4.x or WebRTC refused) -> seamless relay fallback!
+          sendRelayFallback(phr.otherFailure || "Remote host did not offer WebRTC answer");
+          return;
+        }
+
+        if (msg.type === "ice_candidate" && webrtcActive && !relayRequested) {
+          if (msg.value.candidate) {
+            webrtcBridge?.addRemoteIce(msg.value.candidate);
+          }
+          return;
+        }
+
         if (msg.type !== "relay_response") {
           return;
         }
@@ -250,9 +448,11 @@ export async function performWebClientSignaling(
           }
         }
         succeed({
-          relayUuid,
+          mode: "relay",
+          relayUuid: rr.uuid || relayUuid,
           hostVersion: rr.version || null,
           signalingKxVersion,
+          fallbackReason,
         });
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));
