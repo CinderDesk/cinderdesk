@@ -5,6 +5,9 @@
 **A pure-Rust, single-binary RustDesk server (`hbbs` + `hbbr`), enterprise control plane, and embedded zero-plugin Browser Remote Desktop console.**
 
 [![CI](https://github.com/CinderDesk/cinderdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/CinderDesk/cinderdesk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/CinderDesk/cinderdesk?color=orange)](https://github.com/CinderDesk/cinderdesk/releases/latest)
+[![Docker Hub](https://img.shields.io/docker/v/cinderdesk/cinderdesk?label=Docker%20Hub&logo=docker&sort=semver)](https://hub.docker.com/r/cinderdesk/cinderdesk)
+[![GHCR](https://img.shields.io/badge/GHCR-cinderdesk%2Fcinderdesk-blue?logo=github)](https://github.com/CinderDesk/cinderdesk/pkgs/container/cinderdesk)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-amber.svg)](./LICENSE)
 [![RustDesk Protocol](https://img.shields.io/badge/RustDesk-1.4.1%2B%20%2F%201.5.x-orange.svg)](#overview)
 [![Languages](https://img.shields.io/badge/i18n-10%20Languages-blue.svg)](#internationalization-i18n)
@@ -40,18 +43,19 @@
 
 ### Key Highlights
 
-- **Single Binary, Zero Runtime Dependencies**: Rust signaling (`:21115`/`:21116`), zero-copy TCP relay (`:21117`), HTTP/SSE/WS API (`:21114`), and statically embedded React 19 UI in a single ~15 MB static binary.
+- **Single Binary, Zero Runtime Dependencies**: Rust signaling (`:21115`/`:21116`), built-in RFC 5389 STUN (`:21116/udp`), zero-copy TCP relay (`:21117`), HTTP/SSE/WS API (`:21114`), and statically embedded React 19 UI in a single ~15 MB static binary—published as multi-arch (`linux/amd64`, `linux/arm64`) images on **Docker Hub** (`cinderdesk/cinderdesk`) & **GHCR** (`ghcr.io/cinderdesk/cinderdesk`), plus prebuilt static binaries on GitHub Releases.
 - **Built-in Browser Remote Desktop (WebClient)**:
   - Zero-plugin remote desktop directly inside Chrome/Edge 120+, Firefox 130+, and Safari 17.4+ via **WebCodecs `VideoDecoder` + `OffscreenCanvas` + Web Worker**.
-  - End-to-end encrypted (E2EE) browser ↔ host sessions over `/ws/id` & `/ws/relay` using RustDesk KeyExchange v1 & verified host identity (`SignedId`).
-  - Floating non-intrusive **Options** & **Clipboard** popovers: mouse wheel invert (natural scroll), wheel scroll speed (`0.5×–2×`), Ctrl/Cmd swap, image quality (`Low`/`Balanced`/`Best`), max FPS (`Auto`/`30`/`60`), preferred video codec (`VP9`/`H.264`/`AV1`/`VP8`/`H.265`), remote cursor toggle, lock on disconnect, block remote input, privacy mode, screen refresh, and lock remote screen.
+  - **Direct WebRTC DataChannel P2P + Seamless `/ws/relay` Fallback**: Automatic P2P hole-punching with RustDesk `1.5.x` hosts using the built-in STUN server and DTLS fingerprint pinning, automatic fallback to `/ws/relay` for `1.4.x` or symmetric NATs, end-to-end encrypted with KeyExchange v1 (`SignedId` + X25519 + XSalsa20-Poly1305), and a live **Transport Badge** (`WebRTC Direct` / `Relay`) + RTT/FPS/codec telemetry in the toolbar.
+  - **Full Native IME / CJK Input & Encrypted Saved Passwords**: Native browser IME composition (`compositionend` / Unicode `KeyEvent::chr`) works seamlessly on macOS, Windows, and Linux targets; optional per-user, per-device **Remember Password** encrypted at rest with AES-256-GCM (`master.key`).
+  - Floating non-intrusive **Options** & **Clipboard** popovers: mouse wheel invert (natural scroll), wheel scroll speed (`0.5×–2×`), Ctrl/Cmd swap, image quality (`Low`/`Balanced`/`Best`), max FPS (`Auto`/`30`/`60`), preferred video codec (`VP9`/`H.264`/`AV1`/`VP8`/`H.265`), multi-monitor switcher, remote cursor toggle, lock on disconnect, block remote input, privacy mode, screen refresh, and lock remote screen.
 - **10-Language Web Console & WebClient (Lazy-Loaded i18n)**:
   - Native support for **English, 简体中文, 繁體中文, 日本語, Deutsch, Français, Español, 한국어, Русский, and Português (Brasil)** with automatic browser locale detection and zero initial-bundle bloat.
 - **Enterprise Access Control & Identity**:
   - Three admission modes (`open`, `authenticated_only`, `strict_acl`), user groups, device groups, `ro`/`rw`/`full` ACLs, and personal/shared RustDesk address books.
   - Local accounts with configurable Unicode password policies, **RFC 6238 TOTP 2FA** + single-use recovery codes, and **OIDC Single Sign-On (PKCE S256)** with JIT provisioning.
-- **Real-Time Fleet & Unified Audit Logs**:
-  - Live SSE presence stream, active relay session monitor with instant kick, and session-centric connection/file/security audit logs with transport attribution (`Direct P2P`, `WebRTC Direct`, `UDP/TCP/LAN Direct`, `Relay`) and CSV/JSON export.
+- **Real-Time Fleet & Accurate Audit Logs**:
+  - Live SSE presence stream, active relay session monitor with instant kick, and session-centric connection/file/security audit logs featuring server-verified WebClient WebRTC & Relay attribution, live active transport enrichment (`Direct P2P`, `WebRTC Direct`, `UDP/TCP/LAN Direct`, `Relay`), automatic stale/zombie session sealing, and CSV/JSON export.
 - **Dual Storage Engine & HA Failover**:
   - Embedded **SQLite** (WAL mode, zero external services) for single-node deployments, or **PostgreSQL 16+** with advisory leader-lock active-standby failover for high availability.
 - **Hardened Cryptography**:
@@ -65,7 +69,7 @@
 |---|---|
 | **[Production Deployment Guide](./guides/deployment.md)** | Docker Compose (SQLite & PostgreSQL 16), bare-metal Linux + `systemd`, source builds, firewall rules, and Caddy/Nginx HTTPS reverse proxies. |
 | **[RustDesk Client Setup Guide](./guides/client-setup.md)** | Configuring Windows, macOS, Linux, iOS, and Android RustDesk clients, retrieving your Public Key, signing in, and syncing address books. |
-| **[Browser WebClient Guide](./guides/webclient.md)** | Browser compatibility, E2EE architecture, floating Options & Clipboard controls, multi-monitor support, and transport details. |
+| **[Browser WebClient Guide](./guides/webclient.md)** | Browser compatibility, E2EE & WebRTC P2P + `/ws/relay` fallback architecture, native IME input, encrypted saved passwords, and floating Options & Clipboard controls. |
 | **[Access Control, OIDC SSO & Security](./guides/sso-and-security.md)** | Admission modes, RBAC/ACL rules, OIDC SSO callback URLs & IdP examples (Authentik, Keycloak, Entra ID, Google), TOTP 2FA, and CLI recovery. |
 | **[Operations, Migration & HA Guide](./guides/operations-and-ha.md)** | Complete CLI & environment variable reference, migrating from `hbbs`, backup/restore, PostgreSQL Active-Standby HA, and Prometheus metrics. |
 | **[Troubleshooting & FAQ](./guides/troubleshooting.md)** | Diagnosing key mismatches, reverse-proxy cookie/WebSocket errors, relay vs. direct P2P behavior, and `cinderdesk doctor` diagnostics. |
@@ -90,6 +94,8 @@ Follow this step-by-step guide to go from a fresh Linux server to a live HTTPS C
 
 ### Method A: Docker Compose (Recommended — SQLite Single Node)
 
+Official multi-arch (`linux/amd64` + `linux/arm64`) distroless images are published on both **Docker Hub** (`cinderdesk/cinderdesk:latest`) and **GHCR** (`ghcr.io/cinderdesk/cinderdesk:latest`).
+
 #### Step 1: Clone the repository and create your `.env` file
 
 ```bash
@@ -107,22 +113,28 @@ CINDER_PUBLIC_WEB_URL=https://rd.example.com
 # Must be at least 12 characters with mixed character classes
 CINDER_BOOTSTRAP_ADMIN_USER=admin
 CINDER_BOOTSTRAP_ADMIN_PASSWORD=ChangeMe-Strong-Pass-2026!
+
+# Optional: pull from GHCR instead of Docker Hub
+# CINDER_IMAGE=ghcr.io/cinderdesk/cinderdesk:latest
 EOF
 chmod 600 deploy/.env
 ```
 
-#### Step 2: Build and start CinderDesk
+#### Step 2: Pull and start CinderDesk
 
 ```bash
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+# Pulls the official multi-arch image from Docker Hub (append `--build` to compile locally from source)
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
 ```
 
 > **Want PostgreSQL 16 instead of SQLite?** Add `POSTGRES_PASSWORD=<strong-db-secret>` to `deploy/.env` and overlay the Postgres compose file:
 > ```bash
 > docker compose --env-file deploy/.env \
 >   -f deploy/docker-compose.yml \
->   -f deploy/docker-compose.postgres.yml up -d --build
+>   -f deploy/docker-compose.postgres.yml up -d
 > ```
+>
+> **Prefer a quick one-liner without cloning?** Run `docker pull cinderdesk/cinderdesk:latest` (see [guides/deployment.md](./guides/deployment.md) for the standalone `docker run` snippet).
 
 #### Step 3: Verify health and retrieve your Server Public Key
 
@@ -174,7 +186,16 @@ If you prefer running CinderDesk natively without Docker:
 
 #### Option B1 — Download a prebuilt release binary (fastest)
 
-Check the [GitHub Releases](https://github.com/CinderDesk/cinderdesk/releases) page for prebuilt static binaries, or build directly from source (Option B2).
+Download the static binary tarball (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, or `aarch64-apple-darwin`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/CinderDesk/cinderdesk/releases/latest):
+
+```bash
+# Example for Linux x86_64 (replace v1.1.1 with the latest release tag)
+curl -fSLO https://github.com/CinderDesk/cinderdesk/releases/download/v1.1.1/cinderdesk-v1.1.1-x86_64-unknown-linux-musl.tar.gz
+curl -fSLO https://github.com/CinderDesk/cinderdesk/releases/download/v1.1.1/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf cinderdesk-v1.1.1-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 cinderdesk /usr/local/bin/cinderdesk
+```
 
 #### Option B2 — Build from source
 
@@ -274,7 +295,7 @@ For mobile clients, client login, address book sync, and admission policies, see
 |---|---|---|---|
 | `21114` | TCP | Loopback (`127.0.0.1`) behind Caddy/Nginx | HTTP API, embedded Web Console, Admin SSE (`/admin/api/events`), and Browser WebClient WebSockets (`/ws/id`, `/ws/relay`). |
 | `21115` | TCP | Public | RustDesk NAT type test & online status bitmap. |
-| `21116` | TCP / UDP | Public | RustDesk rendezvous signaling (`hbbs`), peer registration, hole-punching, and WebRTC ICE mediation. |
+| `21116` | TCP / UDP | Public | RustDesk rendezvous signaling (`hbbs`), peer registration, hole-punching, WebRTC ICE mediation, and built-in RFC 5389 STUN (`:21116/udp`). |
 | `21117` | TCP | Public | RustDesk encrypted TCP relay (`hbbr`). |
 | `9090` | TCP | Loopback (`127.0.0.1`) | Optional internal Prometheus `/metrics` listener (disable with `CINDER_DISABLE_METRICS=true`). |
 

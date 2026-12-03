@@ -5,6 +5,9 @@
 **純 Rust 單一二進位檔 RustDesk 伺服器（`hbbs` + `hbbr`）、企業級控制平面，以及內建免外掛瀏覽器遠端桌面控制台。**
 
 [![CI](https://github.com/CinderDesk/cinderdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/CinderDesk/cinderdesk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/CinderDesk/cinderdesk?color=orange)](https://github.com/CinderDesk/cinderdesk/releases/latest)
+[![Docker Hub](https://img.shields.io/docker/v/cinderdesk/cinderdesk?label=Docker%20Hub&logo=docker&sort=semver)](https://hub.docker.com/r/cinderdesk/cinderdesk)
+[![GHCR](https://img.shields.io/badge/GHCR-cinderdesk%2Fcinderdesk-blue?logo=github)](https://github.com/CinderDesk/cinderdesk/pkgs/container/cinderdesk)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-amber.svg)](../LICENSE)
 [![RustDesk Protocol](https://img.shields.io/badge/RustDesk-1.4.1%2B%20%2F%201.5.x-orange.svg)](#概覽)
 [![Languages](https://img.shields.io/badge/i18n-10%20Languages-blue.svg)](#國際化-i18n)
@@ -40,18 +43,19 @@
 
 ### 核心亮點
 
-- **單一二進位檔、零執行期相依**：將 Rust 信令服務（`:21115`/`:21116`）、零複製 TCP 中繼（`:21117`）、HTTP/SSE/WS API（`:21114`）以及靜態內嵌的 React 19 UI 整合在約 15 MB 的單一靜態執行檔中。
+- **單一二進位檔、零執行期相依**：將 Rust 信令服務（`:21115`/`:21116`）、內建 RFC 5389 STUN（`:21116/udp`）、零複製 TCP 中繼（`:21117`）、HTTP/SSE/WS API（`:21114`）以及靜態內嵌的 React 19 UI 整合在約 15 MB 的單一靜態執行檔中——並於 **Docker Hub**（`cinderdesk/cinderdesk`）與 **GHCR**（`ghcr.io/cinderdesk/cinderdesk`）發佈多架構映像檔（`linux/amd64`、`linux/arm64`），同時在 GitHub Releases 提供預先編譯的靜態二進位檔。
 - **內建瀏覽器遠端桌面（WebClient）**：
   - 透過 **WebCodecs `VideoDecoder` + `OffscreenCanvas` + Web Worker**，無需安裝任何外掛即可在 Chrome/Edge 120+、Firefox 130+ 與 Safari 17.4+ 中直接操作遠端桌面。
-  - 經由 `/ws/id` 與 `/ws/relay` 使用 RustDesk KeyExchange v1 及受控端身分驗證（`SignedId`），建立瀏覽器 ↔ 遠端主機之間的端對端加密（E2EE）工作階段。
-  - 不干擾畫面的浮動 **選項** 與 **剪貼簿** 快顯面板：支援滑鼠滾輪反轉（自然捲動）、滾輪捲動速度（`0.5×–2×`）、Ctrl/Cmd 鍵位互換、畫質設定（`低`/`均衡`/`最佳`）、最大幀率（`自動`/`30`/`60`）、偏好的視訊編碼（`VP9`/`H.264`/`AV1`/`VP8`/`H.265`）、遠端游標切換、斷線時鎖定、封鎖遠端輸入、隱私模式、重新整理畫面與鎖定遠端螢幕。
+  - **WebRTC DataChannel P2P 直連 + 無縫 `/ws/relay` 備援**：透過內建 STUN 伺服器與 DTLS 指紋鎖定，與 RustDesk `1.5.x` 遠端主機自動完成 P2P 打洞直連；針對 `1.4.x` 或對稱式 NAT 自動退回 `/ws/relay`；全程以 KeyExchange v1（`SignedId` + X25519 + XSalsa20-Poly1305）端對端加密，並於工具列即時顯示 **傳輸路徑徽章**（`WebRTC Direct` / `Relay`）與 RTT/FPS/編碼遙測資訊。
+  - **完整原生 IME / CJK 輸入與加密儲存密碼**：原生瀏覽器 IME 組字輸入（`compositionend` / Unicode `KeyEvent::chr`）可在 macOS、Windows 與 Linux 遠端主機上順暢運作；提供選用的個別使用者、個別裝置 **記住密碼** 功能，靜態儲存採用 AES-256-GCM（`master.key`）加密。
+  - 不干擾畫面的浮動 **選項** 與 **剪貼簿** 快顯面板：支援滑鼠滾輪反轉（自然捲動）、滾輪捲動速度（`0.5×–2×`）、Ctrl/Cmd 鍵位互換、畫質設定（`低`/`均衡`/`最佳`）、最大幀率（`自動`/`30`/`60`）、偏好的視訊編碼（`VP9`/`H.264`/`AV1`/`VP8`/`H.265`）、多螢幕切換、遠端游標切換、斷線時鎖定、封鎖遠端輸入、隱私模式、重新整理畫面與鎖定遠端螢幕。
 - **10 種語系 Web 控制台與 WebClient（按需延遲載入 i18n）**：
   - 原生支援 **English、简体中文、繁體中文、日本語、Deutsch、Français、Español、한국어、Русский 與 Português (Brasil)**，自動偵測瀏覽器語系且不增加初始套件體積負擔。
 - **企業級存取控制與身分驗證**：
   - 提供三種准入模式（`open`、`authenticated_only`、`strict_acl`）、使用者群組、裝置群組、`ro`/`rw`/`full` 細粒度 ACL，以及個人/共用 RustDesk 通訊錄。
   - 本機帳號支援可自訂的 Unicode 密碼原則、**RFC 6238 TOTP 雙重驗證（2FA）** 與單次使用救援碼，並支援 **OIDC 單一登入（PKCE S256）** 及即時帳號佈建（JIT Provisioning）。
-- **即時裝置監控與統一稽核日誌**：
-  - 內建即時 SSE 上線狀態串流、作用中中繼工作階段監控與即時強制斷線，以及以工作階段為核心的連線/檔案/安全稽核日誌，具備傳輸路徑歸因（`Direct P2P`、`WebRTC Direct`、`UDP/TCP/LAN Direct`、`Relay`）並支援 CSV/JSON 匯出。
+- **即時裝置監控與精準稽核日誌**：
+  - 內建即時 SSE 上線狀態串流、作用中中繼工作階段監控與即時強制斷線，以及以工作階段為核心的連線/檔案/安全稽核日誌，具備伺服器驗證的 WebClient WebRTC 與中繼歸因、作用中傳輸路徑即時補全（`Direct P2P`、`WebRTC Direct`、`UDP/TCP/LAN Direct`、`Relay`）、陳舊/殭屍工作階段自動封存並支援 CSV/JSON 匯出。
 - **雙儲存引擎與高可用容錯移轉**：
   - 單節點部署可直接使用內嵌 **SQLite**（WAL 模式，免額外外部服務）；高可用架構支援 **PostgreSQL 16+** 及透過諮詢鎖（Advisory Lock）實現的主備自動容錯移轉。
 - **強化密碼學實作**：
@@ -65,7 +69,7 @@
 |---|---|
 | **[正式環境部署指南](../guides/deployment.md)** | Docker Compose（SQLite 與 PostgreSQL 16）、裸機 Linux + `systemd`、原始碼編譯、防火牆規則，以及 Caddy/Nginx HTTPS 反向代理設定。 |
 | **[RustDesk 用戶端設定指南](../guides/client-setup.md)** | 設定 Windows、macOS、Linux、iOS 與 Android 版 RustDesk 用戶端、取得伺服器公鑰、登入帳號及同步通訊錄。 |
-| **[瀏覽器 WebClient 指南](../guides/webclient.md)** | 瀏覽器相容性、端對端加密架構、浮動選項與剪貼簿控制、多螢幕支援及傳輸機制說明。 |
+| **[瀏覽器 WebClient 指南](../guides/webclient.md)** | 瀏覽器相容性、E2EE 與 WebRTC P2P + `/ws/relay` 備援架構、原生 IME 輸入、加密儲存密碼，以及浮動選項與剪貼簿控制。 |
 | **[存取控制、OIDC 單一登入與安全性](../guides/sso-and-security.md)** | 准入模式、RBAC/ACL 規則、OIDC SSO 回呼網址與 IdP 設定範例（Authentik、Keycloak、Entra ID、Google）、TOTP 2FA 及 CLI 緊急復原。 |
 | **[維運、移轉與高可用指南](../guides/operations-and-ha.md)** | 完整 CLI 指令與環境變數參考、從 `hbbs` 移轉、備份與還原、PostgreSQL 主備高可用部署與 Prometheus 監控指標。 |
 | **[疑難排解與常見問題](../guides/troubleshooting.md)** | 排查金鑰不符、反向代理 Cookie/WebSocket 錯誤、中繼與直連 P2P 行為差異，以及 `cinderdesk doctor` 診斷工具用法。 |
@@ -90,6 +94,8 @@
 
 ### 方法 A：Docker Compose 部署（建議 — SQLite 單節點）
 
+官方多架構（`linux/amd64` + `linux/arm64`）distroless 映像檔已同步發佈於 **Docker Hub**（`cinderdesk/cinderdesk:latest`）與 **GHCR**（`ghcr.io/cinderdesk/cinderdesk:latest`）。
+
 #### 步驟 1：複製儲存庫並建立 `.env` 設定檔
 
 ```bash
@@ -107,22 +113,28 @@ CINDER_PUBLIC_WEB_URL=https://rd.example.com
 # 密碼至少需 12 個字元並混合多種字元類別
 CINDER_BOOTSTRAP_ADMIN_USER=admin
 CINDER_BOOTSTRAP_ADMIN_PASSWORD=ChangeMe-Strong-Pass-2026!
+
+# 選用：改由 GHCR 拉取映像檔（預設由 Docker Hub 拉取）
+# CINDER_IMAGE=ghcr.io/cinderdesk/cinderdesk:latest
 EOF
 chmod 600 deploy/.env
 ```
 
-#### 步驟 2：建置並啟動 CinderDesk
+#### 步驟 2：拉取映像檔並啟動 CinderDesk
 
 ```bash
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+# 從 Docker Hub 拉取官方多架構映像檔（若要從原始碼在本機建置，可加上 `--build`）
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
 ```
 
 > **想改用 PostgreSQL 16 而非 SQLite？** 請在 `deploy/.env` 加入 `POSTGRES_PASSWORD=<高強度資料庫密碼>`，並疊加 Postgres Compose 檔案啟動：
 > ```bash
 > docker compose --env-file deploy/.env \
 >   -f deploy/docker-compose.yml \
->   -f deploy/docker-compose.postgres.yml up -d --build
+>   -f deploy/docker-compose.postgres.yml up -d
 > ```
+>
+> **不想複製儲存庫、想直接一行指令拉取？** 執行 `docker pull cinderdesk/cinderdesk:latest`（獨立 `docker run` 範例請參閱 [guides/deployment.md](../guides/deployment.md)）。
 
 #### 步驟 3：驗證服務就緒並取得伺服器公鑰
 
@@ -158,7 +170,7 @@ curl -fsS https://rd.example.com/readyz && echo
 
 1. 在瀏覽器開啟 `https://rd.example.com`，以 `CINDER_BOOTSTRAP_ADMIN_USER` / `CINDER_BOOTSTRAP_ADMIN_PASSWORD` 登入。
 2. 隨時可從右上角地球圖示選單切換介面語系（支援 10 種語言）。
-3. *（選用）* 首次登入後，建議從 `deploy/.env` 移除 `CINDER_BOOTSTRAP_ADMIN_PASSWORD`。如需隨時手動建立或重設使用者，可執行：
+3. *（選用）* 首次登入後，建議從 `deploy/.env` 移除 `CINDER_BOOTSTRAP_ADMIN_PASSWORD`。如需隨時在 distroless 容器內手動建立使用者（透過 `--password-stdin` 傳入密碼以避免 TTY 回顯），可執行：
 
 ```bash
 printf '%s\n' 'Strong-User-Pass-2026!' | \
@@ -174,7 +186,16 @@ printf '%s\n' 'Strong-User-Pass-2026!' | \
 
 #### 選項 B1 — 下載預先編譯的發行版（最快）
 
-前往 [GitHub Releases](https://github.com/CinderDesk/cinderdesk/releases) 下載預先編譯的靜態二進位檔，或改以選項 B2 從原始碼自行編譯。
+前往 [GitHub Releases](https://github.com/CinderDesk/cinderdesk/releases/latest) 下載靜態二進位檔壓縮包（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl` 或 `aarch64-apple-darwin`）與 `SHA256SUMS.txt`：
+
+```bash
+# Linux x86_64 範例（請將 v1.1.1 替換為最新發行標籤）
+curl -fSLO https://github.com/CinderDesk/cinderdesk/releases/download/v1.1.1/cinderdesk-v1.1.1-x86_64-unknown-linux-musl.tar.gz
+curl -fSLO https://github.com/CinderDesk/cinderdesk/releases/download/v1.1.1/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf cinderdesk-v1.1.1-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 cinderdesk /usr/local/bin/cinderdesk
+```
 
 #### 選項 B2 — 從原始碼編譯
 
@@ -274,7 +295,7 @@ CinderDesk 啟動後，開啟 Web 控制台（`https://rd.example.com`）的 **�
 |---|---|---|---|
 | `21114` | TCP | 本機迴路（`127.0.0.1`），位於 Caddy/Nginx 後方 | HTTP API、內嵌 Web 控制台、管理端 SSE（`/admin/api/events`）以及瀏覽器 WebClient WebSocket（`/ws/id`、`/ws/relay`）。 |
 | `21115` | TCP | 公開 | RustDesk NAT 類型測試與上線狀態位元圖。 |
-| `21116` | TCP / UDP | 公開 | RustDesk 節點信令（`hbbs`）、對等節點註冊、NAT 打洞與 WebRTC ICE 仲介。 |
+| `21116` | TCP / UDP | 公開 | RustDesk 節點信令（`hbbs`）、對等節點註冊、NAT 打洞、WebRTC ICE 仲介與內建 RFC 5389 STUN（`:21116/udp`）。 |
 | `21117` | TCP | 公開 | RustDesk 加密 TCP 中繼（`hbbr`）。 |
 | `9090` | TCP | 本機迴路（`127.0.0.1`） | 選用的內部 Prometheus `/metrics` 監聽埠（可設定 `CINDER_DISABLE_METRICS=true` 停用）。 |
 

@@ -19,7 +19,7 @@ This guide covers everything required to deploy **CinderDesk** reliably in produ
 | `80` | TCP | Public | ACME HTTP-01 challenge & HTTP → HTTPS redirect |
 | `443` | TCP | Public | HTTPS/WSS reverse proxy for Web Console, Client API, SSE, and Browser WebClient |
 | `21115` | TCP | Public | RustDesk NAT test & online status bitmap |
-| `21116` | TCP + UDP | Public | RustDesk rendezvous signaling (`hbbs`), registration, and hole-punching |
+| `21116` | TCP + UDP | Public | RustDesk rendezvous signaling (`hbbs`), registration, hole-punching, and built-in RFC 5389 STUN (`21116/udp`) |
 | `21117` | TCP | Public | RustDesk encrypted TCP relay (`hbbr`) |
 | `21114` | TCP | **Localhost only** | CinderDesk HTTP/WS API (fronted by Caddy/Nginx; do **not** expose directly to the internet) |
 | `9090` | TCP | **Localhost / Private** | Optional internal Prometheus `/metrics` endpoint |
@@ -54,6 +54,15 @@ sudo firewall-cmd --reload
 
 SQLite (WAL mode) requires zero external databases and is ideal for single-node deployments.
 
+### Prebuilt Multi-Arch Container Images (`linux/amd64` & `linux/arm64`)
+
+Official distroless static images are published automatically on every release to both **Docker Hub** and **GitHub Container Registry (GHCR)**:
+
+| Registry | Image Reference | Available Tags |
+|---|---|---|
+| **Docker Hub** | `cinderdesk/cinderdesk:latest` | `latest`, `vX.Y.Z`, `X.Y.Z`, `X.Y`, `X` |
+| **GHCR** | `ghcr.io/cinderdesk/cinderdesk:latest` | `latest`, `vX.Y.Z`, `X.Y.Z`, `X.Y`, `X` |
+
 ### 2.1 Clone and create `deploy/.env`
 
 ```bash
@@ -73,15 +82,37 @@ CINDER_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12
 # One-time initial admin bootstrap (executes ONLY when the users table is empty)
 CINDER_BOOTSTRAP_ADMIN_USER=admin
 CINDER_BOOTSTRAP_ADMIN_PASSWORD=ReplaceWith-Strong-Password-2026!
+
+# Optional: switch container registry from Docker Hub to GHCR
+# CINDER_IMAGE=ghcr.io/cinderdesk/cinderdesk:latest
 EOF
 chmod 600 deploy/.env
 ```
 
-### 2.2 Start the container
+### 2.2 Pull and start the container
 
 ```bash
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+# Pulls the official multi-arch image from Docker Hub (append `--build` to compile locally from source)
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
 ```
+
+> **Quick standalone `docker run` (without cloning the repository):**
+> ```bash
+> docker run -d --name cinderdesk --restart unless-stopped \
+>   -p 127.0.0.1:21114:21114 \
+>   -p 21115:21115/tcp \
+>   -p 21116:21116/tcp -p 21116:21116/udp \
+>   -p 21117:21117/tcp \
+>   -e CINDER_DATA_DIR=/data \
+>   -e CINDER_API_BIND_IP=0.0.0.0 \
+>   -e CINDER_PUBLIC_HOST=rd.example.com \
+>   -e CINDER_PUBLIC_WEB_URL=https://rd.example.com \
+>   -e CINDER_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12 \
+>   -e CINDER_BOOTSTRAP_ADMIN_USER=admin \
+>   -e CINDER_BOOTSTRAP_ADMIN_PASSWORD=ReplaceWith-Strong-Password-2026! \
+>   -v cinderdesk_data:/data \
+>   cinderdesk/cinderdesk:latest
+> ```
 
 ### 2.3 Verify startup and retrieve your Server Public Key
 
@@ -122,7 +153,7 @@ Start with the PostgreSQL overlay ([deploy/docker-compose.postgres.yml](../deplo
 ```bash
 docker compose --env-file deploy/.env \
   -f deploy/docker-compose.yml \
-  -f deploy/docker-compose.postgres.yml up -d --build
+  -f deploy/docker-compose.postgres.yml up -d
 ```
 
 To use an **external managed PostgreSQL** instance instead of the bundled container, omit `docker-compose.postgres.yml` and set `CINDER_DATABASE_URL` directly in `deploy/.env`:

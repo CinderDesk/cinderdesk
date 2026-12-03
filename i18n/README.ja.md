@@ -5,6 +5,9 @@
 **純 Rust 製・単一バイナリの RustDesk サーバー（`hbbs` + `hbbr`）、エンタープライズ向けコントロールプレーン、およびプラグイン不要の埋め込みブラウザリモートデスクトップコンソール。**
 
 [![CI](https://github.com/CinderDesk/cinderdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/CinderDesk/cinderdesk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/CinderDesk/cinderdesk?color=orange)](https://github.com/CinderDesk/cinderdesk/releases/latest)
+[![Docker Hub](https://img.shields.io/docker/v/cinderdesk/cinderdesk?label=Docker%20Hub&logo=docker&sort=semver)](https://hub.docker.com/r/cinderdesk/cinderdesk)
+[![GHCR](https://img.shields.io/badge/GHCR-cinderdesk%2Fcinderdesk-blue?logo=github)](https://github.com/CinderDesk/cinderdesk/pkgs/container/cinderdesk)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-amber.svg)](../LICENSE)
 [![RustDesk Protocol](https://img.shields.io/badge/RustDesk-1.4.1%2B%20%2F%201.5.x-orange.svg)](#概要)
 [![Languages](https://img.shields.io/badge/i18n-10%20Languages-blue.svg)](#国際化-i18n)
@@ -40,18 +43,19 @@
 
 ### 主な特長
 
-- **単一バイナリ・ランタイム依存ゼロ**：Rust 製シグナリング（`:21115`/`:21116`）、ゼロコピー TCP リレー（`:21117`）、HTTP/SSE/WS API（`:21114`）、および静的埋め込みの React 19 UI を約 15 MB の単一静的バイナリに集約。
+- **単一バイナリ・ランタイム依存ゼロ**：Rust 製シグナリング（`:21115`/`:21116`）、内蔵 RFC 5389 STUN（`:21116/udp`）、ゼロコピー TCP リレー（`:21117`）、HTTP/SSE/WS API（`:21114`）、および静的埋め込みの React 19 UI を約 15 MB の単一静的バイナリに集約。マルチアーキテクチャ（`linux/amd64`、`linux/arm64`）イメージとして **Docker Hub**（`cinderdesk/cinderdesk`）および **GHCR**（`ghcr.io/cinderdesk/cinderdesk`）で公開されているほか、GitHub Releases ではビルド済み静的バイナリも配布しています。
 - **組み込みブラウザリモートデスクトップ（WebClient）**：
   - **WebCodecs `VideoDecoder` + `OffscreenCanvas` + Web Worker** により、Chrome/Edge 120+、Firefox 130+、Safari 17.4+ でプラグイン不要のリモートデスクトップ操作を実現。
-  - `/ws/id` および `/ws/relay` 上で RustDesk KeyExchange v1 とホスト本人検証（`SignedId`）を用い、ブラウザ ↔ ホスト間のエンドツーエンド暗号化（E2EE）セッションを確立。
-  - 作業を妨げないフローティング型の **オプション** ＆ **クリップボード** ポップオーバーを搭載：マウスホイール反転（ナチュラルスクロール）、ホイール速度（`0.5×–2×`）、Ctrl/Cmd キー入れ替え、画質（`低`/`バランス`/`最高`）、最大 FPS（`自動`/`30`/`60`）、優先ビデオコーデック（`VP9`/`H.264`/`AV1`/`VP8`/`H.265`）、リモートカーソル表示切替、切断時ロック、リモート入力ブロック、プライバシーモード、画面リフレッシュ、リモート画面ロックに対応。
+  - **WebRTC DataChannel 直接 P2P ＋ シームレスな `/ws/relay` フォールバック**：内蔵 STUN サーバーと DTLS フィンガープリント固定を用いた RustDesk `1.5.x` ホストとの自動 P2P ホールパンチング、`1.4.x` や対称型 NAT 環境での `/ws/relay` への自動フォールバック、KeyExchange v1（`SignedId` + X25519 + XSalsa20-Poly1305）によるエンドツーエンド暗号化に対応し、ツールバーにリアルタイムの **トランスポートバッジ**（`WebRTC Direct` / `Relay`）と RTT/FPS/コーデックのテレメトリを表示。
+  - **完全なネイティブ IME / CJK 入力と暗号化パスワード保存**：ブラウザのネイティブ IME 変換入力（`compositionend` / Unicode `KeyEvent::chr`）が macOS、Windows、Linux の各ターゲット上でシームレスに動作。ユーザー別・デバイス別の任意の **パスワードを記憶** 機能も備え、保存時は AES-256-GCM（`master.key`）で暗号化されます。
+  - 作業を妨げないフローティング型の **オプション** ＆ **クリップボード** ポップオーバーを搭載：マウスホイール反転（ナチュラルスクロール）、ホイール速度（`0.5×–2×`）、Ctrl/Cmd キー入れ替え、画質（`低`/`バランス`/`最高`）、最大 FPS（`自動`/`30`/`60`）、優先ビデオコーデック（`VP9`/`H.264`/`AV1`/`VP8`/`H.265`）、マルチモニター切替、リモートカーソル表示切替、切断時ロック、リモート入力ブロック、プライバシーモード、画面リフレッシュ、リモート画面ロックに対応。
 - **10 言語対応の Web コンソール＆WebClient（遅延ロード i18n）**：
   - **English、简体中文、繁體中文、日本語、Deutsch、Français、Español、한국어、Русский、Português (Brasil)** にネイティブ対応。ブラウザロケールを自動検出し、初期バンドルの肥大化を防ぎます。
 - **エンタープライズ向けアクセス制御と ID 管理**：
   - 3 種類のアドミッションモード（`open`、`authenticated_only`、`strict_acl`）、ユーザーグループ、デバイスグループ、`ro`/`rw`/`full` 単位の ACL、個人/共有 RustDesk アドレス帳をサポート。
   - 設定可能な Unicode パスワードポリシーを備えたローカルアカウント、**RFC 6238 TOTP 2FA** と使い捨てリカバリコード、JIT プロビジョニング対応の **OIDC シングルサインオン（PKCE S256）** を内蔵。
-- **リアルタイムフリート監視と統合監査ログ**：
-  - リアルタイム SSE プレゼンスストリーム、即時強制切断が可能なアクティブリレーセッション監視、さらにトランスポート種別（`Direct P2P`、`WebRTC Direct`、`UDP/TCP/LAN Direct`、`Relay`）を記録したセッション中心の接続/ファイル/セキュリティ監査ログと CSV/JSON エクスポートを提供。
+- **リアルタイムフリート監視と正確な監査ログ**：
+  - リアルタイム SSE プレゼンスストリーム、即時強制切断が可能なアクティブリレーセッション監視、さらにサーバー検証済みの WebClient WebRTC ＆ リレー帰属、リアルタイムなアクティブトランスポート種別補完（`Direct P2P`、`WebRTC Direct`、`UDP/TCP/LAN Direct`、`Relay`）、古い/ゾンビセッションの自動クローズ、および CSV/JSON エクスポートを備えたセッション中心の接続/ファイル/セキュリティ監査ログを提供。
 - **デュアルストレージエンジンと HA フェイルオーバー**：
   - 単一ノード構成では外部サービス不要の組み込み **SQLite**（WAL モード）を利用可能。高可用性構成では **PostgreSQL 16+** によるアドバイザリリーダーロック方式のアクティブ・スタンバイ・フェイルオーバーに対応。
 - **強化された暗号実装**：
@@ -65,7 +69,7 @@
 |---|---|
 | **[本番デプロイガイド](../guides/deployment.md)** | Docker Compose（SQLite および PostgreSQL 16）、ベアメタル Linux + `systemd`、ソースビルド、ファイアウォール設定、Caddy/Nginx HTTPS リバースプロキシ構成。 |
 | **[RustDesk クライアント設定ガイド](../guides/client-setup.md)** | Windows、macOS、Linux、iOS、Android の RustDesk クライアント設定、サーバー公開鍵の取得、サインイン、アドレス帳同期。 |
-| **[ブラウザ WebClient ガイド](../guides/webclient.md)** | ブラウザ互換性、E2EE アーキテクチャ、フローティングオプション＆クリップボード操作、マルチモニター対応、トランスポート詳細。 |
+| **[ブラウザ WebClient ガイド](../guides/webclient.md)** | ブラウザ互換性、E2EE および WebRTC P2P + `/ws/relay` フォールバックアーキテクチャ、ネイティブ IME 入力、暗号化パスワード保存、フローティングオプション＆クリップボード操作。 |
 | **[アクセス制御・OIDC SSO・セキュリティ](../guides/sso-and-security.md)** | アドミッションモード、RBAC/ACL ルール、OIDC SSO コールバック URL と IdP 設定例（Authentik、Keycloak、Entra ID、Google）、TOTP 2FA、CLI リカバリ手順。 |
 | **[運用・移行・HA ガイド](../guides/operations-and-ha.md)** | CLI コマンド＆環境変数の完全リファレンス、`hbbs` からの移行、バックアップ/リストア、PostgreSQL アクティブ・スタンバイ HA、Prometheus メトリクス。 |
 | **[トラブルシューティング & FAQ](../guides/troubleshooting.md)** | 鍵の不一致、リバースプロキシの Cookie/WebSocket エラー、リレー対ダイレクト P2P の挙動切り分け、`cinderdesk doctor` 診断の使い方。 |
@@ -90,6 +94,8 @@
 
 ### 方法 A: Docker Compose（推奨 — SQLite 単一ノード）
 
+公式マルチアーキテクチャ（`linux/amd64` + `linux/arm64`）distroless イメージは **Docker Hub**（`cinderdesk/cinderdesk:latest`）および **GHCR**（`ghcr.io/cinderdesk/cinderdesk:latest`）の双方で公開されています。
+
 #### ステップ 1: リポジトリをクローンし `.env` ファイルを作成する
 
 ```bash
@@ -107,22 +113,28 @@ CINDER_PUBLIC_WEB_URL=https://rd.example.com
 # 複数の文字種を含む 12 文字以上である必要があります
 CINDER_BOOTSTRAP_ADMIN_USER=admin
 CINDER_BOOTSTRAP_ADMIN_PASSWORD=ChangeMe-Strong-Pass-2026!
+
+# 任意：Docker Hub の代わりに GHCR からイメージを取得する場合
+# CINDER_IMAGE=ghcr.io/cinderdesk/cinderdesk:latest
 EOF
 chmod 600 deploy/.env
 ```
 
-#### ステップ 2: CinderDesk をビルドして起動する
+#### ステップ 2: CinderDesk を取得して起動する
 
 ```bash
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+# Docker Hub から公式マルチアーキテクチャイメージを取得（ソースからローカルビルドする場合は `--build` を付与）
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
 ```
 
 > **SQLite の代わりに PostgreSQL 16 を使用する場合**：`deploy/.env` に `POSTGRES_PASSWORD=<強力なDBパスワード>` を追加し、Postgres 用 Compose ファイルを重ねて起動します。
 > ```bash
 > docker compose --env-file deploy/.env \
 >   -f deploy/docker-compose.yml \
->   -f deploy/docker-compose.postgres.yml up -d --build
+>   -f deploy/docker-compose.postgres.yml up -d
 > ```
+>
+> **クローンせずにワンライナーで試したい場合**：`docker pull cinderdesk/cinderdesk:latest` を実行してください（単体の `docker run` コマンド例は [guides/deployment.md](../guides/deployment.md) を参照）。
 
 #### ステップ 3: ヘルスチェックとサーバー公開鍵の取得
 
@@ -158,7 +170,7 @@ curl -fsS https://rd.example.com/readyz && echo
 
 1. ブラウザで `https://rd.example.com` を開き、`CINDER_BOOTSTRAP_ADMIN_USER` / `CINDER_BOOTSTRAP_ADMIN_PASSWORD` でサインインします。
 2. 右上の地球アイコンメニューからいつでも UI 言語を切り替えられます（10 言語対応）。
-3. *（任意）* 初回ログイン後、`deploy/.env` から `CINDER_BOOTSTRAP_ADMIN_PASSWORD` を削除することを推奨します。手動でユーザーを作成・リセットする場合はいつでも以下を実行できます：
+3. *（任意）* 初回ログイン後、`deploy/.env` から `CINDER_BOOTSTRAP_ADMIN_PASSWORD` を削除することを推奨します。distroless コンテナ内で手動でユーザーを作成する場合はいつでも以下を実行できます（TTY へのエコーを防ぐため `--password-stdin` でパスワードを渡します）：
 
 ```bash
 printf '%s\n' 'Strong-User-Pass-2026!' | \
@@ -174,7 +186,16 @@ Docker を使わず Linux ホスト上でネイティブ実行する場合の手
 
 #### オプション B1 — ビルド済みリリースバイナリをダウンロード（最速）
 
-[GitHub Releases](https://github.com/CinderDesk/cinderdesk/releases) からビルド済み静的バイナリを取得するか、ソースから直接ビルド（オプション B2）してください。
+[GitHub Releases](https://github.com/CinderDesk/cinderdesk/releases/latest) から静的バイナリのアーカイブ（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、または `aarch64-apple-darwin`）と `SHA256SUMS.txt` をダウンロードします：
+
+```bash
+# Linux x86_64 の例（v1.1.1 は最新のリリースタグに置き換えてください）
+curl -fSLO https://github.com/CinderDesk/cinderdesk/releases/download/v1.1.1/cinderdesk-v1.1.1-x86_64-unknown-linux-musl.tar.gz
+curl -fSLO https://github.com/CinderDesk/cinderdesk/releases/download/v1.1.1/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf cinderdesk-v1.1.1-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 cinderdesk /usr/local/bin/cinderdesk
+```
 
 #### オプション B2 — ソースからビルドする
 
@@ -274,7 +295,7 @@ CinderDesk が起動したら、Web コンソール（`https://rd.example.com`�
 |---|---|---|---|
 | `21114` | TCP | ループバック（`127.0.0.1`）、Caddy/Nginx 配下 | HTTP API、埋め込み Web コンソール、管理用 SSE（`/admin/api/events`）、およびブラウザ WebClient 用 WebSocket（`/ws/id`、`/ws/relay`）。 |
 | `21115` | TCP | 公開 | RustDesk NAT タイプ判定およびオンライン状態ビットマップ。 |
-| `21116` | TCP / UDP | 公開 | RustDesk ランデブーシグナリング（`hbbs`）、ピア登録、ホールパンチング、および WebRTC ICE 仲介。 |
+| `21116` | TCP / UDP | 公開 | RustDesk ランデブーシグナリング（`hbbs`）、ピア登録、ホールパンチング、WebRTC ICE 仲介、および内蔵 RFC 5389 STUN（`:21116/udp`）。 |
 | `21117` | TCP | 公開 | RustDesk 暗号化 TCP リレー（`hbbr`）。 |
 | `9090` | TCP | ループバック（`127.0.0.1`） | 任意の内部 Prometheus `/metrics` リスナー（`CINDER_DISABLE_METRICS=true` で無効化可能）。 |
 

@@ -1,12 +1,14 @@
 # Default single-node SQLite deployment (zero external database required).
+# Pulls the official multi-arch image (`linux/amd64` + `linux/arm64`) from Docker Hub by default.
+# Override `CINDER_IMAGE=ghcr.io/cinderdesk/cinderdesk:latest` to pull from GHCR instead, or pass `--build` to compile locally.
 # For PostgreSQL HA deployment, overlay deploy/docker-compose.postgres.yml:
-#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.postgres.yml up -d
+#   docker compose --env-file deploy/.env -f deploy/docker-compose.yml -f deploy/docker-compose.postgres.yml up -d
 services:
   cinderdesk:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: ghcr.io/cinderdesk/cinderdesk:latest
+    image: ${CINDER_IMAGE:-cinderdesk/cinderdesk:latest}
     container_name: cinderdesk
     restart: unless-stopped
     environment:

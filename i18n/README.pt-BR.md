@@ -5,6 +5,9 @@
 **Servidor RustDesk (`hbbs` + `hbbr`) em Rust puro em um único binário, plano de controle corporativo e console integrado de Área de Trabalho Remota no navegador sem plugins.**
 
 [![CI](https://github.com/CinderDesk/cinderdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/CinderDesk/cinderdesk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/CinderDesk/cinderdesk?color=orange)](https://github.com/CinderDesk/cinderdesk/releases/latest)
+[![Docker Hub](https://img.shields.io/docker/v/cinderdesk/cinderdesk?label=Docker%20Hub&logo=docker&sort=semver)](https://hub.docker.com/r/cinderdesk/cinderdesk)
+[![GHCR](https://img.shields.io/badge/GHCR-cinderdesk%2Fcinderdesk-blue?logo=github)](https://github.com/CinderDesk/cinderdesk/pkgs/container/cinderdesk)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-amber.svg)](../LICENSE)
 [![RustDesk Protocol](https://img.shields.io/badge/RustDesk-1.4.1%2B%20%2F%201.5.x-orange.svg)](#visão-geral)
 [![Languages](https://img.shields.io/badge/i18n-10%20Languages-blue.svg)](#internacionalização-i18n)
@@ -40,18 +43,19 @@ O **CinderDesk** combina um servidor de sinalização e relay RustDesk compatív
 
 ### Principais Destaques
 
-- **Binário Único, Zero Dependências de Runtime**: sinalização em Rust (`:21115`/`:21116`), relay TCP zero-copy (`:21117`), API HTTP/SSE/WS (`:21114`) e interface React 19 embutida estaticamente em um único binário estático de ~15 MB.
+- **Binário Único, Zero Dependências de Runtime**: sinalização em Rust (`:21115`/`:21116`), STUN RFC 5389 embutido (`:21116/udp`), relay TCP zero-copy (`:21117`), API HTTP/SSE/WS (`:21114`) e interface React 19 embutida estaticamente em um único binário estático de ~15 MB — publicado como imagens multiarquitetura (`linux/amd64`, `linux/arm64`) no **Docker Hub** (`cinderdesk/cinderdesk`) e no **GHCR** (`ghcr.io/cinderdesk/cinderdesk`), além de binários estáticos pré-compilados no GitHub Releases.
 - **Área de Trabalho Remota Integrada no Navegador (WebClient)**:
   - Acesso remoto sem plugins diretamente no Chrome/Edge 120+, Firefox 130+ e Safari 17.4+ via **WebCodecs `VideoDecoder` + `OffscreenCanvas` + Web Worker**.
-  - Sessões com criptografia de ponta a ponta (E2EE) entre navegador ↔ host via `/ws/id` e `/ws/relay`, usando RustDesk KeyExchange v1 e identidade verificada do host (`SignedId`).
-  - Popovers flutuantes e discretos de **Opções** e **Área de Transferência**: inversão da roda do mouse (rolagem natural), velocidade da rolagem (`0.5×–2×`), troca de Ctrl/Cmd, qualidade de imagem (`Low`/`Balanced`/`Best`), FPS máximo (`Auto`/`30`/`60`), codec de vídeo preferido (`VP9`/`H.264`/`AV1`/`VP8`/`H.265`), alternância do cursor remoto, bloqueio ao desconectar, bloqueio de entrada remota, modo de privacidade, atualização de tela e bloqueio da tela remota.
+  - **WebRTC DataChannel P2P Direto + Fallback Transparente para `/ws/relay`**: hole-punching P2P automático com hosts RustDesk `1.5.x` usando o servidor STUN embutido e fixação de impressão digital DTLS (DTLS fingerprint pinning), fallback automático para `/ws/relay` em hosts `1.4.x` ou NATs simétricos, criptografia de ponta a ponta (E2EE) com KeyExchange v1 (`SignedId` + X25519 + XSalsa20-Poly1305) e um **Selo de Transporte** ao vivo (`WebRTC Direct` / `Relay`) + telemetria de RTT/FPS/codec na barra de ferramentas.
+  - **Entrada Nativa Completa de IME / CJK e Senhas Salvas Criptografadas**: a composição IME nativa do navegador (`compositionend` / Unicode `KeyEvent::chr`) funciona perfeitamente em alvos macOS, Windows e Linux; a opção **Lembrar Senha** por usuário e por dispositivo é criptografada em repouso com AES-256-GCM (`master.key`).
+  - Popovers flutuantes e discretos de **Opções** e **Área de Transferência**: inversão da roda do mouse (rolagem natural), velocidade da rolagem (`0.5×–2×`), troca de Ctrl/Cmd, qualidade de imagem (`Low`/`Balanced`/`Best`), FPS máximo (`Auto`/`30`/`60`), codec de vídeo preferido (`VP9`/`H.264`/`AV1`/`VP8`/`H.265`), seletor de múltiplos monitores, alternância do cursor remoto, bloqueio ao desconectar, bloqueio de entrada remota, modo de privacidade, atualização de tela e bloqueio da tela remota.
 - **Console Web e WebClient em 10 Idiomas (i18n sob demanda)**:
   - Suporte nativo para **English, 简体中文, 繁體中文, 日本語, Deutsch, Français, Español, 한국어, Русский e Português (Brasil)** com detecção automática de idioma do navegador e sem inflar o bundle inicial.
 - **Controle de Acesso e Identidade Corporativos**:
   - Três modos de admissão (`open`, `authenticated_only`, `strict_acl`), grupos de usuários, grupos de dispositivos, ACLs `ro`/`rw`/`full` e catálogos de endereços RustDesk pessoais e compartilhados.
   - Contas locais com políticas configuráveis de senha Unicode, **2FA TOTP RFC 6238** + códigos de recuperação de uso único e **OIDC Single Sign-On (PKCE S256)** com provisionamento JIT.
-- **Frota em Tempo Real e Logs de Auditoria Unificados**:
-  - Fluxo SSE de presença em tempo real, monitor de sessões de relay ativas com desconexão imediata e logs de auditoria de conexão/arquivos/segurança centrados em sessões, com atribuição de transporte (`Direct P2P`, `WebRTC Direct`, `UDP/TCP/LAN Direct`, `Relay`) e exportação em CSV/JSON.
+- **Frota em Tempo Real e Logs de Auditoria Precisos**:
+  - Fluxo SSE de presença em tempo real, monitor de sessões de relay ativas com desconexão imediata e logs de auditoria de conexão/arquivos/segurança centrados em sessões, com atribuição de WebRTC e Relay do WebClient verificada pelo servidor, enriquecimento ao vivo do transporte ativo (`Direct P2P`, `WebRTC Direct`, `UDP/TCP/LAN Direct`, `Relay`), encerramento automático de sessões obsoletas/zumbis e exportação em CSV/JSON.
 - **Motor de Armazenamento Duplo e Alta Disponibilidade (HA)**:
   - **SQLite** embutido (modo WAL, sem serviços externos) para implantações de nó único, ou **PostgreSQL 16+** com trava consultiva de liderança para failover ativo-passivo (active-standby) em alta disponibilidade.
 - **Criptografia Reforçada**:
@@ -65,7 +69,7 @@ O **CinderDesk** combina um servidor de sinalização e relay RustDesk compatív
 |---|---|
 | **[Guia de Implantação em Produção](../guides/deployment.md)** | Docker Compose (SQLite e PostgreSQL 16), Linux bare-metal + `systemd`, compilação a partir do código-fonte, regras de firewall e proxies reversos HTTPS com Caddy/Nginx. |
 | **[Guia de Configuração de Clientes RustDesk](../guides/client-setup.md)** | Configuração de clientes RustDesk no Windows, macOS, Linux, iOS e Android, obtenção da sua Chave Pública, login e sincronização de catálogos de endereços. |
-| **[Guia do WebClient no Navegador](../guides/webclient.md)** | Compatibilidade de navegadores, arquitetura E2EE, controles flutuantes de Opções e Área de Transferência, suporte a múltiplos monitores e detalhes de transporte. |
+| **[Guia do WebClient no Navegador](../guides/webclient.md)** | Compatibilidade de navegadores, arquitetura E2EE e WebRTC P2P + fallback `/ws/relay`, entrada IME nativa, senhas salvas criptografadas e controles flutuantes de Opções e Área de Transferência. |
 | **[Controle de Acesso, OIDC SSO e Segurança](../guides/sso-and-security.md)** | Modos de admissão, regras de RBAC/ACL, URLs de callback OIDC SSO e exemplos de IdP (Authentik, Keycloak, Entra ID, Google), 2FA TOTP e recuperação via CLI. |
 | **[Guia de Operações, Migração e HA](../guides/operations-and-ha.md)** | Referência completa de CLI e variáveis de ambiente, migração a partir do `hbbs`, backup/restauração, HA ativo-passivo com PostgreSQL e métricas Prometheus. |
 | **[Solução de Problemas e FAQ](../guides/troubleshooting.md)** | Diagnóstico de incompatibilidade de chaves, erros de cookie/WebSocket em proxy reverso, comportamento de relay vs. P2P direto e diagnósticos com `cinderdesk doctor`. |
@@ -90,6 +94,8 @@ Siga este guia passo a passo para sair de um servidor Linux novo até uma instâ
 
 ### Método A: Docker Compose (Recomendado — Nó Único com SQLite)
 
+Imagens distroless oficiais multiarquitetura (`linux/amd64` + `linux/arm64`) são publicadas tanto no **Docker Hub** (`cinderdesk/cinderdesk:latest`) quanto no **GHCR** (`ghcr.io/cinderdesk/cinderdesk:latest`).
+
 #### Passo 1: Clone o repositório e crie seu arquivo `.env`
 
 ```bash
@@ -107,22 +113,28 @@ CINDER_PUBLIC_WEB_URL=https://rd.example.com
 # Deve ter pelo menos 12 caracteres com classes de caracteres variadas
 CINDER_BOOTSTRAP_ADMIN_USER=admin
 CINDER_BOOTSTRAP_ADMIN_PASSWORD=ChangeMe-Strong-Pass-2026!
+
+# Opcional: baixar a imagem do GHCR em vez do Docker Hub
+# CINDER_IMAGE=ghcr.io/cinderdesk/cinderdesk:latest
 EOF
 chmod 600 deploy/.env
 ```
 
-#### Passo 2: Compile e inicie o CinderDesk
+#### Passo 2: Baixe a imagem e inicie o CinderDesk
 
 ```bash
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+# Baixa a imagem oficial multiarquitetura do Docker Hub (adicione `--build` para compilar localmente a partir do código-fonte)
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
 ```
 
 > **Prefere PostgreSQL 16 em vez de SQLite?** Adicione `POSTGRES_PASSWORD=<strong-db-secret>` ao `deploy/.env` e sobreponha o arquivo compose do Postgres:
 > ```bash
 > docker compose --env-file deploy/.env \
 >   -f deploy/docker-compose.yml \
->   -f deploy/docker-compose.postgres.yml up -d --build
+>   -f deploy/docker-compose.postgres.yml up -d
 > ```
+>
+> **Prefere um comando rápido sem clonar o repositório?** Execute `docker pull cinderdesk/cinderdesk:latest` (veja [guides/deployment.md](../guides/deployment.md) para o trecho `docker run` avulso).
 
 #### Passo 3: Verifique a integridade e obtenha a Chave Pública do Servidor
 
@@ -158,7 +170,7 @@ curl -fsS https://rd.example.com/readyz && echo
 
 1. Abra `https://rd.example.com` no navegador e entre com `CINDER_BOOTSTRAP_ADMIN_USER` / `CINDER_BOOTSTRAP_ADMIN_PASSWORD`.
 2. Altere o idioma da interface a qualquer momento pelo menu do globo no canto superior direito (10 idiomas suportados).
-3. *(Opcional)* Remova `CINDER_BOOTSTRAP_ADMIN_PASSWORD` de `deploy/.env` após o primeiro login. Para criar ou redefinir usuários manualmente a qualquer momento:
+3. *(Opcional)* Remova `CINDER_BOOTSTRAP_ADMIN_PASSWORD` de `deploy/.env` após o primeiro login. Para criar usuários manualmente a qualquer momento dentro do contêiner distroless (passe senhas via `--password-stdin` para evitar eco no TTY):
 
 ```bash
 printf '%s\n' 'Strong-User-Pass-2026!' | \
@@ -174,7 +186,16 @@ Se você preferir executar o CinderDesk nativamente sem Docker:
 
 #### Opção B1 — Baixar um binário pré-compilado de release (mais rápido)
 
-Confira a página de [GitHub Releases](https://github.com/CinderDesk/cinderdesk/releases) para baixar binários estáticos pré-compilados, ou compile diretamente a partir do código-fonte (Opção B2).
+Baixe o arquivo tar.gz do binário estático (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` ou `aarch64-apple-darwin`) e o `SHA256SUMS.txt` em [GitHub Releases](https://github.com/CinderDesk/cinderdesk/releases/latest):
+
+```bash
+# Exemplo para Linux x86_64 (substitua v1.1.1 pela tag de release mais recente)
+curl -fSLO https://github.com/CinderDesk/cinderdesk/releases/download/v1.1.1/cinderdesk-v1.1.1-x86_64-unknown-linux-musl.tar.gz
+curl -fSLO https://github.com/CinderDesk/cinderdesk/releases/download/v1.1.1/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf cinderdesk-v1.1.1-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 cinderdesk /usr/local/bin/cinderdesk
+```
 
 #### Opção B2 — Compilar a partir do código-fonte
 
@@ -274,7 +295,7 @@ Para clientes móveis, login no cliente, sincronização de catálogo de endere�
 |---|---|---|---|
 | `21114` | TCP | Loopback (`127.0.0.1`) atrás do Caddy/Nginx | API HTTP, Console Web embutido, SSE administrativo (`/admin/api/events`) e WebSockets do WebClient no navegador (`/ws/id`, `/ws/relay`). |
 | `21115` | TCP | Pública | Teste de tipo de NAT do RustDesk e bitmap de status online. |
-| `21116` | TCP / UDP | Pública | Sinalização de rendezvous do RustDesk (`hbbs`), registro de pares, hole-punching e mediação WebRTC ICE. |
+| `21116` | TCP / UDP | Pública | Sinalização de rendezvous do RustDesk (`hbbs`), registro de pares, hole-punching, mediação WebRTC ICE e STUN RFC 5389 embutido (`:21116/udp`). |
 | `21117` | TCP | Pública | Relay TCP criptografado do RustDesk (`hbbr`). |
 | `9090` | TCP | Loopback (`127.0.0.1`) | Listener interno opcional de Prometheus `/metrics` (desative com `CINDER_DISABLE_METRICS=true`). |
 
@@ -329,7 +350,7 @@ Todos os pacotes de idioma da interface (exceto inglês) são divididos dinamica
 | `CINDER_RELAY_SERVERS` | `<public-host>:21117` | Lista separada por vírgulas de endpoints de relay `host:port` permitidos. |
 | `CINDER_ALWAYS_USE_RELAY` | `false` | Força todas as conexões entre pares RustDesk a passarem pelo servidor de relay. |
 | `CINDER_STUN_MODE` | `builtin` | Modo STUN RFC 5389 integrado em `:21116/udp`: `builtin` (padrão, zero terceiros), `disabled` ou `custom`. |
-| `CINDER_ICE_SERVERS` | *(não definido)* | URLs STUN/TURN personalizadas separadas por vírgula (obrigatório em `CINDER_STUN_MODE=custom`). |
+| `CINDER_ICE_SERVERS` | *(não definido)* | URLs STUN/TURN personalizadas separadas por vírgula (obrigatório em `CINDER_STUN_MODE=custom`; complemento TURN opcional no modo `builtin`). |
 | `CINDER_TRUSTED_PROXIES` | `127.0.0.1,::1` | Lista separada por vírgulas de IPs ou CIDRs de proxies reversos confiáveis para resolução do `X-Forwarded-For` não confiável mais à direita e de `X-Forwarded-Proto`. |
 | `CINDER_BIND_IP` | `0.0.0.0` | Endereço de escuta para as portas nativas do RustDesk (`21115`/`21116`/`21117`). |
 | `CINDER_API_BIND_IP` | `127.0.0.1` | Endereço de escuta para a API HTTP/WS (`21114`). |
