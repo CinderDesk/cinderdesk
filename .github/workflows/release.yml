@@ -353,6 +353,22 @@ jobs:
           docker buildx imagetools create ${TAGS} ${SOURCES}
           docker buildx imagetools inspect "${DH_IMAGE}:${VERSION}"
 
+      - name: Checkout tag for Docker Hub overview sync (optional)
+        if: env.HAS_DOCKERHUB == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-tag.outputs.tag }}
+
+      - name: Sync Docker Hub repository overview (optional)
+        if: env.HAS_DOCKERHUB == 'true'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -f deploy/DOCKERHUB.md ] && [ -f scripts/sync_dockerhub_overview.sh ]; then
+            bash scripts/sync_dockerhub_overview.sh deploy/DOCKERHUB.md
+          fi
+
   publish-linux-release:
     name: Publish GitHub Release (Linux Binaries)
     needs: [resolve-tag, build-linux-and-docker]
