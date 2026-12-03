@@ -1770,3 +1770,134 @@ test("v1.0.1: Reconnect reusing the same session_id with a new conn_id does not 
     assert.equal(s.sourcePeerId, "271429826");
   }
 });
+
+test("v1.1.1: server-verified WebClient WebRTC P2P direct session resolves to webrtc + real actor (no server_relay leg) while bare spoofed report stays unknown", () => {
+  const corrId = "01a23732-b578-704b-8cb9-75678fb388f6";
+  const sid = String(deriveWebClientSessionId(corrId));
+  const raw = [
+    // Verified WebClient WebRTC P2P direct session (no server_relay leg)
+    {
+      id: "wc-rtc-new",
+      conn_id: "875",
+      session_id: "0",
+      source: "client_report",
+      conn_type: null,
+      action: "new",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "203.0.113.55",
+      target_peer_id: "185669937",
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-03T04:53:05.000Z",
+      closed_at: "2026-12-03T05:01:04.000Z",
+      duration_ms: null,
+    },
+    {
+      id: "wc-rtc-auth",
+      conn_id: "875",
+      session_id: sid,
+      source: "client_report",
+      conn_type: 0,
+      action: null,
+      source_peer_id: "cinderdesk-web",
+      source_name: "Administrator",
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_user_id: "user-alice",
+      actor_display: "alice",
+      relay_mode: "webrtc",
+      webclient_correlation_id: corrId,
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-03T04:53:13.000Z",
+      closed_at: "2026-12-03T05:01:04.000Z",
+      duration_ms: 470_853,
+    },
+    {
+      id: "wc-rtc-close",
+      conn_id: "875",
+      session_id: sid,
+      source: "client_report",
+      conn_type: null,
+      action: "close",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-03T04:53:13.000Z",
+      closed_at: "2026-12-03T05:01:04.000Z",
+      duration_ms: 470_853,
+    },
+    // Active native WebRTC session live-enriched by backend `list_conn_audits`
+    {
+      id: "native-active-new",
+      conn_id: "878",
+      session_id: "0",
+      source: "client_report",
+      conn_type: null,
+      action: "new",
+      source_peer_id: null,
+      source_name: null,
+      source_ip: "203.0.113.55",
+      target_peer_id: "185669937",
+      actor_display: "Anonymous",
+      relay_mode: "webrtc",
+      observed_signaling: "observed_webrtc",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-03T05:01:50.000Z",
+      closed_at: null,
+      duration_ms: null,
+    },
+    {
+      id: "native-active-auth",
+      conn_id: "878",
+      session_id: "14722695227107124194",
+      source: "client_report",
+      conn_type: 0,
+      action: null,
+      source_peer_id: "271429826",
+      source_name: "Administrator",
+      source_ip: null,
+      target_peer_id: "185669937",
+      actor_display: "Anonymous",
+      relay_mode: "unknown",
+      bytes_tx: null,
+      bytes_rx: null,
+      opened_at: "2026-12-03T05:01:51.000Z",
+      closed_at: null,
+      duration_ms: null,
+    },
+  ];
+
+  const sessions = aggregateConnAuditsToSessions(raw);
+  assert.equal(sessions.length, 2);
+
+  const wcDirect = sessions.find((s) => s.connId === "875");
+  assert.ok(wcDirect);
+  assert.equal(wcDirect.recordOrigin, "webclient_session");
+  assert.equal(wcDirect.unverifiedWebClientReport, undefined);
+  assert.equal(wcDirect.transportMode, "webrtc");
+  assert.equal(wcDirect.actorDisplay, "alice");
+  assert.equal(wcDirect.webclientCorrelationId, corrId);
+  assert.equal(wcDirect.status, "closed");
+
+  const activeNative = sessions.find((s) => s.connId === "878");
+  assert.ok(activeNative);
+  assert.equal(activeNative.status, "active");
+  assert.equal(activeNative.transportMode, "webrtc");
+
+  const stats = computeSessionStats(sessions);
+  assert.equal(stats.webclientCount, 1);
+  assert.equal(stats.webrtcCount, 2);
+  assert.equal(stats.unknownCount, 0);
+  assert.equal(stats.directRatePct, 100);
+});

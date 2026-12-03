@@ -252,8 +252,8 @@ async fn sqlite_legacy_v1_fixture_migrates_to_v5_and_matches_contracts() {
             .await
             .unwrap();
     assert_eq!(
-        migrated_ver, 9,
-        "SQLite store must upgrade fixture to schema v9"
+        migrated_ver, 10,
+        "SQLite store must upgrade fixture to schema v10"
     );
     let fk_violations: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
         .fetch_all(store.as_sqlite().unwrap().read_pool())
@@ -634,8 +634,8 @@ async fn postgres_legacy_v1_fixture_migrates_to_v3_and_matches_contracts() {
             .await
             .unwrap();
     assert_eq!(
-        migrated_ver, 7,
-        "PG store must upgrade fixture to schema v7"
+        migrated_ver, 8,
+        "PG store must upgrade fixture to schema v8"
     );
     let bad_pg_insert = sqlx::query(
         "INSERT INTO access_tokens (id, user_id, token_hash, scope, client_kind, expires_at, created_at)

@@ -4778,7 +4778,54 @@ async fn list_conn_audits(
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ReadAudits)?;
     let filter = parse_audit_query_filter(&query)?;
-    let page = state.store.query_conn_audits(&filter).await?;
+    let mut page = state.store.query_conn_audits(&filter).await?;
+
+    // v1.1.1: Enrich active (`closed_at IS NULL`) `client_report` rows with authoritative live
+    // transport from `RuntimeHub.active_sessions`, so active WebRTC/P2P sessions display their
+    // real transport immediately (after the 3s race window) instead of staying `unknown` until close.
+    let now_utc = OffsetDateTime::now_utc();
+    for row in &mut page.data {
+        if row.source != "client_report" || row.closed_at.is_some() {
+            continue;
+        }
+        let is_unknown = row
+            .relay_mode
+            .as_deref()
+            .is_none_or(|m| m.is_empty() || m == "unknown");
+        if !is_unknown {
+            continue;
+        }
+        let parsed_ip = row
+            .source_ip
+            .as_deref()
+            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok());
+        if state.hub.has_active_substantive_relay(
+            &row.target_peer_id,
+            row.source_peer_id.as_deref(),
+            parsed_ip,
+        ) {
+            row.relay_mode = Some("relay".to_owned());
+            continue;
+        }
+        if (now_utc - row.opened_at) >= time::Duration::seconds(3)
+            && !state
+                .hub
+                .has_active_substantive_relay(&row.target_peer_id, None, None)
+            && let Some(obs) = row.observed_signaling.as_deref()
+        {
+            let promoted = match obs {
+                "observed_webrtc" => Some("webrtc"),
+                "observed_udp" => Some("udp_direct"),
+                "observed_tcp" => Some("tcp_direct"),
+                "observed_lan" => Some("lan_direct"),
+                _ => None,
+            };
+            if let Some(mode) = promoted {
+                row.relay_mode = Some(mode.to_owned());
+            }
+        }
+    }
+
     // D1: Serialize fallibly so unformattable historical timestamps (e.g. negative-year PG BC
     // rows) return a diagnostic 500 error instead of panicking/aborting inside `serde_json::json!`.
     let data = serde_json::to_value(&page.data).map_err(|err| {

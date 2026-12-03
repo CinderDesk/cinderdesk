@@ -194,6 +194,14 @@ fn pg_migrator() -> Migrator {
                     .into_sql_str(),
                 false,
             ),
+            Migration::new(
+                8,
+                Cow::Borrowed("seal_stale_audit_rows"),
+                MigrationType::Simple,
+                include_str!("../../../../migrations/postgres/0008_seal_stale_audit_rows.sql")
+                    .into_sql_str(),
+                false,
+            ),
         ]),
         ..Migrator::DEFAULT
     }

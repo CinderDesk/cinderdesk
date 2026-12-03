@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-api"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "axum",
  "base64",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "argon2",
  "base64",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-proto"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "base64",
  "blake2",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-relay"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "bytes",
  "cinder-core",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-signal"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "bytes",
  "cinder-core",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-store"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "cinder-core",
  "futures-util",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "cinderdesk"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "axum",
  "base64",
@@ -1625,9 +1625,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"

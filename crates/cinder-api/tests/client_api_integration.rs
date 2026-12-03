@@ -1168,3 +1168,158 @@ async fn audit_conn_with_hub_observed_signaling_hints_never_violates_check_const
 
     store.close().await;
 }
+
+#[tokio::test]
+async fn v1_1_1_webclient_webrtc_attribution_and_stale_audit_sealing() {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    let key = MasterKey::generate();
+    let store = open_store(tmp.path(), &key).await;
+    let state = test_api_state(store.clone(), &key);
+    let hub = state.hub.clone();
+    let router = build_router(state);
+
+    let admin = store
+        .create_user(CreateUserInput {
+            username: "wc_audit_admin".to_owned(),
+            password_hash: Some(hash_password("StrongPass!2026").unwrap()),
+            display_name: Some("Audit Admin".to_owned()),
+            email: None,
+            role: "admin".to_owned(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Server-issued WebClient session -> direct WebRTC P2P (no /ws/relay leg)
+    let corr_id = uuid::Uuid::now_v7();
+    let derived_sid = cinder_core::derive_webclient_session_id(corr_id).to_string();
+    hub.register_webclient_issued_session("185669937".to_owned(), admin.id.clone(), corr_id);
+
+    let (st, body) = send_req(
+        &router,
+        Method::POST,
+        "/api/audit/conn",
+        None,
+        Some("application/json"),
+        json!({
+            "id": "185669937",
+            "conn_id": 900,
+            "session_id": derived_sid,
+            "type": 0,
+            "peer": ["cinderdesk-web", "Audit Admin"],
+            "nonce": "nonce-wc-webrtc-1"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={body}");
+
+    // 2. Spoofed `cinderdesk-web` with bogus session_id -> MUST NOT get actor or correlation_id or relay
+    let (st_spoof, _) = send_req(
+        &router,
+        Method::POST,
+        "/api/audit/conn",
+        None,
+        Some("application/json"),
+        json!({
+            "id": "185669937",
+            "conn_id": 901,
+            "session_id": "999999999999",
+            "type": 0,
+            "peer": ["cinderdesk-web", "Fake Admin"],
+            "nonce": "nonce-wc-spoof-1"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_spoof, StatusCode::OK);
+
+    let audits = store.list_conn_audits(Some("185669937"), 20).await.unwrap();
+    let verified_row = audits
+        .iter()
+        .find(|r| r.client_nonce.as_deref() == Some("nonce-wc-webrtc-1"))
+        .expect("verified WebClient WebRTC audit row");
+    assert_eq!(
+        verified_row.actor_user_id.as_deref(),
+        Some(admin.id.as_str())
+    );
+    assert_eq!(
+        verified_row.webclient_correlation_id.as_deref(),
+        Some(corr_id.to_string().as_str())
+    );
+    assert_eq!(verified_row.relay_mode.as_deref(), Some("webrtc"));
+
+    let spoof_row = audits
+        .iter()
+        .find(|r| r.client_nonce.as_deref() == Some("nonce-wc-spoof-1"))
+        .expect("spoofed audit row");
+    assert!(spoof_row.actor_user_id.is_none());
+    assert!(spoof_row.webclient_correlation_id.is_none());
+    assert_eq!(spoof_row.relay_mode.as_deref(), Some("unknown"));
+
+    // 3. Backdate `conn_id = 900` by 10 minutes, then submit a smaller `conn_id = 10` (host restart)
+    //    -> `conn_id = 900` MUST be auto-sealed!
+    sqlx::query(
+        "UPDATE connection_audits SET opened_at = opened_at - 600000 WHERE conn_id = '900'",
+    )
+    .execute(store.as_sqlite().unwrap().write_pool())
+    .await
+    .unwrap();
+    let (st_restart, _) = send_req(
+        &router,
+        Method::POST,
+        "/api/audit/conn",
+        None,
+        Some("application/json"),
+        json!({
+            "id": "185669937",
+            "conn_id": 10,
+            "session_id": "0",
+            "action": "new",
+            "ip": "198.51.100.77",
+            "nonce": "nonce-restart-10"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_restart, StatusCode::OK);
+
+    let after_restart = store.list_conn_audits(Some("185669937"), 20).await.unwrap();
+    let old_900 = after_restart
+        .iter()
+        .find(|r| r.client_nonce.as_deref() == Some("nonce-wc-webrtc-1"))
+        .unwrap();
+    assert!(
+        old_900.closed_at.is_some(),
+        "host conn_id reset (900 -> 10) must automatically seal stale unclosed row"
+    );
+
+    // 4. Backdate `conn_id = 901` by 10 minutes and run `seal_stale_unclosed_client_audits`
+    //    with `185669937` offline -> MUST seal `901`!
+    sqlx::query(
+        "UPDATE connection_audits SET opened_at = opened_at - 600000 WHERE conn_id = '901'",
+    )
+    .execute(store.as_sqlite().unwrap().write_pool())
+    .await
+    .unwrap();
+    let sealed = store
+        .seal_stale_unclosed_client_audits(&[], &[], true)
+        .await
+        .unwrap();
+    assert!(
+        sealed >= 1,
+        "offline-host stale sweep must seal unclosed row 901"
+    );
+
+    let after_sweep = store.list_conn_audits(Some("185669937"), 20).await.unwrap();
+    let old_901 = after_sweep
+        .iter()
+        .find(|r| r.client_nonce.as_deref() == Some("nonce-wc-spoof-1"))
+        .unwrap();
+    assert!(
+        old_901.closed_at.is_some(),
+        "stale offline-host audit row must be sealed"
+    );
+
+    store.close().await;
+}

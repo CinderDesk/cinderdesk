@@ -1181,6 +1181,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let flush_shutdown = shutdown.clone();
             let audit_notify = hub.audit_notify();
             let pruner_store = store.clone();
+            let pruner_hub = Arc::clone(&hub);
+            let pruner_presence_ttl = presence_ttl;
             let pruner_shutdown = shutdown.clone();
             let pruner_handle = tokio::spawn(async move {
                 tokio::select! {
@@ -1189,9 +1191,35 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut prune_ticker = tokio::time::interval(PRUNER_INTERVAL);
                 prune_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut stale_audit_ticker = tokio::time::interval(Duration::from_secs(60));
+                stale_audit_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
                         () = pruner_shutdown.cancelled() => break,
+                        _ = stale_audit_ticker.tick() => {
+                            let online_peers = pruner_hub.online_peer_ids(pruner_presence_ttl);
+                            let active_relays = pruner_hub.active_relay_target_peer_ids();
+                            let seal_offline = pruner_hub.uptime() >= Duration::from_secs(180);
+                            match pruner_store
+                                .seal_stale_unclosed_client_audits(
+                                    &online_peers,
+                                    &active_relays,
+                                    seal_offline,
+                                )
+                                .await
+                            {
+                                Ok(sealed) if sealed > 0 => {
+                                    info!(
+                                        sealed_rows = sealed,
+                                        "sealed stale unclosed client_report connection audit rows"
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    warn!(error = %err, "failed to seal stale unclosed client_report audits");
+                                }
+                            }
+                        }
                         _ = prune_ticker.tick() => {
                             match pruner_store
                                 .run_prune_cycle_now(

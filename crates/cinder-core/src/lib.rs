@@ -29,7 +29,8 @@ pub use hub::{
     OutboundPunchToken, OutboundRelayToken, PeerBinding, PeerPresence, PendingConnectionIntent,
     PresenceSnapshot, RelayLegClaimer, RelayLegMode, RelayTicket, ReverseReplyAction,
     ReverseReplyKind, RuntimeEvent, RuntimeHub, SequencedEvent, SessionGuard, SessionTerminalState,
-    TransportHintKind, extract_sdp_dtls_fingerprints,
+    TransportHintKind, WebClientIssuedSession, derive_webclient_session_id,
+    extract_sdp_dtls_fingerprints,
 };
 pub use ids::{AttemptId, DeviceId, SessionId, UserId};
 pub use keys::{PublicKeyFileStatus, ServerKeys};

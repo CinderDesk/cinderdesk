@@ -1926,21 +1926,45 @@ async fn audit_conn(
         )));
     }
 
+    // v1.1.1: Verify server-issued WebClient session identity when the host reports
+    // `source_peer_id = "cinderdesk-web"`, so WebRTC P2P browser sessions (no `/ws/relay` leg)
+    // still get authenticated `actor_user_id`, `_cinder_webclient_correlation_id`, and
+    // `relay_mode = "webrtc"` instead of falling back to unverified `unknown`/`Anonymous`.
+    let verified_wc_session = if action.as_deref() != Some("close")
+        && source_peer_id.as_deref() == Some("cinderdesk-web")
+    {
+        session_id.as_deref().and_then(|sid| {
+            state
+                .hub
+                .lookup_webclient_issued_session(&target_peer_id, sid)
+        })
+    } else {
+        None
+    };
+
     // R4-P1-04: Official RustDesk `action="close"` reports carry no `ip`/`peer`; transport
     // negotiation only happens at connection open, so never infer transport on `close`.
     let inferred_mode = if action.as_deref() == Some("close") {
         None
     } else {
-        state.hub.infer_recent_transport_mode(
+        state.hub.infer_recent_transport_mode_with_webclient(
             &target_peer_id,
             source_ip.as_deref(),
             source_peer_id.as_deref(),
+            verified_wc_session.as_ref().map(|wc| wc.correlation_id),
         )
     };
 
+    let wc_actor_user_id = verified_wc_session
+        .as_ref()
+        .map(|wc| wc.actor_user_id.clone());
+    let wc_correlation_str = verified_wc_session
+        .as_ref()
+        .map(|wc| wc.correlation_id.to_string());
+
     state
         .store
-        .record_conn_audit_with_mode(
+        .record_conn_audit_with_context(
             ConnAuditInput {
                 target_peer_id,
                 target_hw_uuid: decode_optional_uuid(req.uuid.as_deref()),
@@ -1955,6 +1979,8 @@ async fn audit_conn(
                 info_json,
             },
             inferred_mode,
+            wc_actor_user_id.as_deref(),
+            wc_correlation_str.as_deref(),
         )
         .await?;
 

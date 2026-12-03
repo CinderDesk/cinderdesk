@@ -197,11 +197,25 @@ impl SqliteStore {
         input: ConnAuditInput,
         relay_mode: Option<&str>,
     ) -> Result<bool, StoreError> {
+        self.record_conn_audit_with_context(input, relay_mode, None, None)
+            .await
+    }
+
+    pub async fn record_conn_audit_with_context(
+        &self,
+        input: ConnAuditInput,
+        relay_mode: Option<&str>,
+        actor_user_id: Option<&str>,
+        webclient_correlation_id: Option<&str>,
+    ) -> Result<bool, StoreError> {
         validate_peer_id(&input.target_peer_id)?;
         validate_opt_peer_id(input.source_peer_id.as_deref())?;
         let (effective_relay_mode, observed_signaling) = split_conn_audit_relay_mode(relay_mode);
-        let stored_info_json =
-            encode_conn_audit_info_sqlite(input.info_json.as_deref(), observed_signaling);
+        let stored_info_json = encode_conn_audit_info_sqlite(
+            input.info_json.as_deref(),
+            observed_signaling,
+            webclient_correlation_id,
+        );
         let id = Uuid::now_v7().to_string();
         let now = now_ms();
         let is_close = input.action.as_deref() == Some("close");
@@ -306,7 +320,7 @@ impl SqliteStore {
                 id, conn_id, session_id, client_nonce, source, conn_type, action,
                 source_peer_id, source_name, source_ip, target_peer_id, target_hw_uuid,
                 actor_user_id, relay_mode, bytes_tx, bytes_rx, opened_at, closed_at, duration_ms, info_json
-             ) VALUES (?, ?, ?, ?, 'client_report', ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?)",
+             ) VALUES (?, ?, ?, ?, 'client_report', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&input.conn_id)
@@ -319,6 +333,7 @@ impl SqliteStore {
         .bind(&input.source_ip)
         .bind(&input.target_peer_id)
         .bind(&input.target_hw_uuid)
+        .bind(actor_user_id)
         .bind(effective_relay_mode)
         .bind(opened_at)
         .bind(closed_at)
@@ -329,6 +344,36 @@ impl SqliteStore {
 
         match res {
             Ok(_) => {
+                // v1.1.1: If a host restarts without sending `close`, its monotonic numeric
+                // `conn_id` resets to a lower value. Seal any >60s older unclosed rows on the
+                // same `target_peer_id` whose numeric `conn_id` is strictly greater.
+                if !is_close
+                    && let Some(new_cid) = input
+                        .conn_id
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .filter(|&v| v > 0)
+                {
+                    let cutoff = now.saturating_sub(60_000);
+                    sqlx::query(
+                        "UPDATE connection_audits
+                         SET closed_at = ?
+                         WHERE source = 'client_report'
+                           AND target_peer_id = ?
+                           AND closed_at IS NULL
+                           AND opened_at < ?
+                           AND conn_id IS NOT NULL
+                           AND conn_id != ''
+                           AND conn_id NOT GLOB '*[^0-9]*'
+                           AND CAST(conn_id AS INTEGER) > ?",
+                    )
+                    .bind(now)
+                    .bind(&input.target_peer_id)
+                    .bind(cutoff)
+                    .bind(new_cid)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 if let (Some(orig_id), Some(c_at), Some(dur)) =
                     (correlated_open_id, closed_at, duration_ms)
                 {
@@ -639,6 +684,14 @@ impl SqliteStore {
                                 THEN NULLIF(substr(json_extract(a.info_json, '$._cinder_observed_signaling'), 1, 32), '')
                                 ELSE NULL
                             END AS observed_signaling,
+                            CASE
+                                WHEN a.info_json IS NOT NULL
+                                     AND json_valid(a.info_json)
+                                     AND json_type(a.info_json) = 'object'
+                                     AND json_type(a.info_json, '$._cinder_webclient_correlation_id') = 'text'
+                                THEN NULLIF(substr(json_extract(a.info_json, '$._cinder_webclient_correlation_id'), 1, 64), '')
+                                ELSE NULL
+                            END AS webclient_correlation_id,
                             a.bytes_tx, a.bytes_rx, a.opened_at, a.closed_at, a.duration_ms
                      FROM connection_audits a
                      LEFT JOIN users u ON u.id = a.actor_user_id
@@ -665,6 +718,14 @@ impl SqliteStore {
                                 THEN NULLIF(substr(json_extract(a.info_json, '$._cinder_observed_signaling'), 1, 32), '')
                                 ELSE NULL
                             END AS observed_signaling,
+                            CASE
+                                WHEN a.info_json IS NOT NULL
+                                     AND json_valid(a.info_json)
+                                     AND json_type(a.info_json) = 'object'
+                                     AND json_type(a.info_json, '$._cinder_webclient_correlation_id') = 'text'
+                                THEN NULLIF(substr(json_extract(a.info_json, '$._cinder_webclient_correlation_id'), 1, 64), '')
+                                ELSE NULL
+                            END AS webclient_correlation_id,
                             a.bytes_tx, a.bytes_rx, a.opened_at, a.closed_at, a.duration_ms
                      FROM connection_audits a
                      LEFT JOIN users u ON u.id = a.actor_user_id
@@ -1411,5 +1472,87 @@ impl SqliteStore {
         let _ = tx.rollback().await;
         res?;
         writer.finish()
+    }
+
+    /// Seals zombie unclosed `client_report` connection audits whose host crashed, rebooted,
+    /// went offline, or left an orphan pre-auth `action = 'new'` handshake without sending `close`.
+    pub async fn seal_stale_unclosed_client_audits(
+        &self,
+        online_peer_ids: &[String],
+        active_relay_targets: &[String],
+        seal_offline_hosts: bool,
+    ) -> Result<u64, StoreError> {
+        use std::collections::HashSet;
+
+        let now = now_ms();
+        let preauth_cutoff = now.saturating_sub(10 * 60 * 1000); // 10 minutes
+        let offline_cutoff = now.saturating_sub(5 * 60 * 1000); // 5 minutes
+        let max_age_cutoff = now.saturating_sub(24 * 60 * 60 * 1000); // 24 hours
+
+        type StaleAuditRow = (String, String, Option<String>, Option<String>, i64);
+        let rows: Vec<StaleAuditRow> = sqlx::query_as(
+            "SELECT id, target_peer_id, action, session_id, opened_at
+             FROM connection_audits
+             WHERE source = 'client_report'
+               AND closed_at IS NULL
+               AND opened_at < ?
+             ORDER BY opened_at ASC
+             LIMIT 500",
+        )
+        .bind(offline_cutoff)
+        .fetch_all(&self.read_pool)
+        .await?;
+
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        let online_set: HashSet<&str> = online_peer_ids.iter().map(String::as_str).collect();
+        let active_relay_set: HashSet<&str> =
+            active_relay_targets.iter().map(String::as_str).collect();
+
+        let mut to_seal: Vec<(String, i64)> = Vec::new();
+        for (id, target_peer_id, action, session_id, opened_at) in rows {
+            let is_preauth_new = action.as_deref() == Some("new")
+                && session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty() || s == "0");
+            if is_preauth_new && opened_at < preauth_cutoff {
+                to_seal.push((id, opened_at));
+                continue;
+            }
+            if active_relay_set.contains(target_peer_id.as_str()) {
+                continue;
+            }
+            if opened_at < max_age_cutoff
+                || (seal_offline_hosts
+                    && opened_at < offline_cutoff
+                    && !online_set.contains(target_peer_id.as_str()))
+            {
+                to_seal.push((id, now));
+            }
+        }
+
+        if to_seal.is_empty() {
+            return Ok(0);
+        }
+
+        let mut tx = self.begin_write().await?;
+        let mut sealed = 0u64;
+        for (row_id, close_ts) in to_seal {
+            let r = sqlx::query(
+                "UPDATE connection_audits
+                 SET closed_at = ?
+                 WHERE id = ? AND closed_at IS NULL",
+            )
+            .bind(close_ts)
+            .bind(&row_id)
+            .execute(&mut *tx)
+            .await?;
+            sealed += r.rows_affected();
+        }
+        tx.commit().await?;
+        Ok(sealed)
     }
 }

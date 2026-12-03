@@ -1255,53 +1255,64 @@ pub(crate) fn encode_audit_json_sqlite(raw: Option<&str>) -> Option<String> {
 
 /// Builds a sanitized `serde_json::Value` for `connection_audits.info_json`, stripping any
 /// client-supplied reserved `_cinder_observed_signaling` and `_cinder_webclient_correlation_id`
-/// keys and attaching the server-observed signaling hint when present.
+/// keys and attaching server-verified signaling hint and/or WebClient correlation ID when present.
 fn build_conn_audit_info_value(
     info_json: Option<&str>,
     observed_signaling: Option<&str>,
+    webclient_correlation_id: Option<&str>,
 ) -> Option<serde_json::Value> {
     let parsed = normalize_audit_json_value(info_json);
-    match observed_signaling {
-        Some(obs) => {
-            let mut obj = match parsed {
-                Some(serde_json::Value::Object(map)) => map,
-                Some(other) => {
-                    let mut map = serde_json::Map::new();
-                    map.insert("raw".to_owned(), other);
-                    map
-                }
-                None => serde_json::Map::new(),
-            };
-            obj.remove(cinder_core::WEBCLIENT_CORRELATION_META_KEY);
+    if observed_signaling.is_some() || webclient_correlation_id.is_some() {
+        let mut obj = match parsed {
+            Some(serde_json::Value::Object(map)) => map,
+            Some(other) => {
+                let mut map = serde_json::Map::new();
+                map.insert("raw".to_owned(), other);
+                map
+            }
+            None => serde_json::Map::new(),
+        };
+        obj.remove(OBSERVED_SIGNALING_INFO_KEY);
+        obj.remove(cinder_core::WEBCLIENT_CORRELATION_META_KEY);
+        if let Some(obs) = observed_signaling {
             obj.insert(
                 OBSERVED_SIGNALING_INFO_KEY.to_owned(),
                 serde_json::Value::String(obs.to_owned()),
             );
-            Some(serde_json::Value::Object(obj))
         }
-        None => parsed.map(|mut val| {
+        if let Some(wc_corr) = webclient_correlation_id {
+            obj.insert(
+                cinder_core::WEBCLIENT_CORRELATION_META_KEY.to_owned(),
+                serde_json::Value::String(wc_corr.to_owned()),
+            );
+        }
+        Some(serde_json::Value::Object(obj))
+    } else {
+        parsed.map(|mut val| {
             if let serde_json::Value::Object(ref mut map) = val {
                 map.remove(OBSERVED_SIGNALING_INFO_KEY);
                 map.remove(cinder_core::WEBCLIENT_CORRELATION_META_KEY);
             }
             val
-        }),
+        })
     }
 }
 
 pub(crate) fn encode_conn_audit_info_sqlite(
     info_json: Option<&str>,
     observed_signaling: Option<&str>,
+    webclient_correlation_id: Option<&str>,
 ) -> Option<String> {
-    build_conn_audit_info_value(info_json, observed_signaling)
+    build_conn_audit_info_value(info_json, observed_signaling, webclient_correlation_id)
         .and_then(|val| serde_json::to_string(&val).ok())
 }
 
 pub(crate) fn encode_conn_audit_info_postgres(
     info_json: Option<&str>,
     observed_signaling: Option<&str>,
+    webclient_correlation_id: Option<&str>,
 ) -> Option<serde_json::Value> {
-    build_conn_audit_info_value(info_json, observed_signaling)
+    build_conn_audit_info_value(info_json, observed_signaling, webclient_correlation_id)
 }
 
 #[cfg(test)]

@@ -617,6 +617,40 @@ impl Store {
         delegate_store!(self, record_conn_audit_with_mode(input, relay_mode))
     }
 
+    pub async fn record_conn_audit_with_context(
+        &self,
+        input: ConnAuditInput,
+        relay_mode: Option<&str>,
+        actor_user_id: Option<&str>,
+        webclient_correlation_id: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        delegate_store!(
+            self,
+            record_conn_audit_with_context(
+                input,
+                relay_mode,
+                actor_user_id,
+                webclient_correlation_id
+            )
+        )
+    }
+
+    pub async fn seal_stale_unclosed_client_audits(
+        &self,
+        online_peer_ids: &[String],
+        active_relay_targets: &[String],
+        seal_offline_hosts: bool,
+    ) -> Result<u64, StoreError> {
+        delegate_store!(
+            self,
+            seal_stale_unclosed_client_audits(
+                online_peer_ids,
+                active_relay_targets,
+                seal_offline_hosts
+            )
+        )
+    }
+
     pub async fn record_completed_relay_session(
         &self,
         session: &CompletedSession,

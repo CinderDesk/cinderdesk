@@ -420,6 +420,15 @@ pub async fn create_webclient_session(
 
     let (ws_signal_ticket, ws_relay_ticket) = ticket_reservation.commit(signal_ctx, relay_ctx);
 
+    // v1.1.1: Register server-issued WebClient session anchor so direct WebRTC P2P browser
+    // sessions (which bypass `/ws/relay`) still receive verified actor attribution & transport
+    // classification when the remote host submits `/api/audit/conn`.
+    state.hub.register_webclient_issued_session(
+        issued.target_peer_id.clone(),
+        auth.principal.user_id.clone(),
+        session_correlation_id,
+    );
+
     let target_online = state
         .hub
         .get_peer_presence(&issued.target_peer_id)

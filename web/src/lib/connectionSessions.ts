@@ -775,7 +775,17 @@ export function aggregateConnAuditsToSessions(
     const { sorted, first, closedRow, durationMs, matchedRelays } = prep;
     const matchedWebClientRelay =
       matchedRelays.find((r) => Boolean(r.webclient_correlation_id?.trim())) ?? null;
-    const isVerifiedWebClientSession = matchedWebClientRelay != null;
+    const serverVerifiedWebClientCorrId =
+      matchedWebClientRelay?.webclient_correlation_id?.trim() ||
+      sorted
+        .find((r) => Boolean(r.webclient_correlation_id?.trim()))
+        ?.webclient_correlation_id?.trim() ||
+      null;
+    const isVerifiedWebClientRelay = matchedWebClientRelay != null;
+    const isVerifiedWebClientDirect =
+      !isVerifiedWebClientRelay && serverVerifiedWebClientCorrId != null;
+    const isVerifiedWebClientSession =
+      isVerifiedWebClientRelay || isVerifiedWebClientDirect;
     const isUnverifiedWebClientReport =
       !isVerifiedWebClientSession && prep.sourcePeerId === "cinderdesk-web";
     const probeRelays: FoldedProbeRelay[] = [];
@@ -860,7 +870,7 @@ export function aggregateConnAuditsToSessions(
     //   until close so active `:21117` relay sessions are never mislabeled as Direct before flush.
     let confirmedExplicitMode: string | null = null;
     let observedSignaling: ObservedSignalingKind | null = null;
-    if (!isVerifiedWebClientSession && !isUnverifiedWebClientReport) {
+    if (!isVerifiedWebClientRelay && !isUnverifiedWebClientReport) {
       for (const r of sorted) {
         const obsFromField = parseObservedSignaling(r.observed_signaling);
         if (obsFromField && !observedSignaling) {
@@ -903,15 +913,22 @@ export function aggregateConnAuditsToSessions(
     let transportMode: TransportMode = "unknown";
     let transportDetail = "Transport unknown (no confirmed data-plane transport)";
 
-    if (isVerifiedWebClientSession) {
+    if (isVerifiedWebClientRelay) {
       transportMode = "relay";
       observedSignaling = null;
       transportDetail = "Browser Web Client relayed desktop session (/ws/relay)";
+    } else if (isVerifiedWebClientDirect) {
+      transportMode =
+        confirmedExplicitMode === "relay" ? "relay" : "webrtc";
+      transportDetail =
+        transportMode === "relay"
+          ? "Browser Web Client relayed desktop session (/ws/relay)"
+          : "Browser Web Client direct WebRTC P2P session";
     } else if (isUnverifiedWebClientReport) {
       transportMode = "unknown";
       observedSignaling = null;
       transportDetail =
-        "Unverified Web Client host report (no matching /ws/relay server record)";
+        "Unverified Web Client host report (no matching server session record)";
     } else if (mainRelay) {
       transportMode = "relay";
       transportDetail = observedSignaling
@@ -990,9 +1007,11 @@ export function aggregateConnAuditsToSessions(
     const signalingSteps: SignalingStep[] = [
       {
         offsetMs: 0,
-        stage: isVerifiedWebClientSession
+        stage: isVerifiedWebClientRelay
           ? "Web Client Relay (/ws/relay)"
-          : "Session Opened",
+          : isVerifiedWebClientDirect
+            ? "Web Client Direct (WebRTC P2P)"
+            : "Session Opened",
         detail: isVerifiedWebClientSession
           ? `Browser Web Client initiated ${formatSessionKindLabel(mapConnTypeToKind(connType))} to ${first.target_peer_id}`
           : `Client initiated ${formatSessionKindLabel(mapConnTypeToKind(connType))} to ${first.target_peer_id}`,
@@ -1058,7 +1077,7 @@ export function aggregateConnAuditsToSessions(
       sourceIp,
       sourceName,
       actorDisplay,
-      webclientCorrelationId: matchedWebClientRelay?.webclient_correlation_id?.trim() || null,
+      webclientCorrelationId: serverVerifiedWebClientCorrId,
       targetPeerId: first.target_peer_id,
       targetHostname,
       targetPlatform,

@@ -891,8 +891,43 @@ struct LinearizedState {
 }
 
 /// Shared in-process hub connecting `cinder-signal`, `cinder-relay`, and (from M2) `cinder-api`.
+const MAX_WEBCLIENT_ISSUED_SESSIONS: usize = 16_384;
+const WEBCLIENT_ISSUED_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Derives the exact deterministic 52-bit positive integer (`1 ..= 2^52 - 1`) sent by the
+/// Browser WebClient as `LoginRequest.sessionId` from its server-issued `session_correlation_id`
+/// UUID (must match `web/src/lib/webclientSessionId.ts` bit-for-bit).
+#[must_use]
+pub fn derive_webclient_session_id(correlation_id: Uuid) -> u64 {
+    let normalized = correlation_id.to_string().to_ascii_lowercase();
+    let mut h1: u32 = 0x811c_9dc5;
+    let mut h2: u32 = 0x050c_5d1f;
+    for (i, b) in normalized.bytes().enumerate() {
+        h1 ^= u32::from(b);
+        h1 = h1.wrapping_mul(0x0100_0193);
+        let shifted = b.wrapping_add((i as u8).wrapping_mul(31));
+        h2 ^= u32::from(shifted);
+        h2 = h2.wrapping_mul(0x0100_0193);
+    }
+    let high20 = u64::from(h2 & 0x000f_ffff);
+    let combined = (high20 << 32) | u64::from(h1);
+    if combined == 0 { 1 } else { combined }
+}
+
+/// Server-issued Browser WebClient session anchor stored in `RuntimeHub` so direct WebRTC P2P
+/// browser sessions (which bypass `/ws/relay`) still receive verified `actor_user_id`,
+/// `webclient_correlation_id`, and `relay_mode = "webrtc"` on `/api/audit/conn`.
+#[derive(Debug, Clone)]
+pub struct WebClientIssuedSession {
+    pub target_peer_id: String,
+    pub actor_user_id: String,
+    pub correlation_id: Uuid,
+    pub issued_mono: Instant,
+}
+
 pub struct RuntimeHub {
     boot_id: String,
+    started_mono: Instant,
     state: RwLock<LinearizedState>,
     events_tx: broadcast::Sender<SequencedEvent>,
     authz_tx: broadcast::Sender<AuthzEvent>,
@@ -903,6 +938,7 @@ pub struct RuntimeHub {
     relay_tickets: DashMap<String, RelayTicketEntry>,
     ticket_waiters: DashMap<String, Arc<Notify>>,
     recent_transport_hints: DashMap<(String, Option<IpAddr>), RecentTransportHint>,
+    webclient_issued_sessions: DashMap<(String, u64), WebClientIssuedSession>,
     active_sessions: DashMap<SessionId, ActiveSession>,
     completed_sessions: RwLock<VecDeque<CompletedSession>>,
     pending_audits: RwLock<VecDeque<CompletedSession>>,
@@ -936,6 +972,7 @@ impl RuntimeHub {
         let (authz_tx, _) = broadcast::channel(DEFAULT_AUTHZ_BUS_CAPACITY);
         Self {
             boot_id: Uuid::now_v7().to_string(),
+            started_mono: Instant::now(),
             state: RwLock::new(LinearizedState::default()),
             events_tx,
             authz_tx,
@@ -946,6 +983,7 @@ impl RuntimeHub {
             relay_tickets: DashMap::new(),
             ticket_waiters: DashMap::new(),
             recent_transport_hints: DashMap::new(),
+            webclient_issued_sessions: DashMap::new(),
             active_sessions: DashMap::new(),
             completed_sessions: RwLock::new(VecDeque::new()),
             pending_audits: RwLock::new(VecDeque::new()),
@@ -3586,21 +3624,159 @@ impl RuntimeHub {
     ///   strictly when a single unambiguous non-expired signaling observation exists for
     ///   `(target_peer_id, caller_ip)`. Observed hints are never treated as confirmed direct transport.
     #[must_use]
+    pub fn uptime(&self) -> Duration {
+        self.started_mono.elapsed()
+    }
+
+    #[must_use]
+    pub fn online_peer_ids(&self, ttl: Duration) -> Vec<String> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .peers
+            .iter()
+            .filter(|(_, p)| p.online && p.last_seen_mono.elapsed() < ttl)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn active_relay_target_peer_ids(&self) -> Vec<String> {
+        self.active_sessions
+            .iter()
+            .map(|e| e.value().target_peer_id.clone())
+            .collect()
+    }
+
+    pub fn register_webclient_issued_session(
+        &self,
+        target_peer_id: String,
+        actor_user_id: String,
+        correlation_id: Uuid,
+    ) {
+        let now = Instant::now();
+        if self.webclient_issued_sessions.len() >= MAX_WEBCLIENT_ISSUED_SESSIONS {
+            self.webclient_issued_sessions.retain(|_, v| {
+                now.saturating_duration_since(v.issued_mono) <= WEBCLIENT_ISSUED_SESSION_TTL
+            });
+        }
+        let derived_sid = derive_webclient_session_id(correlation_id);
+        self.webclient_issued_sessions.insert(
+            (target_peer_id.clone(), derived_sid),
+            WebClientIssuedSession {
+                target_peer_id,
+                actor_user_id,
+                correlation_id,
+                issued_mono: now,
+            },
+        );
+    }
+
+    #[must_use]
+    pub fn lookup_webclient_issued_session(
+        &self,
+        target_peer_id: &str,
+        session_id_str: &str,
+    ) -> Option<WebClientIssuedSession> {
+        let parsed_sid = session_id_str.trim().parse::<u64>().ok()?;
+        let entry = self
+            .webclient_issued_sessions
+            .get(&(target_peer_id.to_owned(), parsed_sid))?;
+        if entry.issued_mono.elapsed() <= WEBCLIENT_ISSUED_SESSION_TTL {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn has_active_relay_for_correlation(&self, correlation_id: Uuid) -> bool {
+        self.active_sessions
+            .iter()
+            .any(|entry| entry.value().session_correlation_id == Some(correlation_id))
+    }
+
+    #[must_use]
+    pub fn has_active_substantive_relay(
+        &self,
+        target_peer_id: &str,
+        source_peer_id: Option<&str>,
+        source_ip: Option<IpAddr>,
+    ) -> bool {
+        let norm_ip = source_ip.map(|ip| ip.to_canonical());
+        self.active_sessions.iter().any(|entry| {
+            let s = entry.value();
+            if s.target_peer_id != target_peer_id {
+                return false;
+            }
+            if let Some(src_peer) = source_peer_id
+                && let Some(active_src) = s.source_peer_id.as_deref()
+                && active_src != src_peer
+            {
+                return false;
+            }
+            if let Some(ip) = norm_ip
+                && s.source_remote_addr.ip().to_canonical() != ip
+            {
+                return false;
+            }
+            let total_bytes =
+                s.bytes_tx.load(Ordering::Acquire) + s.bytes_rx.load(Ordering::Acquire);
+            total_bytes > 1024
+        })
+    }
+
+    #[must_use]
     pub fn infer_recent_transport_mode(
         &self,
         target_peer_id: &str,
         source_ip: Option<&str>,
         source_peer_id: Option<&str>,
     ) -> Option<&'static str> {
+        self.infer_recent_transport_mode_with_webclient(
+            target_peer_id,
+            source_ip,
+            source_peer_id,
+            None,
+        )
+    }
+
+    #[must_use]
+    pub fn infer_recent_transport_mode_with_webclient(
+        &self,
+        target_peer_id: &str,
+        source_ip: Option<&str>,
+        source_peer_id: Option<&str>,
+        webclient_correlation_id: Option<Uuid>,
+    ) -> Option<&'static str> {
         let parsed_ip = source_ip
             .and_then(|s| s.trim().parse::<IpAddr>().ok())
             .map(|ip| ip.to_canonical());
         let norm_source_peer = source_peer_id.map(str::trim).filter(|s| !s.is_empty());
 
-        // Browser Web Client sessions always traverse server `/ws/relay` in v1.0 and must never
-        // inherit stale native P2P/WebRTC signaling hints from the same NAT IP.
+        // v1.1.1: Browser WebClient sessions can run over either `/ws/relay` OR direct WebRTC P2P!
+        // When `webclient_correlation_id` is server-verified via `lookup_webclient_issued_session`,
+        // classify deterministically: `"relay"` if an active `/ws/relay` leg exists for that
+        // correlation ID, otherwise `"webrtc"` (direct browser DataChannel P2P).
         if norm_source_peer == Some("cinderdesk-web") {
-            return Some("relay");
+            if let Some(corr_id) = webclient_correlation_id {
+                if self.has_active_relay_for_correlation(corr_id) {
+                    return Some("relay");
+                }
+                return Some("webrtc");
+            }
+            // Unverified/legacy `cinderdesk-web` report: only mark `"relay"` if an active
+            // WebClient `/ws/relay` session for this target is actually live right now.
+            let has_live_wc_relay = self.active_sessions.iter().any(|entry| {
+                let s = entry.value();
+                s.session_correlation_id.is_some()
+                    && s.target_peer_id == target_peer_id
+                    && parsed_ip.is_none_or(|ip| s.source_remote_addr.ip().to_canonical() == ip)
+            });
+            return if has_live_wc_relay {
+                Some("relay")
+            } else {
+                None
+            };
         }
 
         if let Some(src_peer) = norm_source_peer {
@@ -3700,6 +3876,9 @@ impl RuntimeHub {
         self.ticket_waiters.retain(|_, v| Arc::strong_count(v) > 1);
         self.recent_transport_hints
             .retain(|_, h| h.has_any_fresh(now));
+        self.webclient_issued_sessions.retain(|_, v| {
+            now.saturating_duration_since(v.issued_mono) <= WEBCLIENT_ISSUED_SESSION_TTL
+        });
     }
 
     /// Registers an active relay session and returns an RAII `SessionGuard` that
@@ -4606,14 +4785,15 @@ mod tests {
             None
         );
 
-        // Web Client sessions always use /ws/relay and must never inherit stale native hints.
+        // v1.1.1: Bare unverified `cinderdesk-web` reports without an active `/ws/relay`
+        // session or server-verified WebClient correlation_id must NOT be hardcoded to "relay".
         assert_eq!(
             hub.infer_recent_transport_mode(
                 "185669937",
                 Some("203.0.113.85"),
                 Some("cinderdesk-web")
             ),
-            Some("relay")
+            None
         );
         let wc_corr = Uuid::now_v7();
         let wc_ticket = RelayTicket {
@@ -5027,6 +5207,47 @@ mod tests {
         assert!(
             hub.ticket_waiters.is_empty(),
             "P1-05: ticket_waiters map must have zero leaked entries after abort + claim"
+        );
+    }
+
+    #[test]
+    fn v1_1_1_derive_webclient_session_id_matches_typescript_and_webrtc_inference() {
+        let u1 = Uuid::parse_str("01950000-0000-7000-8000-000000000099").unwrap();
+        let u2 = Uuid::parse_str("01a23732-b578-704b-8cb9-75678fb388f6").unwrap();
+        assert_eq!(derive_webclient_session_id(u1), 2_279_845_603_733_025);
+        assert_eq!(derive_webclient_session_id(u2), 2_927_852_270_792_115);
+
+        let hub = RuntimeHub::new();
+        hub.register_webclient_issued_session("185669937".to_owned(), "user-1".to_owned(), u2);
+        let found = hub
+            .lookup_webclient_issued_session("185669937", "2927852270792115")
+            .expect("must resolve issued WebClient session");
+        assert_eq!(found.actor_user_id, "user-1");
+        assert_eq!(found.correlation_id, u2);
+        // Wrong target peer must never match
+        assert!(
+            hub.lookup_webclient_issued_session("999999999", "2927852270792115")
+                .is_none()
+        );
+        // Verified WebClient session with no active `/ws/relay` leg infers `"webrtc"`
+        assert_eq!(
+            hub.infer_recent_transport_mode_with_webclient(
+                "185669937",
+                None,
+                Some("cinderdesk-web"),
+                Some(u2),
+            ),
+            Some("webrtc")
+        );
+        // Unverified `cinderdesk-web` with no correlation ID and no live relay returns `None`
+        assert_eq!(
+            hub.infer_recent_transport_mode_with_webclient(
+                "185669937",
+                None,
+                Some("cinderdesk-web"),
+                None,
+            ),
+            None
         );
     }
 }
