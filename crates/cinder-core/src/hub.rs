@@ -57,12 +57,26 @@ impl TransportHintKind {
         }
     }
 
-    const ALL: [Self; 4] = [
-        Self::LanDirect,
-        Self::WebRtc,
-        Self::UdpDirect,
-        Self::TcpDirect,
-    ];
+    const WAN: [Self; 3] = [Self::WebRtc, Self::UdpDirect, Self::TcpDirect];
+}
+
+/// Returns `true` when `ip` is a non-public local/LAN/mesh address (RFC1918, RFC3927
+/// link-local, loopback, RFC6598 CGNAT/VPN mesh, or IPv6 ULA/link-local).
+#[must_use]
+fn is_private_lan_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_rfc6598 = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            v4.is_private() || v4.is_link_local() || v4.is_loopback() || is_rfc6598
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            let is_ula = (first & 0xfe00) == 0xfc00;
+            let is_link_local = (first & 0xffc0) == 0xfe80;
+            v6.is_loopback() || is_ula || is_link_local
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -82,11 +96,25 @@ impl RecentTransportHint {
             .any(|t| now.saturating_duration_since(*t) <= TRANSPORT_HINT_TTL)
     }
 
-    /// Returns `Some(kind)` ONLY when exactly one distinct transport hint kind is fresh within
-    /// `TRANSPORT_HINT_TTL` (multiple concurrent kinds on the same `(target, ip)` return `None`).
-    fn unique_fresh_kind(&self, now: Instant) -> Option<TransportHintKind> {
+    fn has_fresh_lan(&self, now: Instant) -> bool {
+        self.seen_at[TransportHintKind::LanDirect.index()]
+            .is_some_and(|t| now.saturating_duration_since(t) <= TRANSPORT_HINT_TTL)
+    }
+
+    fn has_any_fresh_wan(&self, now: Instant) -> bool {
+        TransportHintKind::WAN.iter().any(|kind| {
+            self.seen_at[kind.index()]
+                .is_some_and(|t| now.saturating_duration_since(t) <= TRANSPORT_HINT_TTL)
+        })
+    }
+
+    /// Returns `Some(kind)` ONLY when exactly one distinct WAN transport hint kind
+    /// (`WebRtc`, `UdpDirect`, `TcpDirect`) is fresh within `TRANSPORT_HINT_TTL`.
+    /// Concurrent `LanDirect` (`FetchLocalAddr`/`LocalAddr`) racing from same-NAT peers
+    /// is tracked separately so it never cancels out a unique WAN punch hint.
+    fn unique_fresh_wan_kind(&self, now: Instant) -> Option<TransportHintKind> {
         let mut found: Option<TransportHintKind> = None;
-        for kind in TransportHintKind::ALL {
+        for kind in TransportHintKind::WAN {
             if let Some(ts) = self.seen_at[kind.index()]
                 && now.saturating_duration_since(ts) <= TRANSPORT_HINT_TTL
             {
@@ -3846,10 +3874,47 @@ impl RuntimeHub {
             }
         }
 
-        self.recent_transport_hints
-            .get(&(target_peer_id.to_owned(), Some(ip)))
-            .and_then(|hint| hint.unique_fresh_kind(now))
-            .map(TransportHintKind::as_str)
+        if is_private_lan_ip(ip) {
+            if let Some(exact) = self
+                .recent_transport_hints
+                .get(&(target_peer_id.to_owned(), Some(ip)))
+            {
+                if exact.has_fresh_lan(now) {
+                    return Some(TransportHintKind::LanDirect.as_str());
+                }
+                if exact.has_any_fresh_wan(now) {
+                    return exact
+                        .unique_fresh_wan_kind(now)
+                        .map(TransportHintKind::as_str);
+                }
+            }
+            // Same-LAN peers behind a shared public NAT report their peer's private LAN IP
+            // (e.g. `192.168.1.x`) in `/api/audit/conn`, whereas `cinder-signal` recorded
+            // `LocalAddr` (`LanDirect`) keyed by the shared public NAT IP. Match that fresh
+            // target-scoped LAN observation without guessing when no `LocalAddr` occurred.
+            let has_target_lan_hint = self
+                .recent_transport_hints
+                .iter()
+                .any(|entry| entry.key().0 == target_peer_id && entry.value().has_fresh_lan(now));
+            return if has_target_lan_hint {
+                Some(TransportHintKind::LanDirect.as_str())
+            } else {
+                None
+            };
+        }
+
+        let exact = self
+            .recent_transport_hints
+            .get(&(target_peer_id.to_owned(), Some(ip)))?;
+        if exact.has_any_fresh_wan(now) {
+            exact
+                .unique_fresh_wan_kind(now)
+                .map(TransportHintKind::as_str)
+        } else if exact.has_fresh_lan(now) {
+            Some(TransportHintKind::LanDirect.as_str())
+        } else {
+            None
+        }
     }
 
     pub fn prune_expired(&self) {
@@ -5248,6 +5313,68 @@ mod tests {
                 None,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn same_nat_lan_and_webrtc_hints_do_not_conflict_and_match_private_lan_ip() {
+        let hub = RuntimeHub::new();
+        let nat_pub_ip = IpAddr::V4(Ipv4Addr::new(123, 130, 148, 54));
+
+        // 1. Private LAN IP with NO prior LocalAddr/LanDirect signaling -> strict None (no guessing)
+        assert_eq!(
+            hub.infer_recent_transport_mode("436979553", Some("192.168.1.113"), None),
+            None
+        );
+
+        // 2. RustDesk 1.5.x on same LAN/NAT concurrently sends PunchHole(WebRTC) + FetchLocalAddr(LanDirect)
+        //    under the shared public NAT IP. They MUST NOT cancel each other out.
+        hub.record_transport_hint("436979553", Some(nat_pub_ip), TransportHintKind::WebRtc);
+        hub.record_transport_hint("436979553", Some(nat_pub_ip), TransportHintKind::LanDirect);
+
+        // 2a. Host accepts direct LAN socket and reports peer's private LAN IP -> observed_lan
+        assert_eq!(
+            hub.infer_recent_transport_mode("436979553", Some("192.168.1.113"), None),
+            Some("observed_lan")
+        );
+        assert_eq!(
+            hub.infer_recent_transport_mode("436979553", Some("100.64.0.5"), None),
+            Some("observed_lan")
+        );
+        assert_eq!(
+            hub.infer_recent_transport_mode("436979553", Some("fd12::1"), None),
+            Some("observed_lan")
+        );
+        // Unrelated target must not inherit 436979553's LAN hint
+        assert_eq!(
+            hub.infer_recent_transport_mode("999888777", Some("192.168.1.113"), None),
+            None
+        );
+
+        // 2b. Host accepts hairpin NAT / WebRTC socket and reports public NAT IP -> observed_webrtc
+        assert_eq!(
+            hub.infer_recent_transport_mode("436979553", Some("123.130.148.54"), None),
+            Some("observed_webrtc")
+        );
+
+        // 3. Conflicting WAN hints (WebRtc + UdpDirect) on the same public IP still conservatively yield None
+        hub.record_transport_hint("436979553", Some(nat_pub_ip), TransportHintKind::UdpDirect);
+        assert_eq!(
+            hub.infer_recent_transport_mode("436979553", Some("123.130.148.54"), None),
+            None
+        );
+        // LAN hint on private IP remains unaffected by WAN conflict
+        assert_eq!(
+            hub.infer_recent_transport_mode("436979553", Some("192.168.1.113"), None),
+            Some("observed_lan")
+        );
+
+        // 4. Intranet-hosted server: WebRtc recorded directly on a private IP without LanDirect -> observed_webrtc
+        let intranet_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5));
+        hub.record_transport_hint("555666777", Some(intranet_ip), TransportHintKind::WebRtc);
+        assert_eq!(
+            hub.infer_recent_transport_mode("555666777", Some("10.0.1.5"), None),
+            Some("observed_webrtc")
         );
     }
 }
