@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🔥 CinderDesk
+<img src="../assets/brand/logo-256.png" alt="CinderDesk Logo" width="96" height="96" />
+
+# CinderDesk
 
 **純 Rust 單一二進位檔 RustDesk 伺服器（`hbbs` + `hbbr`）、企業級控制平面，以及內建免外掛瀏覽器遠端桌面控制台。**
 

@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🔥 CinderDesk
+<img src="../assets/brand/logo-256.png" alt="CinderDesk Logo" width="96" height="96" />
+
+# CinderDesk
 
 **Сервер RustDesk (`hbbs` + `hbbr`) на чистом Rust в одном исполняемом файле, корпоративная панель управления и встроенный браузерный клиент удалённого рабочего стола без плагинов.**
 

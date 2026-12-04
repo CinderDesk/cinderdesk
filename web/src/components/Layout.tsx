@@ -4,7 +4,6 @@ import {
   BookUser,
   Command,
   FileSearch,
-  Flame,
   KeyRound,
   Layers,
   LogOut,
@@ -121,9 +120,12 @@ export function Layout({
       {/* Desktop Sidebar */}
       <aside className="cinder-surface hidden w-60 shrink-0 flex-col border-y-0 border-l-0 md:flex">
         <div className="cinder-border flex h-14 items-center gap-2.5 border-b px-5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/15 text-amber-500">
-            <Flame className="h-5 w-5" />
-          </div>
+          <img
+            src="/logo-128.png"
+            alt=""
+            aria-hidden="true"
+            className="h-8 w-8 shrink-0"
+          />
           <div className="leading-tight">
             <div className="text-sm font-semibold tracking-tight">
               CinderDesk
@@ -196,7 +198,12 @@ export function Layout({
               )}
             </button>
             <span className="flex items-center gap-1.5 text-sm font-semibold md:hidden">
-              <Flame className="h-4 w-4 text-amber-500" />
+              <img
+                src="/logo-128.png"
+                alt=""
+                aria-hidden="true"
+                className="h-5 w-5 shrink-0"
+              />
               CinderDesk
             </span>
             <button

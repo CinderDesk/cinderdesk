@@ -1,7 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
   ArrowLeft,
-  Flame,
   KeyRound,
   Lock,
   LogIn,
@@ -252,9 +251,12 @@ export function LoginView({
 
       <div className="cinder-surface w-full max-w-sm rounded-2xl p-6 shadow-xl">
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
-            <Flame className="h-6 w-6" />
-          </div>
+          <img
+            src="/logo-128.png"
+            alt=""
+            aria-hidden="true"
+            className="h-10 w-10 shrink-0"
+          />
           <div>
             <h1 className="text-lg font-semibold tracking-tight">CinderDesk</h1>
             <p className="cinder-muted text-xs">{t("login.subtitle")}</p>

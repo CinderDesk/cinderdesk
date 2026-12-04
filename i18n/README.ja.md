@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🔥 CinderDesk
+<img src="../assets/brand/logo-256.png" alt="CinderDesk Logo" width="96" height="96" />
+
+# CinderDesk
 
 **純 Rust 製・単一バイナリの RustDesk サーバー（`hbbs` + `hbbr`）、エンタープライズ向けコントロールプレーン、およびプラグイン不要の埋め込みブラウザリモートデスクトップコンソール。**
 
