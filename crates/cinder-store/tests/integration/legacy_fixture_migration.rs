@@ -21,11 +21,12 @@ const LEGACY_USER_ID: &str = "01900000-0000-7000-8000-000000000002";
 const LEGACY_GROUP_ID: &str = "01900000-0000-7000-8000-000000000010";
 const LEGACY_AB_ID: &str = "01900000-0000-7000-8000-000000000020";
 
-const SQLITE_V1_SCHEMA: &str = include_str!("../../../migrations/sqlite/0001_initial_schema.sql");
-const SQLITE_V1_FIXTURE: &str = include_str!("fixtures/sqlite_legacy_v1_fixture.sql");
+const SQLITE_V1_SCHEMA: &str =
+    include_str!("../../../../migrations/sqlite/0001_initial_schema.sql");
+const SQLITE_V1_FIXTURE: &str = include_str!("../fixtures/sqlite_legacy_v1_fixture.sql");
 
-const PG_V1_SCHEMA: &str = include_str!("../../../migrations/postgres/0001_initial_schema.sql");
-const PG_V1_FIXTURE: &str = include_str!("fixtures/postgres_legacy_v1_fixture.sql");
+const PG_V1_SCHEMA: &str = include_str!("../../../../migrations/postgres/0001_initial_schema.sql");
+const PG_V1_FIXTURE: &str = include_str!("../fixtures/postgres_legacy_v1_fixture.sql");
 
 async fn assert_upgraded_fixture_contracts(store: &Store, start_ver: i64, migrated_ver: i64) {
     // 1. Verify migrated users & role integrity
@@ -326,14 +327,15 @@ async fn sqlite_0005_migration_all_retention_and_oidc_duplicate_state_scenarios(
                 1,
                 Cow::Borrowed("initial_schema"),
                 MigrationType::Simple,
-                include_str!("../../../migrations/sqlite/0001_initial_schema.sql").into_sql_str(),
+                include_str!("../../../../migrations/sqlite/0001_initial_schema.sql")
+                    .into_sql_str(),
                 false,
             ),
             Migration::new(
                 2,
                 Cow::Borrowed("m1_audit_hardening"),
                 MigrationType::Simple,
-                include_str!("../../../migrations/sqlite/0002_m1_audit_hardening.sql")
+                include_str!("../../../../migrations/sqlite/0002_m1_audit_hardening.sql")
                     .into_sql_str(),
                 false,
             ),
@@ -341,7 +343,7 @@ async fn sqlite_0005_migration_all_retention_and_oidc_duplicate_state_scenarios(
                 3,
                 Cow::Borrowed("m2_audit_hardening"),
                 MigrationType::Simple,
-                include_str!("../../../migrations/sqlite/0003_m2_audit_hardening.sql")
+                include_str!("../../../../migrations/sqlite/0003_m2_audit_hardening.sql")
                     .into_sql_str(),
                 false,
             ),
@@ -349,7 +351,7 @@ async fn sqlite_0005_migration_all_retention_and_oidc_duplicate_state_scenarios(
                 4,
                 Cow::Borrowed("m3_binding_version"),
                 MigrationType::Simple,
-                include_str!("../../../migrations/sqlite/0004_m3_binding_version.sql")
+                include_str!("../../../../migrations/sqlite/0004_m3_binding_version.sql")
                     .into_sql_str(),
                 false,
             ),

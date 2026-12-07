@@ -1166,7 +1166,7 @@ async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
                 std::borrow::Cow::Borrowed("initial_schema"),
                 sqlx::migrate::MigrationType::Simple,
                 sqlx::SqlSafeStr::into_sql_str(include_str!(
-                    "../../../migrations/sqlite/0001_initial_schema.sql"
+                    "../../../../migrations/sqlite/0001_initial_schema.sql"
                 )),
                 false,
             ),
@@ -1175,7 +1175,7 @@ async fn m2_audit_f02_f03_f07_f13_and_m2_02_store_regressions() {
                 std::borrow::Cow::Borrowed("m1_audit_hardening"),
                 sqlx::migrate::MigrationType::Simple,
                 sqlx::SqlSafeStr::into_sql_str(include_str!(
-                    "../../../migrations/sqlite/0002_m1_audit_hardening.sql"
+                    "../../../../migrations/sqlite/0002_m1_audit_hardening.sql"
                 )),
                 false,
             ),

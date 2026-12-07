@@ -2393,7 +2393,7 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
                     std::borrow::Cow::Borrowed("initial_schema"),
                     sqlx::migrate::MigrationType::Simple,
                     sqlx::SqlSafeStr::into_sql_str(include_str!(
-                        "../../../migrations/sqlite/0001_initial_schema.sql"
+                        "../../../../migrations/sqlite/0001_initial_schema.sql"
                     )),
                     false,
                 ),
@@ -2402,7 +2402,7 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
                     std::borrow::Cow::Borrowed("m1_audit_hardening"),
                     sqlx::migrate::MigrationType::Simple,
                     sqlx::SqlSafeStr::into_sql_str(include_str!(
-                        "../../../migrations/sqlite/0002_m1_audit_hardening.sql"
+                        "../../../../migrations/sqlite/0002_m1_audit_hardening.sql"
                     )),
                     false,
                 ),
@@ -2470,7 +2470,7 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
                     std::borrow::Cow::Borrowed("initial_schema"),
                     sqlx::migrate::MigrationType::Simple,
                     sqlx::SqlSafeStr::into_sql_str(include_str!(
-                        "../../../migrations/sqlite/0001_initial_schema.sql"
+                        "../../../../migrations/sqlite/0001_initial_schema.sql"
                     )),
                     false,
                 ),
@@ -2479,7 +2479,7 @@ async fn sqlite_migration_0003_preserves_legacy_mac_and_scrubs_secrets() {
                     std::borrow::Cow::Borrowed("m1_audit_hardening"),
                     sqlx::migrate::MigrationType::Simple,
                     sqlx::SqlSafeStr::into_sql_str(include_str!(
-                        "../../../migrations/sqlite/0002_m1_audit_hardening.sql"
+                        "../../../../migrations/sqlite/0002_m1_audit_hardening.sql"
                     )),
                     false,
                 ),
