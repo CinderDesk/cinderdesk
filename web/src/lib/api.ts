@@ -100,8 +100,15 @@ export type DefaultDeviceStatus = "approved" | "pending";
 
 export type StunMode = "builtin" | "disabled" | "custom";
 
+export interface AdminSessionPolicy {
+  idle_timeout_minutes: number;
+  max_session_hours: number;
+  persistent_cookie: boolean;
+}
+
 export interface AdminSettingsResponse {
   "auth.password_policy": PasswordPolicy;
+  "auth.session_policy"?: AdminSessionPolicy;
   "admission.policy_mode": AdmissionPolicyMode;
   "admission.default_device_status": DefaultDeviceStatus;
   "audit.retention_days": number | null;
@@ -237,9 +244,14 @@ export interface OverviewResponse {
   };
   online_devices: number;
   active_sessions: number;
+  active_relay_bytes_tx?: number;
+  active_relay_bytes_rx?: number;
   users_total: number | null;
   boot_id: string;
   snapshot_seq: number;
+  server_version?: string;
+  uptime_secs?: number;
+  storage_engine?: string | null;
 }
 
 export interface SetupInfoResponse {

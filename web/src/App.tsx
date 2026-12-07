@@ -9,6 +9,7 @@ import { FleetView } from "./views/FleetView";
 import DeviceDetailView from "./views/DeviceDetailView";
 import { LoginView } from "./views/LoginView";
 
+const OverviewView = lazy(() => import("./views/OverviewView"));
 const AddressBookView = lazy(() => import("./views/AddressBookView"));
 const GroupsView = lazy(() => import("./views/GroupsView"));
 const UsersView = lazy(() => import("./views/UsersView"));
@@ -68,7 +69,7 @@ export function App() {
   }
 
   if (!accessToken || path === "/login") {
-    return <LoginView onAuthenticated={() => navigate("/devices")} />;
+    return <LoginView onAuthenticated={() => navigate("/overview")} />;
   }
 
   const webClientMatch = /^\/webclient\/([^/]+)$/.exec(path);
@@ -99,6 +100,15 @@ export function App() {
               navigate(`/webclient/${encodeURIComponent(pid)}`)
             }
           />
+        ) : path === "/devices" ? (
+          <FleetView
+            onSelectDevice={(peerId) =>
+              navigate(`/devices/${encodeURIComponent(peerId)}`)
+            }
+            onConnectBrowser={(peerId) =>
+              navigate(`/webclient/${encodeURIComponent(peerId)}`)
+            }
+          />
         ) : path === "/address-book" ? (
           <AddressBookView />
         ) : path === "/groups" ? (
@@ -116,7 +126,8 @@ export function App() {
         ) : path === "/setup" ? (
           <SetupGuideView />
         ) : (
-          <FleetView
+          <OverviewView
+            navigate={navigate}
             onSelectDevice={(peerId) =>
               navigate(`/devices/${encodeURIComponent(peerId)}`)
             }

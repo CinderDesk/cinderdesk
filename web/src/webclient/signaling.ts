@@ -21,6 +21,15 @@ import {
   decodeRendezvousMessage,
   encodeRendezvousMessage,
 } from "./proto";
+import {
+  type IceCandidateSummary,
+  createEmptyIceSummary,
+  decodeWebRtcEndpoint,
+  extractSdpCandidates,
+  formatIceSummaryCompact,
+  iceCandidatePriorityRank,
+  recordIceCandidateInSummary,
+} from "./webrtcTransport";
 
 export interface BinaryWebSocketLike {
   binaryType: string;
@@ -71,13 +80,45 @@ export interface SignalingParams {
   targetPeerId: string;
   targetPublicKey: string;
   timeoutMs?: number;
+  /** Override total/connect WebRTC P2P timeout in ms (primarily for tests). */
   webrtcTimeoutMs?: number;
+  /** Max time to wait for remote host's `PunchHoleResponse` SDP answer before relay fallback. */
+  webrtcAnswerTimeoutMs?: number;
+  /** Max time after SDP answer arrives for ICE + DTLS + DataChannel open before relay fallback. */
+  webrtcConnectTimeoutMs?: number;
+  /** Configured browser ICE servers count (for actionable fallback diagnostics). */
+  iceServerCount?: number;
   tryWebRtc?: boolean;
   createWebSocket?: WebSocketFactory;
   generateUuid?: () => string;
 }
 
-const DEFAULT_WEBRTC_TIMEOUT_MS = 4500;
+export const DEFAULT_WEBRTC_ANSWER_TIMEOUT_MS = 4_000;
+export const DEFAULT_WEBRTC_CONNECT_TIMEOUT_MS = 8_000;
+
+export function buildWebRtcDiagnosticReason(opts: {
+  baseReason: string;
+  answerReceived: boolean;
+  localIce: IceCandidateSummary;
+  remoteIce: IceCandidateSummary;
+  iceServerCount?: number;
+}): string {
+  const { baseReason, answerReceived, localIce, remoteIce, iceServerCount } = opts;
+  if (!answerReceived) {
+    return baseReason;
+  }
+  const localStats = formatIceSummaryCompact(localIce);
+  const remoteStats = formatIceSummaryCompact(remoteIce);
+  const detail = `local: ${localStats}; remote: ${remoteStats}`;
+
+  if (localIce.srflx === 0 && localIce.relay === 0 && (iceServerCount ?? 1) > 0) {
+    return `${baseReason} — no local STUN/srflx candidate (check STUN reachability or UDP firewall) [${detail}]`;
+  }
+  if (remoteIce.srflx === 0 && remoteIce.relay === 0) {
+    return `${baseReason} — remote host provided no public STUN/srflx candidate (configure STUN on host) [${detail}]`;
+  }
+  return `${baseReason} — likely symmetric NAT or UDP blocked [${detail}]`;
+}
 
 function defaultWebSocketFactory(url: string): BinaryWebSocketLike {
   return new WebSocket(url) as unknown as BinaryWebSocketLike;
@@ -142,11 +183,14 @@ export async function performWebClientSignalingWithWebRtc(
   const serverPk = decodeBase64(params.serverPublicKey);
   const expectedTargetPk = decodeBase64(params.targetPublicKey);
   const relayUuid = (params.generateUuid ?? defaultGenerateUuid)();
-  const timeoutMs = params.timeoutMs ?? 15_000;
-  const webrtcTimeoutMs = params.webrtcTimeoutMs ?? DEFAULT_WEBRTC_TIMEOUT_MS;
+  const attemptWebRtc = Boolean(params.tryWebRtc && webrtcBridge);
+  const timeoutMs = params.timeoutMs ?? (attemptWebRtc ? 20_000 : 15_000);
+  const answerTimeoutMs =
+    params.webrtcAnswerTimeoutMs ?? params.webrtcTimeoutMs ?? DEFAULT_WEBRTC_ANSWER_TIMEOUT_MS;
+  const connectTimeoutMs =
+    params.webrtcConnectTimeoutMs ?? params.webrtcTimeoutMs ?? DEFAULT_WEBRTC_CONNECT_TIMEOUT_MS;
   const createWs = params.createWebSocket ?? defaultWebSocketFactory;
   const url = buildWsUrl(params.wsBaseUrl, params.wsSignalPath, params.wsSignalTicket);
-  const attemptWebRtc = Boolean(params.tryWebRtc && webrtcBridge);
 
   return new Promise<CombinedSignalingResult>((resolve, reject) => {
     if (signal?.aborted) {
@@ -162,19 +206,39 @@ export async function performWebClientSignalingWithWebRtc(
     let settled = false;
     let relayRequested = false;
     let webrtcActive = false;
+    let answerReceived = false;
     let fallbackReason: string | undefined;
     let unsubscribeLocalIce: (() => void) | null = null;
+    let answerTimer: ReturnType<typeof setTimeout> | null = null;
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
     let localIceSent = 0;
+    const pendingLocalIce: Array<{ candidate: string; sessionKey: string }> = [];
+    const seenLocalIce = new Set<string>();
+    const localIceSummary = createEmptyIceSummary();
+    const remoteIceSummary = createEmptyIceSummary();
+
+    const clearWebRtcTimers = () => {
+      if (answerTimer !== null) {
+        clearTimeout(answerTimer);
+        answerTimer = null;
+      }
+      if (connectTimer !== null) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+    };
 
     const cleanup = (keepWebRtc: boolean) => {
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
       }
+      clearWebRtcTimers();
       if (unsubscribeLocalIce) {
         unsubscribeLocalIce();
         unsubscribeLocalIce = null;
       }
+      pendingLocalIce.length = 0;
       if (!keepWebRtc && webrtcActive) {
         webrtcActive = false;
         webrtcBridge?.closeWebRtc();
@@ -216,9 +280,37 @@ export async function performWebClientSignalingWithWebRtc(
       }
     };
 
+    const sendLocalIceNow = (candidate: string, sessionKey: string) => {
+      if (settled || !webrtcActive || relayRequested || localIceSent >= 64) return;
+      localIceSent += 1;
+      sendEncrypted({
+        type: "ice_candidate",
+        value: {
+          id: params.targetPeerId,
+          sessionKey,
+          candidate,
+        },
+      });
+    };
+
+    const flushBufferedLocalIce = () => {
+      if (pendingLocalIce.length === 0) return;
+      // Flush public STUN (`srflx`) and real LAN (`host`) candidates ahead of mDNS `.local`
+      // candidates so the remote RustDesk 1.5.x host starts viable ICE pairs immediately.
+      pendingLocalIce.sort(
+        (a, b) => iceCandidatePriorityRank(a.candidate) - iceCandidatePriorityRank(b.candidate),
+      );
+      const queued = pendingLocalIce.splice(0, pendingLocalIce.length);
+      for (const item of queued) {
+        sendLocalIceNow(item.candidate, item.sessionKey);
+      }
+    };
+
     const sendRelayFallback = (reason?: string) => {
       if (settled || relayRequested || !cipher) return;
       relayRequested = true;
+      clearWebRtcTimers();
+      pendingLocalIce.length = 0;
       if (reason && !fallbackReason) {
         fallbackReason = reason;
       }
@@ -254,6 +346,7 @@ export async function performWebClientSignalingWithWebRtc(
         return;
       }
       webrtcActive = true;
+      answerReceived = false;
       webrtcBridge.onPhaseChange?.(
         "connecting_webrtc",
         "Negotiating direct WebRTC P2P connection...",
@@ -261,17 +354,20 @@ export async function performWebClientSignalingWithWebRtc(
 
       let offerEndpoint = "";
       try {
+        // Subscribe BEFORE `createOffer()` so zero early candidates are missed, but BUFFER them
+        // until `PunchHoleResponse` arrives — otherwise `cinder-signal` (before `PunchHoleRequest`
+        // creates the WS intent) and the remote host (before it spawns its WebRTC PeerConnection)
+        // silently drop the earliest `host` and `srflx` candidates.
         unsubscribeLocalIce = webrtcBridge.onLocalIceCandidate((candidate, sessionKey) => {
-          if (settled || !webrtcActive || relayRequested || localIceSent >= 64) return;
-          localIceSent += 1;
-          sendEncrypted({
-            type: "ice_candidate",
-            value: {
-              id: params.targetPeerId,
-              sessionKey,
-              candidate,
-            },
-          });
+          if (settled || !webrtcActive || relayRequested) return;
+          if (!candidate || seenLocalIce.has(candidate)) return;
+          seenLocalIce.add(candidate);
+          recordIceCandidateInSummary(localIceSummary, candidate);
+          if (answerReceived) {
+            sendLocalIceNow(candidate, sessionKey);
+          } else if (pendingLocalIce.length < 64) {
+            pendingLocalIce.push({ candidate, sessionKey });
+          }
         });
 
         const offer = await webrtcBridge.createOffer();
@@ -295,8 +391,19 @@ export async function performWebClientSignalingWithWebRtc(
         },
       });
 
+      // Stage 1: Wait for remote host's `PunchHoleResponse` (SDP answer).
+      answerTimer = setTimeout(() => {
+        if (!settled && webrtcActive && !relayRequested && !answerReceived) {
+          sendRelayFallback("Timed out waiting for remote host WebRTC answer");
+        }
+      }, answerTimeoutMs);
+
       try {
-        const remoteDtlsFingerprint = await webrtcBridge.waitForOpenOrFail(webrtcTimeoutMs);
+        // Use the sum of both stage budgets as the bridge's outer safety ceiling;
+        // `answerTimer` (Stage 1) and `connectTimer` (Stage 2) enforce exact phase deadlines.
+        const remoteDtlsFingerprint = await webrtcBridge.waitForOpenOrFail(
+          answerTimeoutMs + connectTimeoutMs,
+        );
         if (settled || relayRequested) return;
         succeed({
           mode: "webrtc",
@@ -306,7 +413,16 @@ export async function performWebClientSignalingWithWebRtc(
         });
       } catch (err) {
         if (!settled && !relayRequested) {
-          sendRelayFallback(err instanceof Error ? err.message : "WebRTC P2P timed out");
+          const baseReason = err instanceof Error ? err.message : "WebRTC P2P timed out";
+          sendRelayFallback(
+            buildWebRtcDiagnosticReason({
+              baseReason,
+              answerReceived,
+              localIce: localIceSummary,
+              remoteIce: remoteIceSummary,
+              iceServerCount: params.iceServerCount,
+            }),
+          );
         }
       }
     };
@@ -407,16 +523,59 @@ export async function performWebClientSignalingWithWebRtc(
             }
           }
           if (phr.webrtcSdpAnswer.startsWith("webrtc://")) {
+            if (answerReceived) {
+              return;
+            }
+            answerReceived = true;
+            if (answerTimer !== null) {
+              clearTimeout(answerTimer);
+              answerTimer = null;
+            }
+            try {
+              const decodedAnswer = decodeWebRtcEndpoint(phr.webrtcSdpAnswer);
+              for (const candLine of extractSdpCandidates(decodedAnswer.sdp)) {
+                recordIceCandidateInSummary(remoteIceSummary, candLine);
+              }
+            } catch {
+              // Main thread `applyAnswer` will validate and emit `webrtc_failed` if malformed
+            }
+            webrtcBridge?.onPhaseChange?.(
+              "connecting_webrtc",
+              "WebRTC answer received; establishing direct P2P path...",
+            );
             webrtcBridge?.applyAnswer(phr.webrtcSdpAnswer);
+            // Flush buffered local ICE candidates now that both `cinder-signal` intent and the
+            // remote host's WebRTC PeerConnection are guaranteed active.
+            flushBufferedLocalIce();
+            // Stage 2: Dedicated ICE + DTLS + DataChannel connect window.
+            connectTimer = setTimeout(() => {
+              if (!settled && webrtcActive && !relayRequested) {
+                sendRelayFallback(
+                  buildWebRtcDiagnosticReason({
+                    baseReason: "WebRTC ICE/DTLS timed out",
+                    answerReceived: true,
+                    localIce: localIceSummary,
+                    remoteIce: remoteIceSummary,
+                    iceServerCount: params.iceServerCount,
+                  }),
+                );
+              }
+            }, connectTimeoutMs);
             return;
           }
           // Host did not return a WebRTC answer (e.g. RustDesk 1.4.x or WebRTC refused) -> seamless relay fallback!
-          sendRelayFallback(phr.otherFailure || "Remote host did not offer WebRTC answer");
+          sendRelayFallback(
+            phr.otherFailure ||
+              "Remote host did not return a WebRTC answer (RustDesk 1.4.x or WebRTC disabled)",
+          );
           return;
         }
 
         if (msg.type === "ice_candidate" && webrtcActive && !relayRequested) {
-          if (msg.value.candidate) {
+          if (msg.value.candidate !== undefined) {
+            if (msg.value.candidate) {
+              recordIceCandidateInSummary(remoteIceSummary, msg.value.candidate);
+            }
             webrtcBridge?.addRemoteIce(msg.value.candidate);
           }
           return;

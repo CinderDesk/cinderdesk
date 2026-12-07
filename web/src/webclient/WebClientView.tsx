@@ -239,6 +239,7 @@ export default function WebClientView({
   const [telemetry, setTelemetry] = useState<SessionTelemetry | null>(null);
   const [activeTransport, setActiveTransport] = useState<TransportKind | null>(null);
   const [iceCandidateType, setIceCandidateType] = useState<IceCandidateKind | null>(null);
+  const [transportFallbackReason, setTransportFallbackReason] = useState<string | null>(null);
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [supportedCodecs, setSupportedCodecs] = useState<VideoCodecKind[]>([]);
   const [viewOnly, setViewOnly] = useState(false);
@@ -653,6 +654,7 @@ export default function WebClientView({
       setTelemetry(null);
       setActiveTransport(null);
       setIceCandidateType(null);
+      setTransportFallbackReason(null);
       setHasSavedPassword(false);
       setSupportedCodecs([]);
       setPermissions({ keyboard: true, clipboard: true, blockInput: true, privacyMode: true });
@@ -755,6 +757,9 @@ export default function WebClientView({
           case "transport":
             setActiveTransport(msg.transport);
             setIceCandidateType(msg.iceCandidateType);
+            setTransportFallbackReason(
+              msg.transport === "relay" ? (msg.fallbackReason ?? null) : null,
+            );
             break;
           case "webrtc_create_offer": {
             closeActiveWebRtc();
@@ -1809,6 +1814,19 @@ export default function WebClientView({
                           : iceCandidateType === "relay"
                             ? t("wc.iceRelay")
                             : "—"}
+                  </dd>
+                </div>
+              )}
+              {(telemetry?.transport ?? activeTransport) === "relay" && transportFallbackReason && (
+                <div className="space-y-0.5 rounded-lg border border-amber-500/20 bg-amber-500/5 px-2 py-1.5">
+                  <dt className="font-sans text-[10px] font-medium text-amber-300">
+                    {t("wc.metricFallbackReason")}
+                  </dt>
+                  <dd
+                    data-testid="webclient-fallback-reason"
+                    className="break-words font-sans text-[10px] leading-snug text-neutral-300"
+                  >
+                    {transportFallbackReason}
                   </dd>
                 </div>
               )}

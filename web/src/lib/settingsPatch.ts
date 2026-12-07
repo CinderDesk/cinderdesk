@@ -1,15 +1,23 @@
 import type {
+  AdminSessionPolicy,
   AdmissionPolicyMode,
   DefaultDeviceStatus,
   StunMode,
 } from "./api";
 import type { PasswordPolicy } from "./passwordPolicy";
 
+export const DEFAULT_ADMIN_SESSION_POLICY: AdminSessionPolicy = {
+  idle_timeout_minutes: 480,
+  max_session_hours: 24,
+  persistent_cookie: false,
+};
+
 export type SettingKey =
   | "admission.policy_mode"
   | "admission.default_device_status"
   | "audit.retention_days"
   | "auth.password_policy"
+  | "auth.session_policy"
   | "stun.mode"
   | "stun.ice_servers";
 
@@ -18,6 +26,7 @@ export interface SettingsDraft {
   "admission.default_device_status": DefaultDeviceStatus;
   "audit.retention_days": number;
   "auth.password_policy": PasswordPolicy;
+  "auth.session_policy": AdminSessionPolicy;
   "stun.mode": StunMode;
   "stun.ice_servers": string[];
 }
@@ -46,6 +55,9 @@ export function buildDirtySettingsPatch(
   if (dirtyKeys.has("auth.password_policy")) {
     patch["auth.password_policy"] = draft["auth.password_policy"];
   }
+  if (dirtyKeys.has("auth.session_policy")) {
+    patch["auth.session_policy"] = { ...draft["auth.session_policy"] };
+  }
   if (dirtyKeys.has("stun.mode")) {
     patch["stun.mode"] = draft["stun.mode"];
   }
@@ -65,6 +77,8 @@ export function mergeServerSettingsIntoDraft(
 ): SettingsDraft {
   const serverStunMode = server["stun.mode"] ?? "builtin";
   const serverStunServers = server["stun.ice_servers"] ?? [];
+  const serverSessionPolicy =
+    server["auth.session_policy"] ?? DEFAULT_ADMIN_SESSION_POLICY;
   if (!current || dirtyKeys.size === 0) {
     return {
       "admission.policy_mode": server["admission.policy_mode"],
@@ -72,6 +86,7 @@ export function mergeServerSettingsIntoDraft(
         server["admission.default_device_status"],
       "audit.retention_days": server["audit.retention_days"],
       "auth.password_policy": { ...server["auth.password_policy"] },
+      "auth.session_policy": { ...serverSessionPolicy },
       "stun.mode": serverStunMode,
       "stun.ice_servers": [...serverStunServers],
     };
@@ -91,6 +106,9 @@ export function mergeServerSettingsIntoDraft(
     "auth.password_policy": dirtyKeys.has("auth.password_policy")
       ? current["auth.password_policy"]
       : { ...server["auth.password_policy"] },
+    "auth.session_policy": dirtyKeys.has("auth.session_policy")
+      ? { ...current["auth.session_policy"] }
+      : { ...serverSessionPolicy },
     "stun.mode": dirtyKeys.has("stun.mode")
       ? current["stun.mode"]
       : serverStunMode,
@@ -114,6 +132,15 @@ function settingValuesEqual<K extends SettingKey>(
       pa.min_char_classes === pb.min_char_classes &&
       pa.forbid_username === pb.forbid_username &&
       pa.reject_common_passwords === pb.reject_common_passwords
+    );
+  }
+  if (key === "auth.session_policy") {
+    const sa = a as AdminSessionPolicy;
+    const sb = b as AdminSessionPolicy;
+    return (
+      sa.idle_timeout_minutes === sb.idle_timeout_minutes &&
+      sa.max_session_hours === sb.max_session_hours &&
+      sa.persistent_cookie === sb.persistent_cookie
     );
   }
   if (key === "stun.ice_servers") {

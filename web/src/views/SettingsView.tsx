@@ -12,6 +12,7 @@ import {
 import OidcProvidersPanel from "../components/OidcProvidersPanel";
 import { useI18n } from "../i18n";
 import {
+  type AdminSessionPolicy,
   type AdmissionPolicyMode,
   ApiError,
   type DefaultDeviceStatus,
@@ -19,6 +20,7 @@ import {
   adminApi,
 } from "../lib/api";
 import {
+  DEFAULT_ADMIN_SESSION_POLICY,
   buildDirtySettingsPatch,
   mergeServerSettingsIntoDraft,
   reconcileSavedSettings,
@@ -46,6 +48,7 @@ function toDraft(data: {
   "admission.default_device_status": DefaultDeviceStatus;
   "audit.retention_days": number | null;
   "auth.password_policy": SettingsDraft["auth.password_policy"];
+  "auth.session_policy"?: AdminSessionPolicy;
   "stun.mode"?: StunMode;
   "stun.ice_servers"?: string[];
 }): SettingsDraft {
@@ -54,6 +57,9 @@ function toDraft(data: {
     "admission.default_device_status": data["admission.default_device_status"],
     "audit.retention_days": data["audit.retention_days"] ?? 0,
     "auth.password_policy": data["auth.password_policy"],
+    "auth.session_policy": data["auth.session_policy"]
+      ? { ...data["auth.session_policy"] }
+      : { ...DEFAULT_ADMIN_SESSION_POLICY },
     "stun.mode": data["stun.mode"] ?? "builtin",
     "stun.ice_servers": data["stun.ice_servers"] ?? [],
   };
@@ -186,6 +192,19 @@ export default function SettingsView() {
   const stunCustomValid =
     stunMode !== "custom" || (draft?.["stun.ice_servers"].length ?? 0) > 0;
 
+  const sessionPolicy =
+    draft?.["auth.session_policy"] ?? DEFAULT_ADMIN_SESSION_POLICY;
+  const sessionPolicyValid =
+    !dirtyKeys.has("auth.session_policy") ||
+    (Number.isInteger(sessionPolicy.idle_timeout_minutes) &&
+      sessionPolicy.idle_timeout_minutes >= 15 &&
+      sessionPolicy.idle_timeout_minutes <= 10080 &&
+      Number.isInteger(sessionPolicy.max_session_hours) &&
+      sessionPolicy.max_session_hours >= 1 &&
+      sessionPolicy.max_session_hours <= 720 &&
+      sessionPolicy.idle_timeout_minutes <=
+        sessionPolicy.max_session_hours * 60);
+
   const handleSave = (e: FormEvent) => {
     e.preventDefault();
     setMessage(null);
@@ -201,6 +220,13 @@ export default function SettingsView() {
       setMessage({
         kind: "err",
         text: t("settings.stunCustomRequired"),
+      });
+      return;
+    }
+    if (!sessionPolicyValid) {
+      setMessage({
+        kind: "err",
+        text: t("settings.sessionInvalid"),
       });
       return;
     }
@@ -530,6 +556,89 @@ export default function SettingsView() {
             </div>
           </div>
 
+          {/* Web Console Session & Cookie Policy */}
+          <div className="cinder-surface space-y-4 rounded-xl p-5">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <Clock className="h-4 w-4 text-amber-500" />
+              <span>{t("settings.sessionTitle")}</span>
+            </div>
+            <p className="cinder-muted text-xs">{t("settings.sessionDesc")}</p>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="settings-session-idle"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  {t("settings.sessionIdleLabel")}
+                </label>
+                <input
+                  id="settings-session-idle"
+                  type="number"
+                  min={15}
+                  max={10080}
+                  step={1}
+                  value={draft["auth.session_policy"].idle_timeout_minutes}
+                  onChange={(e) =>
+                    markDirty("auth.session_policy", {
+                      ...draft["auth.session_policy"],
+                      idle_timeout_minutes:
+                        e.target.value === "" ? 0 : Number(e.target.value),
+                    })
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="settings-session-max"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  {t("settings.sessionMaxLabel")}
+                </label>
+                <input
+                  id="settings-session-max"
+                  type="number"
+                  min={1}
+                  max={720}
+                  step={1}
+                  value={draft["auth.session_policy"].max_session_hours}
+                  onChange={(e) =>
+                    markDirty("auth.session_policy", {
+                      ...draft["auth.session_policy"],
+                      max_session_hours:
+                        e.target.value === "" ? 0 : Number(e.target.value),
+                    })
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 text-xs outline-none focus:border-amber-500"
+                />
+              </div>
+            </div>
+
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+              <input
+                id="settings-session-persistent"
+                type="checkbox"
+                checked={draft["auth.session_policy"].persistent_cookie}
+                onChange={(e) =>
+                  markDirty("auth.session_policy", {
+                    ...draft["auth.session_policy"],
+                    persistent_cookie: e.target.checked,
+                  })
+                }
+                className="h-3.5 w-3.5 accent-amber-500"
+              />
+              <span>{t("settings.sessionPersistentLabel")}</span>
+            </label>
+
+            {!sessionPolicyValid && (
+              <p className="text-xs text-rose-500">
+                {t("settings.sessionInvalid")}
+              </p>
+            )}
+          </div>
+
           {message && (
             <div
               role={message.kind === "err" ? "alert" : "status"}
@@ -553,6 +662,7 @@ export default function SettingsView() {
                 dirtyKeys.size === 0 ||
                 !retentionValid ||
                 !stunCustomValid ||
+                !sessionPolicyValid ||
                 saveMut.isPending
               }
               className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"

@@ -15,15 +15,25 @@ import {
 } from "../../src/webclient/proto";
 import type { WorkerToMainMessage } from "../../src/webclient/protocol";
 import { WebClientSessionEngine } from "../../src/webclient/sessionEngine";
-import type { BinaryWebSocketLike } from "../../src/webclient/signaling";
+import {
+  type BinaryWebSocketLike,
+  buildWebRtcDiagnosticReason,
+  performWebClientSignalingWithWebRtc,
+} from "../../src/webclient/signaling";
 import {
   WEBRTC_FRAG_END,
   WEBRTC_FRAG_MORE,
   WebRtcFrameReassembler,
+  classifyIceCandidate,
+  createEmptyIceSummary,
   decodeWebRtcEndpoint,
   encodeWebRtcEndpoint,
+  extractSdpCandidates,
   extractSdpDtlsFingerprint,
   fragmentWebRtcMessage,
+  iceCandidatePriorityRank,
+  normalizeRemoteIceCandidate,
+  recordIceCandidateInSummary,
 } from "../../src/webclient/webrtcTransport";
 
 function signAttached(msg: Uint8Array, sk: Uint8Array): Uint8Array {
@@ -500,5 +510,425 @@ describe("v1.1.0 WebRTC P2P transport, framing, DTLS pinning & fallback", () => 
     ).toBe(true);
 
     engine.disconnect("done");
+  });
+
+  it("normalizes remote ICE candidates (default sdpMLineIndex=0, raw SDP, end-of-candidates) and classifies priority", () => {
+    // Missing sdpMid/sdpMLineIndex gets sdpMLineIndex: 0
+    expect(
+      normalizeRemoteIceCandidate(
+        JSON.stringify({
+          candidate: "candidate:1 1 udp 2122260223 192.168.1.10 54321 typ host",
+        }),
+      ),
+    ).toEqual({
+      candidate: "candidate:1 1 udp 2122260223 192.168.1.10 54321 typ host",
+      sdpMLineIndex: 0,
+    });
+
+    // Raw SDP candidate line works too
+    expect(
+      normalizeRemoteIceCandidate(
+        "a=candidate:2 1 udp 1686052607 203.0.113.5 40000 typ srflx raddr 192.168.1.10 rport 54321",
+      ),
+    ).toEqual({
+      candidate:
+        "candidate:2 1 udp 1686052607 203.0.113.5 40000 typ srflx raddr 192.168.1.10 rport 54321",
+      sdpMLineIndex: 0,
+    });
+
+    // End-of-candidates markers
+    expect(normalizeRemoteIceCandidate("")).toBe("end");
+    expect(normalizeRemoteIceCandidate(JSON.stringify({ candidate: "" }))).toBe("end");
+    expect(normalizeRemoteIceCandidate("{not-json")).toBeNull();
+
+    // Classification & priority order: srflx < real host < prflx < relay < mDNS host
+    const srflx = JSON.stringify({
+      candidate: "candidate:2 1 udp 1686052607 203.0.113.5 40000 typ srflx",
+    });
+    const lanHost = JSON.stringify({
+      candidate: "candidate:1 1 udp 2122260223 192.168.1.10 54321 typ host",
+    });
+    const mdnsHost = JSON.stringify({
+      candidate:
+        "candidate:3 1 udp 2122260223 9f7a8b1c-1234-4abc-9def-0123456789ab.local 54322 typ host",
+    });
+    const relay = JSON.stringify({
+      candidate: "candidate:4 1 udp 41885439 198.51.100.2 3478 typ relay",
+    });
+
+    expect(classifyIceCandidate(mdnsHost)).toEqual({ kind: "host", isMdns: true });
+    expect(classifyIceCandidate(lanHost)).toEqual({ kind: "host", isMdns: false });
+    expect(classifyIceCandidate(srflx)).toEqual({ kind: "srflx", isMdns: false });
+    expect(iceCandidatePriorityRank(srflx)).toBeLessThan(iceCandidatePriorityRank(lanHost));
+    expect(iceCandidatePriorityRank(lanHost)).toBeLessThan(iceCandidatePriorityRank(relay));
+    expect(iceCandidatePriorityRank(relay)).toBeLessThan(iceCandidatePriorityRank(mdnsHost));
+
+    const sdpWithCands = [
+      "v=0",
+      "a=candidate:1 1 udp 2122260223 10.0.0.5 50000 typ host",
+      "a=candidate:2 1 udp 1686052607 203.0.113.9 50001 typ srflx",
+    ].join("\r\n");
+    expect(extractSdpCandidates(sdpWithCands)).toHaveLength(2);
+  });
+
+  it("buffers early local ICE candidates until PunchHoleResponse and flushes them in priority order", async () => {
+    const serverEd = nacl.sign.keyPair();
+    const serverBox = nacl.box.keyPair();
+    const hostEd = nacl.sign.keyPair();
+
+    const sockets: MockSocket[] = [];
+    const posted: WorkerToMainMessage[] = [];
+    const engine = new WebClientSessionEngine({
+      postMessage: (msg) => posted.push(msg),
+      createWebSocket: () => {
+        const ws = new MockSocket();
+        sockets.push(ws);
+        return ws;
+      },
+      isConfigSupported: async () => ({ supported: true }),
+    });
+
+    const startPromise = engine.start(
+      {
+        wsBaseUrl: "wss://desk.example.com",
+        wsSignalPath: "/ws/id",
+        wsRelayPath: "/ws/relay",
+        wsSignalTicket: "sig-t",
+        wsRelayTicket: "rel-t",
+        relayAuthToken: "auth-tok",
+        serverPublicKey: encodeBase64(serverEd.publicKey),
+        targetPeerId: "185669937",
+        targetPublicKey: encodeBase64(hostEd.publicKey),
+        myName: "Tester",
+        webrtcEnabled: true,
+        iceServers: [{ urls: "stun:desk.example.com:21116" }],
+        transportMode: "auto",
+      },
+      { width: 0, height: 0, getContext: () => ({ drawImage: () => {} }) },
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    const sigWs = sockets[0]!;
+    const srvPubWithBit255 = serverBox.publicKey.slice();
+    srvPubWithBit255[31]! |= 0x80;
+    sigWs.emitBinary(
+      encodeRendezvousMessage({
+        type: "key_exchange",
+        value: {
+          keys: [signAttached(srvPubWithBit255, serverEd.secretKey)],
+          version: KX_VERSION_LATEST,
+          signedParams: signAttached(
+            encodeKxParamsProto(srvPubWithBit255, KX_VERSION_LATEST),
+            serverEd.secretKey,
+          ),
+        },
+      }),
+    );
+
+    await new Promise((r) => setTimeout(r, 10));
+    const clientKx = decodeRendezvousMessage(sigWs.sent[0]!);
+    if (clientKx.type !== "key_exchange") throw new Error("expected kx");
+    const symKey = nacl.box.open(
+      clientKx.value.keys[1]!,
+      new Uint8Array(24),
+      clientKx.value.keys[0]!,
+      serverBox.secretKey,
+    )!;
+    const serverSigCipher = StreamCipher.newV1Split(symKey, false, {
+      initiatorPk: clientKx.value.keys[0]!,
+      responderPk: srvPubWithBit255,
+      advertised: KX_VERSION_LATEST,
+      picked: KX_VERSION_LATEST,
+    });
+
+    const localFp = "sha-256 11:22:33:44";
+    const remoteFp = "sha-256 55:66:77:88";
+    const mdnsCand = JSON.stringify({
+      candidate: "candidate:1 1 udp 2122260223 abcdef.local 50001 typ host",
+      sdpMLineIndex: 0,
+    });
+    const lanCand = JSON.stringify({
+      candidate: "candidate:2 1 udp 2122260223 192.168.1.20 50002 typ host",
+      sdpMLineIndex: 0,
+    });
+    const srflxCand = JSON.stringify({
+      candidate: "candidate:3 1 udp 1686052607 203.0.113.10 50003 typ srflx",
+      sdpMLineIndex: 0,
+    });
+    const lateCand = JSON.stringify({
+      candidate: "candidate:4 1 udp 1686052606 203.0.113.10 50004 typ srflx",
+      sdpMLineIndex: 0,
+    });
+
+    // Early candidate emitted BEFORE createOffer resolves (and before PunchHoleRequest is sent!)
+    engine.handleWebRtcLocalIce(mdnsCand, localFp);
+    expect(sigWs.sent).toHaveLength(1); // ONLY KeyExchange sent — zero premature ice_candidate!
+
+    // Offer becomes ready -> PunchHoleRequest sent, but still NO ice_candidate before answer!
+    engine.handleWebRtcOfferReady(
+      encodeWebRtcEndpoint({ type: "offer", sdp: `v=0\r\na=fingerprint:${localFp}\r\n` }),
+      localFp,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    // Early candidates emitted while waiting for PunchHoleResponse (plus duplicate)
+    engine.handleWebRtcLocalIce(lanCand, localFp);
+    engine.handleWebRtcLocalIce(srflxCand, localFp);
+    engine.handleWebRtcLocalIce(srflxCand, localFp); // duplicate should be deduped
+    expect(sigWs.sent).toHaveLength(2); // KeyExchange + PunchHoleRequest ONLY
+    expect(decodeRendezvousMessage(serverSigCipher.decryptFrame(sigWs.sent[1]!)).type).toBe(
+      "punch_hole_request",
+    );
+
+    // Server delivers PunchHoleResponse with SDP answer -> buffered candidates flush in priority order!
+    const answerEp = encodeWebRtcEndpoint({
+      type: "answer",
+      sdp: `v=0\r\na=fingerprint:${remoteFp}\r\na=candidate:9 1 udp 1686052607 198.51.100.7 41000 typ srflx\r\n`,
+    });
+    sigWs.emitBinary(
+      serverSigCipher.encryptFrame(
+        encodeRendezvousMessage({
+          type: "punch_hole_response",
+          value: {
+            socketAddr: new Uint8Array(0),
+            pk: signAttached(
+              encodeIdPk({
+                id: "185669937",
+                pk: hostEd.publicKey,
+                dtlsFingerprint: "",
+                kxVersion: 0,
+              }),
+              serverEd.secretKey,
+            ),
+            failure: 0,
+            relayServer: "",
+            otherFailure: "",
+            feedback: 0,
+            isUdp: false,
+            webrtcSdpAnswer: answerEp,
+          },
+        }),
+      ),
+    );
+
+    // Next 3 frames must be the 3 deduped local ICE candidates ordered: srflx -> LAN host -> mDNS host
+    expect(sigWs.sent).toHaveLength(5);
+    const flushedCandidates: string[] = [];
+    for (let i = 2; i < 5; i++) {
+      const m = decodeRendezvousMessage(serverSigCipher.decryptFrame(sigWs.sent[i]!));
+      expect(m.type).toBe("ice_candidate");
+      if (m.type === "ice_candidate") {
+        flushedCandidates.push(m.value.candidate);
+      }
+    }
+    expect(flushedCandidates).toEqual([srflxCand, lanCand, mdnsCand]);
+
+    // Subsequent trickle candidate after answer arrives is forwarded immediately
+    engine.handleWebRtcLocalIce(lateCand, localFp);
+    expect(sigWs.sent).toHaveLength(6);
+    const lateDecoded = decodeRendezvousMessage(serverSigCipher.decryptFrame(sigWs.sent[5]!));
+    expect(lateDecoded.type).toBe("ice_candidate");
+    if (lateDecoded.type === "ice_candidate") {
+      expect(lateDecoded.value.candidate).toBe(lateCand);
+    }
+
+    engine.handleWebRtcOpen(remoteFp);
+    await startPromise;
+    engine.disconnect("done");
+  });
+
+  it("enforces staged answer vs ICE connect timeouts and reports actionable fallback diagnostics", async () => {
+    // 1. Diagnostic formatter distinguishes missing local STUN, missing remote STUN, and symmetric NAT
+    const localOnlyMdns = createEmptyIceSummary();
+    recordIceCandidateInSummary(
+      localOnlyMdns,
+      "candidate:1 1 udp 2122260223 abc.local 50000 typ host",
+    );
+    const remoteWithSrflx = createEmptyIceSummary();
+    recordIceCandidateInSummary(
+      remoteWithSrflx,
+      "candidate:2 1 udp 1686052607 198.51.100.7 41000 typ srflx",
+    );
+    const diagNoLocalStun = buildWebRtcDiagnosticReason({
+      baseReason: "WebRTC ICE/DTLS timed out",
+      answerReceived: true,
+      localIce: localOnlyMdns,
+      remoteIce: remoteWithSrflx,
+      iceServerCount: 1,
+    });
+    expect(diagNoLocalStun).toMatch(/no local STUN\/srflx/i);
+    expect(diagNoLocalStun).toContain("1 host(mDNS)");
+
+    const localWithSrflx = createEmptyIceSummary();
+    recordIceCandidateInSummary(
+      localWithSrflx,
+      "candidate:2 1 udp 1686052607 203.0.113.10 50001 typ srflx",
+    );
+    const remoteOnlyHost = createEmptyIceSummary();
+    recordIceCandidateInSummary(
+      remoteOnlyHost,
+      "candidate:1 1 udp 2122260223 10.0.0.5 50002 typ host",
+    );
+    const diagNoRemoteStun = buildWebRtcDiagnosticReason({
+      baseReason: "WebRTC ICE/DTLS timed out",
+      answerReceived: true,
+      localIce: localWithSrflx,
+      remoteIce: remoteOnlyHost,
+      iceServerCount: 1,
+    });
+    expect(diagNoRemoteStun).toMatch(/remote host provided no public STUN\/srflx/i);
+
+    const diagSymmetricNat = buildWebRtcDiagnosticReason({
+      baseReason: "WebRTC ICE failed",
+      answerReceived: true,
+      localIce: localWithSrflx,
+      remoteIce: remoteWithSrflx,
+      iceServerCount: 1,
+    });
+    expect(diagSymmetricNat).toMatch(/symmetric NAT/i);
+
+    // 2. Stage 2 ICE timeout fires after PunchHoleResponse and falls back to Relay with diagnostics
+    const serverEd = nacl.sign.keyPair();
+    const serverBox = nacl.box.keyPair();
+    const hostEd = nacl.sign.keyPair();
+    let sigWs: MockSocket | null = null;
+    const iceHolder: { cb: ((cand: string, sk: string) => void) | null } = { cb: null };
+    let closedWebRtc = false;
+
+    const sigPromise = performWebClientSignalingWithWebRtc(
+      {
+        wsBaseUrl: "wss://desk.example.com",
+        wsSignalPath: "/ws/id",
+        wsSignalTicket: "sig-t",
+        relayAuthToken: "auth-tok",
+        serverPublicKey: encodeBase64(serverEd.publicKey),
+        targetPeerId: "185669937",
+        targetPublicKey: encodeBase64(hostEd.publicKey),
+        tryWebRtc: true,
+        iceServerCount: 1,
+        webrtcAnswerTimeoutMs: 500,
+        webrtcConnectTimeoutMs: 60,
+        createWebSocket: () => {
+          sigWs = new MockSocket();
+          return sigWs;
+        },
+      },
+      {
+        createOffer: async () => ({
+          offerEndpoint: encodeWebRtcEndpoint({
+            type: "offer",
+            sdp: "v=0\r\na=fingerprint:sha-256 AA\r\n",
+          }),
+          sessionKey: "sha-256 AA",
+        }),
+        applyAnswer: () => {},
+        addRemoteIce: () => {},
+        onLocalIceCandidate: (cb) => {
+          iceHolder.cb = cb;
+          return () => {
+            iceHolder.cb = null;
+          };
+        },
+        waitForOpenOrFail: () => new Promise<string>(() => {}),
+        closeWebRtc: () => {
+          closedWebRtc = true;
+        },
+      },
+    );
+
+    const srvPubWithBit255 = serverBox.publicKey.slice();
+    srvPubWithBit255[31]! |= 0x80;
+    sigWs!.emitBinary(
+      encodeRendezvousMessage({
+        type: "key_exchange",
+        value: {
+          keys: [signAttached(srvPubWithBit255, serverEd.secretKey)],
+          version: KX_VERSION_LATEST,
+          signedParams: signAttached(
+            encodeKxParamsProto(srvPubWithBit255, KX_VERSION_LATEST),
+            serverEd.secretKey,
+          ),
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    const clientKx = decodeRendezvousMessage(sigWs!.sent[0]!);
+    if (clientKx.type !== "key_exchange") throw new Error("expected kx");
+    const symKey = nacl.box.open(
+      clientKx.value.keys[1]!,
+      new Uint8Array(24),
+      clientKx.value.keys[0]!,
+      serverBox.secretKey,
+    )!;
+    const serverSigCipher = StreamCipher.newV1Split(symKey, false, {
+      initiatorPk: clientKx.value.keys[0]!,
+      responderPk: srvPubWithBit255,
+      advertised: KX_VERSION_LATEST,
+      picked: KX_VERSION_LATEST,
+    });
+
+    iceHolder.cb?.(
+      JSON.stringify({ candidate: "candidate:1 1 udp 1686052607 203.0.113.10 50001 typ srflx" }),
+      "sha-256 AA",
+    );
+    // Deliver PunchHoleResponse with NO srflx candidate in answer
+    sigWs!.emitBinary(
+      serverSigCipher.encryptFrame(
+        encodeRendezvousMessage({
+          type: "punch_hole_response",
+          value: {
+            socketAddr: new Uint8Array(0),
+            pk: signAttached(
+              encodeIdPk({
+                id: "185669937",
+                pk: hostEd.publicKey,
+                dtlsFingerprint: "",
+                kxVersion: 0,
+              }),
+              serverEd.secretKey,
+            ),
+            failure: 0,
+            relayServer: "",
+            otherFailure: "",
+            feedback: 0,
+            isUdp: false,
+            webrtcSdpAnswer: encodeWebRtcEndpoint({
+              type: "answer",
+              sdp: "v=0\r\na=fingerprint:sha-256 BB\r\na=candidate:1 1 udp 2122260223 10.0.0.5 50002 typ host\r\n",
+            }),
+          },
+        }),
+      ),
+    );
+
+    // Wait for Stage 2 60ms connect timeout to trigger Relay fallback
+    await new Promise((r) => setTimeout(r, 100));
+    expect(closedWebRtc).toBe(true);
+    // Decrypt all client frames sequentially (PunchHoleRequest, flushed IceCandidate, RequestRelay)
+    const decryptedTypes: string[] = [];
+    for (let i = 1; i < sigWs!.sent.length; i++) {
+      decryptedTypes.push(decodeRendezvousMessage(serverSigCipher.decryptFrame(sigWs!.sent[i]!)).type);
+    }
+    expect(decryptedTypes).toEqual(["punch_hole_request", "ice_candidate", "request_relay"]);
+
+    sigWs!.emitBinary(
+      serverSigCipher.encryptFrame(
+        encodeRendezvousMessage({
+          type: "relay_response",
+          value: {
+            socketAddr: new Uint8Array(0),
+            uuid: "relay-fallback-uuid",
+            relayServer: "",
+            refuseReason: "",
+            version: "1.5.0",
+            feedback: 0,
+          },
+        }),
+      ),
+    );
+    const sigRes = await sigPromise;
+    expect(sigRes.mode).toBe("relay");
+    if (sigRes.mode === "relay") {
+      expect(sigRes.fallbackReason).toMatch(/remote host provided no public STUN\/srflx/i);
+    }
   });
 });

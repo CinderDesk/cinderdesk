@@ -237,6 +237,7 @@ export class WebClientSessionEngine {
   private pendingOfferReject: ((err: Error) => void) | null = null;
   private pendingWebRtcOpenResolve: ((remoteFp: string) => void) | null = null;
   private pendingWebRtcOpenReject: ((err: Error) => void) | null = null;
+  private pendingWebRtcOpenTimer: ReturnType<typeof setTimeout> | null = null;
   private webrtcLocalIceListener: ((candidate: string, sessionKey: string) => void) | null = null;
   private triedSavedPassword = false;
   private submittingSavedPassword = false;
@@ -329,6 +330,7 @@ export class WebClientSessionEngine {
           targetPeerId: params.targetPeerId,
           targetPublicKey: params.targetPublicKey,
           tryWebRtc,
+          iceServerCount: (params.iceServers ?? []).length,
           createWebSocket: this.deps.createWebSocket,
           generateUuid: this.deps.generateUuid,
         },
@@ -766,23 +768,39 @@ export class WebClientSessionEngine {
       },
       waitForOpenOrFail: (timeoutMs: number) =>
         new Promise<string>((resolve, reject) => {
+          if (this.pendingWebRtcOpenTimer !== null) {
+            clearTimeout(this.pendingWebRtcOpenTimer);
+            this.pendingWebRtcOpenTimer = null;
+          }
           const timer = setTimeout(() => {
+            this.pendingWebRtcOpenTimer = null;
             if (this.pendingWebRtcOpenReject) {
               this.pendingWebRtcOpenResolve = null;
               this.pendingWebRtcOpenReject = null;
               reject(new Error("WebRTC direct P2P timed out"));
             }
           }, timeoutMs);
+          this.pendingWebRtcOpenTimer = timer;
           this.pendingWebRtcOpenResolve = (fp) => {
             clearTimeout(timer);
+            if (this.pendingWebRtcOpenTimer === timer) {
+              this.pendingWebRtcOpenTimer = null;
+            }
             resolve(fp);
           };
           this.pendingWebRtcOpenReject = (err) => {
             clearTimeout(timer);
+            if (this.pendingWebRtcOpenTimer === timer) {
+              this.pendingWebRtcOpenTimer = null;
+            }
             reject(err);
           };
         }),
       closeWebRtc: () => {
+        if (this.pendingWebRtcOpenTimer !== null) {
+          clearTimeout(this.pendingWebRtcOpenTimer);
+          this.pendingWebRtcOpenTimer = null;
+        }
         this.pendingOfferResolve = null;
         this.pendingOfferReject = null;
         this.pendingWebRtcOpenResolve = null;

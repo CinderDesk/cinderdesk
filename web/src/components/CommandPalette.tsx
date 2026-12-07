@@ -4,6 +4,7 @@ import {
   BookUser,
   FileSearch,
   KeyRound,
+  LayoutDashboard,
   Layers,
   Monitor,
   Moon,
@@ -44,6 +45,13 @@ export function CommandPalette({
   const toggleTheme = useAuthStore((s) => s.toggleTheme);
 
   const items: CommandItem[] = [
+    {
+      id: "overview",
+      label: t("palette.overview"),
+      hint: t("palette.overviewHint"),
+      icon: LayoutDashboard,
+      action: () => navigate("/overview"),
+    },
     {
       id: "fleet",
       label: t("palette.fleet"),

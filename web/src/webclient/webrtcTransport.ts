@@ -36,6 +36,168 @@ export interface WebRtcLiveStats {
   rttMs: number | null;
 }
 
+export interface IceCandidateSummary {
+  host: number;
+  mdnsHost: number;
+  srflx: number;
+  prflx: number;
+  relay: number;
+}
+
+export function createEmptyIceSummary(): IceCandidateSummary {
+  return { host: 0, mdnsHost: 0, srflx: 0, prflx: 0, relay: 0 };
+}
+
+/**
+ * Extracts raw `candidate:...` attribute strings embedded in an SDP payload.
+ */
+export function extractSdpCandidates(sdp: string): string[] {
+  const out: string[] = [];
+  for (const line of sdp.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.toLowerCase().startsWith("a=candidate:")) {
+      const value = trimmed.slice("a=".length).trim();
+      if (value.length > 0) {
+        out.push(value);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Classifies an ICE candidate string (either raw SDP `candidate:...` or JSON-encoded
+ * `RTCIceCandidateInit`) into candidate kind and whether it uses browser mDNS `.local` obfuscation.
+ */
+export function classifyIceCandidate(raw: string): {
+  kind: IceCandidateKind | null;
+  isMdns: boolean;
+} {
+  let candLine = raw.trim();
+  if (candLine.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(candLine) as { candidate?: unknown };
+      if (typeof parsed.candidate === "string") {
+        candLine = parsed.candidate.trim();
+      } else {
+        return { kind: null, isMdns: false };
+      }
+    } catch {
+      return { kind: null, isMdns: false };
+    }
+  }
+  if (!candLine) {
+    return { kind: null, isMdns: false };
+  }
+  const typMatch = /\btyp\s+(host|srflx|prflx|relay)\b/i.exec(candLine);
+  const kind = typMatch ? (typMatch[1]!.toLowerCase() as IceCandidateKind) : null;
+  // RFC 8839 candidate format: candidate:<foundation> <component> <protocol> <priority> <address> <port> typ <type> ...
+  const tokens = candLine.split(/\s+/);
+  const address = tokens.length >= 5 ? tokens[4]!.toLowerCase() : "";
+  const isMdns = kind === "host" && address.endsWith(".local");
+  return { kind, isMdns };
+}
+
+export function recordIceCandidateInSummary(summary: IceCandidateSummary, raw: string): void {
+  const { kind, isMdns } = classifyIceCandidate(raw);
+  if (!kind) return;
+  if (kind === "host") {
+    if (isMdns) {
+      summary.mdnsHost += 1;
+    } else {
+      summary.host += 1;
+    }
+  } else if (kind === "srflx") {
+    summary.srflx += 1;
+  } else if (kind === "prflx") {
+    summary.prflx += 1;
+  } else if (kind === "relay") {
+    summary.relay += 1;
+  }
+}
+
+/**
+ * Lower rank = flushed first after `PunchHoleResponse` so highest-value public/LAN candidates
+ * reach the remote host before mDNS-obfuscated local candidates.
+ */
+export function iceCandidatePriorityRank(raw: string): number {
+  const { kind, isMdns } = classifyIceCandidate(raw);
+  if (kind === "srflx") return 0;
+  if (kind === "host" && !isMdns) return 1;
+  if (kind === "prflx") return 2;
+  if (kind === "relay") return 3;
+  if (kind === "host" && isMdns) return 4;
+  return 5;
+}
+
+/**
+ * Normalizes a remote trickle `IceCandidate.candidate` payload (JSON `RTCIceCandidateInit` or
+ * raw `candidate:...` line) for `RTCPeerConnection.addIceCandidate()`.
+ * Returns `"end"` for an explicit end-of-candidates marker (`""`) and defaults missing
+ * `sdpMid`/`sdpMLineIndex` to `sdpMLineIndex: 0` (single DataChannel m-line) so browsers do not
+ * reject minimal candidate payloads with `TypeError`.
+ */
+export function normalizeRemoteIceCandidate(
+  candidateJson: string,
+): RTCIceCandidateInit | "end" | null {
+  const trimmed = candidateJson.trim();
+  if (!trimmed) {
+    return "end";
+  }
+  if (trimmed.startsWith("candidate:") || trimmed.startsWith("a=candidate:")) {
+    const line = trimmed.startsWith("a=") ? trimmed.slice(2) : trimmed;
+    return { candidate: line, sdpMLineIndex: 0 };
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as RTCIceCandidateInit | null;
+    if (!parsed || typeof parsed !== "object") {
+      return null;
+    }
+    if (typeof parsed.candidate !== "string") {
+      return null;
+    }
+    if (parsed.candidate.trim().length === 0) {
+      return "end";
+    }
+    const normalized: RTCIceCandidateInit = {
+      candidate: parsed.candidate,
+    };
+    if (parsed.sdpMid !== undefined && parsed.sdpMid !== null) {
+      normalized.sdpMid = parsed.sdpMid;
+    }
+    if (typeof parsed.sdpMLineIndex === "number" && Number.isFinite(parsed.sdpMLineIndex)) {
+      normalized.sdpMLineIndex = parsed.sdpMLineIndex;
+    }
+    if (typeof parsed.usernameFragment === "string") {
+      normalized.usernameFragment = parsed.usernameFragment;
+    }
+    if (normalized.sdpMid === undefined && normalized.sdpMLineIndex === undefined) {
+      normalized.sdpMLineIndex = 0;
+    }
+    return normalized;
+  } catch {
+    return null;
+  }
+}
+
+export function formatIceSummaryCompact(summary: IceCandidateSummary): string {
+  const parts: string[] = [];
+  const totalHost = summary.host + summary.mdnsHost;
+  if (totalHost > 0) {
+    if (summary.mdnsHost > 0 && summary.host === 0) {
+      parts.push(`${summary.mdnsHost} host(mDNS)`);
+    } else if (summary.mdnsHost > 0) {
+      parts.push(`${summary.host} host + ${summary.mdnsHost} mDNS`);
+    } else {
+      parts.push(`${summary.host} host`);
+    }
+  }
+  if (summary.srflx > 0) parts.push(`${summary.srflx} srflx`);
+  if (summary.prflx > 0) parts.push(`${summary.prflx} prflx`);
+  if (summary.relay > 0) parts.push(`${summary.relay} relay`);
+  return parts.length > 0 ? parts.join(", ") : "none";
+}
+
 export function encodeWebRtcEndpoint(desc: WebRtcEnvelope): string {
   const payload: Record<string, string> = {
     type: desc.type,
@@ -366,9 +528,11 @@ export class WebRtcTransportHost {
       return;
     }
     try {
-      const parsed = JSON.parse(candidateJson) as RTCIceCandidateInit;
-      if (parsed && typeof parsed.candidate === "string" && parsed.candidate.length > 0) {
-        await this.pc.addIceCandidate(parsed);
+      const normalized = normalizeRemoteIceCandidate(candidateJson);
+      if (normalized === "end") {
+        await this.pc.addIceCandidate(null);
+      } else if (normalized) {
+        await this.pc.addIceCandidate(normalized);
       }
     } catch {
       // Ignore benign late/end-of-candidate errors during ICE trickle
