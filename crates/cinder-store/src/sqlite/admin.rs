@@ -567,9 +567,52 @@ impl SqliteStore {
         created_ip: Option<&str>,
         new_expires_at: OffsetDateTime,
     ) -> Result<RotatedAdminSession, StoreError> {
+        self.rotate_admin_refresh_session_inner(
+            old_token_hash,
+            new_token_hash,
+            created_ip,
+            new_expires_at,
+            None,
+        )
+        .await
+        .map(|(session, _)| session)
+    }
+
+    /// Rotates a refresh session while enforcing both sliding idle timeout (`idle_timeout_secs`
+    /// since the rotated token's `created_at`) and hard absolute session lifetime
+    /// (`max_session_secs` since `family_authenticated_at`), clamping the next token's expiration
+    /// to `min(now + idle_timeout, family_authenticated_at + max_session_lifetime)`.
+    pub async fn rotate_admin_refresh_session_with_policy(
+        &self,
+        old_token_hash: &str,
+        new_token_hash: &str,
+        created_ip: Option<&str>,
+        idle_timeout_secs: i64,
+        max_session_secs: i64,
+    ) -> Result<(RotatedAdminSession, OffsetDateTime), StoreError> {
+        let fallback_exp =
+            OffsetDateTime::now_utc() + time::Duration::seconds(idle_timeout_secs.max(1));
+        self.rotate_admin_refresh_session_inner(
+            old_token_hash,
+            new_token_hash,
+            created_ip,
+            fallback_exp,
+            Some((idle_timeout_secs.max(1), max_session_secs.max(1))),
+        )
+        .await
+    }
+
+    async fn rotate_admin_refresh_session_inner(
+        &self,
+        old_token_hash: &str,
+        new_token_hash: &str,
+        created_ip: Option<&str>,
+        new_expires_at: OffsetDateTime,
+        policy_limits: Option<(i64, i64)>,
+    ) -> Result<(RotatedAdminSession, OffsetDateTime), StoreError> {
         let now = now_ms();
         let new_id = Uuid::now_v7().to_string();
-        let new_exp_ms = dt_to_ms(new_expires_at);
+        let mut new_exp_ms = dt_to_ms(new_expires_at);
 
         let mut tx = self.begin_write().await?;
         let row: Option<RefreshTokenRow> = sqlx::query_as(
@@ -613,6 +656,25 @@ impl SqliteStore {
                 .await?;
             tx.commit().await?;
             return Err(StoreError::Forbidden("refresh token expired".to_owned()));
+        }
+
+        if let Some((idle_secs, max_secs)) = policy_limits {
+            let fam_auth_ms = tok.family_authenticated_at.unwrap_or(tok.created_at);
+            let idle_deadline = tok.created_at.saturating_add(idle_secs.saturating_mul(1000));
+            let abs_deadline = fam_auth_ms.saturating_add(max_secs.saturating_mul(1000));
+            if now >= idle_deadline || now >= abs_deadline {
+                sqlx::query("UPDATE access_tokens SET revoked_at = ? WHERE id = ?")
+                    .bind(now)
+                    .bind(&tok.id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                return Err(StoreError::Forbidden(
+                    "refresh session expired".to_owned(),
+                ));
+            }
+            let sliding_exp = now.saturating_add(idle_secs.saturating_mul(1000));
+            new_exp_ms = sliding_exp.min(abs_deadline);
         }
 
         let user_row: Option<AdminUserRow> = sqlx::query_as(concat!(
@@ -783,14 +845,18 @@ impl SqliteStore {
         .await?;
 
         tx.commit().await?;
-        Ok(RotatedAdminSession {
-            user,
-            auth_method: tok.auth_method,
-            oidc_identity_id: tok.oidc_identity_id,
-            family_id,
-            family_authenticated_at,
-            revoked_prev_families: None,
-        })
+        let effective_exp = ms_to_dt(new_exp_ms);
+        Ok((
+            RotatedAdminSession {
+                user,
+                auth_method: tok.auth_method,
+                oidc_identity_id: tok.oidc_identity_id,
+                family_id,
+                family_authenticated_at,
+                revoked_prev_families: None,
+            },
+            effective_exp,
+        ))
     }
 
     pub async fn revoke_admin_refresh_family_by_hash(

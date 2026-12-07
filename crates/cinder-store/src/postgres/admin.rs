@@ -11,7 +11,7 @@ use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use time::OffsetDateTime;
+use time::{Duration as TimeDuration, OffsetDateTime};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -553,6 +553,45 @@ impl PgStore {
         created_ip: Option<&str>,
         new_expires_at: OffsetDateTime,
     ) -> Result<RotatedAdminSession, StoreError> {
+        self.rotate_admin_refresh_session_inner(
+            old_token_hash,
+            new_token_hash,
+            created_ip,
+            new_expires_at,
+            None,
+        )
+        .await
+        .map(|(session, _)| session)
+    }
+
+    pub async fn rotate_admin_refresh_session_with_policy(
+        &self,
+        old_token_hash: &str,
+        new_token_hash: &str,
+        created_ip: Option<&str>,
+        idle_timeout_secs: i64,
+        max_session_secs: i64,
+    ) -> Result<(RotatedAdminSession, OffsetDateTime), StoreError> {
+        let fallback_exp =
+            OffsetDateTime::now_utc() + TimeDuration::seconds(idle_timeout_secs.max(1));
+        self.rotate_admin_refresh_session_inner(
+            old_token_hash,
+            new_token_hash,
+            created_ip,
+            fallback_exp,
+            Some((idle_timeout_secs.max(1), max_session_secs.max(1))),
+        )
+        .await
+    }
+
+    async fn rotate_admin_refresh_session_inner(
+        &self,
+        old_token_hash: &str,
+        new_token_hash: &str,
+        created_ip: Option<&str>,
+        mut new_expires_at: OffsetDateTime,
+        policy_limits: Option<(i64, i64)>,
+    ) -> Result<(RotatedAdminSession, OffsetDateTime), StoreError> {
         let now = OffsetDateTime::now_utc();
         let new_id = Uuid::now_v7();
 
@@ -661,6 +700,25 @@ impl PgStore {
                 .await?;
             tx.commit().await?;
             return Err(StoreError::Forbidden("refresh token expired".to_owned()));
+        }
+
+        if let Some((idle_secs, max_secs)) = policy_limits {
+            let fam_auth = tok.family_authenticated_at.unwrap_or(tok.created_at);
+            let idle_deadline = tok.created_at + TimeDuration::seconds(idle_secs);
+            let abs_deadline = fam_auth + TimeDuration::seconds(max_secs);
+            if now >= idle_deadline || now >= abs_deadline {
+                sqlx::query("UPDATE access_tokens SET revoked_at = $1 WHERE id = $2")
+                    .bind(now)
+                    .bind(tok.id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                return Err(StoreError::Forbidden(
+                    "refresh session expired".to_owned(),
+                ));
+            }
+            let sliding_exp = now + TimeDuration::seconds(idle_secs);
+            new_expires_at = sliding_exp.min(abs_deadline);
         }
 
         let Some(user_row) = user_row else {
@@ -806,14 +864,17 @@ impl PgStore {
         .await?;
 
         tx.commit().await?;
-        Ok(RotatedAdminSession {
-            user,
-            auth_method: tok.auth_method,
-            oidc_identity_id: tok.oidc_identity_id.map(|u| u.to_string()),
-            family_id,
-            family_authenticated_at,
-            revoked_prev_families: None,
-        })
+        Ok((
+            RotatedAdminSession {
+                user,
+                auth_method: tok.auth_method,
+                oidc_identity_id: tok.oidc_identity_id.map(|u| u.to_string()),
+                family_id,
+                family_authenticated_at,
+                revoked_prev_families: None,
+            },
+            new_expires_at,
+        ))
     }
 
     /// P1-11: Strict 8-level lock order `L0.5 (converged refresh_family ASC) -> L1 (oidc_providers

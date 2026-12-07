@@ -18,12 +18,13 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use cinder_core::{
-    AdminAction, AdminJwtClaims, AdmissionPolicyMode, AuthzEvent, DefaultDeviceStatus,
-    DeviceAclPermission, PasswordPolicy, PeerBinding, Principal, Role, RuntimeEvent, SessionId,
-    StunMode, StunSettingsConfig, build_otpauth_uri, generate_opaque_token, generate_pkce_verifier,
-    generate_temporary_password, generate_totp_secret, hash_token_sha256, pkce_s256_challenge,
-    redact_ice_server_url, resolve_effective_ice_servers, validate_ice_server_url,
-    validate_long_term_password, validate_oidc_https_url, validate_temporary_password,
+    AdminAction, AdminJwtClaims, AdminSessionPolicy, AdmissionPolicyMode, AuthzEvent,
+    DefaultDeviceStatus, DeviceAclPermission, PasswordPolicy, PeerBinding, Principal, Role,
+    RuntimeEvent, SessionId, StunMode, StunSettingsConfig, build_otpauth_uri,
+    generate_opaque_token, generate_pkce_verifier, generate_temporary_password,
+    generate_totp_secret, hash_token_sha256, pkce_s256_challenge, redact_ice_server_url,
+    resolve_effective_ice_servers, validate_ice_server_url, validate_long_term_password,
+    validate_oidc_https_url, validate_temporary_password,
 };
 use cinder_store::{
     ActorAuthGuard, AddAbPeerInput, AddressBookPeer, AuditCursor, AuditExportFormat, AuditKind,
@@ -33,8 +34,8 @@ use cinder_store::{
     Device, DisableTotpInput, ExpectedDeviceBinding, MAX_AUDIT_RETENTION_DAYS, MfaVerifyOutcome,
     RegenerateTotpRecoveryCodesInput, SETTING_ADMISSION_DEFAULT_DEVICE_STATUS,
     SETTING_ADMISSION_POLICY_MODE, SETTING_AUDIT_RETENTION_DAYS, SETTING_AUTH_PASSWORD_POLICY,
-    SETTING_STUN_ICE_SERVERS, SETTING_STUN_MODE, SecurityAuditInput, UpdateAbPeerInput,
-    UpdateDeviceAdminInput, UpdateOidcProviderInput, UpdateUserAdminInput, User,
+    SETTING_AUTH_SESSION_POLICY, SETTING_STUN_ICE_SERVERS, SETTING_STUN_MODE, SecurityAuditInput,
+    UpdateAbPeerInput, UpdateDeviceAdminInput, UpdateOidcProviderInput, UpdateUserAdminInput, User,
     VerifyMfaChallengeInput, WriteAuthGuard, is_internal_setting_key,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -48,7 +49,6 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tracing::{debug, error, warn};
 
 const ADMIN_JWT_TTL_SECS: i64 = 900; // 15 minutes
-const ADMIN_REFRESH_TTL_DAYS: i64 = 30;
 const FORCE_PW_CHANGE_CHALLENGE_TTL_SECS: i64 = 600; // 10 minutes
 const MFA_CHALLENGE_TTL_SECS: i64 = 300; // 5 minutes
 const TOTP_SETUP_TTL_SECS: i64 = 600; // 10 minutes
@@ -943,9 +943,10 @@ async fn auth_login(
         extract_cookie(&headers, REFRESH_COOKIE_NAME).map(|raw| hash_token_sha256(&raw));
 
     let raw_refresh = generate_opaque_token();
+    let session_policy = read_effective_session_policy(&state).await?;
     let refresh_hash = hash_token_sha256(&raw_refresh);
     let now_utc = OffsetDateTime::now_utc();
-    let refresh_exp = now_utc + TimeDuration::days(ADMIN_REFRESH_TTL_DAYS);
+    let refresh_exp = now_utc + TimeDuration::seconds(session_policy.idle_timeout_secs());
 
     match state
         .store
@@ -989,7 +990,7 @@ async fn auth_login(
     let cookie = build_refresh_cookie_for_base(
         state.config.public_web_url.as_deref(),
         &raw_refresh,
-        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        session_policy.cookie_max_age_secs(session_policy.idle_timeout_secs()),
         secure_cookie,
     );
 
@@ -1111,9 +1112,10 @@ async fn auth_mfa_verify(
     let family_id = uuid::Uuid::now_v7().to_string();
     let access_token = sign_user_jwt_with_session(&state, &user, None, Some(family_id.clone()))?;
     let raw_refresh = generate_opaque_token();
+    let session_policy = read_effective_session_policy(&state).await?;
     let refresh_hash = hash_token_sha256(&raw_refresh);
     let now_utc = OffsetDateTime::now_utc();
-    let refresh_exp = now_utc + TimeDuration::days(ADMIN_REFRESH_TTL_DAYS);
+    let refresh_exp = now_utc + TimeDuration::seconds(session_policy.idle_timeout_secs());
     let audit_meta = json!({
         "mfa": if used_recovery_code { "recovery_code" } else { "totp" },
     })
@@ -1161,7 +1163,7 @@ async fn auth_mfa_verify(
     let cookie = build_refresh_cookie_for_base(
         state.config.public_web_url.as_deref(),
         &raw_refresh,
-        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        session_policy.cookie_max_age_secs(session_policy.idle_timeout_secs()),
         secure_cookie,
     );
 
@@ -1250,9 +1252,11 @@ async fn auth_totp_confirm(
     }
 
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    let session_policy = read_effective_session_policy(&state).await?;
     let raw_refresh = generate_opaque_token();
     let refresh_hash = hash_token_sha256(&raw_refresh);
-    let refresh_exp = OffsetDateTime::now_utc() + TimeDuration::days(ADMIN_REFRESH_TTL_DAYS);
+    let refresh_exp =
+        OffsetDateTime::now_utc() + TimeDuration::seconds(session_policy.idle_timeout_secs());
 
     let (session, recovery_codes) = match state
         .store
@@ -1293,7 +1297,7 @@ async fn auth_totp_confirm(
     let cookie = build_refresh_cookie_for_base(
         state.config.public_web_url.as_deref(),
         &raw_refresh,
-        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        session_policy.cookie_max_age_secs(session_policy.idle_timeout_secs()),
         secure_cookie,
     );
 
@@ -1346,9 +1350,11 @@ async fn auth_totp_disable(
     }
 
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    let session_policy = read_effective_session_policy(&state).await?;
     let raw_refresh = generate_opaque_token();
     let refresh_hash = hash_token_sha256(&raw_refresh);
-    let refresh_exp = OffsetDateTime::now_utc() + TimeDuration::days(ADMIN_REFRESH_TTL_DAYS);
+    let refresh_exp =
+        OffsetDateTime::now_utc() + TimeDuration::seconds(session_policy.idle_timeout_secs());
 
     let session = match state
         .store
@@ -1391,7 +1397,7 @@ async fn auth_totp_disable(
     let cookie = build_refresh_cookie_for_base(
         state.config.public_web_url.as_deref(),
         &raw_refresh,
-        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        session_policy.cookie_max_age_secs(session_policy.idle_timeout_secs()),
         secure_cookie,
     );
 
@@ -1560,9 +1566,11 @@ async fn auth_complete_password_change(
         extract_cookie(&headers, REFRESH_COOKIE_NAME).map(|raw| hash_token_sha256(&raw));
 
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    let session_policy = read_effective_session_policy(&state).await?;
     let raw_refresh = generate_opaque_token();
     let refresh_hash = hash_token_sha256(&raw_refresh);
-    let refresh_exp = OffsetDateTime::now_utc() + TimeDuration::days(ADMIN_REFRESH_TTL_DAYS);
+    let refresh_exp =
+        OffsetDateTime::now_utc() + TimeDuration::seconds(session_policy.idle_timeout_secs());
 
     let session = match state
         .store
@@ -1600,7 +1608,7 @@ async fn auth_complete_password_change(
     let cookie = build_refresh_cookie_for_base(
         state.config.public_web_url.as_deref(),
         &raw_refresh,
-        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        session_policy.cookie_max_age_secs(session_policy.idle_timeout_secs()),
         secure_cookie,
     );
 
@@ -1658,9 +1666,11 @@ async fn auth_change_password(
         .await?;
 
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
+    let session_policy = read_effective_session_policy(&state).await?;
     let raw_refresh = generate_opaque_token();
     let refresh_hash = hash_token_sha256(&raw_refresh);
-    let refresh_exp = OffsetDateTime::now_utc() + TimeDuration::days(ADMIN_REFRESH_TTL_DAYS);
+    let refresh_exp =
+        OffsetDateTime::now_utc() + TimeDuration::seconds(session_policy.idle_timeout_secs());
 
     let session = match state
         .store
@@ -1698,7 +1708,7 @@ async fn auth_change_password(
     let cookie = build_refresh_cookie_for_base(
         state.config.public_web_url.as_deref(),
         &raw_refresh,
-        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        session_policy.cookie_max_age_secs(session_policy.idle_timeout_secs()),
         secure_cookie,
     );
 
@@ -1754,14 +1764,20 @@ async fn auth_refresh(
         .ok_or_else(|| ApiError::Unauthorized("missing refresh cookie".to_owned()))?;
     let old_hash = hash_token_sha256(&raw_old);
 
+    let session_policy = read_effective_session_policy(&state).await?;
     let raw_new = generate_opaque_token();
     let new_hash = hash_token_sha256(&raw_new);
-    let new_exp = OffsetDateTime::now_utc() + TimeDuration::days(ADMIN_REFRESH_TTL_DAYS);
     let client_ip = extract_client_ip(&headers, peer_addr, &state.config.trusted_proxies);
 
-    let session = match state
+    let (session, effective_exp) = match state
         .store
-        .rotate_admin_refresh_session(&old_hash, &new_hash, client_ip.as_deref(), new_exp)
+        .rotate_admin_refresh_session_with_policy(
+            &old_hash,
+            &new_hash,
+            client_ip.as_deref(),
+            session_policy.idle_timeout_secs(),
+            session_policy.max_session_secs(),
+        )
         .await
     {
         Ok(s) => s,
@@ -1800,11 +1816,14 @@ async fn auth_refresh(
         session.oidc_identity_id,
         Some(session.family_id),
     )?;
+    let remaining_secs = (effective_exp - OffsetDateTime::now_utc())
+        .whole_seconds()
+        .max(1);
     let secure_cookie = should_set_secure_cookie(&headers, peer_addr, &state);
     let cookie = build_refresh_cookie_for_base(
         state.config.public_web_url.as_deref(),
         &raw_new,
-        ADMIN_REFRESH_TTL_DAYS * 86_400,
+        session_policy.cookie_max_age_secs(remaining_secs),
         secure_cookie,
     );
 
@@ -1847,8 +1866,12 @@ async fn auth_logout(
     }
 
     let secure_cookie = should_set_secure_cookie(&headers, peer_addr, &state);
-    let clear =
-        build_refresh_cookie_for_base(state.config.public_web_url.as_deref(), "", 0, secure_cookie);
+    let clear = build_refresh_cookie_for_base(
+        state.config.public_web_url.as_deref(),
+        "",
+        Some(0),
+        secure_cookie,
+    );
     let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     if let Ok(hv) = HeaderValue::from_str(&clear) {
         resp.headers_mut().append(SET_COOKIE, hv);
@@ -2806,13 +2829,20 @@ async fn overview(State(state): State<ApiState>, auth: AdminAuth) -> Result<Json
             })
             .count() as u64
     };
-    let active_sessions = if auth.principal.is_operator_or_admin() {
-        state.hub.active_session_count() as u64
-    } else {
-        0
-    };
+    let (active_sessions, active_relay_bytes_tx, active_relay_bytes_rx) =
+        if auth.principal.is_operator_or_admin() {
+            let (count, tx, rx) = state.hub.active_relay_summary();
+            (count as u64, tx, rx)
+        } else {
+            (0, 0, 0)
+        };
     let users_total = if auth.principal.is_admin() {
         Some(state.store.count_users().await?)
+    } else {
+        None
+    };
+    let storage_engine = if auth.principal.is_operator_or_admin() {
+        Some(state.store.engine_name())
     } else {
         None
     };
@@ -2821,9 +2851,14 @@ async fn overview(State(state): State<ApiState>, auth: AdminAuth) -> Result<Json
         "devices": device_counts,
         "online_devices": online_devices,
         "active_sessions": active_sessions,
+        "active_relay_bytes_tx": active_relay_bytes_tx,
+        "active_relay_bytes_rx": active_relay_bytes_rx,
         "users_total": users_total,
         "boot_id": snapshot.boot_id,
         "snapshot_seq": snapshot.snapshot_seq,
+        "server_version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": state.hub.uptime_secs(),
+        "storage_engine": storage_engine,
     })))
 }
 
@@ -3353,12 +3388,31 @@ async fn read_effective_stun_settings(state: &ApiState) -> Result<StunSettingsCo
     Ok(StunSettingsConfig { mode, ice_servers })
 }
 
+async fn read_effective_session_policy(state: &ApiState) -> Result<AdminSessionPolicy, ApiError> {
+    let whitelisted = state
+        .store
+        .get_system_settings_whitelisted(&[SETTING_AUTH_SESSION_POLICY])
+        .await?;
+    if let Some(raw) = whitelisted.get(SETTING_AUTH_SESSION_POLICY) {
+        let policy: AdminSessionPolicy = serde_json::from_value(raw.clone()).map_err(|err| {
+            ApiError::Internal(format!("corrupt '{SETTING_AUTH_SESSION_POLICY}': {err}"))
+        })?;
+        policy.validate().map_err(|err| {
+            ApiError::Internal(format!("corrupt '{SETTING_AUTH_SESSION_POLICY}': {err}"))
+        })?;
+        Ok(policy)
+    } else {
+        Ok(AdminSessionPolicy::default())
+    }
+}
+
 async fn get_settings(
     State(state): State<ApiState>,
     auth: AdminAuth,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(&state, AdminAction::ManageSettings)?;
     let policy = state.store.get_password_policy().await?;
+    let session_policy = read_effective_session_policy(&state).await?;
     let admission = state.store.get_admission_policy().await?;
     let whitelisted = state
         .store
@@ -3369,6 +3423,7 @@ async fn get_settings(
 
     Ok(Json(json!({
         SETTING_AUTH_PASSWORD_POLICY: policy,
+        SETTING_AUTH_SESSION_POLICY: session_policy,
         SETTING_ADMISSION_POLICY_MODE: admission.policy_mode,
         SETTING_ADMISSION_DEFAULT_DEVICE_STATUS: admission.default_device_status,
         SETTING_AUDIT_RETENTION_DAYS: retention_days,
@@ -3413,6 +3468,21 @@ async fn patch_settings(
                     .map_err(|err| ApiError::BadRequest(err.to_string()))?;
                 let normalized = serde_json::to_value(&policy).map_err(|err| {
                     ApiError::Internal(format!("failed to serialize password policy: {err}"))
+                })?;
+                validated_updates.push((key, normalized));
+            }
+            SETTING_AUTH_SESSION_POLICY => {
+                let policy: AdminSessionPolicy =
+                    serde_json::from_value(raw_val).map_err(|err| {
+                        ApiError::BadRequest(format!(
+                            "invalid '{SETTING_AUTH_SESSION_POLICY}': {err}"
+                        ))
+                    })?;
+                policy
+                    .validate()
+                    .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+                let normalized = serde_json::to_value(&policy).map_err(|err| {
+                    ApiError::Internal(format!("failed to serialize session policy: {err}"))
                 })?;
                 validated_updates.push((key, normalized));
             }
@@ -5724,9 +5794,20 @@ async fn auth_oidc_callback(
         let prev_refresh_hash =
             extract_cookie(&headers, REFRESH_COOKIE_NAME).map(|raw| hash_token_sha256(&raw));
 
+        let session_policy = match read_effective_session_policy(&state).await {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = state
+                    .store
+                    .fail_oidc_session(&session.code_hash, &err.to_string())
+                    .await;
+                return oidc_redirect_response("/login?oidc_error=internal", secure_cookie, None);
+            }
+        };
         let raw_refresh = generate_opaque_token();
         let refresh_hash = hash_token_sha256(&raw_refresh);
-        let refresh_exp = OffsetDateTime::now_utc() + TimeDuration::days(ADMIN_REFRESH_TTL_DAYS);
+        let refresh_exp =
+            OffsetDateTime::now_utc() + TimeDuration::seconds(session_policy.idle_timeout_secs());
 
         match state
             .store
@@ -5746,7 +5827,7 @@ async fn auth_oidc_callback(
                 let cookie = build_refresh_cookie_for_base(
                     state.config.public_web_url.as_deref(),
                     &raw_refresh,
-                    ADMIN_REFRESH_TTL_DAYS * 86_400,
+                    session_policy.cookie_max_age_secs(session_policy.idle_timeout_secs()),
                     secure_cookie,
                 );
                 oidc_redirect_response("/devices", secure_cookie, Some(&cookie))
@@ -6010,7 +6091,7 @@ async fn delete_oidc_provider(
 fn build_refresh_cookie_for_base(
     public_web_url: Option<&str>,
     value: &str,
-    max_age_secs: i64,
+    max_age_secs: Option<i64>,
     secure: bool,
 ) -> String {
     let secure_attr = if secure { "; Secure" } else { "" };
@@ -6018,8 +6099,13 @@ fn build_refresh_cookie_for_base(
         .and_then(|u| url::Url::parse(u).ok())
         .map(|u| u.path().trim_end_matches('/').to_owned())
         .unwrap_or_default();
+    let max_age_attr = match max_age_secs {
+        Some(0) => "; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT".to_owned(),
+        Some(secs) => format!("; Max-Age={}", secs.max(1)),
+        None => String::new(),
+    };
     format!(
-        "{REFRESH_COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path={base_path}/admin/api/auth; Max-Age={max_age_secs}{secure_attr}"
+        "{REFRESH_COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path={base_path}/admin/api/auth{max_age_attr}{secure_attr}"
     )
 }
 

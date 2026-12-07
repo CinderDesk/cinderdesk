@@ -1083,6 +1083,11 @@ impl RuntimeHub {
     }
 
     #[must_use]
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_mono.elapsed().as_secs()
+    }
+
+    #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<SequencedEvent> {
         self.events_tx.subscribe()
     }
@@ -4093,6 +4098,22 @@ impl RuntimeHub {
     #[must_use]
     pub fn active_session_count(&self) -> usize {
         self.active_sessions.len()
+    }
+
+    /// Returns `(count, total_bytes_tx, total_bytes_rx)` across currently active relay sessions
+    /// without cloning session records.
+    #[must_use]
+    pub fn active_relay_summary(&self) -> (usize, u64, u64) {
+        let mut count = 0usize;
+        let mut bytes_tx = 0u64;
+        let mut bytes_rx = 0u64;
+        for entry in self.active_sessions.iter() {
+            let sess = entry.value();
+            count += 1;
+            bytes_tx = bytes_tx.saturating_add(sess.bytes_tx.load(Ordering::Relaxed));
+            bytes_rx = bytes_rx.saturating_add(sess.bytes_rx.load(Ordering::Relaxed));
+        }
+        (count, bytes_tx, bytes_rx)
     }
 
     #[must_use]

@@ -821,6 +821,26 @@ impl Store {
         )
     }
 
+    pub async fn rotate_admin_refresh_session_with_policy(
+        &self,
+        old_token_hash: &str,
+        new_token_hash: &str,
+        created_ip: Option<&str>,
+        idle_timeout_secs: i64,
+        max_session_secs: i64,
+    ) -> Result<(RotatedAdminSession, OffsetDateTime), StoreError> {
+        delegate_store!(
+            self,
+            rotate_admin_refresh_session_with_policy(
+                old_token_hash,
+                new_token_hash,
+                created_ip,
+                idle_timeout_secs,
+                max_session_secs
+            )
+        )
+    }
+
     pub async fn revoke_admin_refresh_family_by_hash(
         &self,
         token_hash: &str,

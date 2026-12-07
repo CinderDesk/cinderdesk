@@ -365,6 +365,7 @@ pub struct WalCheckpointReport {
 }
 
 pub const SETTING_AUTH_PASSWORD_POLICY: &str = "auth.password_policy";
+pub const SETTING_AUTH_SESSION_POLICY: &str = "auth.session_policy";
 pub const SETTING_ADMISSION_POLICY_MODE: &str = "admission.policy_mode";
 pub const SETTING_ADMISSION_DEFAULT_DEVICE_STATUS: &str = "admission.default_device_status";
 pub const SETTING_AUDIT_RETENTION_DAYS: &str = "audit.retention_days";

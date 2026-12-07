@@ -407,6 +407,101 @@ pub fn resolve_effective_ice_servers(
     }
 }
 
+/// Default sliding idle timeout for Web Console refresh sessions (8 hours).
+pub const DEFAULT_ADMIN_SESSION_IDLE_MINUTES: u32 = 480;
+/// Minimum configurable idle timeout (15 minutes).
+pub const MIN_ADMIN_SESSION_IDLE_MINUTES: u32 = 15;
+/// Maximum configurable idle timeout (7 days).
+pub const MAX_ADMIN_SESSION_IDLE_MINUTES: u32 = 10_080;
+/// Default hard absolute maximum session lifetime since initial login (24 hours).
+pub const DEFAULT_ADMIN_SESSION_MAX_HOURS: u32 = 24;
+/// Minimum configurable absolute session lifetime (1 hour).
+pub const MIN_ADMIN_SESSION_MAX_HOURS: u32 = 1;
+/// Maximum configurable absolute session lifetime (30 days).
+pub const MAX_ADMIN_SESSION_MAX_HOURS: u32 = 720;
+
+/// Admin Web Console session & refresh cookie policy (`system_settings['auth.session_policy']`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSessionPolicy {
+    /// Sliding idle timeout in minutes before an unused refresh cookie expires (default: 480 = 8h).
+    #[serde(default = "default_admin_session_idle_minutes")]
+    pub idle_timeout_minutes: u32,
+    /// Hard absolute lifetime in hours since initial login (`family_authenticated_at`),
+    /// preventing indefinite sliding session extension (default: 24h).
+    #[serde(default = "default_admin_session_max_hours")]
+    pub max_session_hours: u32,
+    /// When `false` (default), `cinder_refresh` is emitted as a browser session cookie (no `Max-Age`)
+    /// so closing the browser discards it. When `true`, `Max-Age` is set and clamped to the
+    /// remaining server-side session lifetime.
+    #[serde(default)]
+    pub persistent_cookie: bool,
+}
+
+const fn default_admin_session_idle_minutes() -> u32 {
+    DEFAULT_ADMIN_SESSION_IDLE_MINUTES
+}
+
+const fn default_admin_session_max_hours() -> u32 {
+    DEFAULT_ADMIN_SESSION_MAX_HOURS
+}
+
+impl Default for AdminSessionPolicy {
+    fn default() -> Self {
+        Self {
+            idle_timeout_minutes: DEFAULT_ADMIN_SESSION_IDLE_MINUTES,
+            max_session_hours: DEFAULT_ADMIN_SESSION_MAX_HOURS,
+            persistent_cookie: false,
+        }
+    }
+}
+
+impl AdminSessionPolicy {
+    pub fn validate(&self) -> Result<(), crate::CoreError> {
+        if self.idle_timeout_minutes < MIN_ADMIN_SESSION_IDLE_MINUTES
+            || self.idle_timeout_minutes > MAX_ADMIN_SESSION_IDLE_MINUTES
+        {
+            return Err(crate::CoreError::Validation(format!(
+                "idle_timeout_minutes must be within {MIN_ADMIN_SESSION_IDLE_MINUTES}..={MAX_ADMIN_SESSION_IDLE_MINUTES}"
+            )));
+        }
+        if self.max_session_hours < MIN_ADMIN_SESSION_MAX_HOURS
+            || self.max_session_hours > MAX_ADMIN_SESSION_MAX_HOURS
+        {
+            return Err(crate::CoreError::Validation(format!(
+                "max_session_hours must be within {MIN_ADMIN_SESSION_MAX_HOURS}..={MAX_ADMIN_SESSION_MAX_HOURS}"
+            )));
+        }
+        let max_minutes = u64::from(self.max_session_hours) * 60;
+        if u64::from(self.idle_timeout_minutes) > max_minutes {
+            return Err(crate::CoreError::Validation(
+                "idle_timeout_minutes must not exceed max_session_hours".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn idle_timeout_secs(&self) -> i64 {
+        (self.idle_timeout_minutes as i64) * 60
+    }
+
+    #[must_use]
+    pub const fn max_session_secs(&self) -> i64 {
+        (self.max_session_hours as i64) * 3600
+    }
+
+    /// Computes cookie `Max-Age` for an active session based on `persistent_cookie` and
+    /// remaining lifetime until `expires_at`. Returns `None` for session-only cookies.
+    #[must_use]
+    pub fn cookie_max_age_secs(&self, remaining_secs: i64) -> Option<i64> {
+        if self.persistent_cookie {
+            Some(remaining_secs.max(1))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalConfig {
     pub bind_ip: IpAddr,
@@ -792,5 +887,53 @@ mod stun_config_tests {
         )
         .unwrap();
         assert_eq!(custom, vec!["stun:custom.example.com:3478"]);
+    }
+
+    #[test]
+    fn admin_session_policy_defaults_and_validation() {
+        let def = AdminSessionPolicy::default();
+        assert_eq!(def.idle_timeout_minutes, 480);
+        assert_eq!(def.max_session_hours, 24);
+        assert!(!def.persistent_cookie);
+        assert!(def.validate().is_ok());
+        assert_eq!(def.cookie_max_age_secs(3600), None);
+
+        let persist = AdminSessionPolicy {
+            idle_timeout_minutes: 60,
+            max_session_hours: 12,
+            persistent_cookie: true,
+        };
+        assert!(persist.validate().is_ok());
+        assert_eq!(persist.cookie_max_age_secs(3600), Some(3600));
+
+        // Idle timeout cannot exceed max session lifetime
+        assert!(
+            AdminSessionPolicy {
+                idle_timeout_minutes: 180,
+                max_session_hours: 2,
+                persistent_cookie: false,
+            }
+            .validate()
+            .is_err()
+        );
+        // Out of range bounds rejected
+        assert!(
+            AdminSessionPolicy {
+                idle_timeout_minutes: 5,
+                max_session_hours: 24,
+                persistent_cookie: false,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AdminSessionPolicy {
+                idle_timeout_minutes: 60,
+                max_session_hours: 0,
+                persistent_cookie: false,
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

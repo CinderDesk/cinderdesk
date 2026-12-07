@@ -659,14 +659,18 @@ async fn m2_audit_sse_authz_revocation_ownership_null_clear_overview_ab_dto_and_
         String::new(),
     )
     .await;
-    assert_eq!(
-        serde_json::from_str::<Value>(&admin_ov).unwrap()["online_devices"],
-        2
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(&alice_ov).unwrap()["online_devices"],
-        1
-    );
+    let admin_ov_json = serde_json::from_str::<Value>(&admin_ov).unwrap();
+    let alice_ov_json = serde_json::from_str::<Value>(&alice_ov).unwrap();
+    assert_eq!(admin_ov_json["online_devices"], 2);
+    assert_eq!(alice_ov_json["online_devices"], 1);
+    assert_eq!(admin_ov_json["storage_engine"], "sqlite");
+    assert!(admin_ov_json["server_version"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(admin_ov_json["uptime_secs"].is_u64());
+    assert_eq!(admin_ov_json["active_relay_bytes_tx"], 0);
+    assert_eq!(admin_ov_json["active_relay_bytes_rx"], 0);
+    assert!(alice_ov_json["storage_engine"].is_null());
+    assert_eq!(alice_ov_json["active_relay_bytes_tx"], 0);
+    assert_eq!(alice_ov_json["active_relay_bytes_rx"], 0);
 
     // 3. M2-03: Personal AB Admin endpoint strips plaintext password & hash
     let (st, _, _) = req_full(
@@ -4836,6 +4840,173 @@ async fn v1_0_1_stun_settings_hot_reload_and_setup_sync() {
             "turn:turn.corp.internal:3478?transport=tcp"
         ])
     );
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn admin_session_cookie_policy_defaults_persistence_and_absolute_cap() {
+    let (_tmp, store, _hub, router) = setup_admin_env().await;
+
+    // 1. Default login issues a browser session cookie (NO Max-Age) with HttpOnly + SameSite=Lax + Secure
+    let (status, headers, body) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[("host", "rd.example.test")],
+        json!({"username": "admin", "password": "Pass!123456"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    assert!(set_cookie.contains("Secure"));
+    assert!(
+        !set_cookie.contains("Max-Age="),
+        "default session policy must issue a session-only cookie without Max-Age: {set_cookie}"
+    );
+
+    let login_json: Value = serde_json::from_str(&body).unwrap();
+    let token = login_json["access_token"].as_str().unwrap().to_owned();
+    let cookie1 = extract_cookie_pair(&headers);
+
+    // 2. GET /admin/api/settings returns hardened defaults (8h idle, 24h max, non-persistent)
+    let (st, _, s_body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/settings",
+        Some(&token),
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let settings: Value = serde_json::from_str(&s_body).unwrap();
+    assert_eq!(
+        settings["auth.session_policy"],
+        json!({
+            "idle_timeout_minutes": 480,
+            "max_session_hours": 24,
+            "persistent_cookie": false
+        })
+    );
+
+    // 3. Invalid session policy (idle > max) is rejected with 400
+    let (st, _, _) = req_full(
+        &router,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&token),
+        &[],
+        json!({
+            "auth.session_policy": {
+                "idle_timeout_minutes": 180,
+                "max_session_hours": 2,
+                "persistent_cookie": true
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Updating to persistent_cookie=true with 60m idle / 12h max emits bounded Max-Age on refresh
+    let (st, _, patched_body) = req_full(
+        &router,
+        Method::PATCH,
+        "/admin/api/settings",
+        Some(&token),
+        &[],
+        json!({
+            "auth.session_policy": {
+                "idle_timeout_minutes": 60,
+                "max_session_hours": 12,
+                "persistent_cookie": true
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let patched: Value = serde_json::from_str(&patched_body).unwrap();
+    assert_eq!(patched["auth.session_policy"]["persistent_cookie"], true);
+    assert_eq!(patched["auth.session_policy"]["idle_timeout_minutes"], 60);
+    assert_eq!(patched["auth.session_policy"]["max_session_hours"], 12);
+
+    let (st, headers2, _) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[
+            ("host", "rd.example.test"),
+            ("cookie", &cookie1),
+            ("x-cinder-csrf", "1"),
+        ],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let set_cookie2 = headers2.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(
+        set_cookie2.contains("Max-Age=3600") || set_cookie2.contains("Max-Age=3599"),
+        "persistent cookie Max-Age must be clamped to 60m idle timeout: {set_cookie2}"
+    );
+    let cookie2 = extract_cookie_pair(&headers2);
+
+    // 5. Absolute max_session_hours cap rejects refresh even when token expires_at is still in future
+    let sqlite = match &store {
+        Store::Sqlite(s) => s,
+        Store::Postgres(_) => unreachable!(),
+    };
+    let thirteen_hours_ago_ms =
+        (time::OffsetDateTime::now_utc() - time::Duration::hours(13)).unix_timestamp_nanos()
+            / 1_000_000;
+    sqlx::query("UPDATE access_tokens SET family_authenticated_at = ? WHERE scope = 'admin_refresh'")
+        .bind(thirteen_hours_ago_ms as i64)
+        .execute(sqlite.write_pool())
+        .await
+        .unwrap();
+
+    let (st, _, _) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/refresh",
+        None,
+        &[
+            ("host", "rd.example.test"),
+            ("cookie", &cookie2),
+            ("x-cinder-csrf", "1"),
+        ],
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "refresh must fail once family_authenticated_at exceeds max_session_hours"
+    );
+
+    // 6. Logout always clears cookie with Max-Age=0 and Expires=Thu, 01 Jan 1970
+    let (st, logout_hdrs, _) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/logout",
+        None,
+        &[("host", "rd.example.test"), ("x-cinder-csrf", "1")],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let clear_cookie = logout_hdrs
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(clear_cookie.contains("Max-Age=0"));
+    assert!(clear_cookie.contains("Expires=Thu, 01 Jan 1970 00:00:00 GMT"));
 
     store.close().await;
 }
