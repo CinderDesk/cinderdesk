@@ -3481,7 +3481,7 @@ async fn patch_settings(
                 policy
                     .validate()
                     .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-                let normalized = serde_json::to_value(&policy).map_err(|err| {
+                let normalized = serde_json::to_value(policy).map_err(|err| {
                     ApiError::Internal(format!("failed to serialize session policy: {err}"))
                 })?;
                 validated_updates.push((key, normalized));

@@ -660,7 +660,9 @@ impl SqliteStore {
 
         if let Some((idle_secs, max_secs)) = policy_limits {
             let fam_auth_ms = tok.family_authenticated_at.unwrap_or(tok.created_at);
-            let idle_deadline = tok.created_at.saturating_add(idle_secs.saturating_mul(1000));
+            let idle_deadline = tok
+                .created_at
+                .saturating_add(idle_secs.saturating_mul(1000));
             let abs_deadline = fam_auth_ms.saturating_add(max_secs.saturating_mul(1000));
             if now >= idle_deadline || now >= abs_deadline {
                 sqlx::query("UPDATE access_tokens SET revoked_at = ? WHERE id = ?")
@@ -669,9 +671,7 @@ impl SqliteStore {
                     .execute(&mut *tx)
                     .await?;
                 tx.commit().await?;
-                return Err(StoreError::Forbidden(
-                    "refresh session expired".to_owned(),
-                ));
+                return Err(StoreError::Forbidden("refresh session expired".to_owned()));
             }
             let sliding_exp = now.saturating_add(idle_secs.saturating_mul(1000));
             new_exp_ms = sliding_exp.min(abs_deadline);

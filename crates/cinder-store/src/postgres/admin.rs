@@ -713,9 +713,7 @@ impl PgStore {
                     .execute(&mut *tx)
                     .await?;
                 tx.commit().await?;
-                return Err(StoreError::Forbidden(
-                    "refresh session expired".to_owned(),
-                ));
+                return Err(StoreError::Forbidden("refresh session expired".to_owned()));
             }
             let sliding_exp = now + TimeDuration::seconds(idle_secs);
             new_expires_at = sliding_exp.min(abs_deadline);

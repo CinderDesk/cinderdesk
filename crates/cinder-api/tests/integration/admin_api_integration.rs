@@ -664,7 +664,11 @@ async fn m2_audit_sse_authz_revocation_ownership_null_clear_overview_ab_dto_and_
     assert_eq!(admin_ov_json["online_devices"], 2);
     assert_eq!(alice_ov_json["online_devices"], 1);
     assert_eq!(admin_ov_json["storage_engine"], "sqlite");
-    assert!(admin_ov_json["server_version"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(
+        admin_ov_json["server_version"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    );
     assert!(admin_ov_json["uptime_secs"].is_u64());
     assert_eq!(admin_ov_json["active_relay_bytes_tx"], 0);
     assert_eq!(admin_ov_json["active_relay_bytes_rx"], 0);
@@ -4961,14 +4965,16 @@ async fn admin_session_cookie_policy_defaults_persistence_and_absolute_cap() {
         Store::Sqlite(s) => s,
         Store::Postgres(_) => unreachable!(),
     };
-    let thirteen_hours_ago_ms =
-        (time::OffsetDateTime::now_utc() - time::Duration::hours(13)).unix_timestamp_nanos()
-            / 1_000_000;
-    sqlx::query("UPDATE access_tokens SET family_authenticated_at = ? WHERE scope = 'admin_refresh'")
-        .bind(thirteen_hours_ago_ms as i64)
-        .execute(sqlite.write_pool())
-        .await
-        .unwrap();
+    let thirteen_hours_ago_ms = (time::OffsetDateTime::now_utc() - time::Duration::hours(13))
+        .unix_timestamp_nanos()
+        / 1_000_000;
+    sqlx::query(
+        "UPDATE access_tokens SET family_authenticated_at = ? WHERE scope = 'admin_refresh'",
+    )
+    .bind(thirteen_hours_ago_ms as i64)
+    .execute(sqlite.write_pool())
+    .await
+    .unwrap();
 
     let (st, _, _) = req_full(
         &router,
