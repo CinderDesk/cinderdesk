@@ -35,6 +35,14 @@
   <a href="#référence-des-variables-denvironnement">Configuration</a>
 </p>
 
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/overview-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="../assets/screenshots/overview-light.png" />
+  <img src="../assets/screenshots/overview-dark.png" alt="Vue d'ensemble de la console Web CinderDesk" width="100%" />
+</picture>
+
 </div>
 
 ---

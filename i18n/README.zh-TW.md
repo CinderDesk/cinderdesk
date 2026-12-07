@@ -35,6 +35,14 @@
   <a href="#環境變數參考">組態參考</a>
 </p>
 
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/overview-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="../assets/screenshots/overview-light.png" />
+  <img src="../assets/screenshots/overview-dark.png" alt="CinderDesk Web 主控台總覽" width="100%" />
+</picture>
+
 </div>
 
 ---
