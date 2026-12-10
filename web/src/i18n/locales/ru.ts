@@ -1013,6 +1013,7 @@ const dict: TranslationDict = {
   "downloads.serverInfoTitle": "Параметры подключения к серверу",
   "downloads.serverInfoDesc": "Укажите эти адреса в RustDesk → Настройки → Сеть → Сервер ID/Ретрансляции (публичный ключ доступен в руководстве после входа).",
   "downloads.signIn": "Войти",
+  "downloads.backToConsole": "Вернуться в консоль",
   "overview.quickLinksTitle": "Быстрый переход",
   "overview.quickLinkFleetDesc": "Устройства онлайн, телеметрия и подключение из браузера",
   "overview.quickLinkSessionsDesc": "Мониторинг активных relay-туннелей и отключение сессий",

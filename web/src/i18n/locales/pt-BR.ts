@@ -1013,6 +1013,7 @@ const dict: TranslationDict = {
   "downloads.serverInfoTitle": "Configurações do servidor",
   "downloads.serverInfoDesc": "Configure estes endereços em RustDesk → Configurações → Rede → Servidor ID/Relay (obtenha a chave pública após entrar).",
   "downloads.signIn": "Entrar",
+  "downloads.backToConsole": "Voltar ao console",
   "overview.quickLinksTitle": "Navegação rápida",
   "overview.quickLinkFleetDesc": "Inspecionar dispositivos ao vivo, telemetria e conexão web",
   "overview.quickLinkSessionsDesc": "Monitorar túneis relay ativos e encerrar sessões",

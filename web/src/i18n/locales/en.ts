@@ -1011,6 +1011,7 @@ const en = {
   "downloads.serverInfoTitle": "Server Connection Settings",
   "downloads.serverInfoDesc": "Configure these addresses in RustDesk → Settings → Network → ID/Relay Server (obtain the Public Key from Setup Guide after signing in).",
   "downloads.signIn": "Sign In",
+  "downloads.backToConsole": "Back to Console",
   "overview.quickLinksTitle": "Quick Navigation",
   "overview.quickLinkFleetDesc": "Inspect live devices, telemetry & browser connect",
   "overview.quickLinkSessionsDesc": "Monitor active relay tunnels & disconnect sessions",

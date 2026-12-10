@@ -1013,6 +1013,7 @@ const dict: TranslationDict = {
   "downloads.serverInfoTitle": "サーバー接続設定",
   "downloads.serverInfoDesc": "RustDesk のネットワーク設定に以下を入力してください（公開鍵はログイン後のセットアップガイドで確認できます）。",
   "downloads.signIn": "サインイン",
+  "downloads.backToConsole": "コンソールに戻る",
   "overview.quickLinksTitle": "クイックナビゲーション",
   "overview.quickLinkFleetDesc": "稼働デバイス、テレメトリ、ブラウザ接続を確認",
   "overview.quickLinkSessionsDesc": "アクティブなリレーを監視して強制切断",

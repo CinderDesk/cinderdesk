@@ -1013,6 +1013,7 @@ const dict: TranslationDict = {
   "downloads.serverInfoTitle": "서버 연결 설정",
   "downloads.serverInfoDesc": "RustDesk → 설정 → 네트워크 → ID/릴레이 서버에 아래 주소를 입력하세요 (공개 키는 로그인 후 설정 가이드에서 확인).",
   "downloads.signIn": "로그인",
+  "downloads.backToConsole": "콘솔로 돌아가기",
   "overview.quickLinksTitle": "빠른 이동",
   "overview.quickLinkFleetDesc": "실시간 장치, 원격 측정 및 브라우저 연결 확인",
   "overview.quickLinkSessionsDesc": "활성 릴레이 터널 모니터링 및 강제 종료",

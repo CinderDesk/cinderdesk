@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-api"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "axum",
  "base64",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-core"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "argon2",
  "base64",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-proto"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "base64",
  "blake2",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-relay"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "bytes",
  "cinder-core",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-signal"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "bytes",
  "cinder-core",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-store"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "cinder-core",
  "futures-util",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "cinderdesk"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "axum",
  "base64",

@@ -52,28 +52,27 @@ export function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  // Silent session bootstrap via HttpOnly rotating refresh cookie
-  useEffect(() => {
-    if (!bootstrapped) {
-      void refreshSession();
-    }
-  }, [bootstrapped]);
-
-  useEventStream();
-
   const downloadsMatch = /^\/downloads(?:\/([^/]+))?\/?$/.exec(path);
   const requestedDownloadVersion = downloadsMatch?.[1]
     ? safeDecodeUriComponent(downloadsMatch[1])
     : undefined;
 
-  // Public unauthenticated `/downloads` and `/downloads/:version` route so RustDesk's
-  // SoftwareUpdate browser redirect works immediately without hitting a login gate.
-  if (downloadsMatch && !accessToken) {
+  // Silent session bootstrap via HttpOnly rotating refresh cookie (skipped on standalone public `/downloads`)
+  useEffect(() => {
+    if (!bootstrapped && !downloadsMatch) {
+      void refreshSession();
+    }
+  }, [bootstrapped, downloadsMatch]);
+
+  useEventStream();
+
+  // Public standalone `/downloads` and `/downloads/:version` route: always renders without
+  // the console sidebar layout so anonymous visitors and shared links never see console tabs.
+  if (downloadsMatch) {
     return (
       <Suspense fallback={<RouteSpinner />}>
         <DownloadsView
           requestedVersion={requestedDownloadVersion}
-          embedded={false}
           navigate={navigate}
         />
       </Suspense>
@@ -145,12 +144,6 @@ export function App() {
           <AccountView />
         ) : path === "/setup" ? (
           <SetupGuideView />
-        ) : downloadsMatch ? (
-          <DownloadsView
-            requestedVersion={requestedDownloadVersion}
-            embedded={true}
-            navigate={navigate}
-          />
         ) : (
           <OverviewView
             navigate={navigate}

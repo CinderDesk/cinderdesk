@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  ArrowLeft,
   Check,
   Copy,
   Download,
@@ -97,11 +98,9 @@ function pickRecommendedAsset(
 
 export default function DownloadsView({
   requestedVersion,
-  embedded,
   navigate,
 }: {
   requestedVersion?: string;
-  embedded: boolean;
   navigate: (path: string) => void;
 }) {
   const { t } = useI18n();
@@ -457,17 +456,15 @@ export default function DownloadsView({
     </div>
   );
 
-  if (embedded) {
-    return content;
-  }
-
   return (
     <div className="min-h-screen px-4 py-6 sm:px-6">
       <header className="mx-auto mb-6 flex max-w-4xl items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/15 font-bold text-amber-500">
-            C
-          </div>
+          <img
+            src="/logo-128.png"
+            alt="CinderDesk"
+            className="h-8 w-8 rounded-lg"
+          />
           <span className="text-sm font-semibold tracking-tight">
             CinderDesk
           </span>
@@ -488,11 +485,15 @@ export default function DownloadsView({
           </button>
           <button
             type="button"
-            onClick={() => navigate("/login")}
+            onClick={() => navigate(accessToken ? "/overview" : "/login")}
             className="cinder-elevated inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:border-amber-500/60"
           >
-            <LogIn className="h-3.5 w-3.5" />
-            {t("downloads.signIn")}
+            {accessToken ? (
+              <ArrowLeft className="h-3.5 w-3.5" />
+            ) : (
+              <LogIn className="h-3.5 w-3.5" />
+            )}
+            {accessToken ? t("downloads.backToConsole") : t("downloads.signIn")}
           </button>
         </div>
       </header>

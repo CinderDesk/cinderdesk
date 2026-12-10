@@ -1013,6 +1013,7 @@ const dict: TranslationDict = {
   "downloads.serverInfoTitle": "服务器连接参数",
   "downloads.serverInfoDesc": "请在 RustDesk 客户端“设置 → 网络 → ID/中继服务器”中填入以下地址（Public Key 请登录后在“客户端配置”页查看）。",
   "downloads.signIn": "登录控制台",
+  "downloads.backToConsole": "返回控制台",
   "overview.quickLinksTitle": "快捷导航",
   "overview.quickLinkFleetDesc": "查看在线设备、系统遥测与浏览器直连",
   "overview.quickLinkSessionsDesc": "监控活跃中继隧道与强制断开会话",
