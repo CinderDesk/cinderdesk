@@ -1,4 +1,4 @@
-use crate::config::{ClientUpdatePolicy, StunMode, StunSettingsConfig};
+use crate::config::{ClientMirrorSyncState, ClientUpdatePolicy, StunMode, StunSettingsConfig};
 use crate::ids::{AttemptId, SessionId};
 use crate::traits::VerifiedUserToken;
 use dashmap::DashMap;
@@ -975,6 +975,8 @@ pub struct RuntimeHub {
     stun_configured: AtomicBool,
     stun_settings: RwLock<StunSettingsConfig>,
     client_update_policy: RwLock<ClientUpdatePolicy>,
+    client_mirror_sync: RwLock<ClientMirrorSyncState>,
+    client_mirror_sync_notify: Arc<Notify>,
     public_web_url: RwLock<Option<String>>,
 }
 
@@ -1022,6 +1024,8 @@ impl RuntimeHub {
             stun_configured: AtomicBool::new(false),
             stun_settings: RwLock::new(StunSettingsConfig::default()),
             client_update_policy: RwLock::new(ClientUpdatePolicy::default()),
+            client_mirror_sync: RwLock::new(ClientMirrorSyncState::default()),
+            client_mirror_sync_notify: Arc::new(Notify::new()),
             public_web_url: RwLock::new(None),
         }
     }
@@ -1091,13 +1095,106 @@ impl RuntimeHub {
     }
 
     /// Hot-reloads the active client update policy (immediately observed by `:21116` signaling
-    /// and `/api/client-releases` without restarting the server).
+    /// and `/api/client-releases` without restarting the server) and wakes the mirror sync loop.
     pub fn set_client_update_policy(&self, policy: ClientUpdatePolicy) {
-        let mut guard = self
-            .client_update_policy
+        let next_mirror = policy.mirror_base_url.clone();
+        {
+            let mut guard = self
+                .client_update_policy
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = policy;
+        }
+        {
+            let mut sync = self
+                .client_mirror_sync
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if sync.mirror_base_url != next_mirror {
+                *sync = ClientMirrorSyncState {
+                    mirror_base_url: next_mirror,
+                    ..ClientMirrorSyncState::default()
+                };
+            }
+        }
+        self.client_mirror_sync_notify.notify_one();
+    }
+
+    /// Returns a snapshot of the live client release mirror sync state.
+    #[must_use]
+    pub fn client_mirror_sync_state(&self) -> ClientMirrorSyncState {
+        self.client_mirror_sync
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Records a successful background mirror sync for `mirror_base_url`.
+    pub fn set_client_mirror_sync_ok(
+        &self,
+        mirror_base_url: String,
+        latest_version: String,
+        asset_count: usize,
+        synced_at: String,
+    ) {
+        let mut sync = self
+            .client_mirror_sync
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = policy;
+        *sync = ClientMirrorSyncState {
+            mirror_base_url,
+            latest_version: Some(latest_version),
+            asset_count,
+            last_synced_at: Some(synced_at),
+            last_error: None,
+        };
+    }
+
+    /// Records a transient mirror sync failure while preserving the last known good version.
+    pub fn set_client_mirror_sync_error(&self, mirror_base_url: String, err: String) {
+        let mut sync = self
+            .client_mirror_sync
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sync.mirror_base_url != mirror_base_url {
+            *sync = ClientMirrorSyncState {
+                mirror_base_url,
+                latest_version: None,
+                asset_count: 0,
+                last_synced_at: None,
+                last_error: Some(err),
+            };
+        } else {
+            sync.last_error = Some(err);
+        }
+    }
+
+    /// Returns the `Notify` handle woken whenever `client.update_policy` changes.
+    #[must_use]
+    pub fn client_mirror_sync_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.client_mirror_sync_notify)
+    }
+
+    /// Resolves the active target client version (auto-synced mirror version or manual fallback).
+    #[must_use]
+    pub fn effective_client_target_version(&self) -> Option<String> {
+        let policy = self.client_update_policy();
+        let synced = self.client_mirror_sync_state();
+        let synced_ver = (synced.mirror_base_url == policy.mirror_base_url)
+            .then_some(synced.latest_version.as_deref())
+            .flatten();
+        policy.effective_target_version(synced_ver)
+    }
+
+    /// Resolves the active minimum enforced client version (auto-aligned to target or manual).
+    #[must_use]
+    pub fn effective_client_min_version(&self) -> Option<String> {
+        let policy = self.client_update_policy();
+        let synced = self.client_mirror_sync_state();
+        let synced_ver = (synced.mirror_base_url == policy.mirror_base_url)
+            .then_some(synced.latest_version.as_deref())
+            .flatten();
+        policy.effective_min_client_version(synced_ver)
     }
 
     /// Stores the server's validated public HTTPS web URL so signaling handlers can derive
@@ -1123,16 +1220,24 @@ impl RuntimeHub {
     #[must_use]
     pub fn effective_software_update_url(&self) -> Option<String> {
         let policy = self.client_update_policy();
+        let synced = self.client_mirror_sync_state();
+        let synced_ver = (synced.mirror_base_url == policy.mirror_base_url)
+            .then_some(synced.latest_version.as_deref())
+            .flatten();
         let web_url = self.public_web_url();
-        policy.effective_software_update_url(web_url.as_deref())
+        policy.effective_software_update_url_with_mirror(web_url.as_deref(), synced_ver)
     }
 
     /// Resolves the human-friendly download URL surfaced in minimum-version rejection messages.
     #[must_use]
     pub fn effective_client_download_url(&self) -> Option<String> {
         let policy = self.client_update_policy();
+        let synced = self.client_mirror_sync_state();
+        let synced_ver = (synced.mirror_base_url == policy.mirror_base_url)
+            .then_some(synced.latest_version.as_deref())
+            .flatten();
         let web_url = self.public_web_url();
-        policy.effective_download_page_url(web_url.as_deref())
+        policy.effective_download_page_url_with_mirror(web_url.as_deref(), synced_ver)
     }
 
     #[must_use]

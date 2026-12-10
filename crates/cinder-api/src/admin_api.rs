@@ -121,6 +121,14 @@ pub fn admin_api_router() -> Router<ApiState> {
             "/client-releases/probe",
             post(admin_probe_client_release_mirror),
         )
+        .route(
+            "/client-releases/status",
+            get(admin_get_client_release_status),
+        )
+        .route(
+            "/client-releases/sync",
+            post(admin_sync_client_release_mirror),
+        )
         // Fleet Devices CRUD
         .route("/devices", get(list_devices))
         .route(
@@ -3447,6 +3455,27 @@ async fn admin_probe_client_release_mirror(
     auth.require(&state, AdminAction::ManageSettings)?;
     let data = crate::client_releases::probe_client_release_mirror(&state, req).await?;
     Ok(Json(data))
+}
+
+async fn admin_get_client_release_status(
+    State(state): State<ApiState>,
+    auth: AdminAuth,
+) -> Result<Json<Value>, ApiError> {
+    auth.require(&state, AdminAction::ManageSettings)?;
+    let status = crate::client_releases::build_client_release_runtime_status(&state).await?;
+    Ok(Json(status))
+}
+
+async fn admin_sync_client_release_mirror(
+    State(state): State<ApiState>,
+    auth: AdminAuth,
+) -> Result<Json<Value>, ApiError> {
+    auth.require(&state, AdminAction::ManageSettings)?;
+    crate::client_releases::sync_client_release_mirror_once(&state)
+        .await
+        .map_err(ApiError::BadRequest)?;
+    let status = crate::client_releases::build_client_release_runtime_status(&state).await?;
+    Ok(Json(status))
 }
 
 async fn patch_settings(

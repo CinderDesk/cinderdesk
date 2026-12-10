@@ -1631,17 +1631,17 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
 
     /// Responds to RustDesk `RendezvousMessage::SoftwareUpdate` probes on `:21116` (UDP/TCP)
     /// when `client.update_policy` is enabled and the client's reported version is older than
-    /// `target_version`.
+    /// the effective target version (manual or auto-synced from mirror).
     #[must_use]
     pub fn handle_software_update(&self, su: SoftwareUpdate) -> Option<RendezvousMessage> {
-        let policy = self.hub.client_update_policy();
+        let target_version = self.hub.effective_client_target_version()?;
         let target_url = self.hub.effective_software_update_url()?;
-        if policy.target_version.is_empty() || su.url.len() > 64 {
+        if su.url.len() > 64 {
             return None;
         }
         let client_ver = su.url.trim();
         let needs_update = client_ver.is_empty()
-            || cinder_core::compare_client_versions(client_ver, &policy.target_version)
+            || cinder_core::compare_client_versions(client_ver, &target_version)
                 == Some(std::cmp::Ordering::Less);
         if !needs_update {
             return None;
@@ -1655,27 +1655,22 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
     }
 
     fn check_min_client_version(&self, reported_version: &str) -> Option<String> {
-        let policy = self.hub.client_update_policy();
-        if policy.min_client_version.is_empty() {
-            return None;
-        }
+        let min_version = self.hub.effective_client_min_version()?;
         let reported = reported_version.trim();
         if reported.is_empty() {
             return None;
         }
-        if cinder_core::compare_client_versions(reported, &policy.min_client_version)
+        if cinder_core::compare_client_versions(reported, &min_version)
             == Some(std::cmp::Ordering::Less)
         {
             metrics::counter!("cinder_signal_requests_total", "kind" => "min_version_reject")
                 .increment(1);
             let reason = match self.hub.effective_client_download_url() {
                 Some(url) => format!(
-                    "Client version {reported} is outdated (minimum required: {}). Please upgrade at {url}",
-                    policy.min_client_version
+                    "Client version {reported} is outdated (minimum required: {min_version}). Please upgrade at {url}"
                 ),
                 None => format!(
-                    "Client version {reported} is outdated (minimum required: {}). Please upgrade your RustDesk client.",
-                    policy.min_client_version
+                    "Client version {reported} is outdated (minimum required: {min_version}). Please upgrade your RustDesk client."
                 ),
             };
             return Some(reason);

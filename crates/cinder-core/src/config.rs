@@ -804,28 +804,78 @@ fn validate_optional_https_download_url(
     Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
+pub const DEFAULT_CLIENT_MIRROR_SYNC_MINUTES: u32 = 10;
+pub const MIN_CLIENT_MIRROR_SYNC_MINUTES: u32 = 1;
+pub const MAX_CLIENT_MIRROR_SYNC_MINUTES: u32 = 1440;
+
+const fn default_client_mirror_sync_minutes() -> u32 {
+    DEFAULT_CLIENT_MIRROR_SYNC_MINUTES
+}
+
+/// Live runtime status of the background RustDesk release mirror sync (`{mirror_base_url}/latest.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientMirrorSyncState {
+    #[serde(default)]
+    pub mirror_base_url: String,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub asset_count: usize,
+    #[serde(default)]
+    pub last_synced_at: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
 /// Configurable client update distribution and minimum-version enforcement policy
 /// persisted in `system_settings['client.update_policy']` and hot-reloaded into `RuntimeHub`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientUpdatePolicy {
-    /// Enable signaling `SoftwareUpdate` notifications and the public `/downloads` page.
+    /// Enable signaling `SoftwareUpdate` notifications (for compatible clients).
     #[serde(default)]
     pub enabled: bool,
-    /// Recommended RustDesk client version (e.g. `"1.5.5"`).
+    /// Recommended RustDesk client version (e.g. `"1.5.5"`). Used directly when
+    /// `auto_sync_target_version` is false, or as a cold-start fallback before the first mirror sync.
     #[serde(default)]
     pub target_version: String,
-    /// Base HTTPS URL of the release mirror (e.g. `"https://cinderdl.ztoy.me/rustdesk"`).
+    /// Base HTTPS URL of the release mirror (e.g. `"https://downloads.example.com/rustdesk"`).
     #[serde(default)]
     pub mirror_base_url: String,
     /// Optional explicit override for the URL sent in `RendezvousMessage::SoftwareUpdate`.
-    /// When empty, defaults to `{public_web_url}/downloads/{target_version}` (or
-    /// `{mirror_base_url}/{target_version}` if `public_web_url` is unset).
+    /// When empty, defaults to `{public_web_url}/downloads/{effective_target_version}` (or
+    /// `{mirror_base_url}/{effective_target_version}` if `public_web_url` is unset).
     #[serde(default)]
     pub software_update_url: String,
-    /// Optional minimum allowed RustDesk client version for native `PunchHoleRequest` callers.
-    /// Older versions are rejected with a clear upgrade prompt.
+    /// Optional manual minimum allowed RustDesk client version for native `PunchHoleRequest` callers.
+    /// Older versions are rejected with a clear upgrade prompt pointing to `/downloads`.
     #[serde(default)]
     pub min_client_version: String,
+    /// Automatically poll `{mirror_base_url}/latest.json` on a background schedule and keep the
+    /// effective target version aligned with the mirror's published latest release.
+    #[serde(default)]
+    pub auto_sync_target_version: bool,
+    /// Automatically align the enforced minimum client version to the effective target version
+    /// (enables zero-touch forced upgrade prompts for official RustDesk 1.5.x clients).
+    #[serde(default)]
+    pub auto_align_min_client_version: bool,
+    /// Polling interval in minutes when `auto_sync_target_version` is enabled (1..=1440, default 10).
+    #[serde(default = "default_client_mirror_sync_minutes")]
+    pub sync_interval_minutes: u32,
+}
+
+impl Default for ClientUpdatePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_version: String::new(),
+            mirror_base_url: String::new(),
+            software_update_url: String::new(),
+            min_client_version: String::new(),
+            auto_sync_target_version: false,
+            auto_align_min_client_version: false,
+            sync_interval_minutes: DEFAULT_CLIENT_MIRROR_SYNC_MINUTES,
+        }
+    }
 }
 
 impl ClientUpdatePolicy {
@@ -842,7 +892,25 @@ impl ClientUpdatePolicy {
         };
         let software_update_url =
             validate_optional_https_download_url("software_update_url", &self.software_update_url)?;
-        if !target_version.is_empty()
+        let sync_interval_minutes = if self.sync_interval_minutes == 0 {
+            DEFAULT_CLIENT_MIRROR_SYNC_MINUTES
+        } else {
+            self.sync_interval_minutes
+        };
+        if !(MIN_CLIENT_MIRROR_SYNC_MINUTES..=MAX_CLIENT_MIRROR_SYNC_MINUTES)
+            .contains(&sync_interval_minutes)
+        {
+            return Err(crate::CoreError::Validation(format!(
+                "sync_interval_minutes must be within {MIN_CLIENT_MIRROR_SYNC_MINUTES}..={MAX_CLIENT_MIRROR_SYNC_MINUTES}"
+            )));
+        }
+        if self.auto_sync_target_version && mirror_base_url.is_empty() {
+            return Err(crate::CoreError::Validation(
+                "mirror_base_url is required when auto_sync_target_version is enabled".to_owned(),
+            ));
+        }
+        if !self.auto_align_min_client_version
+            && !target_version.is_empty()
             && !min_client_version.is_empty()
             && compare_client_versions(&min_client_version, &target_version)
                 == Some(std::cmp::Ordering::Greater)
@@ -857,31 +925,75 @@ impl ClientUpdatePolicy {
             mirror_base_url,
             software_update_url,
             min_client_version,
+            auto_sync_target_version: self.auto_sync_target_version,
+            auto_align_min_client_version: self.auto_align_min_client_version,
+            sync_interval_minutes,
         })
     }
 
+    /// Resolves the active target version, preferring the live mirror version when
+    /// `auto_sync_target_version` is enabled and falling back to manual `target_version`.
+    #[must_use]
+    pub fn effective_target_version(&self, synced_mirror_version: Option<&str>) -> Option<String> {
+        if self.auto_sync_target_version
+            && let Some(synced) = synced_mirror_version
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        {
+            return Some(synced.to_owned());
+        }
+        let manual = self.target_version.trim();
+        if !manual.is_empty() {
+            return Some(manual.to_owned());
+        }
+        None
+    }
+
+    /// Resolves the active minimum enforced client version.
+    /// When `auto_align_min_client_version` is enabled, automatically locks to
+    /// `effective_target_version`; otherwise uses manual `min_client_version`.
+    #[must_use]
+    pub fn effective_min_client_version(
+        &self,
+        synced_mirror_version: Option<&str>,
+    ) -> Option<String> {
+        if self.auto_align_min_client_version {
+            return self.effective_target_version(synced_mirror_version);
+        }
+        let manual = self.min_client_version.trim();
+        if !manual.is_empty() {
+            return Some(manual.to_owned());
+        }
+        None
+    }
+
     /// Resolves the `SoftwareUpdate.url` pushed to outdated clients over `:21116`.
-    /// Returns `None` when updates are disabled or no target version / URL is available.
     #[must_use]
     pub fn effective_software_update_url(&self, public_web_url: Option<&str>) -> Option<String> {
-        if !self.enabled || self.target_version.is_empty() {
+        self.effective_software_update_url_with_mirror(public_web_url, None)
+    }
+
+    /// Resolves the `SoftwareUpdate.url` taking any live mirror-synced version into account.
+    #[must_use]
+    pub fn effective_software_update_url_with_mirror(
+        &self,
+        public_web_url: Option<&str>,
+        synced_mirror_version: Option<&str>,
+    ) -> Option<String> {
+        let target = self.effective_target_version(synced_mirror_version)?;
+        if !self.enabled {
             return None;
         }
         if !self.software_update_url.is_empty() {
             return Some(self.software_update_url.clone());
         }
         if let Some(web) = public_web_url.map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(format!(
-                "{}/downloads/{}",
-                web.trim_end_matches('/'),
-                self.target_version
-            ));
+            return Some(format!("{}/downloads/{target}", web.trim_end_matches('/')));
         }
         if !self.mirror_base_url.is_empty() {
             return Some(format!(
-                "{}/{}",
-                self.mirror_base_url.trim_end_matches('/'),
-                self.target_version
+                "{}/{target}",
+                self.mirror_base_url.trim_end_matches('/')
             ));
         }
         None
@@ -890,10 +1002,20 @@ impl ClientUpdatePolicy {
     /// Resolves the human-friendly download URL referenced in upgrade-required error messages.
     #[must_use]
     pub fn effective_download_page_url(&self, public_web_url: Option<&str>) -> Option<String> {
+        self.effective_download_page_url_with_mirror(public_web_url, None)
+    }
+
+    /// Resolves the human-friendly download URL taking any live mirror-synced version into account.
+    #[must_use]
+    pub fn effective_download_page_url_with_mirror(
+        &self,
+        public_web_url: Option<&str>,
+        synced_mirror_version: Option<&str>,
+    ) -> Option<String> {
         if let Some(web) = public_web_url.map(str::trim).filter(|s| !s.is_empty()) {
             let base = web.trim_end_matches('/');
-            if !self.target_version.is_empty() {
-                return Some(format!("{base}/downloads/{}", self.target_version));
+            if let Some(target) = self.effective_target_version(synced_mirror_version) {
+                return Some(format!("{base}/downloads/{target}"));
             }
             return Some(format!("{base}/downloads"));
         }
@@ -1163,20 +1285,76 @@ mod stun_config_tests {
             Some(std::cmp::Ordering::Greater)
         );
 
+        let def = ClientUpdatePolicy::default();
+        assert!(!def.enabled);
+        assert!(!def.auto_sync_target_version);
+        assert!(!def.auto_align_min_client_version);
+        assert!(def.mirror_base_url.is_empty());
+        assert!(def.target_version.is_empty());
+        assert!(def.min_client_version.is_empty());
+
         let valid = ClientUpdatePolicy {
             enabled: true,
             target_version: "v1.5.5".to_owned(),
-            mirror_base_url: "https://cinderdl.ztoy.me/rustdesk/".to_owned(),
+            mirror_base_url: "https://downloads.example.com/rustdesk/".to_owned(),
             software_update_url: String::new(),
             min_client_version: "1.4.0".to_owned(),
+            ..ClientUpdatePolicy::default()
         }
         .validated()
         .unwrap();
         assert_eq!(valid.target_version, "1.5.5");
-        assert_eq!(valid.mirror_base_url, "https://cinderdl.ztoy.me/rustdesk");
         assert_eq!(
-            valid.effective_software_update_url(Some("https://cinder.nhub.vip")),
-            Some("https://cinder.nhub.vip/downloads/1.5.5".to_owned())
+            valid.mirror_base_url,
+            "https://downloads.example.com/rustdesk"
+        );
+        assert_eq!(
+            valid.effective_software_update_url(Some("https://rd.example.com")),
+            Some("https://rd.example.com/downloads/1.5.5".to_owned())
+        );
+
+        // Auto-sync + auto-align tracks synced mirror version for both target and min version
+        let auto = ClientUpdatePolicy {
+            enabled: true,
+            target_version: "1.5.5".to_owned(),
+            mirror_base_url: "https://downloads.example.com/rustdesk".to_owned(),
+            software_update_url: String::new(),
+            min_client_version: String::new(),
+            auto_sync_target_version: true,
+            auto_align_min_client_version: true,
+            sync_interval_minutes: 15,
+        }
+        .validated()
+        .unwrap();
+        assert_eq!(
+            auto.effective_target_version(None).as_deref(),
+            Some("1.5.5")
+        );
+        assert_eq!(
+            auto.effective_target_version(Some("1.5.6")).as_deref(),
+            Some("1.5.6")
+        );
+        assert_eq!(
+            auto.effective_min_client_version(Some("1.5.6")).as_deref(),
+            Some("1.5.6")
+        );
+        assert_eq!(
+            auto.effective_download_page_url_with_mirror(
+                Some("https://rd.example.com"),
+                Some("1.5.6")
+            )
+            .as_deref(),
+            Some("https://rd.example.com/downloads/1.5.6")
+        );
+
+        // Auto-sync requires mirror_base_url
+        assert!(
+            ClientUpdatePolicy {
+                auto_sync_target_version: true,
+                ..ClientUpdatePolicy::default()
+            }
+            .validated()
+            .is_err()
         );
 
         // min_client_version > target_version must be rejected
@@ -1184,9 +1362,10 @@ mod stun_config_tests {
             ClientUpdatePolicy {
                 enabled: true,
                 target_version: "1.4.6".to_owned(),
-                mirror_base_url: "https://cinderdl.ztoy.me/rustdesk".to_owned(),
+                mirror_base_url: "https://downloads.example.com/rustdesk".to_owned(),
                 software_update_url: String::new(),
                 min_client_version: "1.5.0".to_owned(),
+                ..ClientUpdatePolicy::default()
             }
             .validated()
             .is_err()
@@ -1197,9 +1376,10 @@ mod stun_config_tests {
             ClientUpdatePolicy {
                 enabled: true,
                 target_version: "1.5.5".to_owned(),
-                mirror_base_url: "http://cinderdl.ztoy.me/rustdesk".to_owned(),
+                mirror_base_url: "http://downloads.example.com/rustdesk".to_owned(),
                 software_update_url: String::new(),
                 min_client_version: String::new(),
+                ..ClientUpdatePolicy::default()
             }
             .validated()
             .is_err()

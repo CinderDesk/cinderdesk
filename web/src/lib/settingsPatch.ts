@@ -19,6 +19,9 @@ export const DEFAULT_CLIENT_UPDATE_POLICY: ClientUpdatePolicy = {
   mirror_base_url: "",
   software_update_url: "",
   min_client_version: "",
+  auto_sync_target_version: false,
+  auto_align_min_client_version: false,
+  sync_interval_minutes: 10,
 };
 
 export type SettingKey =
@@ -180,7 +183,10 @@ function settingValuesEqual<K extends SettingKey>(
       ca.target_version === cb.target_version &&
       ca.mirror_base_url === cb.mirror_base_url &&
       ca.software_update_url === cb.software_update_url &&
-      ca.min_client_version === cb.min_client_version
+      ca.min_client_version === cb.min_client_version &&
+      ca.auto_sync_target_version === cb.auto_sync_target_version &&
+      ca.auto_align_min_client_version === cb.auto_align_min_client_version &&
+      ca.sync_interval_minutes === cb.sync_interval_minutes
     );
   }
   return a === b;

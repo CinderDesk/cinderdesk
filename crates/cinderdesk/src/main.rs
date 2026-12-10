@@ -1197,6 +1197,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 shutdown.clone(),
             )
             .with_ws_bridge(ws_bridge);
+            let client_release_sync_handle =
+                cinder_api::client_releases::spawn_client_release_sync_loop(api_state.clone());
             let api_server = ApiServer::bind(api_state).await?;
 
             let sig_handle = tokio::spawn(signal_server.run(shutdown.clone()));
@@ -1448,6 +1450,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             shutdown.cancel();
+            client_release_sync_handle.abort();
 
             let checkpoint_budget = ShutdownBudgets::PRODUCTION.phase_b_checkpoint;
             let shutdown_res = run_shutdown_sequence_with_lock_fence(

@@ -6,12 +6,17 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use cinder_core::{ClientUpdatePolicy, parse_client_version, validate_public_web_url};
+use cinder_core::{
+    ClientMirrorSyncState, ClientUpdatePolicy, format_rfc3339, parse_client_version,
+    validate_public_web_url,
+};
 use cinder_store::SETTING_CLIENT_UPDATE_POLICY;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+use time::OffsetDateTime;
+use tracing::{info, warn};
 
 const MANIFEST_CACHE_TTL: Duration = Duration::from_secs(60);
 const MANIFEST_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
@@ -224,9 +229,13 @@ pub async fn get_public_client_releases(
 
     if !policy.mirror_base_url.is_empty() {
         let base = policy.mirror_base_url.trim_end_matches('/');
-        let pinned = requested_version
-            .as_deref()
-            .or((!policy.target_version.is_empty()).then_some(policy.target_version.as_str()));
+        let pinned = requested_version.as_deref().or_else(|| {
+            if policy.auto_sync_target_version {
+                None
+            } else {
+                (!policy.target_version.is_empty()).then_some(policy.target_version.as_str())
+            }
+        });
         let primary_url = match pinned {
             Some(ver) => format!("{base}/{ver}/manifest.json"),
             None => format!("{base}/latest.json"),
@@ -236,7 +245,18 @@ pub async fn get_public_client_releases(
             .fetch_manifest(&primary_url, false)
             .await
         {
-            Ok(m) => manifest = Some(m),
+            Ok(m) => {
+                if pinned.is_none() && !m.assets.is_empty() {
+                    let synced_at = format_rfc3339(OffsetDateTime::now_utc());
+                    state.hub.set_client_mirror_sync_ok(
+                        policy.mirror_base_url.clone(),
+                        m.version.clone(),
+                        m.assets.len(),
+                        synced_at,
+                    );
+                }
+                manifest = Some(m);
+            }
             Err(primary_err) => {
                 if pinned.is_some() {
                     let fallback_url = format!("{base}/latest.json");
@@ -257,17 +277,32 @@ pub async fn get_public_client_releases(
         }
     }
 
-    let effective_software_update_url =
-        policy.effective_software_update_url(state.config.public_web_url.as_deref());
+    let synced = state.hub.client_mirror_sync_state();
+    let synced_ver = (synced.mirror_base_url == policy.mirror_base_url)
+        .then_some(synced.latest_version.as_deref())
+        .flatten();
+    let effective_target_version = policy
+        .effective_target_version(synced_ver)
+        .unwrap_or_default();
+    let effective_min_client_version = policy
+        .effective_min_client_version(synced_ver)
+        .unwrap_or_default();
+    let effective_software_update_url = policy.effective_software_update_url_with_mirror(
+        state.config.public_web_url.as_deref(),
+        synced_ver,
+    );
 
     let mut resp = (
         StatusCode::OK,
         Json(json!({
             "enabled": policy.enabled,
-            "target_version": policy.target_version,
-            "min_client_version": policy.min_client_version,
+            "target_version": effective_target_version,
+            "min_client_version": effective_min_client_version,
+            "auto_sync_target_version": policy.auto_sync_target_version,
+            "auto_align_min_client_version": policy.auto_align_min_client_version,
             "mirror_base_url": policy.mirror_base_url,
             "effective_software_update_url": effective_software_update_url,
+            "mirror_sync": synced,
             "server": {
                 "id_server": state.setup_info.public_host,
                 "relay_server": state.setup_info.public_host,
@@ -280,6 +315,121 @@ pub async fn get_public_client_releases(
         .into_response();
     apply_no_store_headers(&mut resp);
     Ok(resp)
+}
+
+/// Builds the live runtime status payload surfaced to admin Settings UI.
+pub async fn build_client_release_runtime_status(state: &ApiState) -> Result<Value, ApiError> {
+    let policy = read_effective_client_update_policy(state).await?;
+    let synced = state.hub.client_mirror_sync_state();
+    let synced_ver = (synced.mirror_base_url == policy.mirror_base_url)
+        .then_some(synced.latest_version.as_deref())
+        .flatten();
+    Ok(json!({
+        "effective_target_version": policy.effective_target_version(synced_ver),
+        "effective_min_client_version": policy.effective_min_client_version(synced_ver),
+        "effective_software_update_url": policy.effective_software_update_url_with_mirror(
+            state.config.public_web_url.as_deref(),
+            synced_ver,
+        ),
+        "effective_download_url": policy.effective_download_page_url_with_mirror(
+            state.config.public_web_url.as_deref(),
+            synced_ver,
+        ),
+        "auto_sync_target_version": policy.auto_sync_target_version,
+        "auto_align_min_client_version": policy.auto_align_min_client_version,
+        "sync_interval_minutes": policy.sync_interval_minutes,
+        "mirror_sync": synced,
+    }))
+}
+
+/// Runs a single mirror sync against `{mirror_base_url}/latest.json` and updates `RuntimeHub`.
+/// On failure, preserves any previously synced good version so transient network errors never
+/// drop enforcement or corrupt active version state.
+pub async fn sync_client_release_mirror_once(
+    state: &ApiState,
+) -> Result<ClientMirrorSyncState, String> {
+    let policy = state.hub.client_update_policy();
+    let base = policy.mirror_base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("mirror_base_url is not configured".to_owned());
+    }
+    let latest_url = format!("{base}/latest.json");
+    match state
+        .release_manifest_cache
+        .fetch_manifest(&latest_url, true)
+        .await
+    {
+        Ok(manifest) => {
+            if manifest.assets.is_empty() {
+                let err = "mirror latest.json contained no valid HTTPS installer assets".to_owned();
+                state
+                    .hub
+                    .set_client_mirror_sync_error(policy.mirror_base_url.clone(), err.clone());
+                return Err(err);
+            }
+            let synced_at = format_rfc3339(OffsetDateTime::now_utc());
+            state.hub.set_client_mirror_sync_ok(
+                policy.mirror_base_url.clone(),
+                manifest.version.clone(),
+                manifest.assets.len(),
+                synced_at,
+            );
+            Ok(state.hub.client_mirror_sync_state())
+        }
+        Err(err) => {
+            state
+                .hub
+                .set_client_mirror_sync_error(policy.mirror_base_url.clone(), err.clone());
+            Err(err)
+        }
+    }
+}
+
+/// Spawns the background mirror synchronization loop.
+/// Immediately syncs on startup and whenever `client.update_policy` changes if
+/// `auto_sync_target_version` is enabled, then repeats every `sync_interval_minutes`.
+#[must_use]
+pub fn spawn_client_release_sync_loop(state: ApiState) -> tokio::task::JoinHandle<()> {
+    let notify = state.hub.client_mirror_sync_notify();
+    let shutdown = state.shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            let policy = state.hub.client_update_policy();
+            if policy.auto_sync_target_version && !policy.mirror_base_url.trim().is_empty() {
+                match sync_client_release_mirror_once(&state).await {
+                    Ok(synced) => {
+                        info!(
+                            mirror = %synced.mirror_base_url,
+                            latest_version = ?synced.latest_version,
+                            asset_count = synced.asset_count,
+                            effective_min = ?state.hub.effective_client_min_version(),
+                            "synced client release mirror latest.json"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            mirror = %policy.mirror_base_url,
+                            error = %err,
+                            "client release mirror sync failed; keeping previous synced version"
+                        );
+                    }
+                }
+            }
+
+            let wait_secs =
+                if policy.auto_sync_target_version && !policy.mirror_base_url.trim().is_empty() {
+                    u64::from(policy.sync_interval_minutes.clamp(1, 1440)) * 60
+                } else {
+                    3600
+                };
+
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                () = notify.notified() => {}
+                () = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+            }
+        }
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -335,8 +485,9 @@ mod tests {
             published_at: String::new(),
             synced_at: String::new(),
             release_notes_url: "javascript:alert(1)".to_owned(),
-            base_url: "https://cinderdl.ztoy.me/rustdesk/1.5.5".to_owned(),
-            sha256sums_url: "https://cinderdl.ztoy.me/rustdesk/1.5.5/SHA256SUMS.txt".to_owned(),
+            base_url: "https://downloads.example.com/rustdesk/1.5.5".to_owned(),
+            sha256sums_url: "https://downloads.example.com/rustdesk/1.5.5/SHA256SUMS.txt"
+                .to_owned(),
             assets: vec![
                 ClientReleaseAsset {
                     filename: "rustdesk-1.5.5-x86_64.exe".to_owned(),
@@ -345,7 +496,7 @@ mod tests {
                     format: "exe".to_owned(),
                     size: 1024,
                     sha256: "abc".to_owned(),
-                    url: "https://cinderdl.ztoy.me/rustdesk/1.5.5/rustdesk-1.5.5-x86_64.exe"
+                    url: "https://downloads.example.com/rustdesk/1.5.5/rustdesk-1.5.5-x86_64.exe"
                         .to_owned(),
                 },
                 ClientReleaseAsset {
@@ -364,7 +515,7 @@ mod tests {
                     format: "exe".to_owned(),
                     size: 1024,
                     sha256: "ghi".to_owned(),
-                    url: "https://cinderdl.ztoy.me/rustdesk/1.5.5/escape.exe".to_owned(),
+                    url: "https://downloads.example.com/rustdesk/1.5.5/escape.exe".to_owned(),
                 },
             ],
         };

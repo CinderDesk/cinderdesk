@@ -112,6 +112,28 @@ export interface ClientUpdatePolicy {
   mirror_base_url: string;
   software_update_url: string;
   min_client_version: string;
+  auto_sync_target_version: boolean;
+  auto_align_min_client_version: boolean;
+  sync_interval_minutes: number;
+}
+
+export interface ClientMirrorSyncState {
+  mirror_base_url: string;
+  latest_version: string | null;
+  asset_count: number;
+  last_synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface ClientReleaseRuntimeStatus {
+  effective_target_version: string | null;
+  effective_min_client_version: string | null;
+  effective_software_update_url: string | null;
+  effective_download_url: string | null;
+  auto_sync_target_version: boolean;
+  auto_align_min_client_version: boolean;
+  sync_interval_minutes: number;
+  mirror_sync: ClientMirrorSyncState;
 }
 
 export interface ClientReleaseAsset {
@@ -1472,6 +1494,12 @@ export const adminApi = {
         }),
       },
     ),
+  getClientReleaseStatus: () =>
+    apiFetch<ClientReleaseRuntimeStatus>("/admin/api/client-releases/status"),
+  syncClientReleaseMirror: () =>
+    apiFetch<ClientReleaseRuntimeStatus>("/admin/api/client-releases/sync", {
+      method: "POST",
+    }),
   logout: async () =>
     withAuthSessionLock(async (lockCtx) => {
       lockCtx.assertLease();

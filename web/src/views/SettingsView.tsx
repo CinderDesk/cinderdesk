@@ -67,7 +67,10 @@ function toDraft(data: {
     "stun.mode": data["stun.mode"] ?? "builtin",
     "stun.ice_servers": data["stun.ice_servers"] ?? [],
     "client.update_policy": data["client.update_policy"]
-      ? { ...data["client.update_policy"] }
+      ? {
+          ...DEFAULT_CLIENT_UPDATE_POLICY,
+          ...data["client.update_policy"],
+        }
       : { ...DEFAULT_CLIENT_UPDATE_POLICY },
   };
 }
@@ -82,6 +85,13 @@ export default function SettingsView() {
     queryKey: ["settings", userId],
     queryFn: () => adminApi.getSettings(),
     enabled: user?.role === "admin",
+  });
+
+  const releaseStatusQuery = useQuery({
+    queryKey: ["client-release-status", userId],
+    queryFn: () => adminApi.getClientReleaseStatus(),
+    enabled: user?.role === "admin",
+    refetchInterval: 30_000,
   });
 
   // F07 + R07: Never hydrate form with hardcoded fallback defaults before server data arrives,
@@ -171,6 +181,9 @@ export default function SettingsView() {
             : t("settings.savedAll"),
       });
       void queryClient.invalidateQueries({ queryKey: ["settings", userId] });
+      void queryClient.invalidateQueries({
+        queryKey: ["client-release-status", userId],
+      });
       void queryClient.invalidateQueries({ queryKey: ["setup"] });
       void queryClient.invalidateQueries({
         queryKey: ["public-client-releases"],
@@ -183,6 +196,32 @@ export default function SettingsView() {
       setMessage({
         kind: "err",
         text: err instanceof ApiError ? err.message : t("settings.saveFailed"),
+      });
+    },
+  });
+
+  const syncNowMut = useMutation({
+    mutationFn: () => adminApi.syncClientReleaseMirror(),
+    onSuccess: (status) => {
+      queryClient.setQueryData(["client-release-status", userId], status);
+      void queryClient.invalidateQueries({
+        queryKey: ["public-client-releases"],
+      });
+      setProbeMsg({
+        kind: "ok",
+        text: t("settings.clientUpdateSyncNowOk", {
+          version: status.mirror_sync.latest_version ?? "—",
+          count: status.mirror_sync.asset_count,
+        }),
+      });
+    },
+    onError: (err) => {
+      setProbeMsg({
+        kind: "err",
+        text:
+          err instanceof ApiError
+            ? err.message
+            : t("settings.clientUpdateProbeFailed"),
       });
     },
   });
@@ -250,11 +289,27 @@ export default function SettingsView() {
 
   const clientUpdate =
     draft?.["client.update_policy"] ?? DEFAULT_CLIENT_UPDATE_POLICY;
+  const releaseStatus = releaseStatusQuery.data;
+  const effectiveTargetPreview =
+    (clientUpdate.auto_sync_target_version
+      ? releaseStatus?.mirror_sync.latest_version
+      : null) ||
+    clientUpdate.target_version.trim() ||
+    "";
   const effectiveUpdatePreview =
-    clientUpdate.enabled && clientUpdate.target_version.trim()
+    clientUpdate.enabled && effectiveTargetPreview
       ? clientUpdate.software_update_url.trim() ||
-        `${window.location.origin}/downloads/${clientUpdate.target_version.trim().replace(/^[vV]/, "")}`
+        `${window.location.origin}/downloads/${effectiveTargetPreview.replace(/^[vV]/, "")}`
       : "";
+  const clientSyncIntervalValid =
+    !dirtyKeys.has("client.update_policy") ||
+    (Number.isInteger(clientUpdate.sync_interval_minutes) &&
+      clientUpdate.sync_interval_minutes >= 1 &&
+      clientUpdate.sync_interval_minutes <= 1440);
+  const clientAutoSyncMirrorValid =
+    !dirtyKeys.has("client.update_policy") ||
+    !clientUpdate.auto_sync_target_version ||
+    clientUpdate.mirror_base_url.trim().length > 0;
 
   const handleSave = (e: FormEvent) => {
     e.preventDefault();
@@ -710,21 +765,122 @@ export default function SettingsView() {
               {t("settings.clientUpdateDesc")}
             </p>
 
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
-              <input
-                id="settings-client-update-enabled"
-                type="checkbox"
-                checked={clientUpdate.enabled}
-                onChange={(e) =>
-                  markDirty("client.update_policy", {
-                    ...clientUpdate,
-                    enabled: e.target.checked,
-                  })
-                }
-                className="h-3.5 w-3.5 accent-amber-500"
-              />
-              <span>{t("settings.clientUpdateEnabledLabel")}</span>
-            </label>
+            {/* Live Effective Runtime Status */}
+            {releaseStatus && (
+              <div className="cinder-elevated flex flex-wrap items-center justify-between gap-3 rounded-lg px-3.5 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span>
+                    <span className="cinder-muted">
+                      {t("settings.clientUpdateEffectiveTarget")}:{" "}
+                    </span>
+                    <span className="font-mono font-semibold">
+                      {releaseStatus.effective_target_version
+                        ? `v${releaseStatus.effective_target_version}`
+                        : "—"}
+                    </span>
+                  </span>
+                  <span>
+                    <span className="cinder-muted">
+                      {t("settings.clientUpdateEffectiveMin")}:{" "}
+                    </span>
+                    <span className="font-mono font-semibold text-amber-600 dark:text-amber-300">
+                      {releaseStatus.effective_min_client_version
+                        ? `v${releaseStatus.effective_min_client_version}`
+                        : t("settings.clientUpdateNotEnforced")}
+                    </span>
+                    {releaseStatus.auto_align_min_client_version && (
+                      <span className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-300">
+                        {t("settings.clientUpdateAutoBadge")}
+                      </span>
+                    )}
+                  </span>
+                  {releaseStatus.mirror_sync.last_synced_at && (
+                    <span className="cinder-muted text-[11px]">
+                      {t("settings.clientUpdateLastSynced", {
+                        version:
+                          releaseStatus.mirror_sync.latest_version ?? "—",
+                        count: releaseStatus.mirror_sync.asset_count,
+                      })}
+                    </span>
+                  )}
+                </div>
+                {clientUpdate.mirror_base_url.trim() && (
+                  <button
+                    type="button"
+                    disabled={syncNowMut.isPending}
+                    onClick={() => {
+                      setProbeMsg(null);
+                      syncNowMut.mutate();
+                    }}
+                    className="cinder-surface inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium hover:border-amber-500/60 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${syncNowMut.isPending ? "animate-spin" : ""}`}
+                    />
+                    {syncNowMut.isPending
+                      ? t("settings.clientUpdateSyncing")
+                      : t("settings.clientUpdateSyncNowBtn")}
+                  </button>
+                )}
+              </div>
+            )}
+            {releaseStatus?.mirror_sync.last_error && (
+              <p className="text-xs text-rose-500">
+                {t("settings.clientUpdateSyncError", {
+                  msg: releaseStatus.mirror_sync.last_error,
+                })}
+              </p>
+            )}
+
+            <div className="space-y-2.5">
+              <label className="flex cursor-pointer items-start gap-2 text-xs">
+                <input
+                  id="settings-client-auto-sync"
+                  type="checkbox"
+                  checked={clientUpdate.auto_sync_target_version}
+                  onChange={(e) =>
+                    markDirty("client.update_policy", {
+                      ...clientUpdate,
+                      auto_sync_target_version: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-amber-500"
+                />
+                <span>{t("settings.clientUpdateAutoSyncLabel")}</span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-2 text-xs">
+                <input
+                  id="settings-client-auto-align-min"
+                  type="checkbox"
+                  checked={clientUpdate.auto_align_min_client_version}
+                  onChange={(e) =>
+                    markDirty("client.update_policy", {
+                      ...clientUpdate,
+                      auto_align_min_client_version: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-amber-500"
+                />
+                <span>{t("settings.clientUpdateAutoAlignMinLabel")}</span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-2 text-xs">
+                <input
+                  id="settings-client-update-enabled"
+                  type="checkbox"
+                  checked={clientUpdate.enabled}
+                  onChange={(e) =>
+                    markDirty("client.update_policy", {
+                      ...clientUpdate,
+                      enabled: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-amber-500"
+                />
+                <span>{t("settings.clientUpdateEnabledLabel")}</span>
+              </label>
+            </div>
 
             <div>
               <label
@@ -737,7 +893,7 @@ export default function SettingsView() {
                 <input
                   id="settings-client-mirror-url"
                   type="url"
-                  placeholder="https://cinderdl.ztoy.me/rustdesk"
+                  placeholder="https://downloads.example.com/rustdesk"
                   value={clientUpdate.mirror_base_url}
                   onChange={(e) => {
                     setProbeMsg(null);
@@ -780,13 +936,15 @@ export default function SettingsView() {
               )}
             </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
                 <label
                   htmlFor="settings-client-target-version"
                   className="mb-1 block text-xs font-medium"
                 >
-                  {t("settings.clientUpdateTargetVersionLabel")}
+                  {clientUpdate.auto_sync_target_version
+                    ? t("settings.clientUpdateFallbackVersionLabel")
+                    : t("settings.clientUpdateTargetVersionLabel")}
                 </label>
                 <input
                   id="settings-client-target-version"
@@ -813,21 +971,66 @@ export default function SettingsView() {
                 <input
                   id="settings-client-min-version"
                   type="text"
-                  placeholder="1.4.0"
-                  value={clientUpdate.min_client_version}
+                  disabled={clientUpdate.auto_align_min_client_version}
+                  placeholder={
+                    clientUpdate.auto_align_min_client_version
+                      ? effectiveTargetPreview
+                        ? `Auto (${effectiveTargetPreview})`
+                        : t("settings.clientUpdateAutoPlaceholder")
+                      : "1.4.0"
+                  }
+                  value={
+                    clientUpdate.auto_align_min_client_version
+                      ? effectiveTargetPreview
+                      : clientUpdate.min_client_version
+                  }
                   onChange={(e) =>
                     markDirty("client.update_policy", {
                       ...clientUpdate,
                       min_client_version: e.target.value,
                     })
                   }
-                  className="cinder-elevated w-full rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500 disabled:opacity-60"
                 />
                 <p className="cinder-muted mt-1 text-[11px]">
                   {t("settings.clientUpdateMinVersionHint")}
                 </p>
               </div>
+
+              <div>
+                <label
+                  htmlFor="settings-client-sync-interval"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  {t("settings.clientUpdateSyncIntervalLabel")}
+                </label>
+                <input
+                  id="settings-client-sync-interval"
+                  type="number"
+                  min={1}
+                  max={1440}
+                  step={1}
+                  disabled={!clientUpdate.auto_sync_target_version}
+                  value={clientUpdate.sync_interval_minutes}
+                  onChange={(e) =>
+                    markDirty("client.update_policy", {
+                      ...clientUpdate,
+                      sync_interval_minutes:
+                        e.target.value === "" ? 0 : Number(e.target.value),
+                    })
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500 disabled:opacity-60"
+                />
+              </div>
             </div>
+
+            {(!clientSyncIntervalValid || !clientAutoSyncMirrorValid) && (
+              <p className="text-xs text-rose-500">
+                {!clientAutoSyncMirrorValid
+                  ? t("settings.clientUpdateMirrorRequired")
+                  : t("settings.clientUpdateIntervalInvalid")}
+              </p>
+            )}
 
             <div>
               <label
@@ -887,6 +1090,8 @@ export default function SettingsView() {
                 !retentionValid ||
                 !stunCustomValid ||
                 !sessionPolicyValid ||
+                !clientSyncIntervalValid ||
+                !clientAutoSyncMirrorValid ||
                 saveMut.isPending
               }
               className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
