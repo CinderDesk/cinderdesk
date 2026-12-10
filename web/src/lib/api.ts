@@ -106,6 +106,55 @@ export interface AdminSessionPolicy {
   persistent_cookie: boolean;
 }
 
+export interface ClientUpdatePolicy {
+  enabled: boolean;
+  target_version: string;
+  mirror_base_url: string;
+  software_update_url: string;
+  min_client_version: string;
+}
+
+export interface ClientReleaseAsset {
+  filename: string;
+  platform: string;
+  arch: string;
+  format: string;
+  size: number;
+  sha256: string;
+  url: string;
+}
+
+export interface ClientReleaseManifest {
+  version: string;
+  tag: string;
+  published_at: string;
+  synced_at: string;
+  release_notes_url: string;
+  base_url: string;
+  sha256sums_url: string;
+  assets: ClientReleaseAsset[];
+}
+
+export interface PublicClientReleasesResponse {
+  enabled: boolean;
+  target_version: string;
+  min_client_version: string;
+  mirror_base_url: string;
+  effective_software_update_url: string | null;
+  server: {
+    id_server: string | null;
+    relay_server: string | null;
+    api_server: string | null;
+  };
+  manifest: ClientReleaseManifest | null;
+  manifest_error: string | null;
+}
+
+export interface ProbeClientReleaseMirrorResponse {
+  probe_url: string;
+  manifest: ClientReleaseManifest;
+}
+
 export interface AdminSettingsResponse {
   "auth.password_policy": PasswordPolicy;
   "auth.session_policy"?: AdminSessionPolicy;
@@ -114,6 +163,7 @@ export interface AdminSettingsResponse {
   "audit.retention_days": number | null;
   "stun.mode": StunMode;
   "stun.ice_servers": string[];
+  "client.update_policy"?: ClientUpdatePolicy;
 }
 
 export interface KickSessionResponse {
@@ -1399,16 +1449,29 @@ export const adminApi = {
   getSettings: () => apiFetch<AdminSettingsResponse>("/admin/api/settings"),
   patchSettings: (patch: {
     "auth.password_policy"?: PasswordPolicy;
+    "auth.session_policy"?: AdminSessionPolicy;
     "admission.policy_mode"?: AdmissionPolicyMode;
     "admission.default_device_status"?: DefaultDeviceStatus;
     "audit.retention_days"?: number;
     "stun.mode"?: StunMode;
     "stun.ice_servers"?: string[];
+    "client.update_policy"?: ClientUpdatePolicy;
   }) =>
     apiFetch<AdminSettingsResponse>("/admin/api/settings", {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
+  probeClientReleaseMirror: (mirrorBaseUrl: string, version = "") =>
+    apiFetch<ProbeClientReleaseMirrorResponse>(
+      "/admin/api/client-releases/probe",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          mirror_base_url: mirrorBaseUrl,
+          version,
+        }),
+      },
+    ),
   logout: async () =>
     withAuthSessionLock(async (lockCtx) => {
       lockCtx.assertLease();
@@ -1967,3 +2030,24 @@ export const adminApi = {
       },
     ),
 };
+
+export async function fetchPublicClientReleases(
+  version?: string,
+): Promise<PublicClientReleasesResponse> {
+  const qs = version ? `?version=${encodeURIComponent(version)}` : "";
+  const res = await fetch(`/api/client-releases${qs}`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    let message = res.statusText || `HTTP ${res.status}`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) message = body.error;
+    } catch {
+      // ignore
+    }
+    throw new ApiError(res.status, message);
+  }
+  return (await res.json()) as PublicClientReleasesResponse;
+}

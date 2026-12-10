@@ -34,6 +34,11 @@ const DEFAULT_TAG_COLOR: i64 = 4_280_391_411;
 
 pub fn client_api_router() -> Router<ApiState> {
     Router::new()
+        // Public client release manifest & mirror metadata for `/downloads`
+        .route(
+            "/client-releases",
+            get(crate::client_releases::get_public_client_releases),
+        )
         // Authentication
         .route("/login-options", get(login_options))
         .route("/login", post(login))

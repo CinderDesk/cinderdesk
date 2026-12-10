@@ -19,8 +19,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use cinder_core::{
     AdminAction, AdminJwtClaims, AdminSessionPolicy, AdmissionPolicyMode, AuthzEvent,
-    DefaultDeviceStatus, DeviceAclPermission, PasswordPolicy, PeerBinding, Principal, Role,
-    RuntimeEvent, SessionId, StunMode, StunSettingsConfig, build_otpauth_uri,
+    ClientUpdatePolicy, DefaultDeviceStatus, DeviceAclPermission, PasswordPolicy, PeerBinding,
+    Principal, Role, RuntimeEvent, SessionId, StunMode, StunSettingsConfig, build_otpauth_uri,
     generate_opaque_token, generate_pkce_verifier, generate_temporary_password,
     generate_totp_secret, hash_token_sha256, pkce_s256_challenge, redact_ice_server_url,
     resolve_effective_ice_servers, validate_ice_server_url, validate_long_term_password,
@@ -34,9 +34,10 @@ use cinder_store::{
     Device, DisableTotpInput, ExpectedDeviceBinding, MAX_AUDIT_RETENTION_DAYS, MfaVerifyOutcome,
     RegenerateTotpRecoveryCodesInput, SETTING_ADMISSION_DEFAULT_DEVICE_STATUS,
     SETTING_ADMISSION_POLICY_MODE, SETTING_AUDIT_RETENTION_DAYS, SETTING_AUTH_PASSWORD_POLICY,
-    SETTING_AUTH_SESSION_POLICY, SETTING_STUN_ICE_SERVERS, SETTING_STUN_MODE, SecurityAuditInput,
-    UpdateAbPeerInput, UpdateDeviceAdminInput, UpdateOidcProviderInput, UpdateUserAdminInput, User,
-    VerifyMfaChallengeInput, WriteAuthGuard, is_internal_setting_key,
+    SETTING_AUTH_SESSION_POLICY, SETTING_CLIENT_UPDATE_POLICY, SETTING_STUN_ICE_SERVERS,
+    SETTING_STUN_MODE, SecurityAuditInput, UpdateAbPeerInput, UpdateDeviceAdminInput,
+    UpdateOidcProviderInput, UpdateUserAdminInput, User, VerifyMfaChallengeInput, WriteAuthGuard,
+    is_internal_setting_key,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
@@ -116,6 +117,10 @@ pub fn admin_api_router() -> Router<ApiState> {
         .route("/overview", get(overview))
         .route("/setup", get(setup_info))
         .route("/settings", get(get_settings).patch(patch_settings))
+        .route(
+            "/client-releases/probe",
+            post(admin_probe_client_release_mirror),
+        )
         // Fleet Devices CRUD
         .route("/devices", get(list_devices))
         .route(
@@ -3420,6 +3425,7 @@ async fn get_settings(
         .await?;
     let retention_days = whitelisted.get(SETTING_AUDIT_RETENTION_DAYS).cloned();
     let stun = read_effective_stun_settings(&state).await?;
+    let client_update = crate::client_releases::read_effective_client_update_policy(&state).await?;
 
     Ok(Json(json!({
         SETTING_AUTH_PASSWORD_POLICY: policy,
@@ -3429,7 +3435,18 @@ async fn get_settings(
         SETTING_AUDIT_RETENTION_DAYS: retention_days,
         SETTING_STUN_MODE: stun.mode,
         SETTING_STUN_ICE_SERVERS: stun.ice_servers,
+        SETTING_CLIENT_UPDATE_POLICY: client_update,
     })))
+}
+
+async fn admin_probe_client_release_mirror(
+    State(state): State<ApiState>,
+    auth: AdminAuth,
+    Json(req): Json<crate::client_releases::ProbeMirrorRequest>,
+) -> Result<Json<Value>, ApiError> {
+    auth.require(&state, AdminAction::ManageSettings)?;
+    let data = crate::client_releases::probe_client_release_mirror(&state, req).await?;
+    Ok(Json(data))
 }
 
 async fn patch_settings(
@@ -3452,6 +3469,7 @@ async fn patch_settings(
     let mut admission_policy_changed = false;
     let mut pending_stun_mode: Option<StunMode> = None;
     let mut pending_stun_servers: Option<Vec<String>> = None;
+    let mut pending_client_update: Option<ClientUpdatePolicy> = None;
     for (key, raw_val) in body {
         if is_internal_setting_key(&key) {
             return Err(ApiError::Forbidden(format!(
@@ -3553,6 +3571,22 @@ async fn patch_settings(
                 validated_updates.push((key, json!(&normalized)));
                 pending_stun_servers = Some(normalized);
             }
+            SETTING_CLIENT_UPDATE_POLICY => {
+                let policy: ClientUpdatePolicy =
+                    serde_json::from_value(raw_val).map_err(|err| {
+                        ApiError::BadRequest(format!(
+                            "invalid '{SETTING_CLIENT_UPDATE_POLICY}': {err}"
+                        ))
+                    })?;
+                let validated = policy
+                    .validated()
+                    .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+                let normalized = serde_json::to_value(&validated).map_err(|err| {
+                    ApiError::Internal(format!("failed to serialize client update policy: {err}"))
+                })?;
+                validated_updates.push((key, normalized));
+                pending_client_update = Some(validated);
+            }
             _ => {
                 return Err(ApiError::BadRequest(format!(
                     "unknown or unsupported setting key '{key}'"
@@ -3595,6 +3629,10 @@ async fn patch_settings(
 
     if let Some(next_stun) = updated_stun {
         state.hub.set_stun_settings(next_stun);
+    }
+    if let Some(next_client_update) = pending_client_update {
+        state.hub.set_client_update_policy(next_client_update);
+        state.release_manifest_cache.clear();
     }
 
     if admission_policy_changed {

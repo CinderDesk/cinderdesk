@@ -3,6 +3,7 @@ import {
   Activity,
   BookUser,
   Command,
+  Download,
   FileSearch,
   KeyRound,
   LayoutDashboard,
@@ -92,6 +93,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { path: "/account", labelKey: "nav.account", icon: KeyRound },
       { path: "/setup", labelKey: "nav.setup", icon: Terminal },
+      { path: "/downloads", labelKey: "nav.downloads", icon: Download },
     ],
   },
 ];

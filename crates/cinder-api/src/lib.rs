@@ -2,6 +2,7 @@
 
 pub mod admin_api;
 pub mod client_api;
+pub mod client_releases;
 pub mod error;
 pub mod extract;
 pub mod metrics_server;

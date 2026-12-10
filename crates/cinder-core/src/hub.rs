@@ -1,4 +1,4 @@
-use crate::config::{StunMode, StunSettingsConfig};
+use crate::config::{ClientUpdatePolicy, StunMode, StunSettingsConfig};
 use crate::ids::{AttemptId, SessionId};
 use crate::traits::VerifiedUserToken;
 use dashmap::DashMap;
@@ -974,6 +974,8 @@ pub struct RuntimeHub {
     stun_mode: AtomicU8,
     stun_configured: AtomicBool,
     stun_settings: RwLock<StunSettingsConfig>,
+    client_update_policy: RwLock<ClientUpdatePolicy>,
+    public_web_url: RwLock<Option<String>>,
 }
 
 impl std::fmt::Debug for RuntimeHub {
@@ -1019,6 +1021,8 @@ impl RuntimeHub {
             stun_mode: AtomicU8::new(StunMode::Builtin.to_u8()),
             stun_configured: AtomicBool::new(false),
             stun_settings: RwLock::new(StunSettingsConfig::default()),
+            client_update_policy: RwLock::new(ClientUpdatePolicy::default()),
+            public_web_url: RwLock::new(None),
         }
     }
 
@@ -1075,6 +1079,60 @@ impl RuntimeHub {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *guard = settings;
         }
+    }
+
+    /// Returns a snapshot of the active client update & minimum-version enforcement policy.
+    #[must_use]
+    pub fn client_update_policy(&self) -> ClientUpdatePolicy {
+        self.client_update_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Hot-reloads the active client update policy (immediately observed by `:21116` signaling
+    /// and `/api/client-releases` without restarting the server).
+    pub fn set_client_update_policy(&self, policy: ClientUpdatePolicy) {
+        let mut guard = self
+            .client_update_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = policy;
+    }
+
+    /// Stores the server's validated public HTTPS web URL so signaling handlers can derive
+    /// default download URLs (`{public_web_url}/downloads/{target_version}`).
+    pub fn set_public_web_url(&self, url: Option<String>) {
+        let mut guard = self
+            .public_web_url
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = url;
+    }
+
+    /// Returns the server's configured public HTTPS web URL, if any.
+    #[must_use]
+    pub fn public_web_url(&self) -> Option<String> {
+        self.public_web_url
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Resolves the effective `SoftwareUpdate.url` pushed over `:21116` for the current policy.
+    #[must_use]
+    pub fn effective_software_update_url(&self) -> Option<String> {
+        let policy = self.client_update_policy();
+        let web_url = self.public_web_url();
+        policy.effective_software_update_url(web_url.as_deref())
+    }
+
+    /// Resolves the human-friendly download URL surfaced in minimum-version rejection messages.
+    #[must_use]
+    pub fn effective_client_download_url(&self) -> Option<String> {
+        let policy = self.client_update_policy();
+        let web_url = self.public_web_url();
+        policy.effective_download_page_url(web_url.as_deref())
     }
 
     #[must_use]

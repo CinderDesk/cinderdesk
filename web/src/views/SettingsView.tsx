@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   Clock,
+  Download,
   Radio,
   RefreshCw,
   Settings,
@@ -15,12 +16,14 @@ import {
   type AdminSessionPolicy,
   type AdmissionPolicyMode,
   ApiError,
+  type ClientUpdatePolicy,
   type DefaultDeviceStatus,
   type StunMode,
   adminApi,
 } from "../lib/api";
 import {
   DEFAULT_ADMIN_SESSION_POLICY,
+  DEFAULT_CLIENT_UPDATE_POLICY,
   buildDirtySettingsPatch,
   mergeServerSettingsIntoDraft,
   reconcileSavedSettings,
@@ -51,6 +54,7 @@ function toDraft(data: {
   "auth.session_policy"?: AdminSessionPolicy;
   "stun.mode"?: StunMode;
   "stun.ice_servers"?: string[];
+  "client.update_policy"?: ClientUpdatePolicy;
 }): SettingsDraft {
   return {
     "admission.policy_mode": data["admission.policy_mode"],
@@ -62,6 +66,9 @@ function toDraft(data: {
       : { ...DEFAULT_ADMIN_SESSION_POLICY },
     "stun.mode": data["stun.mode"] ?? "builtin",
     "stun.ice_servers": data["stun.ice_servers"] ?? [],
+    "client.update_policy": data["client.update_policy"]
+      ? { ...data["client.update_policy"] }
+      : { ...DEFAULT_CLIENT_UPDATE_POLICY },
   };
 }
 
@@ -86,6 +93,10 @@ export default function SettingsView() {
   const draftRef = useRef<SettingsDraft | null>(null);
   const dirtyKeysRef = useRef<Set<SettingKey>>(new Set());
   const [message, setMessage] = useState<{
+    kind: "ok" | "err";
+    text: string;
+  } | null>(null);
+  const [probeMsg, setProbeMsg] = useState<{
     kind: "ok" | "err";
     text: string;
   } | null>(null);
@@ -162,6 +173,9 @@ export default function SettingsView() {
       void queryClient.invalidateQueries({ queryKey: ["settings", userId] });
       void queryClient.invalidateQueries({ queryKey: ["setup"] });
       void queryClient.invalidateQueries({
+        queryKey: ["public-client-releases"],
+      });
+      void queryClient.invalidateQueries({
         queryKey: ["auth-password-policy"],
       });
     },
@@ -169,6 +183,35 @@ export default function SettingsView() {
       setMessage({
         kind: "err",
         text: err instanceof ApiError ? err.message : t("settings.saveFailed"),
+      });
+    },
+  });
+
+  const probeMut = useMutation({
+    mutationFn: (mirrorBaseUrl: string) =>
+      adminApi.probeClientReleaseMirror(mirrorBaseUrl.trim()),
+    onSuccess: (res) => {
+      setProbeMsg({
+        kind: "ok",
+        text: t("settings.clientUpdateProbeOk", {
+          version: res.manifest.version,
+          count: res.manifest.assets.length,
+        }),
+      });
+      if (draftRef.current && res.manifest.version) {
+        markDirty("client.update_policy", {
+          ...draftRef.current["client.update_policy"],
+          target_version: res.manifest.version,
+        });
+      }
+    },
+    onError: (err) => {
+      setProbeMsg({
+        kind: "err",
+        text:
+          err instanceof ApiError
+            ? err.message
+            : t("settings.clientUpdateProbeFailed"),
       });
     },
   });
@@ -204,6 +247,14 @@ export default function SettingsView() {
       sessionPolicy.max_session_hours <= 720 &&
       sessionPolicy.idle_timeout_minutes <=
         sessionPolicy.max_session_hours * 60);
+
+  const clientUpdate =
+    draft?.["client.update_policy"] ?? DEFAULT_CLIENT_UPDATE_POLICY;
+  const effectiveUpdatePreview =
+    clientUpdate.enabled && clientUpdate.target_version.trim()
+      ? clientUpdate.software_update_url.trim() ||
+        `${window.location.origin}/downloads/${clientUpdate.target_version.trim().replace(/^[vV]/, "")}`
+      : "";
 
   const handleSave = (e: FormEvent) => {
     e.preventDefault();
@@ -637,6 +688,179 @@ export default function SettingsView() {
                 {t("settings.sessionInvalid")}
               </p>
             )}
+          </div>
+
+          {/* Client Updates & Release Mirror */}
+          <div className="cinder-surface space-y-4 rounded-xl p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <Download className="h-4 w-4 text-amber-500" />
+                <span>{t("settings.clientUpdateTitle")}</span>
+              </div>
+              <a
+                href="/downloads"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs font-medium text-amber-500 hover:underline"
+              >
+                {t("settings.clientUpdateOpenDownloads")} →
+              </a>
+            </div>
+            <p className="cinder-muted text-xs">
+              {t("settings.clientUpdateDesc")}
+            </p>
+
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+              <input
+                id="settings-client-update-enabled"
+                type="checkbox"
+                checked={clientUpdate.enabled}
+                onChange={(e) =>
+                  markDirty("client.update_policy", {
+                    ...clientUpdate,
+                    enabled: e.target.checked,
+                  })
+                }
+                className="h-3.5 w-3.5 accent-amber-500"
+              />
+              <span>{t("settings.clientUpdateEnabledLabel")}</span>
+            </label>
+
+            <div>
+              <label
+                htmlFor="settings-client-mirror-url"
+                className="mb-1 block text-xs font-medium"
+              >
+                {t("settings.clientUpdateMirrorLabel")}
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  id="settings-client-mirror-url"
+                  type="url"
+                  placeholder="https://cinderdl.ztoy.me/rustdesk"
+                  value={clientUpdate.mirror_base_url}
+                  onChange={(e) => {
+                    setProbeMsg(null);
+                    markDirty("client.update_policy", {
+                      ...clientUpdate,
+                      mirror_base_url: e.target.value,
+                    });
+                  }}
+                  className="cinder-elevated min-w-0 flex-1 rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
+                />
+                <button
+                  type="button"
+                  disabled={
+                    !clientUpdate.mirror_base_url.trim() || probeMut.isPending
+                  }
+                  onClick={() => {
+                    setProbeMsg(null);
+                    probeMut.mutate(clientUpdate.mirror_base_url);
+                  }}
+                  className="cinder-elevated inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium hover:border-amber-500/60 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${probeMut.isPending ? "animate-spin" : ""}`}
+                  />
+                  {probeMut.isPending
+                    ? t("settings.clientUpdateProbing")
+                    : t("settings.clientUpdateProbeBtn")}
+                </button>
+              </div>
+              {probeMsg && (
+                <p
+                  className={`mt-1.5 text-xs ${
+                    probeMsg.kind === "ok"
+                      ? "text-emerald-600 dark:text-emerald-300"
+                      : "text-rose-500"
+                  }`}
+                >
+                  {probeMsg.text}
+                </p>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="settings-client-target-version"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  {t("settings.clientUpdateTargetVersionLabel")}
+                </label>
+                <input
+                  id="settings-client-target-version"
+                  type="text"
+                  placeholder="1.5.5"
+                  value={clientUpdate.target_version}
+                  onChange={(e) =>
+                    markDirty("client.update_policy", {
+                      ...clientUpdate,
+                      target_version: e.target.value,
+                    })
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="settings-client-min-version"
+                  className="mb-1 block text-xs font-medium"
+                >
+                  {t("settings.clientUpdateMinVersionLabel")}
+                </label>
+                <input
+                  id="settings-client-min-version"
+                  type="text"
+                  placeholder="1.4.0"
+                  value={clientUpdate.min_client_version}
+                  onChange={(e) =>
+                    markDirty("client.update_policy", {
+                      ...clientUpdate,
+                      min_client_version: e.target.value,
+                    })
+                  }
+                  className="cinder-elevated w-full rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
+                />
+                <p className="cinder-muted mt-1 text-[11px]">
+                  {t("settings.clientUpdateMinVersionHint")}
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="settings-client-software-url"
+                className="mb-1 block text-xs font-medium"
+              >
+                {t("settings.clientUpdateOverrideUrlLabel")}
+              </label>
+              <input
+                id="settings-client-software-url"
+                type="url"
+                placeholder={
+                  clientUpdate.target_version.trim()
+                    ? `${window.location.origin}/downloads/${clientUpdate.target_version.trim().replace(/^[vV]/, "")}`
+                    : `${window.location.origin}/downloads/1.5.5`
+                }
+                value={clientUpdate.software_update_url}
+                onChange={(e) =>
+                  markDirty("client.update_policy", {
+                    ...clientUpdate,
+                    software_update_url: e.target.value,
+                  })
+                }
+                className="cinder-elevated w-full rounded-lg px-3 py-2 font-mono text-xs outline-none focus:border-amber-500"
+              />
+              {effectiveUpdatePreview && (
+                <p className="cinder-muted mt-1 font-mono text-[11px]">
+                  {t("settings.clientUpdateEffectivePreview", {
+                    url: effectiveUpdatePreview,
+                  })}
+                </p>
+              )}
+            </div>
           </div>
 
           {message && (

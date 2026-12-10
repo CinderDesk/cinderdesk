@@ -371,6 +371,7 @@ pub const SETTING_ADMISSION_DEFAULT_DEVICE_STATUS: &str = "admission.default_dev
 pub const SETTING_AUDIT_RETENTION_DAYS: &str = "audit.retention_days";
 pub const SETTING_STUN_MODE: &str = "stun.mode";
 pub const SETTING_STUN_ICE_SERVERS: &str = "stun.ice_servers";
+pub const SETTING_CLIENT_UPDATE_POLICY: &str = "client.update_policy";
 pub const DEFAULT_AUDIT_RETENTION_DAYS: u32 = 90;
 pub const MAX_AUDIT_RETENTION_DAYS: u32 = 3650;
 pub const AUDIT_EXPORT_MAX_BYTES: usize = 32 * 1024 * 1024;

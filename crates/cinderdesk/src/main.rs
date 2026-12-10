@@ -1113,6 +1113,33 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 mode: effective_stun_mode,
                 ice_servers: effective_custom_ice_servers,
             });
+            hub.set_public_web_url(api_cfg.public_web_url.clone());
+            if let Ok(settings) = store
+                .get_system_settings_whitelisted(&[cinder_store::SETTING_CLIENT_UPDATE_POLICY])
+                .await
+                && let Some(raw) = settings.get(cinder_store::SETTING_CLIENT_UPDATE_POLICY)
+            {
+                match serde_json::from_value::<cinder_core::ClientUpdatePolicy>(raw.clone())
+                    .map_err(|e| e.to_string())
+                    .and_then(|p| p.validated().map_err(|e| e.to_string()))
+                {
+                    Ok(policy) => {
+                        info!(
+                            enabled = policy.enabled,
+                            target_version = %policy.target_version,
+                            min_client_version = %policy.min_client_version,
+                            "loaded persisted client update policy"
+                        );
+                        hub.set_client_update_policy(policy);
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "ignoring corrupt persisted client.update_policy setting; falling back to defaults"
+                        );
+                    }
+                }
+            }
             let peer_store = Arc::new(store.clone());
             let admission = Arc::new(cinder_store::PolicyAdmissionHook::new(store.clone()));
             let shutdown = CancellationToken::new();

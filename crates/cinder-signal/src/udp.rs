@@ -183,6 +183,12 @@ async fn handle_udp_message<P, A>(
             let bytes = reply.encode_to_vec();
             send_udp_datagram(socket, is_ipv6_socket, &bytes, from_addr).await;
         }
+        Some(rendezvous_message::Union::SoftwareUpdate(su)) => {
+            if let Some(reply) = state.handle_software_update(su) {
+                let bytes = reply.encode_to_vec();
+                send_udp_datagram(socket, is_ipv6_socket, &bytes, from_addr).await;
+            }
+        }
         _ => {
             debug!(%from_addr, "ignoring unhandled UDP message");
         }

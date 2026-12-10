@@ -215,6 +215,11 @@ impl SecureHttpOidcTransport {
         Ok((host, resolved))
     }
 
+    pub async fn fetch_https_bytes(&self, url: &str) -> Result<Vec<u8>, OidcTransportError> {
+        self.execute_https_request(Method::GET, url, None, None)
+            .await
+    }
+
     async fn execute_https_request(
         &self,
         method: Method,

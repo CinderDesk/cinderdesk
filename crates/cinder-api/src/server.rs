@@ -1,5 +1,6 @@
 use crate::admin_api::admin_api_router;
 use crate::client_api::client_api_router;
+use crate::client_releases::ClientReleaseManifestCache;
 use crate::error::ApiError;
 use crate::oidc_client::{OidcClient, OidcTransport};
 use crate::rate_limit::{FixedWindowRateLimiter, PasswordLoginRateLimiter};
@@ -78,6 +79,8 @@ pub struct ApiState {
     pub login_rate_limiter: Arc<PasswordLoginRateLimiter>,
     /// Bounded single-use WebSocket ticket store & per-IP unpaired handshake limiter (P3-2).
     pub webclient_tickets: Arc<WebClientTicketStore>,
+    /// In-memory TTL cache for external RustDesk client release manifests (`latest.json`).
+    pub release_manifest_cache: Arc<ClientReleaseManifestCache>,
     /// Optional zero-cycle bridge into live `SignalState` and `RelayState` for `/ws/id` & `/ws/relay`.
     pub ws_bridge: Option<Arc<dyn WsTransportBridge>>,
 }
@@ -97,7 +100,13 @@ impl ApiState {
             mode: setup_info.stun_mode,
             ice_servers: setup_info.stun_servers.clone(),
         });
+        if hub.public_web_url().is_none() && config.public_web_url.is_some() {
+            hub.set_public_web_url(config.public_web_url.clone());
+        }
         let oidc_client = Arc::new(OidcClient::new_default_or_unavailable(
+            config.oidc_allow_private_hosts.clone(),
+        ));
+        let release_manifest_cache = Arc::new(ClientReleaseManifestCache::new(
             config.oidc_allow_private_hosts.clone(),
         ));
         Self {
@@ -126,6 +135,7 @@ impl ApiState {
             )),
             login_rate_limiter: Arc::new(PasswordLoginRateLimiter::default()),
             webclient_tickets: Arc::new(WebClientTicketStore::new()),
+            release_manifest_cache,
             ws_bridge: None,
         }
     }

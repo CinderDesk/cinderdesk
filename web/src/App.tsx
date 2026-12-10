@@ -14,6 +14,7 @@ const AddressBookView = lazy(() => import("./views/AddressBookView"));
 const GroupsView = lazy(() => import("./views/GroupsView"));
 const UsersView = lazy(() => import("./views/UsersView"));
 const SetupGuideView = lazy(() => import("./views/SetupGuideView"));
+const DownloadsView = lazy(() => import("./views/DownloadsView"));
 const AccountView = lazy(() => import("./views/AccountView"));
 const SessionsView = lazy(() => import("./views/SessionsView"));
 const AuditsView = lazy(() => import("./views/AuditsView"));
@@ -59,6 +60,25 @@ export function App() {
   }, [bootstrapped]);
 
   useEventStream();
+
+  const downloadsMatch = /^\/downloads(?:\/([^/]+))?\/?$/.exec(path);
+  const requestedDownloadVersion = downloadsMatch?.[1]
+    ? safeDecodeUriComponent(downloadsMatch[1])
+    : undefined;
+
+  // Public unauthenticated `/downloads` and `/downloads/:version` route so RustDesk's
+  // SoftwareUpdate browser redirect works immediately without hitting a login gate.
+  if (downloadsMatch && !accessToken) {
+    return (
+      <Suspense fallback={<RouteSpinner />}>
+        <DownloadsView
+          requestedVersion={requestedDownloadVersion}
+          embedded={false}
+          navigate={navigate}
+        />
+      </Suspense>
+    );
+  }
 
   if (!bootstrapped) {
     return (
@@ -125,6 +145,12 @@ export function App() {
           <AccountView />
         ) : path === "/setup" ? (
           <SetupGuideView />
+        ) : downloadsMatch ? (
+          <DownloadsView
+            requestedVersion={requestedDownloadVersion}
+            embedded={true}
+            navigate={navigate}
+          />
         ) : (
           <OverviewView
             navigate={navigate}

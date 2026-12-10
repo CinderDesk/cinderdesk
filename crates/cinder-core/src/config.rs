@@ -700,6 +700,213 @@ pub fn validate_public_web_url(raw: &str) -> Result<String, crate::CoreError> {
     Ok(format!("{scheme}://{host_str}{port_suffix}{clean_path}"))
 }
 
+/// Parses a RustDesk semantic version string (e.g. `"1.5.5"`, `"v1.4.6-0"`, `"1.4"`) into
+/// `(major, minor, patch)`. Returns `None` for empty or non-version strings.
+#[must_use]
+pub fn parse_client_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || !trimmed.is_ascii() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = stripped.split(['-', '+']).next().unwrap_or("").trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    let patch: u32 = match parts.next() {
+        Some(p) => p.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Compares two RustDesk client version strings numerically by `(major, minor, patch)`.
+#[must_use]
+pub fn compare_client_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    Some(parse_client_version(a)?.cmp(&parse_client_version(b)?))
+}
+
+fn validate_optional_client_version(field: &str, raw: &str) -> Result<String, crate::CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return Err(crate::CoreError::Validation(format!(
+            "{field} contains invalid version characters"
+        )));
+    }
+    if parse_client_version(trimmed).is_none() {
+        return Err(crate::CoreError::Validation(format!(
+            "{field} must be a valid version such as 1.5.5"
+        )));
+    }
+    let canonical = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    Ok(canonical.to_owned())
+}
+
+fn validate_optional_https_download_url(
+    field: &str,
+    raw: &str,
+) -> Result<String, crate::CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 512 {
+        return Err(crate::CoreError::Validation(format!(
+            "{field} must be at most 512 characters"
+        )));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| crate::CoreError::Validation(format!("invalid {field}: {e}")))?;
+    let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+    let is_http = parsed.scheme().eq_ignore_ascii_case("http");
+    if !is_https && !is_http {
+        return Err(crate::CoreError::Validation(format!(
+            "{field} must use https:// (or http:// for loopback)"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(crate::CoreError::Validation(format!(
+            "{field} must not contain credentials"
+        )));
+    }
+    let host = parsed.host().ok_or_else(|| {
+        crate::CoreError::Validation(format!("{field} must include a valid host"))
+    })?;
+    let is_loopback = match host {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(v4) => v4.is_loopback(),
+        url::Host::Ipv6(v6) => v6.is_loopback(),
+    };
+    if !is_https && !is_loopback {
+        return Err(crate::CoreError::Validation(format!(
+            "{field} must use https:// for non-loopback hosts"
+        )));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+/// Configurable client update distribution and minimum-version enforcement policy
+/// persisted in `system_settings['client.update_policy']` and hot-reloaded into `RuntimeHub`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientUpdatePolicy {
+    /// Enable signaling `SoftwareUpdate` notifications and the public `/downloads` page.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Recommended RustDesk client version (e.g. `"1.5.5"`).
+    #[serde(default)]
+    pub target_version: String,
+    /// Base HTTPS URL of the release mirror (e.g. `"https://cinderdl.ztoy.me/rustdesk"`).
+    #[serde(default)]
+    pub mirror_base_url: String,
+    /// Optional explicit override for the URL sent in `RendezvousMessage::SoftwareUpdate`.
+    /// When empty, defaults to `{public_web_url}/downloads/{target_version}` (or
+    /// `{mirror_base_url}/{target_version}` if `public_web_url` is unset).
+    #[serde(default)]
+    pub software_update_url: String,
+    /// Optional minimum allowed RustDesk client version for native `PunchHoleRequest` callers.
+    /// Older versions are rejected with a clear upgrade prompt.
+    #[serde(default)]
+    pub min_client_version: String,
+}
+
+impl ClientUpdatePolicy {
+    /// Validates and canonicalizes all fields.
+    pub fn validated(self) -> Result<Self, crate::CoreError> {
+        let target_version =
+            validate_optional_client_version("target_version", &self.target_version)?;
+        let min_client_version =
+            validate_optional_client_version("min_client_version", &self.min_client_version)?;
+        let mirror_base_url = if self.mirror_base_url.trim().is_empty() {
+            String::new()
+        } else {
+            validate_public_web_url(&self.mirror_base_url)?
+        };
+        let software_update_url =
+            validate_optional_https_download_url("software_update_url", &self.software_update_url)?;
+        if !target_version.is_empty()
+            && !min_client_version.is_empty()
+            && compare_client_versions(&min_client_version, &target_version)
+                == Some(std::cmp::Ordering::Greater)
+        {
+            return Err(crate::CoreError::Validation(
+                "min_client_version cannot be greater than target_version".to_owned(),
+            ));
+        }
+        Ok(Self {
+            enabled: self.enabled,
+            target_version,
+            mirror_base_url,
+            software_update_url,
+            min_client_version,
+        })
+    }
+
+    /// Resolves the `SoftwareUpdate.url` pushed to outdated clients over `:21116`.
+    /// Returns `None` when updates are disabled or no target version / URL is available.
+    #[must_use]
+    pub fn effective_software_update_url(&self, public_web_url: Option<&str>) -> Option<String> {
+        if !self.enabled || self.target_version.is_empty() {
+            return None;
+        }
+        if !self.software_update_url.is_empty() {
+            return Some(self.software_update_url.clone());
+        }
+        if let Some(web) = public_web_url.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(format!(
+                "{}/downloads/{}",
+                web.trim_end_matches('/'),
+                self.target_version
+            ));
+        }
+        if !self.mirror_base_url.is_empty() {
+            return Some(format!(
+                "{}/{}",
+                self.mirror_base_url.trim_end_matches('/'),
+                self.target_version
+            ));
+        }
+        None
+    }
+
+    /// Resolves the human-friendly download URL referenced in upgrade-required error messages.
+    #[must_use]
+    pub fn effective_download_page_url(&self, public_web_url: Option<&str>) -> Option<String> {
+        if let Some(web) = public_web_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let base = web.trim_end_matches('/');
+            if !self.target_version.is_empty() {
+                return Some(format!("{base}/downloads/{}", self.target_version));
+            }
+            return Some(format!("{base}/downloads"));
+        }
+        if !self.software_update_url.is_empty() {
+            return Some(self.software_update_url.clone());
+        }
+        if !self.mirror_base_url.is_empty() {
+            return Some(self.mirror_base_url.clone());
+        }
+        None
+    }
+}
+
 /// Read-only public server setup metadata surfaced to the Admin SPA Setup Guide.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerSetupInfo {
@@ -933,6 +1140,68 @@ mod stun_config_tests {
                 persistent_cookie: false,
             }
             .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn client_update_policy_version_compare_and_validation() {
+        assert_eq!(parse_client_version("1.5.5"), Some((1, 5, 5)));
+        assert_eq!(parse_client_version("v1.4.6-0"), Some((1, 4, 6)));
+        assert_eq!(parse_client_version("1.4"), Some((1, 4, 0)));
+        assert_eq!(parse_client_version("invalid"), None);
+        assert_eq!(
+            compare_client_versions("1.4.6", "1.5.5"),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert_eq!(
+            compare_client_versions("1.5.5", "v1.5.5-0"),
+            Some(std::cmp::Ordering::Equal)
+        );
+        assert_eq!(
+            compare_client_versions("1.10.0", "1.5.5"),
+            Some(std::cmp::Ordering::Greater)
+        );
+
+        let valid = ClientUpdatePolicy {
+            enabled: true,
+            target_version: "v1.5.5".to_owned(),
+            mirror_base_url: "https://cinderdl.ztoy.me/rustdesk/".to_owned(),
+            software_update_url: String::new(),
+            min_client_version: "1.4.0".to_owned(),
+        }
+        .validated()
+        .unwrap();
+        assert_eq!(valid.target_version, "1.5.5");
+        assert_eq!(valid.mirror_base_url, "https://cinderdl.ztoy.me/rustdesk");
+        assert_eq!(
+            valid.effective_software_update_url(Some("https://cinder.nhub.vip")),
+            Some("https://cinder.nhub.vip/downloads/1.5.5".to_owned())
+        );
+
+        // min_client_version > target_version must be rejected
+        assert!(
+            ClientUpdatePolicy {
+                enabled: true,
+                target_version: "1.4.6".to_owned(),
+                mirror_base_url: "https://cinderdl.ztoy.me/rustdesk".to_owned(),
+                software_update_url: String::new(),
+                min_client_version: "1.5.0".to_owned(),
+            }
+            .validated()
+            .is_err()
+        );
+
+        // Non-HTTPS external mirror rejected
+        assert!(
+            ClientUpdatePolicy {
+                enabled: true,
+                target_version: "1.5.5".to_owned(),
+                mirror_base_url: "http://cinderdl.ztoy.me/rustdesk".to_owned(),
+                software_update_url: String::new(),
+                min_client_version: String::new(),
+            }
+            .validated()
             .is_err()
         );
     }

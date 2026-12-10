@@ -316,6 +316,12 @@ where
             let _ = send_message_bounded(framed, &reply, &cleanup.conn_cancel).await?;
             Ok(false)
         }
+        Some(rendezvous_message::Union::SoftwareUpdate(su)) => {
+            if let Some(reply) = state.handle_software_update(su) {
+                let _ = send_message_bounded(framed, &reply, &cleanup.conn_cancel).await?;
+            }
+            Ok(false)
+        }
         Some(rendezvous_message::Union::RegisterPk(rk)) => {
             let prev_peer = cleanup.registered_peer_id.clone();
             let prev_binding = cleanup.registered_binding.clone();

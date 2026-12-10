@@ -12,8 +12,9 @@ use cinder_core::{
 use cinder_proto::pb::{
     ConfigUpdate, FetchLocalAddr, IceCandidate, LocalAddr, NatType, PunchHole, PunchHoleRequest,
     PunchHoleResponse, PunchHoleSent, RegisterPeer, RegisterPeerResponse, RegisterPk,
-    RegisterPkResponse, RelayResponse, RendezvousMessage, RequestRelay, TestNatRequest,
-    TestNatResponse, punch_hole_response, register_pk_response, relay_response, rendezvous_message,
+    RegisterPkResponse, RelayResponse, RendezvousMessage, RequestRelay, SoftwareUpdate,
+    TestNatRequest, TestNatResponse, punch_hole_response, register_pk_response, relay_response,
+    rendezvous_message,
 };
 use cinder_proto::{AddrMangle, sign_id_pk, try_into_v4};
 use dashmap::DashMap;
@@ -1628,6 +1629,60 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         Some(intent)
     }
 
+    /// Responds to RustDesk `RendezvousMessage::SoftwareUpdate` probes on `:21116` (UDP/TCP)
+    /// when `client.update_policy` is enabled and the client's reported version is older than
+    /// `target_version`.
+    #[must_use]
+    pub fn handle_software_update(&self, su: SoftwareUpdate) -> Option<RendezvousMessage> {
+        let policy = self.hub.client_update_policy();
+        let target_url = self.hub.effective_software_update_url()?;
+        if policy.target_version.is_empty() || su.url.len() > 64 {
+            return None;
+        }
+        let client_ver = su.url.trim();
+        let needs_update = client_ver.is_empty()
+            || cinder_core::compare_client_versions(client_ver, &policy.target_version)
+                == Some(std::cmp::Ordering::Less);
+        if !needs_update {
+            return None;
+        }
+        metrics::counter!("cinder_signal_requests_total", "kind" => "software_update").increment(1);
+        Some(RendezvousMessage {
+            union: Some(rendezvous_message::Union::SoftwareUpdate(SoftwareUpdate {
+                url: target_url,
+            })),
+        })
+    }
+
+    fn check_min_client_version(&self, reported_version: &str) -> Option<String> {
+        let policy = self.hub.client_update_policy();
+        if policy.min_client_version.is_empty() {
+            return None;
+        }
+        let reported = reported_version.trim();
+        if reported.is_empty() {
+            return None;
+        }
+        if cinder_core::compare_client_versions(reported, &policy.min_client_version)
+            == Some(std::cmp::Ordering::Less)
+        {
+            metrics::counter!("cinder_signal_requests_total", "kind" => "min_version_reject")
+                .increment(1);
+            let reason = match self.hub.effective_client_download_url() {
+                Some(url) => format!(
+                    "Client version {reported} is outdated (minimum required: {}). Please upgrade at {url}",
+                    policy.min_client_version
+                ),
+                None => format!(
+                    "Client version {reported} is outdated (minimum required: {}). Please upgrade your RustDesk client.",
+                    policy.min_client_version
+                ),
+            };
+            return Some(reason);
+        }
+        None
+    }
+
     pub async fn handle_punch_hole_request(
         &self,
         ph: PunchHoleRequest,
@@ -1671,6 +1726,17 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                 union: Some(rendezvous_message::Union::PunchHoleResponse(
                     PunchHoleResponse {
                         failure: punch_hole_response::Failure::LicenseMismatch as i32,
+                        ..Default::default()
+                    },
+                )),
+            });
+        }
+
+        if let Some(reason) = self.check_min_client_version(&ph.version) {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleResponse(
+                    PunchHoleResponse {
+                        other_failure: reason,
                         ..Default::default()
                     },
                 )),

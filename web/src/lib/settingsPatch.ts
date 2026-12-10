@@ -1,6 +1,7 @@
 import type {
   AdminSessionPolicy,
   AdmissionPolicyMode,
+  ClientUpdatePolicy,
   DefaultDeviceStatus,
   StunMode,
 } from "./api";
@@ -12,6 +13,14 @@ export const DEFAULT_ADMIN_SESSION_POLICY: AdminSessionPolicy = {
   persistent_cookie: false,
 };
 
+export const DEFAULT_CLIENT_UPDATE_POLICY: ClientUpdatePolicy = {
+  enabled: false,
+  target_version: "",
+  mirror_base_url: "",
+  software_update_url: "",
+  min_client_version: "",
+};
+
 export type SettingKey =
   | "admission.policy_mode"
   | "admission.default_device_status"
@@ -19,7 +28,8 @@ export type SettingKey =
   | "auth.password_policy"
   | "auth.session_policy"
   | "stun.mode"
-  | "stun.ice_servers";
+  | "stun.ice_servers"
+  | "client.update_policy";
 
 export interface SettingsDraft {
   "admission.policy_mode": AdmissionPolicyMode;
@@ -29,6 +39,7 @@ export interface SettingsDraft {
   "auth.session_policy": AdminSessionPolicy;
   "stun.mode": StunMode;
   "stun.ice_servers": string[];
+  "client.update_policy": ClientUpdatePolicy;
 }
 
 export type SettingsPatchPayload = Partial<SettingsDraft>;
@@ -64,6 +75,9 @@ export function buildDirtySettingsPatch(
   if (dirtyKeys.has("stun.ice_servers")) {
     patch["stun.ice_servers"] = [...draft["stun.ice_servers"]];
   }
+  if (dirtyKeys.has("client.update_policy")) {
+    patch["client.update_policy"] = { ...draft["client.update_policy"] };
+  }
   return patch;
 }
 
@@ -79,6 +93,8 @@ export function mergeServerSettingsIntoDraft(
   const serverStunServers = server["stun.ice_servers"] ?? [];
   const serverSessionPolicy =
     server["auth.session_policy"] ?? DEFAULT_ADMIN_SESSION_POLICY;
+  const serverClientUpdate =
+    server["client.update_policy"] ?? DEFAULT_CLIENT_UPDATE_POLICY;
   if (!current || dirtyKeys.size === 0) {
     return {
       "admission.policy_mode": server["admission.policy_mode"],
@@ -89,6 +105,7 @@ export function mergeServerSettingsIntoDraft(
       "auth.session_policy": { ...serverSessionPolicy },
       "stun.mode": serverStunMode,
       "stun.ice_servers": [...serverStunServers],
+      "client.update_policy": { ...serverClientUpdate },
     };
   }
   return {
@@ -115,6 +132,9 @@ export function mergeServerSettingsIntoDraft(
     "stun.ice_servers": dirtyKeys.has("stun.ice_servers")
       ? [...current["stun.ice_servers"]]
       : [...serverStunServers],
+    "client.update_policy": dirtyKeys.has("client.update_policy")
+      ? { ...current["client.update_policy"] }
+      : { ...serverClientUpdate },
   };
 }
 
@@ -151,6 +171,17 @@ function settingValuesEqual<K extends SettingKey>(
       if (arrA[i] !== arrB[i]) return false;
     }
     return true;
+  }
+  if (key === "client.update_policy") {
+    const ca = a as ClientUpdatePolicy;
+    const cb = b as ClientUpdatePolicy;
+    return (
+      ca.enabled === cb.enabled &&
+      ca.target_version === cb.target_version &&
+      ca.mirror_base_url === cb.mirror_base_url &&
+      ca.software_update_url === cb.software_update_url &&
+      ca.min_client_version === cb.min_client_version
+    );
   }
   return a === b;
 }
