@@ -31,8 +31,8 @@ All tags are published as multi-architecture OCI manifests supporting **`linux/a
 | Tag Pattern | Description |
 |---|---|
 | `latest` | Latest stable release |
-| `vX.Y.Z`, `X.Y.Z` | Exact pinned release (e.g. `1.1.1`, `v1.1.1`) |
-| `X.Y` | Latest patch in minor series (e.g. `1.1`) |
+| `vX.Y.Z`, `X.Y.Z` | Exact pinned release (e.g. `1.2.0`, `v1.2.0`) |
+| `X.Y` | Latest patch in minor series (e.g. `1.2`) |
 | `X` | Latest release in major series (e.g. `1`) |
 
 ---
