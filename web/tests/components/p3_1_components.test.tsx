@@ -14,9 +14,12 @@ import {
   adminApi,
 } from "../../src/lib/api";
 import { type AdminUser, useAuthStore } from "../../src/store/auth";
+import AddressBookView from "../../src/views/AddressBookView";
 import AuditsView from "../../src/views/AuditsView";
+import DeviceDetailView from "../../src/views/DeviceDetailView";
 import SettingsView from "../../src/views/SettingsView";
 import UsersView from "../../src/views/UsersView";
+import { usePresenceStore } from "../../src/store/presence";
 
 const ADMIN_USER: AdminUser = {
   id: "u-admin-1",
@@ -467,5 +470,165 @@ describe("M06 real DOM component mount tests", () => {
     // Pagination controls disappear once total <= 50 (single page 1/1).
     expect(screen.queryByText("2/1")).toBeNull();
     expect(screen.queryByRole("button", { name: "Next user page" })).toBeNull();
+  });
+
+  it("DeviceDetailView renders unsupported_version banner and hides browser connect button for legacy 1.2.3 peer", async () => {
+    usePresenceStore.setState({
+      freshness: "live",
+      byPeerId: {
+        "123456789": {
+          peer_id: "123456789",
+          online: true,
+          last_ip: "198.51.100.20",
+          observed_at: "2026-12-30T00:00:00Z",
+        },
+      },
+    });
+    vi.spyOn(adminApi, "getDevice").mockResolvedValue({
+      id: "dev-legacy-1",
+      peer_id: "123456789",
+      binding_version: 1,
+      alias: null,
+      hostname: null,
+      os_username: null,
+      platform: null,
+      os: null,
+      cpu: null,
+      memory: null,
+      client_version: null,
+      observed_client_version: "1.2.3",
+      client_health: "unsupported_version",
+      client_health_code: "version_below_baseline",
+      client_health_min_version: "1.4.1",
+      last_ip: "198.51.100.20",
+      http_last_ip: null,
+      status: "approved",
+      owner_user_id: null,
+      owner_username: null,
+      device_group_id: null,
+      device_group_name: null,
+      note: null,
+      last_seen_at: "2026-12-30T00:00:00Z",
+      http_last_seen_at: null,
+      created_at: "2026-12-30T00:00:00Z",
+      updated_at: "2026-12-30T00:00:00Z",
+      effective_permission: "full",
+    });
+    vi.spyOn(adminApi, "listDeviceGroups").mockResolvedValue({
+      total: 0,
+      data: [],
+    });
+    vi.spyOn(adminApi, "listConnAudits").mockResolvedValue({
+      total: 0,
+      data: [],
+      next_cursor: null,
+    });
+
+    renderWithQuery(
+      <DeviceDetailView
+        peerId="123456789"
+        onBack={() => {}}
+        onConnectBrowser={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Unsupported Client Version")).toBeTruthy();
+    });
+    expect(screen.getByText("Unsupported Version")).toBeTruthy();
+    expect(screen.getByText("1.2.3")).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Connect in Browser" }),
+    ).toBeNull();
+  });
+
+  it("AddressBookView shows live online status and browser quick-connect only for online connectable peers", async () => {
+    usePresenceStore.setState({
+      freshness: "live",
+      byPeerId: {
+        "200000001": {
+          peer_id: "200000001",
+          online: true,
+          last_ip: "198.51.100.1",
+          observed_at: "2026-12-30T00:00:00Z",
+        },
+        "200000002": {
+          peer_id: "200000002",
+          online: false,
+          last_ip: "198.51.100.2",
+          observed_at: "2026-12-30T00:00:00Z",
+        },
+      },
+    });
+    vi.spyOn(adminApi, "personalAb").mockResolvedValue({
+      guid: "ab-personal-1",
+      total: 2,
+      current: 1,
+      pageSize: 200,
+      tags: [],
+      peers: [
+        {
+          id: "abp-1",
+          peer_id: "200000001",
+          alias: "Office Mac",
+          username: "",
+          hostname: "",
+          platform: "",
+          has_password: false,
+          force_always_relay: false,
+          rdp_port: "",
+          rdp_username: "",
+          note: "",
+          tags: [],
+          same_server: true,
+          device_status: "approved",
+          client_health: "healthy",
+          device_hostname: "macbook-pro",
+          device_platform: "macOS",
+          can_connect_browser: true,
+        },
+        {
+          id: "abp-2",
+          peer_id: "200000002",
+          alias: "Lab Box",
+          username: "",
+          hostname: "",
+          platform: "",
+          has_password: false,
+          force_always_relay: false,
+          rdp_port: "",
+          rdp_username: "",
+          note: "",
+          tags: [],
+          same_server: true,
+          device_status: "approved",
+          client_health: "healthy",
+          device_hostname: "lab-01",
+          device_platform: "Linux",
+          can_connect_browser: true,
+        },
+      ],
+    });
+    vi.spyOn(adminApi, "listSharedAbs").mockResolvedValue({
+      total: 0,
+      data: [],
+    });
+
+    const onConnect = vi.fn();
+    renderWithQuery(<AddressBookView onConnectBrowser={onConnect} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Office Mac")).toBeTruthy();
+      expect(screen.getByText("Lab Box")).toBeTruthy();
+    });
+    expect(screen.getByText("macbook-pro · macOS")).toBeTruthy();
+    const connectBtn = screen.getByRole("button", {
+      name: "Connect in Browser to 200000001",
+    });
+    fireEvent.click(connectBtn);
+    expect(onConnect).toHaveBeenCalledWith("200000001");
+    expect(
+      screen.queryByRole("button", { name: "Connect in Browser to 200000002" }),
+    ).toBeNull();
   });
 });

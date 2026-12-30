@@ -165,6 +165,15 @@ impl RelayState {
         };
 
         if self.config.require_key && rf.licence_key != self.keys.public_key_base64() {
+            if !rf.uuid.is_empty()
+                && let Some(target_peer_id) = self.hub.peek_relay_ticket_target(&rf.uuid)
+            {
+                self.hub.record_peer_diagnostic_error(
+                    &target_peer_id,
+                    "key_mismatch",
+                    Some("Relay key mismatch".to_owned()),
+                );
+            }
             warn!(%remote_addr, "rejecting relay connection: licence_key mismatch");
             return Err(RelayError::KeyMismatch);
         }
@@ -330,6 +339,7 @@ impl RelayState {
         }
 
         let guard = self.hub.register_relay_session(&ticket, &shutdown);
+        self.hub.clear_peer_diagnostic_error(&ticket.target_peer_id);
 
         // Deterministic TX/RX direction (P3-2 §3.4):
         // Whenever one leg is WebSocket (controller) and the other is native TCP (host),

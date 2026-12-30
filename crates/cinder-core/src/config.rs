@@ -700,6 +700,9 @@ pub fn validate_public_web_url(raw: &str) -> Result<String, crate::CoreError> {
     Ok(format!("{scheme}://{host_str}{port_suffix}{clean_path}"))
 }
 
+/// Minimum official RustDesk client version supported by CinderDesk's protocol baseline.
+pub const MIN_SUPPORTED_CLIENT_VERSION: &str = "1.4.1";
+
 /// Parses a RustDesk semantic version string (e.g. `"1.5.5"`, `"v1.4.6-0"`, `"1.4"`) into
 /// `(major, minor, patch)`. Returns `None` for empty or non-version strings.
 #[must_use]
@@ -733,6 +736,13 @@ pub fn parse_client_version(raw: &str) -> Option<(u32, u32, u32)> {
 #[must_use]
 pub fn compare_client_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(parse_client_version(a)?.cmp(&parse_client_version(b)?))
+}
+
+/// Returns `true` when `version` is a valid RustDesk client version older than CinderDesk's
+/// supported protocol baseline ([`MIN_SUPPORTED_CLIENT_VERSION`], `1.4.1`).
+#[must_use]
+pub fn is_client_version_below_baseline(version: &str) -> bool {
+    compare_client_versions(version, MIN_SUPPORTED_CLIENT_VERSION) == Some(std::cmp::Ordering::Less)
 }
 
 fn validate_optional_client_version(field: &str, raw: &str) -> Result<String, crate::CoreError> {

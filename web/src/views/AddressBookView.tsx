@@ -5,20 +5,156 @@ import {
   ChevronLeft,
   ChevronRight,
   Lock,
+  Monitor,
   Pencil,
   Plus,
   Share2,
   Tag,
   Trash2,
 } from "lucide-react";
+import {
+  ClientHealthBadge,
+  ConnectivityBadge,
+} from "../components/StatusBadges";
 import UserSearchSelect from "../components/UserSearchSelect";
 import { useI18n } from "../i18n";
-import { adminApi, type SharedAbSummaryItem } from "../lib/api";
+import {
+  adminApi,
+  type AbPeerItem,
+  type SharedAbSummaryItem,
+} from "../lib/api";
 import { useAuthStore } from "../store/auth";
+import { resolveConnectivity, usePresenceStore } from "../store/presence";
 
 const AB_PAGE_SIZE = 200;
 
-export default function AddressBookView() {
+function AbPeerRow({
+  peer,
+  canWriteContent,
+  onSelectDevice,
+  onConnectBrowser,
+  onDelete,
+}: {
+  peer: AbPeerItem;
+  canWriteContent: boolean;
+  onSelectDevice?: (peerId: string) => void;
+  onConnectBrowser?: (peerId: string) => void;
+  onDelete: (peerId: string) => void;
+}) {
+  const { t } = useI18n();
+  const live = usePresenceStore((s) => s.byPeerId[peer.peer_id]);
+  const freshness = usePresenceStore((s) => s.freshness);
+  const connectivity = resolveConnectivity(live, freshness);
+  const stale = freshness !== "live";
+  const disconnected = freshness === "disconnected";
+  const health = peer.client_health ?? "healthy";
+  const canInspectDevice = Boolean(onSelectDevice && peer.device_status);
+  const canConnect =
+    Boolean(onConnectBrowser) &&
+    connectivity === "online" &&
+    Boolean(peer.can_connect_browser) &&
+    health !== "unsupported_version";
+  const hostPlatform =
+    [
+      peer.hostname || peer.device_hostname,
+      peer.platform || peer.device_platform,
+    ]
+      .filter(Boolean)
+      .join(" · ") || "—";
+
+  return (
+    <tr className="transition-colors hover:bg-amber-500/5">
+      <td className="px-4 py-3 font-mono font-medium">
+        {canInspectDevice ? (
+          <button
+            type="button"
+            onClick={() => onSelectDevice?.(peer.peer_id)}
+            className="text-left underline-offset-2 hover:text-amber-600 hover:underline dark:hover:text-amber-300"
+          >
+            {peer.peer_id}
+          </button>
+        ) : (
+          peer.peer_id
+        )}
+      </td>
+      <td className="px-4 py-3 font-medium">{peer.alias || "—"}</td>
+      <td className="px-4 py-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <ConnectivityBadge
+            state={connectivity}
+            stale={stale}
+            disconnected={disconnected}
+          />
+          <ClientHealthBadge health={health} compact />
+        </div>
+      </td>
+      <td className="cinder-muted px-4 py-3">{hostPlatform}</td>
+      <td className="px-4 py-3">
+        <div className="flex flex-wrap gap-1">
+          {peer.tags.map((tag) => (
+            <span
+              key={tag}
+              className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              {tag}
+            </span>
+          ))}
+        </div>
+      </td>
+      <td className="px-4 py-3">
+        {peer.has_password ? (
+          <span className="cinder-muted inline-flex items-center gap-1 text-[11px]">
+            <Lock className="h-3 w-3" />
+            {t("common.saved")}
+          </span>
+        ) : (
+          <span className="cinder-muted text-[11px]">—</span>
+        )}
+      </td>
+      <td className="px-4 py-3 text-right">
+        <div className="inline-flex items-center justify-end gap-2">
+          {onConnectBrowser && (
+            <div className="flex w-10 shrink-0 justify-end sm:w-20">
+              {canConnect && (
+                <button
+                  type="button"
+                  onClick={() => onConnectBrowser(peer.peer_id)}
+                  aria-label={t("fleet.connectInBrowserTo", {
+                    peerId: peer.peer_id,
+                  })}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-600 hover:bg-amber-500/25 dark:text-amber-300"
+                >
+                  <Monitor className="h-3 w-3" />
+                  <span className="hidden sm:inline">{t("fleet.connect")}</span>
+                </button>
+              )}
+            </div>
+          )}
+          {canWriteContent && (
+            <button
+              type="button"
+              onClick={() => onDelete(peer.peer_id)}
+              className="cinder-muted inline-flex items-center gap-1 rounded px-2 py-1 hover:bg-rose-500/10 hover:text-rose-500"
+              aria-label={t("ab.removePeer", {
+                peerId: peer.peer_id,
+              })}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+export default function AddressBookView({
+  onSelectDevice,
+  onConnectBrowser,
+}: {
+  onSelectDevice?: (peerId: string) => void;
+  onConnectBrowser?: (peerId: string) => void;
+} = {}) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
 
@@ -138,6 +274,8 @@ export default function AddressBookView() {
       });
       void queryClient.invalidateQueries({ queryKey: ["shared-abs", userId] });
     }
+    void queryClient.invalidateQueries({ queryKey: ["devices", userId] });
+    void queryClient.invalidateQueries({ queryKey: ["device", userId] });
   };
 
   const addPeerMut = useMutation({
@@ -801,6 +939,9 @@ export default function AddressBookView() {
                         {t("ab.colAlias")}
                       </th>
                       <th className="px-4 py-2.5 font-medium">
+                        {t("common.status")}
+                      </th>
+                      <th className="px-4 py-2.5 font-medium">
                         {t("ab.colHostPlatform")}
                       </th>
                       <th className="px-4 py-2.5 font-medium">
@@ -809,62 +950,21 @@ export default function AddressBookView() {
                       <th className="px-4 py-2.5 font-medium">
                         {t("ab.colCredential")}
                       </th>
-                      {canWriteContent && (
-                        <th className="px-4 py-2.5 text-right font-medium">
-                          {t("common.actions")}
-                        </th>
-                      )}
+                      <th className="px-4 py-2.5 text-right font-medium">
+                        {t("common.actions")}
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-hairline)]">
                     {activeData.peers.map((p) => (
-                      <tr key={p.id}>
-                        <td className="px-4 py-3 font-mono font-medium">
-                          {p.peer_id}
-                        </td>
-                        <td className="px-4 py-3">{p.alias || "—"}</td>
-                        <td className="cinder-muted px-4 py-3">
-                          {[p.hostname, p.platform]
-                            .filter(Boolean)
-                            .join(" · ") || "—"}
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="flex flex-wrap gap-1">
-                            {p.tags.map((tag) => (
-                              <span
-                                key={tag}
-                                className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
-                              >
-                                {tag}
-                              </span>
-                            ))}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          {p.has_password ? (
-                            <span className="cinder-muted inline-flex items-center gap-1 text-[11px]">
-                              <Lock className="h-3 w-3" />
-                              {t("common.saved")}
-                            </span>
-                          ) : (
-                            <span className="cinder-muted text-[11px]">—</span>
-                          )}
-                        </td>
-                        {canWriteContent && (
-                          <td className="px-4 py-3 text-right">
-                            <button
-                              type="button"
-                              onClick={() => deletePeerMut.mutate(p.peer_id)}
-                              className="cinder-muted inline-flex items-center gap-1 rounded px-2 py-1 hover:bg-rose-500/10 hover:text-rose-500"
-                              aria-label={t("ab.removePeer", {
-                                peerId: p.peer_id,
-                              })}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </td>
-                        )}
-                      </tr>
+                      <AbPeerRow
+                        key={p.id}
+                        peer={p}
+                        canWriteContent={canWriteContent}
+                        onSelectDevice={onSelectDevice}
+                        onConnectBrowser={onConnectBrowser}
+                        onDelete={(pid) => deletePeerMut.mutate(pid)}
+                      />
                     ))}
                   </tbody>
                 </table>

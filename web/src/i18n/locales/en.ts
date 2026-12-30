@@ -1017,6 +1017,18 @@ const en = {
   "overview.quickLinkSessionsDesc": "Monitor active relay tunnels & disconnect sessions",
   "overview.quickLinkAuditsDesc": "Search connection, file transfer & security logs",
   "overview.quickLinkGroupsDesc": "Manage user groups, device groups & ACL rules",
+  "badge.incompleteConfig": "Config Incomplete",
+  "badge.unsupportedVersion": "Unsupported Version",
+  "badge.keyOrProtocolError": "Key / Protocol Error",
+  "fleet.healthIncompleteHint": "ID registered only — missing API server, Key, or version < 1.4.1",
+  "fleet.healthUnsupportedHint": "Client v{version} is unsupported (requires v{min}+)",
+  "fleet.healthKeyErrorHint": "Connection failed due to key mismatch or protocol error",
+  "device.healthBannerTitleIncomplete": "Incomplete Client Configuration",
+  "device.healthBannerDescIncomplete": "This device registered over the ID service (:21116) but has never reported HTTP API telemetry (hostname, OS, version). Verify that Relay Server, API Server, and the server Public Key are configured, and that the RustDesk client is v1.4.1 or newer.",
+  "device.healthBannerTitleUnsupported": "Unsupported Client Version",
+  "device.healthBannerDescUnsupported": "Detected RustDesk client v{version}, which is below the required minimum v{min}. Remote connections will fail until this client is upgraded.",
+  "device.healthBannerTitleKeyError": "Key Mismatch or Protocol Error",
+  "device.healthBannerDescKeyError": "A recent connection to this device failed due to a server Public Key mismatch or protocol handshake error. Verify the Key field in the client's ID/Relay Server settings and ensure the client is v1.4.1 or newer.",
 } as const;
 
 export default en;

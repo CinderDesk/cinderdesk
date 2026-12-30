@@ -1413,11 +1413,12 @@ async fn sysinfo(
         Some(Value::Object(sanitized_info).to_string())
     };
 
+    let observed_ver = client_version.clone();
     let matched = state
         .store
         .update_sysinfo_telemetry_verified(
             SysinfoTelemetry {
-                peer_id,
+                peer_id: peer_id.clone(),
                 hostname,
                 os_username,
                 platform,
@@ -1435,6 +1436,18 @@ async fn sysinfo(
 
     // Exact plain-text contract verified in RustDesk `src/hbbs_http/sync.rs:213`.
     if matched {
+        if let Some(ver) = observed_ver.as_deref() {
+            state.hub.record_peer_observed_version(&peer_id, ver);
+            if cinder_core::is_client_version_below_baseline(ver) {
+                state.hub.record_peer_diagnostic_error(
+                    &peer_id,
+                    "unsupported_version",
+                    Some(ver.to_owned()),
+                );
+            } else {
+                state.hub.clear_peer_diagnostic_error(&peer_id);
+            }
+        }
         Ok((StatusCode::OK, "SYSINFO_UPDATED"))
     } else {
         Ok((StatusCode::OK, "ID_NOT_FOUND"))

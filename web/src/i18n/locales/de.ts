@@ -1019,6 +1019,18 @@ const dict: TranslationDict = {
   "overview.quickLinkSessionsDesc": "Aktive Relay-Tunnel überwachen & trennen",
   "overview.quickLinkAuditsDesc": "Verbindungs-, Datei- & Sicherheitsprotokolle suchen",
   "overview.quickLinkGroupsDesc": "Benutzer-, Gerätegruppen & ACL-Regeln verwalten",
+  "badge.incompleteConfig": "Konfiguration unvollständig",
+  "badge.unsupportedVersion": "Nicht unterstützte Version",
+  "badge.keyOrProtocolError": "Schlüssel- / Protokollfehler",
+  "fleet.healthIncompleteHint": "Nur ID-Registrierung — API-Server, Schlüssel oder Version < 1.4.1 prüfen",
+  "fleet.healthUnsupportedHint": "Client v{version} nicht unterstützt (erfordert v{min}+)",
+  "fleet.healthKeyErrorHint": "Verbindung wegen Schlüsselkonflikt oder Protokollfehler fehlgeschlagen",
+  "device.healthBannerTitleIncomplete": "Unvollständige Client-Konfiguration",
+  "device.healthBannerDescIncomplete": "Dieses Gerät ist über den ID-Dienst (:21116) registriert, hat aber keine HTTP-API-Systemdaten (Hostname, Betriebssystem, Version) gemeldet. Prüfen Sie Relay-Server, API-Server, öffentlichen Schlüssel und ob der RustDesk-Client mindestens v1.4.1 ist.",
+  "device.healthBannerTitleUnsupported": "Nicht unterstützte Client-Version",
+  "device.healthBannerDescUnsupported": "Erkannter RustDesk-Client v{version} liegt unter der Mindestversion v{min}. Fernverbindungen schlagen fehl, bis der Client aktualisiert wird.",
+  "device.healthBannerTitleKeyError": "Schlüsselkonflikt oder Protokollfehler",
+  "device.healthBannerDescKeyError": "Eine kürzliche Verbindung ist aufgrund eines falschen öffentlichen Schlüssels oder eines Handshake-Fehlers fehlgeschlagen. Prüfen Sie den Key in den ID/Relay-Einstellungen und stellen Sie sicher, dass der Client mindestens v1.4.1 ist.",
 };
 
 export default dict;

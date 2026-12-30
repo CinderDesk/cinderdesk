@@ -1019,6 +1019,18 @@ const dict: TranslationDict = {
   "overview.quickLinkSessionsDesc": "Surveiller les tunnels relais actifs et déconnecter les sessions",
   "overview.quickLinkAuditsDesc": "Rechercher les journaux de connexion, fichiers et sécurité",
   "overview.quickLinkGroupsDesc": "Gérer les groupes d'utilisateurs, d'appareils et les ACL",
+  "badge.incompleteConfig": "Configuration incomplète",
+  "badge.unsupportedVersion": "Version non prise en charge",
+  "badge.keyOrProtocolError": "Erreur de clé / protocole",
+  "fleet.healthIncompleteHint": "Enregistrement ID uniquement — serveur API, clé ou version < 1.4.1 à vérifier",
+  "fleet.healthUnsupportedHint": "Client v{version} non pris en charge (v{min}+ requis)",
+  "fleet.healthKeyErrorHint": "Échec récent dû à une clé invalide ou une erreur de protocole",
+  "device.healthBannerTitleIncomplete": "Configuration client incomplète",
+  "device.healthBannerDescIncomplete": "Cet appareil s'est enregistré via le service ID (:21116) sans jamais envoyer de télémétrie HTTP API (nom d'hôte, OS, version). Vérifiez le serveur relais, le serveur API, la clé publique et la version du client RustDesk (v1.4.1 ou plus récente).",
+  "device.healthBannerTitleUnsupported": "Version du client non prise en charge",
+  "device.healthBannerDescUnsupported": "Le client RustDesk détecté est en v{version}, inférieure au minimum requis v{min}. Les connexions à distance échoueront tant que ce client ne sera pas mis à jour.",
+  "device.healthBannerTitleKeyError": "Clé incorrecte ou erreur de protocole",
+  "device.healthBannerDescKeyError": "Une connexion récente a échoué en raison d'une clé publique serveur incorrecte ou d'une erreur de négociation. Vérifiez le champ Key dans les paramètres ID/Relais et assurez-vous que le client est en v1.4.1 ou supérieur.",
 };
 
 export default dict;

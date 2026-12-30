@@ -49,11 +49,11 @@
 
 ## 概述
 
-**CinderDesk** 将协议级兼容的 RustDesk 信令与中继服务器（`1.4.1+` / `1.5.x`）、原生 Rust HTTP/WebSocket API、企业级 RBAC/ACL 控制平面，以及静态内嵌的 React 19 Web 控制台与 WebCodecs 浏览器远程桌面融为一体，最终编译为**单个零运行时依赖的可执行文件**。
+**CinderDesk** 将协议级兼容的 RustDesk ID 服务与中继服务器（`1.4.1+` / `1.5.x`）、原生 Rust HTTP/WebSocket API、企业级 RBAC/ACL 控制平面，以及静态内嵌的 React 19 Web 控制台与 WebCodecs 浏览器远程桌面融为一体，最终编译为**单个零运行时依赖的可执行文件**。
 
 ### 核心特性
 
-- **单二进制、零运行时依赖**：将 Rust 信令服务（`:21115`/`:21116`）、内置 RFC 5389 STUN（`:21116/udp`）、零拷贝 TCP 中继（`:21117`）、HTTP/SSE/WS API（`:21114`）以及静态内嵌的 React 19 UI 打包为单个约 15 MB 的静态二进制文件——同时在 **Docker Hub**（`cinderdesk/cinderdesk`）与 **GHCR**（`ghcr.io/cinderdesk/cinderdesk`）发布多架构镜像（`linux/amd64`、`linux/arm64`），并在 GitHub Releases 提供预编译静态二进制文件。
+- **单二进制、零运行时依赖**：将 Rust ID 服务（`:21115`/`:21116`）、内置 RFC 5389 STUN（`:21116/udp`）、零拷贝 TCP 中继（`:21117`）、HTTP/SSE/WS API（`:21114`）以及静态内嵌的 React 19 UI 打包为单个约 15 MB 的静态二进制文件——同时在 **Docker Hub**（`cinderdesk/cinderdesk`）与 **GHCR**（`ghcr.io/cinderdesk/cinderdesk`）发布多架构镜像（`linux/amd64`、`linux/arm64`），并在 GitHub Releases 提供预编译静态二进制文件。
 - **内置浏览器远程桌面（WebClient）**：
   - 基于 **WebCodecs `VideoDecoder` + `OffscreenCanvas` + Web Worker**，无需安装任何插件，即可在 Chrome/Edge 120+、Firefox 130+ 和 Safari 17.4+ 中直接发起远程桌面连接。
   - **WebRTC DataChannel 点对点直连 + 无缝 `/ws/relay` 回退**：通过内置 STUN 服务与 DTLS 指纹固定，与 RustDesk `1.5.x` 受控端自动完成 P2P 打洞直连；针对 `1.4.x` 或对称型 NAT 自动回退至 `/ws/relay`；全程采用 KeyExchange v1（`SignedId` + X25519 + XSalsa20-Poly1305）端到端加密，并在工具栏实时展示 **传输方式徽标**（`WebRTC Direct` / `Relay`）以及 RTT/FPS/编码遥测信息。
@@ -96,7 +96,7 @@
 2. **防火墙规则**：在服务器防火墙或云服务商安全组中放行以下入站端口：
    - `80/tcp`、`443/tcp` — TLS 反向代理（Caddy 或 Nginx），用于 Web 控制台、客户端 API 与浏览器 WebClient（`HTTPS`/`WSS`）。
    - `21115/tcp` — RustDesk NAT 类型测试与在线状态位图。
-   - `21116/tcp` **以及** `21116/udp` — RustDesk 节点信令（`hbbs`）与打洞协商。
+   - `21116/tcp` **以及** `21116/udp` — RustDesk ID 服务（`hbbs`）与打洞协商。
    - `21117/tcp` — RustDesk 加密中继服务（`hbbr`）。
    - *（请保持 `21114/tcp` 仅监听 `127.0.0.1`，确保仅本机 TLS 反向代理可访问。）*
 
@@ -305,7 +305,7 @@ CinderDesk 启动后，打开 Web 控制台（`https://rd.example.com`）中的 
 |---|---|---|---|
 | `21114` | TCP | 本机回环（`127.0.0.1`），置于 Caddy/Nginx 之后 | HTTP API、内置 Web 控制台、管理端 SSE（`/admin/api/events`）以及浏览器 WebClient WebSocket（`/ws/id`、`/ws/relay`）。 |
 | `21115` | TCP | 公网 | RustDesk NAT 类型测试与在线状态位图。 |
-| `21116` | TCP / UDP | 公网 | RustDesk 节点信令（`hbbs`）、设备注册、NAT 打洞、WebRTC ICE 信令中转及内置 RFC 5389 STUN（`:21116/udp`）。 |
+| `21116` | TCP / UDP | 公网 | RustDesk ID 服务（`hbbs`）、设备注册、NAT 打洞、WebRTC ICE 协商中转及内置 RFC 5389 STUN（`:21116/udp`）。 |
 | `21117` | TCP | 公网 | RustDesk 加密 TCP 中继（`hbbr`）。 |
 | `9090` | TCP | 本机回环（`127.0.0.1`） | 可选的内部 Prometheus `/metrics` 监听端口（可通过 `CINDER_DISABLE_METRICS=true` 禁用）。 |
 
@@ -320,7 +320,7 @@ CinderDesk 启动后，打开 Web 控制台（`https://rd.example.com`）中的 
 | `crates/cinder-proto` | 打包引入的上游 RustDesk Protobuf 协议定义（`prost`）、帧编解码器，以及纯 Rust libsodium 兼容密码库（`id_ed25519` / KeyExchange v0 & v1）。 |
 | `crates/cinder-core` | 共享配置、领域模型、内存级 `RuntimeHub` 在线状态/连接意图/会话状态机、AEAD 密钥信封（`master.key`）以及准入与认证原语。 |
 | `crates/cinder-store` | 双引擎存储抽象层，支持内嵌 **SQLite**（WAL 模式）与 **PostgreSQL 16+**（内置咨询锁实现主备故障转移）。 |
-| `crates/cinder-signal` | `:21115` NAT 测试与在线位图、`:21116` UDP/TCP 信令、单连接目标身份绑定，以及 WebRTC ICE 候选地址协调。 |
+| `crates/cinder-signal` | `:21115` NAT 测试与在线位图、`:21116` UDP/TCP 连接协商、单连接目标身份绑定，以及 WebRTC ICE 候选地址协调。 |
 | `crates/cinder-relay` | `:21117` 零拷贝双向 TCP 中继，支持票据配额控制、优雅排空及会话流量/审计统计。 |
 | `crates/cinder-api` | `:21114` RustDesk 客户端 API（`/api/*`）、管理端 REST + 合并推送 SSE API（`/admin/api/*`）、浏览器 WebClient WebSocket 桥接（`/ws/id`、`/ws/relay`）、`/healthz`、`/readyz`、可选内部 Prometheus `/metrics` 及 `rust-embed` SPA 托管。 |
 | `crates/cinderdesk` | 单二进制 CLI 入口（`serve`、`doctor`、`keygen`、`migrate`、`user`、`import-hbbs`、`migrate-recovery-codes`）与分阶段优雅停机编排器。 |
@@ -389,7 +389,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 
-# 可选：运行真实 PostgreSQL 16 双引擎一致性、ACL、信令与高可用故障转移测试套件
+# 可选：运行真实 PostgreSQL 16 双引擎一致性、ACL、连接协商与高可用故障转移测试套件
 CINDER_TEST_POSTGRES_URL="postgres://cinderdesk:password@127.0.0.1:5432/cinderdesk_test" \
 cargo test --locked --workspace -- --nocapture
 ```

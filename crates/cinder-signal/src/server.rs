@@ -1634,12 +1634,40 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
     /// the effective target version (manual or auto-synced from mirror).
     #[must_use]
     pub fn handle_software_update(&self, su: SoftwareUpdate) -> Option<RendezvousMessage> {
-        let target_version = self.hub.effective_client_target_version()?;
-        let target_url = self.hub.effective_software_update_url()?;
+        self.handle_software_update_from(su, None)
+    }
+
+    #[must_use]
+    pub fn handle_software_update_from(
+        &self,
+        su: SoftwareUpdate,
+        udp_from: Option<SocketAddr>,
+    ) -> Option<RendezvousMessage> {
         if su.url.len() > 64 {
             return None;
         }
         let client_ver = su.url.trim();
+        // Associate exact-endpoint UDP version probes with the uniquely matching online peer
+        // so legacy clients (< 1.4.1) that never reach /api/sysinfo still surface their version
+        // and unsupported-version status in the console.
+        if let Some(from_addr) = udp_from
+            && !client_ver.is_empty()
+            && let Some(peer_id) = self.hub.record_peer_observed_version_by_udp_addr(
+                from_addr,
+                self.config.presence_ttl,
+                client_ver,
+            )
+            && cinder_core::is_client_version_below_baseline(client_ver)
+        {
+            self.hub.record_peer_diagnostic_error(
+                &peer_id,
+                "unsupported_version",
+                Some(client_ver.to_owned()),
+            );
+        }
+
+        let target_version = self.hub.effective_client_target_version()?;
+        let target_url = self.hub.effective_software_update_url()?;
         let needs_update = client_ver.is_empty()
             || cinder_core::compare_client_versions(client_ver, &target_version)
                 == Some(std::cmp::Ordering::Less);
@@ -1654,23 +1682,70 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         })
     }
 
+    fn record_observed_host_version(&self, peer_id: &str, version: &str) {
+        let trimmed = version.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.hub.record_peer_observed_version(peer_id, trimmed);
+        if cinder_core::is_client_version_below_baseline(trimmed) {
+            self.hub.record_peer_diagnostic_error(
+                peer_id,
+                "unsupported_version",
+                Some(trimmed.to_owned()),
+            );
+        }
+    }
+
     fn check_min_client_version(&self, reported_version: &str) -> Option<String> {
-        let min_version = self.hub.effective_client_min_version()?;
         let reported = reported_version.trim();
         if reported.is_empty() {
             return None;
         }
-        if cinder_core::compare_client_versions(reported, &min_version)
+        let policy_min = self.hub.effective_client_min_version();
+        let required_min = match policy_min.as_deref() {
+            Some(p)
+                if cinder_core::compare_client_versions(
+                    p,
+                    cinder_core::MIN_SUPPORTED_CLIENT_VERSION,
+                ) == Some(std::cmp::Ordering::Greater) =>
+            {
+                p
+            }
+            Some(p) => p,
+            None => cinder_core::MIN_SUPPORTED_CLIENT_VERSION,
+        };
+        if cinder_core::compare_client_versions(reported, required_min)
             == Some(std::cmp::Ordering::Less)
         {
             metrics::counter!("cinder_signal_requests_total", "kind" => "min_version_reject")
                 .increment(1);
             let reason = match self.hub.effective_client_download_url() {
                 Some(url) => format!(
-                    "Client version {reported} is outdated (minimum required: {min_version}). Please upgrade at {url}"
+                    "Client version {reported} is outdated (minimum required: {required_min}). Please upgrade at {url}"
                 ),
                 None => format!(
-                    "Client version {reported} is outdated (minimum required: {min_version}). Please upgrade your RustDesk client."
+                    "Client version {reported} is outdated (minimum required: {required_min}). Please upgrade your RustDesk client."
+                ),
+            };
+            return Some(reason);
+        }
+        None
+    }
+
+    fn check_target_peer_version(&self, target_peer_id: &str) -> Option<String> {
+        let diag = self.hub.get_peer_diagnostic(target_peer_id)?;
+        let ver = diag.observed_version.as_deref()?;
+        if cinder_core::is_client_version_below_baseline(ver) {
+            metrics::counter!("cinder_signal_requests_total", "kind" => "min_version_reject")
+                .increment(1);
+            let min_ver = cinder_core::MIN_SUPPORTED_CLIENT_VERSION;
+            let reason = match self.hub.effective_client_download_url() {
+                Some(url) => format!(
+                    "Remote host RustDesk version {ver} is unsupported (minimum required: {min_ver}). Please upgrade the remote client at {url}"
+                ),
+                None => format!(
+                    "Remote host RustDesk version {ver} is unsupported (minimum required: {min_ver}). Please upgrade the remote RustDesk client."
                 ),
             };
             return Some(reason);
@@ -1728,6 +1803,17 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         }
 
         if let Some(reason) = self.check_min_client_version(&ph.version) {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::PunchHoleResponse(
+                    PunchHoleResponse {
+                        other_failure: reason,
+                        ..Default::default()
+                    },
+                )),
+            });
+        }
+
+        if let Some(reason) = self.check_target_peer_version(&ph.id) {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::PunchHoleResponse(
                     PunchHoleResponse {
@@ -2042,6 +2128,9 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         if !ph.webrtc_sdp_offer.starts_with("webrtc://") || ph.webrtc_sdp_offer.len() > 32 * 1024 {
             return refuse("Invalid WebRTC SDP offer on Web Client signaling");
         }
+        if let Some(reason) = self.check_target_peer_version(&ph.id) {
+            return refuse(&reason);
+        }
 
         let norm_caller = try_into_v4(ws_addr);
         let attempt_id = AttemptId::new();
@@ -2268,6 +2357,9 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
         if rf.token.is_empty() || hash_token_sha256(&rf.token) != ws_ctx.webclient_token_hash {
             return refuse("Invalid Web Client relay auth token");
         }
+        if let Some(reason) = self.check_target_peer_version(&rf.id) {
+            return refuse(&reason);
+        }
 
         let norm_caller = try_into_v4(ws_addr);
         let attempt_id = AttemptId::new();
@@ -2450,6 +2542,14 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             return Some(RendezvousMessage {
                 union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
                     refuse_reason: "Invalid relay request".to_owned(),
+                    ..Default::default()
+                })),
+            });
+        }
+        if let Some(reason) = self.check_target_peer_version(&rf.id) {
+            return Some(RendezvousMessage {
+                union: Some(rendezvous_message::Union::RelayResponse(RelayResponse {
+                    refuse_reason: reason,
                     ..Default::default()
                 })),
             });
@@ -2797,6 +2897,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     );
                     return;
                 }
+                self.record_observed_host_version(&ws_intent.target_peer_id, &rr.version);
                 if host_id.is_some() {
                     let signed_pk = self.sign_bound_pk(
                         &rr.version,
@@ -2846,6 +2947,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
                     );
                     return;
                 }
+                self.record_observed_host_version(&ws_intent.target_peer_id, &rr.version);
                 if host_id.is_some() {
                     let signed_pk = self.sign_bound_pk(
                         &rr.version,
@@ -2961,6 +3063,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             None
         };
 
+        self.record_observed_host_version(&intent.target_peer_id, &rr.version);
         if host_id.is_some() {
             let signed_pk =
                 self.sign_bound_pk(&rr.version, &intent.target_peer_id, &intent.target_pk);
@@ -3052,6 +3155,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             Some(controller_addr.ip()),
             hint_kind,
         );
+        self.record_observed_host_version(&intent.target_peer_id, &phs.version);
         let pk = self.sign_bound_pk(&phs.version, &intent.target_peer_id, &intent.target_pk);
         let msg_out = RendezvousMessage {
             union: Some(rendezvous_message::Union::PunchHoleResponse(
@@ -3127,6 +3231,7 @@ impl<P: PeerStore, A: AdmissionHook> SignalState<P, A> {
             Some(controller_addr.ip()),
             TransportHintKind::LanDirect,
         );
+        self.record_observed_host_version(&intent.target_peer_id, &la.version);
         let pk = self.sign_bound_pk(&la.version, &intent.target_peer_id, &intent.target_pk);
         let msg_out = RendezvousMessage {
             union: Some(rendezvous_message::Union::PunchHoleResponse(

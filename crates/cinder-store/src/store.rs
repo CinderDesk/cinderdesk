@@ -945,6 +945,25 @@ impl Store {
         )
     }
 
+    pub async fn resolve_visible_ab_aliases(
+        &self,
+        principal: &Principal,
+        peer_ids: &[String],
+    ) -> Result<HashMap<String, String>, StoreError> {
+        delegate_store!(self, resolve_visible_ab_aliases(principal, peer_ids))
+    }
+
+    pub async fn list_accessible_devices_by_peer_ids(
+        &self,
+        principal: &Principal,
+        peer_ids: &[String],
+    ) -> Result<HashMap<String, Device>, StoreError> {
+        delegate_store!(
+            self,
+            list_accessible_devices_by_peer_ids(principal, peer_ids)
+        )
+    }
+
     pub async fn update_device_admin(
         &self,
         peer_id: &str,

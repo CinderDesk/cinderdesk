@@ -1019,6 +1019,18 @@ const dict: TranslationDict = {
   "overview.quickLinkSessionsDesc": "Мониторинг активных relay-туннелей и отключение сессий",
   "overview.quickLinkAuditsDesc": "Поиск по журналам подключений, файлов и безопасности",
   "overview.quickLinkGroupsDesc": "Группы пользователей, группы устройств и правила ACL",
+  "badge.incompleteConfig": "Неполная настройка",
+  "badge.unsupportedVersion": "Неподдерживаемая версия",
+  "badge.keyOrProtocolError": "Ошибка ключа / протокола",
+  "fleet.healthIncompleteHint": "Только регистрация ID — проверьте API-сервер, ключ или версию (< 1.4.1)",
+  "fleet.healthUnsupportedHint": "Клиент v{version} не поддерживается (требуется v{min}+)",
+  "fleet.healthKeyErrorHint": "Последнее подключение не удалось из-за несовпадения ключа или ошибки протокола",
+  "device.healthBannerTitleIncomplete": "Неполная настройка клиента",
+  "device.healthBannerDescIncomplete": "Устройство зарегистрировалось в сервисе ID (:21116), но не передало данные по HTTP API (имя хоста, ОС, версия). Проверьте настройки ретранслятора, API-сервера, публичного ключа и убедитесь, что используется RustDesk v1.4.1 или новее.",
+  "device.healthBannerTitleUnsupported": "Неподдерживаемая версия клиента",
+  "device.healthBannerDescUnsupported": "Обнаружен клиент RustDesk v{version} ниже минимально требуемой v{min}. Удалённые подключения будут отклоняться до обновления клиента.",
+  "device.healthBannerTitleKeyError": "Несовпадение ключа или ошибка протокола",
+  "device.healthBannerDescKeyError": "Недавняя попытка подключения завершилась ошибкой ключа сервера или протокола. Проверьте поле Key в настройках ID/Relay клиента и убедитесь, что версия клиента не ниже v1.4.1.",
 };
 
 export default dict;

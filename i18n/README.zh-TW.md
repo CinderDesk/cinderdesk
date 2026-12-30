@@ -49,11 +49,11 @@
 
 ## 概覽
 
-**CinderDesk** 結合了通訊協定完全相容的 RustDesk 信令與中繼伺服器（`1.4.1+` / `1.5.x`）、原生 Rust HTTP/WebSocket API、企業級 RBAC/ACL 控制平面，以及靜態內嵌的 React 19 Web 控制台與 WebCodecs 瀏覽器遠端桌面——全部編譯為**單一零執行期相依的可執行檔**。
+**CinderDesk** 結合了通訊協定完全相容的 RustDesk ID 服務與中繼伺服器（`1.4.1+` / `1.5.x`）、原生 Rust HTTP/WebSocket API、企業級 RBAC/ACL 控制平面，以及靜態內嵌的 React 19 Web 控制台與 WebCodecs 瀏覽器遠端桌面——全部編譯為**單一零執行期相依的可執行檔**。
 
 ### 核心亮點
 
-- **單一二進位檔、零執行期相依**：將 Rust 信令服務（`:21115`/`:21116`）、內建 RFC 5389 STUN（`:21116/udp`）、零複製 TCP 中繼（`:21117`）、HTTP/SSE/WS API（`:21114`）以及靜態內嵌的 React 19 UI 整合在約 15 MB 的單一靜態執行檔中——並於 **Docker Hub**（`cinderdesk/cinderdesk`）與 **GHCR**（`ghcr.io/cinderdesk/cinderdesk`）發佈多架構映像檔（`linux/amd64`、`linux/arm64`），同時在 GitHub Releases 提供預先編譯的靜態二進位檔。
+- **單一二進位檔、零執行期相依**：將 Rust ID 服務（`:21115`/`:21116`）、內建 RFC 5389 STUN（`:21116/udp`）、零複製 TCP 中繼（`:21117`）、HTTP/SSE/WS API（`:21114`）以及靜態內嵌的 React 19 UI 整合在約 15 MB 的單一靜態執行檔中——並於 **Docker Hub**（`cinderdesk/cinderdesk`）與 **GHCR**（`ghcr.io/cinderdesk/cinderdesk`）發佈多架構映像檔（`linux/amd64`、`linux/arm64`），同時在 GitHub Releases 提供預先編譯的靜態二進位檔。
 - **內建瀏覽器遠端桌面（WebClient）**：
   - 透過 **WebCodecs `VideoDecoder` + `OffscreenCanvas` + Web Worker**，無需安裝任何外掛即可在 Chrome/Edge 120+、Firefox 130+ 與 Safari 17.4+ 中直接操作遠端桌面。
   - **WebRTC DataChannel P2P 直連 + 無縫 `/ws/relay` 備援**：透過內建 STUN 伺服器與 DTLS 指紋鎖定，與 RustDesk `1.5.x` 遠端主機自動完成 P2P 打洞直連；針對 `1.4.x` 或對稱式 NAT 自動退回 `/ws/relay`；全程以 KeyExchange v1（`SignedId` + X25519 + XSalsa20-Poly1305）端對端加密，並於工具列即時顯示 **傳輸路徑徽章**（`WebRTC Direct` / `Relay`）與 RTT/FPS/編碼遙測資訊。
@@ -96,7 +96,7 @@
 2. **防火牆規則**：於伺服器防火牆或雲端安全群組開啟以下連入連接埠：
    - `80/tcp`、`443/tcp` — TLS 反向代理（Caddy 或 Nginx），提供 Web 控制台、用戶端 API 與瀏覽器 WebClient（`HTTPS`/`WSS`）。
    - `21115/tcp` — RustDesk NAT 類型測試與上線狀態位元圖。
-   - `21116/tcp` **與** `21116/udp` — RustDesk 節點信令（`hbbs`）與 NAT 打洞協商。
+   - `21116/tcp` **與** `21116/udp` — RustDesk ID 服務（`hbbs`）與 NAT 打洞協商。
    - `21117/tcp` — RustDesk 加密中繼服務（`hbbr`）。
    - *（請將 `21114/tcp` 維持繫結於 `127.0.0.1`，確保僅本機 TLS 反向代理能存取。）*
 
@@ -305,7 +305,7 @@ CinderDesk 啟動後，開啟 Web 控制台（`https://rd.example.com`）的 **�
 |---|---|---|---|
 | `21114` | TCP | 本機迴路（`127.0.0.1`），位於 Caddy/Nginx 後方 | HTTP API、內嵌 Web 控制台、管理端 SSE（`/admin/api/events`）以及瀏覽器 WebClient WebSocket（`/ws/id`、`/ws/relay`）。 |
 | `21115` | TCP | 公開 | RustDesk NAT 類型測試與上線狀態位元圖。 |
-| `21116` | TCP / UDP | 公開 | RustDesk 節點信令（`hbbs`）、對等節點註冊、NAT 打洞、WebRTC ICE 仲介與內建 RFC 5389 STUN（`:21116/udp`）。 |
+| `21116` | TCP / UDP | 公開 | RustDesk ID 服務（`hbbs`）、對等節點註冊、NAT 打洞、WebRTC ICE 仲介與內建 RFC 5389 STUN（`:21116/udp`）。 |
 | `21117` | TCP | 公開 | RustDesk 加密 TCP 中繼（`hbbr`）。 |
 | `9090` | TCP | 本機迴路（`127.0.0.1`） | 選用的內部 Prometheus `/metrics` 監聽埠（可設定 `CINDER_DISABLE_METRICS=true` 停用）。 |
 
@@ -320,7 +320,7 @@ CinderDesk 啟動後，開啟 Web 控制台（`https://rd.example.com`）的 **�
 | `crates/cinder-proto` | 內附的上游 RustDesk Protobuf 傳輸協定定義（`prost`）、訊框編解碼器，以及純 Rust libsodium 相容密碼庫（`id_ed25519` / KeyExchange v0 & v1）。 |
 | `crates/cinder-core` | 共用組態、領域模型、記憶體內 `RuntimeHub` 上線狀態/連線意圖/工作階段狀態機、AEAD 密鑰信封（`master.key`）以及准入/認證原語。 |
 | `crates/cinder-store` | 雙引擎儲存抽象層，支援內嵌 **SQLite**（WAL 模式）與 **PostgreSQL 16+**（搭配諮詢鎖實現主備容錯移轉）。 |
-| `crates/cinder-signal` | `:21115` NAT 測試與上線位元圖、`:21116` UDP/TCP 信令、單連線目標身分鎖定，以及 WebRTC ICE 候選位址仲介。 |
+| `crates/cinder-signal` | `:21115` NAT 測試與上線位元圖、`:21116` UDP/TCP 連線協商、單連線目標身分鎖定，以及 WebRTC ICE 候選位址仲介。 |
 | `crates/cinder-relay` | `:21117` 零複製雙向 TCP 中繼，提供票券配額、優雅排空與工作階段位元組/稽核計數。 |
 | `crates/cinder-api` | `:21114` RustDesk 用戶端 API（`/api/*`）、管理端 REST + 合併推送 SSE API（`/admin/api/*`）、瀏覽器 WebClient WebSocket 橋接（`/ws/id`、`/ws/relay`）、`/healthz`、`/readyz`、選用內部 Prometheus `/metrics` 以及 `rust-embed` SPA 發佈。 |
 | `crates/cinderdesk` | 單一二進位檔 CLI 進入點（`serve`、`doctor`、`keygen`、`migrate`、`user`、`import-hbbs`、`migrate-recovery-codes`）與分階段優雅關機協調器。 |
@@ -389,7 +389,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 
-# 選用：執行真實 PostgreSQL 16 雙引擎一致性、ACL、信令與高可用容錯移轉測試套件
+# 選用：執行真實 PostgreSQL 16 雙引擎一致性、ACL、連線協商與高可用容錯移轉測試套件
 CINDER_TEST_POSTGRES_URL="postgres://cinderdesk:password@127.0.0.1:5432/cinderdesk_test" \
 cargo test --locked --workspace -- --nocapture
 ```

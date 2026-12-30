@@ -1798,11 +1798,8 @@ impl PgStore {
     ) -> Result<Page<Device>, StoreError> {
         let pagination = crate::resolve_pagination(current, page_size, 5000);
         let is_op = principal.is_operator_or_admin();
-        let uid = if is_op {
-            Uuid::nil()
-        } else {
-            parse_uuid(&principal.user_id, "principal.user_id")?
-        };
+        let is_admin = principal.is_admin();
+        let uid = parse_uuid(&principal.user_id, "principal.user_id")?;
 
         let search_pat = search.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
             format!(
@@ -1837,12 +1834,40 @@ impl PgStore {
                    OR LOWER(COALESCE(d.last_ip, '')) LIKE $4 ESCAPE '\\'
                    OR LOWER(COALESCE(d.http_last_ip, '')) LIKE $4 ESCAPE '\\'
                    OR LOWER(COALESCE(d.os, '')) LIKE $4 ESCAPE '\\'
+                   OR EXISTS (
+                       SELECT 1 FROM address_book_peers ap
+                       JOIN address_books ab ON ab.id = ap.ab_id
+                       WHERE ap.peer_id = d.peer_id
+                         AND LOWER(COALESCE(ap.alias, '')) LIKE $4 ESCAPE '\\'
+                         AND (
+                             (ab.kind = 'personal' AND ab.owner_user_id = $2)
+                             OR (
+                                 ab.kind = 'shared'
+                                 AND (
+                                     $5
+                                     OR ab.owner_user_id = $2
+                                     OR EXISTS (
+                                         SELECT 1 FROM address_book_rules r
+                                         WHERE r.ab_id = ab.id
+                                           AND (
+                                               r.principal_type = 'everyone'
+                                               OR (r.principal_type = 'user' AND r.principal_id = $2)
+                                               OR (r.principal_type = 'user_group' AND r.principal_id IN (
+                                                   SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $2
+                                               ))
+                                           )
+                                     )
+                                 )
+                             )
+                         )
+                   )
                )",
         )
         .bind(is_op)
         .bind(uid)
         .bind(status_filter)
         .bind(&search_pat)
+        .bind(is_admin)
         .fetch_one(&self.pool)
         .await?;
         let Some(offset) = pagination.offset else {
@@ -1883,14 +1908,42 @@ impl PgStore {
                    OR LOWER(COALESCE(d.last_ip, '')) LIKE $4 ESCAPE '\\'
                    OR LOWER(COALESCE(d.http_last_ip, '')) LIKE $4 ESCAPE '\\'
                    OR LOWER(COALESCE(d.os, '')) LIKE $4 ESCAPE '\\'
+                   OR EXISTS (
+                       SELECT 1 FROM address_book_peers ap
+                       JOIN address_books ab ON ab.id = ap.ab_id
+                       WHERE ap.peer_id = d.peer_id
+                         AND LOWER(COALESCE(ap.alias, '')) LIKE $4 ESCAPE '\\'
+                         AND (
+                             (ab.kind = 'personal' AND ab.owner_user_id = $2)
+                             OR (
+                                 ab.kind = 'shared'
+                                 AND (
+                                     $5
+                                     OR ab.owner_user_id = $2
+                                     OR EXISTS (
+                                         SELECT 1 FROM address_book_rules r
+                                         WHERE r.ab_id = ab.id
+                                           AND (
+                                               r.principal_type = 'everyone'
+                                               OR (r.principal_type = 'user' AND r.principal_id = $2)
+                                               OR (r.principal_type = 'user_group' AND r.principal_id IN (
+                                                   SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $2
+                                               ))
+                                           )
+                                     )
+                                 )
+                             )
+                         )
+                   )
                )
              ORDER BY COALESCE(d.last_seen_at, d.http_last_seen_at, d.created_at) DESC, d.peer_id ASC
-             LIMIT $5 OFFSET $6",
+             LIMIT $6 OFFSET $7",
         )
         .bind(is_op)
         .bind(uid)
         .bind(status_filter)
         .bind(&search_pat)
+        .bind(is_admin)
         .bind(pagination.limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -1900,6 +1953,108 @@ impl PgStore {
             total: total.max(0) as u64,
             data: rows.into_iter().map(Into::into).collect(),
         })
+    }
+
+    pub async fn resolve_visible_ab_aliases(
+        &self,
+        principal: &Principal,
+        peer_ids: &[String],
+    ) -> Result<HashMap<String, String>, StoreError> {
+        let mut out = HashMap::new();
+        if peer_ids.is_empty() {
+            return Ok(out);
+        }
+        let uid = parse_uuid(&principal.user_id, "principal.user_id")?;
+        let is_admin = principal.is_admin();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT ap.peer_id, ap.alias
+             FROM address_book_peers ap
+             JOIN address_books ab ON ab.id = ap.ab_id
+             WHERE ap.peer_id = ANY($1::text[])
+               AND BTRIM(COALESCE(ap.alias, '')) <> ''
+               AND (
+                   (ab.kind = 'personal' AND ab.owner_user_id = $2)
+                   OR (
+                       ab.kind = 'shared'
+                       AND (
+                           $3
+                           OR ab.owner_user_id = $2
+                           OR EXISTS (
+                               SELECT 1 FROM address_book_rules r
+                               WHERE r.ab_id = ab.id
+                                 AND (
+                                     r.principal_type = 'everyone'
+                                     OR (r.principal_type = 'user' AND r.principal_id = $2)
+                                     OR (r.principal_type = 'user_group' AND r.principal_id IN (
+                                         SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $2
+                                     ))
+                                 )
+                           )
+                       )
+                   )
+               )
+             ORDER BY CASE WHEN ab.kind = 'personal' THEN 0 ELSE 1 END ASC,
+                      ap.updated_at DESC,
+                      ap.id ASC",
+        )
+        .bind(peer_ids)
+        .bind(uid)
+        .bind(is_admin)
+        .fetch_all(&self.pool)
+        .await?;
+        for (pid, alias) in rows {
+            let trimmed = alias.trim();
+            if !trimmed.is_empty() {
+                out.entry(pid).or_insert_with(|| trimmed.to_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_accessible_devices_by_peer_ids(
+        &self,
+        principal: &Principal,
+        peer_ids: &[String],
+    ) -> Result<HashMap<String, Device>, StoreError> {
+        let mut out = HashMap::new();
+        if peer_ids.is_empty() {
+            return Ok(out);
+        }
+        let is_op = principal.is_operator_or_admin();
+        let uid = parse_uuid(&principal.user_id, "principal.user_id")?;
+        let rows: Vec<PgDeviceJoinedRow> = sqlx::query_as(
+            "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
+                    d.owner_user_id, u.username AS owner_username,
+                    d.device_group_id, dg.name AS device_group_name,
+                    d.alias, d.hostname, d.os_username, d.platform, d.os, d.cpu, d.memory,
+                    d.client_version, d.last_ip, d.http_last_ip, d.mac_address, d.info_json,
+                    d.status, d.note, d.last_seen_at, d.http_last_seen_at, d.created_at, d.updated_at
+             FROM devices d
+             LEFT JOIN users u ON u.id = d.owner_user_id
+             LEFT JOIN device_groups dg ON dg.id = d.device_group_id
+             WHERE d.peer_id = ANY($1::text[])
+               AND (
+                   $2
+                   OR d.owner_user_id = $3
+                   OR d.device_group_id IN (
+                       SELECT a.device_group_id FROM device_group_acls a
+                       WHERE (a.principal_type = 'user' AND a.principal_id = $3)
+                          OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                              SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = $3
+                          ))
+                   )
+               )",
+        )
+        .bind(peer_ids)
+        .bind(is_op)
+        .bind(uid)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            let dev: Device = row.into();
+            out.insert(dev.peer_id.clone(), dev);
+        }
+        Ok(out)
     }
 
     /// Verifies either an Admin JWT `ActorAuthGuard` (`L0.5 -> L1 -> L2 -> leaf`) or a live

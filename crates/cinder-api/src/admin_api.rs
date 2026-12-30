@@ -480,12 +480,103 @@ impl TryFrom<&User> for AdminUserDto {
     }
 }
 
+struct DeviceHealthEval {
+    observed_client_version: Option<String>,
+    client_health: cinder_core::ClientHealthStatus,
+    client_health_code: Option<String>,
+    client_health_min_version: Option<String>,
+    last_diagnostic_error_at: Option<String>,
+}
+
+fn evaluate_device_client_health(
+    d: &Device,
+    hub: &cinder_core::RuntimeHub,
+) -> Result<DeviceHealthEval, ApiError> {
+    let diag = hub.get_peer_diagnostic(&d.peer_id);
+    let policy_min = hub.effective_client_min_version();
+    let observed_client_version = diag.as_ref().and_then(|g| g.observed_version.clone());
+    let effective_version = d
+        .client_version
+        .as_deref()
+        .or(observed_client_version.as_deref());
+
+    let last_diagnostic_error_at = match diag.as_ref().and_then(|g| g.last_error_at) {
+        Some(ts) => Some(format_db_timestamp_field(
+            ts,
+            "hub.peer_diagnostic.last_error_at",
+        )?),
+        None => None,
+    };
+
+    let has_telemetry = d.http_last_seen_at.is_some()
+        || d.hostname.is_some()
+        || d.os.is_some()
+        || d.platform.is_some()
+        || d.os_username.is_some()
+        || d.client_version.is_some();
+
+    let (client_health, client_health_code, client_health_min_version) = if let Some(ver) =
+        effective_version
+        && cinder_core::is_client_version_below_baseline(ver)
+    {
+        (
+            cinder_core::ClientHealthStatus::UnsupportedVersion,
+            Some("version_below_baseline".to_owned()),
+            Some(cinder_core::MIN_SUPPORTED_CLIENT_VERSION.to_owned()),
+        )
+    } else if let (Some(ver), Some(min_ver)) = (effective_version, policy_min.as_deref())
+        && cinder_core::compare_client_versions(ver, min_ver) == Some(std::cmp::Ordering::Less)
+    {
+        (
+            cinder_core::ClientHealthStatus::UnsupportedVersion,
+            Some("version_below_policy".to_owned()),
+            Some(min_ver.to_owned()),
+        )
+    } else if let Some(err_code) = diag.as_ref().and_then(|g| g.last_error_code.as_deref()) {
+        match err_code {
+            "unsupported_version" => (
+                cinder_core::ClientHealthStatus::UnsupportedVersion,
+                Some("version_below_baseline".to_owned()),
+                Some(cinder_core::MIN_SUPPORTED_CLIENT_VERSION.to_owned()),
+            ),
+            "key_mismatch" => (
+                cinder_core::ClientHealthStatus::KeyOrProtocolError,
+                Some("key_mismatch".to_owned()),
+                None,
+            ),
+            _ => (
+                cinder_core::ClientHealthStatus::KeyOrProtocolError,
+                Some("protocol_error".to_owned()),
+                None,
+            ),
+        }
+    } else if !has_telemetry {
+        (
+            cinder_core::ClientHealthStatus::IncompleteConfig,
+            Some("missing_telemetry".to_owned()),
+            None,
+        )
+    } else {
+        (cinder_core::ClientHealthStatus::Healthy, None, None)
+    };
+
+    Ok(DeviceHealthEval {
+        observed_client_version,
+        client_health,
+        client_health_code,
+        client_health_min_version,
+        last_diagnostic_error_at,
+    })
+}
+
 #[derive(Debug, Serialize)]
 struct AdminDeviceDto {
     id: String,
     peer_id: String,
     binding_version: i64,
     alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ab_alias: Option<String>,
     hostname: Option<String>,
     os_username: Option<String>,
     platform: Option<String>,
@@ -493,6 +584,15 @@ struct AdminDeviceDto {
     cpu: Option<String>,
     memory: Option<String>,
     client_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_client_version: Option<String>,
+    client_health: cinder_core::ClientHealthStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_health_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_health_min_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_diagnostic_error_at: Option<String>,
     last_ip: Option<String>,
     http_last_ip: Option<String>,
     status: String,
@@ -509,15 +609,15 @@ struct AdminDeviceDto {
     effective_permission: Option<String>,
 }
 
-impl TryFrom<Device> for AdminDeviceDto {
-    type Error = ApiError;
-
-    fn try_from(d: Device) -> Result<Self, ApiError> {
+impl AdminDeviceDto {
+    fn from_device_with_hub(d: Device, hub: &cinder_core::RuntimeHub) -> Result<Self, ApiError> {
+        let eval = evaluate_device_client_health(&d, hub)?;
         Ok(Self {
             id: d.id,
             peer_id: d.peer_id,
             binding_version: d.peer_id_binding_version,
             alias: d.alias,
+            ab_alias: None,
             hostname: d.hostname,
             os_username: d.os_username,
             platform: d.platform,
@@ -525,6 +625,11 @@ impl TryFrom<Device> for AdminDeviceDto {
             cpu: d.cpu,
             memory: d.memory,
             client_version: d.client_version,
+            observed_client_version: eval.observed_client_version,
+            client_health: eval.client_health,
+            client_health_code: eval.client_health_code,
+            client_health_min_version: eval.client_health_min_version,
+            last_diagnostic_error_at: eval.last_diagnostic_error_at,
             last_ip: d.last_ip,
             http_last_ip: d.http_last_ip,
             status: d.status,
@@ -673,6 +778,19 @@ struct AdminAbPeerDto {
     note: String,
     tags: Vec<String>,
     same_server: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_health: Option<cinder_core::ClientHealthStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_health_min_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_client_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_platform: Option<String>,
+    can_connect_browser: bool,
 }
 
 impl From<AddressBookPeer> for AdminAbPeerDto {
@@ -691,7 +809,37 @@ impl From<AddressBookPeer> for AdminAbPeerDto {
             note: p.note,
             tags: p.tags,
             same_server: p.same_server,
+            device_status: None,
+            client_health: None,
+            client_health_min_version: None,
+            observed_client_version: None,
+            device_hostname: None,
+            device_platform: None,
+            can_connect_browser: false,
         }
+    }
+}
+
+impl AdminAbPeerDto {
+    fn from_peer_with_device(
+        p: AddressBookPeer,
+        device: Option<&Device>,
+        hub: &cinder_core::RuntimeHub,
+    ) -> Result<Self, ApiError> {
+        let mut dto = Self::from(p);
+        if let Some(dev) = device {
+            let eval = evaluate_device_client_health(dev, hub)?;
+            dto.device_status = Some(dev.status.clone());
+            dto.client_health = Some(eval.client_health);
+            dto.client_health_min_version = eval.client_health_min_version;
+            dto.observed_client_version =
+                dev.client_version.clone().or(eval.observed_client_version);
+            dto.device_hostname = dev.hostname.clone();
+            dto.device_platform = dev.os.clone().or_else(|| dev.platform.clone());
+            dto.can_connect_browser = dev.status == "approved"
+                && eval.client_health != cinder_core::ClientHealthStatus::UnsupportedVersion;
+        }
+        Ok(dto)
     }
 }
 
@@ -2917,11 +3065,21 @@ async fn list_devices(
             query.page_size,
         )
         .await?;
+    let peer_ids: Vec<String> = page.data.iter().map(|d| d.peer_id.clone()).collect();
+    let ab_aliases = state
+        .store
+        .resolve_visible_ab_aliases(&auth.principal, &peer_ids)
+        .await?;
     let items: Vec<AdminDeviceDto> = page
         .data
         .into_iter()
-        .map(AdminDeviceDto::try_from)
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|d| {
+            let pid = d.peer_id.clone();
+            let mut dto = AdminDeviceDto::from_device_with_hub(d, &state.hub)?;
+            dto.ab_alias = ab_aliases.get(&pid).cloned();
+            Ok(dto)
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
     Ok(Json(json!({
         "total": page.total,
         "data": items,
@@ -2957,7 +3115,12 @@ async fn get_device(
         }
         perm
     };
-    let mut dto = AdminDeviceDto::try_from(dev)?;
+    let ab_aliases = state
+        .store
+        .resolve_visible_ab_aliases(&auth.principal, std::slice::from_ref(&dev.peer_id))
+        .await?;
+    let mut dto = AdminDeviceDto::from_device_with_hub(dev, &state.hub)?;
+    dto.ab_alias = ab_aliases.get(&dto.peer_id).cloned();
     dto.effective_permission = Some(effective_perm.as_str().to_owned());
     Ok(Json(dto))
 }
@@ -3030,7 +3193,12 @@ async fn update_device(
             )
             .await?
     };
-    let mut dto = AdminDeviceDto::try_from(updated)?;
+    let ab_aliases = state
+        .store
+        .resolve_visible_ab_aliases(&auth.principal, std::slice::from_ref(&updated.peer_id))
+        .await?;
+    let mut dto = AdminDeviceDto::from_device_with_hub(updated, &state.hub)?;
+    dto.ab_alias = ab_aliases.get(&dto.peer_id).cloned();
     dto.effective_permission = Some(effective_perm.as_str().to_owned());
     Ok(Json(dto))
 }
@@ -3735,8 +3903,20 @@ async fn get_personal_ab(
         .list_ab_peers(&auth.user, &guid, page, page_size)
         .await?;
     let tags = state.store.list_ab_tags(&auth.user, &guid).await?;
+    let peer_ids: Vec<String> = peers.data.iter().map(|p| p.peer_id.clone()).collect();
+    let accessible_devices = state
+        .store
+        .list_accessible_devices_by_peer_ids(&auth.principal, &peer_ids)
+        .await?;
     // M2-03: Strip decrypted peer passwords and hashes from Admin Web Console responses.
-    let dto_peers: Vec<AdminAbPeerDto> = peers.data.into_iter().map(AdminAbPeerDto::from).collect();
+    let dto_peers: Vec<AdminAbPeerDto> = peers
+        .data
+        .into_iter()
+        .map(|p| {
+            let dev = accessible_devices.get(&p.peer_id);
+            AdminAbPeerDto::from_peer_with_device(p, dev, &state.hub)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!({
         "guid": guid,
         "total": peers.total,
@@ -4417,7 +4597,19 @@ async fn get_shared_ab(
         .list_ab_peers(&auth.user, &guid, page, page_size)
         .await?;
     let tags = state.store.list_ab_tags(&auth.user, &guid).await?;
-    let dto_peers: Vec<AdminAbPeerDto> = peers.data.into_iter().map(AdminAbPeerDto::from).collect();
+    let peer_ids: Vec<String> = peers.data.iter().map(|p| p.peer_id.clone()).collect();
+    let accessible_devices = state
+        .store
+        .list_accessible_devices_by_peer_ids(&auth.principal, &peer_ids)
+        .await?;
+    let dto_peers: Vec<AdminAbPeerDto> = peers
+        .data
+        .into_iter()
+        .map(|p| {
+            let dev = accessible_devices.get(&p.peer_id);
+            AdminAbPeerDto::from_peer_with_device(p, dev, &state.hub)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!({
         "book": book,
         "guid": guid,

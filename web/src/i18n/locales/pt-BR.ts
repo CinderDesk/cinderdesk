@@ -1019,6 +1019,18 @@ const dict: TranslationDict = {
   "overview.quickLinkSessionsDesc": "Monitorar túneis relay ativos e encerrar sessões",
   "overview.quickLinkAuditsDesc": "Pesquisar logs de conexão, arquivos e segurança",
   "overview.quickLinkGroupsDesc": "Gerenciar grupos de usuários, dispositivos e regras ACL",
+  "badge.incompleteConfig": "Configuração incompleta",
+  "badge.unsupportedVersion": "Versão incompatível",
+  "badge.keyOrProtocolError": "Erro de chave / protocolo",
+  "fleet.healthIncompleteHint": "Apenas registro de ID — verifique servidor API, chave ou versão < 1.4.1",
+  "fleet.healthUnsupportedHint": "Cliente v{version} incompatível (requer v{min}+)",
+  "fleet.healthKeyErrorHint": "Falha recente por incompatibilidade de chave ou erro de protocolo",
+  "device.healthBannerTitleIncomplete": "Configuração incompleta do cliente",
+  "device.healthBannerDescIncomplete": "Este dispositivo registrou-se no serviço de ID (:21116), mas nunca enviou telemetria via HTTP API (hostname, SO, versão). Verifique o servidor de relay, servidor API, chave pública e confirme se o RustDesk é v1.4.1 ou superior.",
+  "device.healthBannerTitleUnsupported": "Versão de cliente incompatível",
+  "device.healthBannerDescUnsupported": "Detectado cliente RustDesk v{version}, abaixo do mínimo exigido v{min}. As conexões remotas falharão até que o cliente seja atualizado.",
+  "device.healthBannerTitleKeyError": "Incompatibilidade de chave ou erro de protocolo",
+  "device.healthBannerDescKeyError": "Uma conexão recente falhou devido a incompatibilidade de chave pública do servidor ou erro de handshake. Verifique o campo Key nas configurações de ID/Relay e confirme que o cliente é v1.4.1 ou superior.",
 };
 
 export default dict;

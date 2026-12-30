@@ -22,20 +22,21 @@ pub use config::{
     DEFAULT_ADMIN_SESSION_IDLE_MINUTES, DEFAULT_ADMIN_SESSION_MAX_HOURS,
     DEFAULT_CLIENT_MIRROR_SYNC_MINUTES, MAX_ADMIN_SESSION_IDLE_MINUTES,
     MAX_ADMIN_SESSION_MAX_HOURS, MAX_CLIENT_MIRROR_SYNC_MINUTES, MIN_ADMIN_SESSION_IDLE_MINUTES,
-    MIN_ADMIN_SESSION_MAX_HOURS, MIN_CLIENT_MIRROR_SYNC_MINUTES, MetricsConfig, RelayConfig,
-    ServerSetupInfo, SignalConfig, StunMode, StunSettingsConfig, TrustedProxyNet,
-    compare_client_versions, format_builtin_stun_url, parse_client_version, redact_ice_server_url,
+    MIN_ADMIN_SESSION_MAX_HOURS, MIN_CLIENT_MIRROR_SYNC_MINUTES, MIN_SUPPORTED_CLIENT_VERSION,
+    MetricsConfig, RelayConfig, ServerSetupInfo, SignalConfig, StunMode, StunSettingsConfig,
+    TrustedProxyNet, compare_client_versions, format_builtin_stun_url,
+    is_client_version_below_baseline, parse_client_version, redact_ice_server_url,
     resolve_effective_ice_servers, validate_ice_server_url, validate_public_web_url,
 };
 pub use error::CoreError;
 pub use hub::{
-    ActiveSession, AuthzEvent, CompletedSession, DirtyPresence, IntentUpsertRequest,
-    KickedSessionSnapshot, MAX_INTENT_CORRELATION_ITEMS, MintTicketOutcome, OutboundIceToken,
-    OutboundPunchToken, OutboundRelayToken, PeerBinding, PeerPresence, PendingConnectionIntent,
-    PresenceSnapshot, RelayLegClaimer, RelayLegMode, RelayTicket, ReverseReplyAction,
-    ReverseReplyKind, RuntimeEvent, RuntimeHub, SequencedEvent, SessionGuard, SessionTerminalState,
-    TransportHintKind, WebClientIssuedSession, derive_webclient_session_id,
-    extract_sdp_dtls_fingerprints,
+    ActiveSession, AuthzEvent, ClientHealthStatus, CompletedSession, DirtyPresence,
+    IntentUpsertRequest, KickedSessionSnapshot, MAX_INTENT_CORRELATION_ITEMS, MintTicketOutcome,
+    OutboundIceToken, OutboundPunchToken, OutboundRelayToken, PeerBinding, PeerClientDiagnostic,
+    PeerPresence, PendingConnectionIntent, PresenceSnapshot, RelayLegClaimer, RelayLegMode,
+    RelayTicket, ReverseReplyAction, ReverseReplyKind, RuntimeEvent, RuntimeHub, SequencedEvent,
+    SessionGuard, SessionTerminalState, TransportHintKind, WebClientIssuedSession,
+    derive_webclient_session_id, extract_sdp_dtls_fingerprints,
 };
 pub use ids::{AttemptId, DeviceId, SessionId, UserId};
 pub use keys::{PublicKeyFileStatus, ServerKeys};

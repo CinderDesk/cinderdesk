@@ -36,6 +36,7 @@ import {
 import { formatRelativeTime } from "../lib/format";
 import {
   AdmissionBadge,
+  ClientHealthBadge,
   ConnectivityBadge,
 } from "../components/StatusBadges";
 import { useI18n } from "../i18n";
@@ -76,10 +77,32 @@ function FleetRow({
   const displayIp = live?.last_ip || device.last_ip || device.http_last_ip || "—";
   const lastSeen =
     live?.observed_at || device.last_seen_at || device.http_last_seen_at;
+  const effectiveVersion =
+    device.client_version || device.observed_client_version || null;
+  const health = device.client_health ?? "healthy";
+  const healthHint =
+    health === "unsupported_version"
+      ? t("fleet.healthUnsupportedHint", {
+          version: effectiveVersion ?? "?",
+          min: device.client_health_min_version ?? "1.4.1",
+        })
+      : health === "key_or_protocol_error"
+        ? t("fleet.healthKeyErrorHint")
+        : health === "incomplete_config"
+          ? t("fleet.healthIncompleteHint")
+          : null;
+  const telemetrySummary = [
+    device.os || device.platform,
+    device.os_username,
+    effectiveVersion && `v${effectiveVersion}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const canConnectBrowser =
     Boolean(onConnectBrowser) &&
     device.status === "approved" &&
-    connectivity === "online";
+    connectivity === "online" &&
+    health !== "unsupported_version";
 
   return (
     <div
@@ -101,21 +124,34 @@ function FleetRow({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <span className="truncate text-sm font-semibold">
-                {device.alias || device.hostname || device.peer_id}
+                {device.alias ||
+                  device.ab_alias ||
+                  device.hostname ||
+                  device.peer_id}
               </span>
-              <span className="cinder-muted font-mono text-xs">
+              <span className="cinder-muted shrink-0 font-mono text-xs">
                 {device.peer_id}
+              </span>
+              <span className="hidden shrink-0 sm:inline-flex">
+                <ClientHealthBadge
+                  health={health}
+                  compact
+                  title={healthHint ?? undefined}
+                />
               </span>
             </div>
             <div className="cinder-muted flex items-center gap-2 truncate text-xs">
-              <span className="truncate">
-                {[
-                  device.os || device.platform,
-                  device.os_username,
-                  device.client_version && `v${device.client_version}`,
-                ]
-                  .filter(Boolean)
-                  .join(" · ") || t("fleet.noTelemetry")}
+              <span
+                className={`truncate ${
+                  health === "unsupported_version" ||
+                  health === "key_or_protocol_error"
+                    ? "font-medium text-rose-600 dark:text-rose-400"
+                    : health === "incomplete_config"
+                      ? "font-medium text-amber-600 dark:text-amber-400"
+                      : ""
+                }`}
+              >
+                {healthHint || telemetrySummary || t("fleet.noTelemetry")}
               </span>
               {/* M2-14: Always keep admission state visible on narrow screens */}
               <span className="shrink-0 lg:hidden">
@@ -125,7 +161,7 @@ function FleetRow({
           </div>
         </div>
 
-        <div className="hidden w-32 shrink-0 font-mono text-xs md:block">
+        <div className="hidden w-36 shrink-0 font-mono text-xs md:block">
           <div className="truncate">{displayIp}</div>
           <div className="cinder-muted text-[11px]">
             {formatRelativeTime(lastSeen, t)}
@@ -133,28 +169,36 @@ function FleetRow({
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          <ConnectivityBadge
-            state={connectivity}
-            stale={stale}
-            disconnected={disconnected}
-          />
-          <div className="hidden lg:block">
+          <div className="flex w-24 shrink-0 justify-end">
+            <ConnectivityBadge
+              state={connectivity}
+              stale={stale}
+              disconnected={disconnected}
+            />
+          </div>
+          <div className="hidden w-24 shrink-0 justify-end lg:flex">
             <AdmissionBadge status={device.status} />
           </div>
           <ChevronRight className="cinder-muted h-4 w-4 shrink-0" />
         </div>
       </button>
 
-      {canConnectBrowser && (
-        <button
-          type="button"
-          onClick={() => onConnectBrowser?.(device.peer_id)}
-          aria-label={t("fleet.connectInBrowserTo", { peerId: device.peer_id })}
-          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-600 hover:bg-amber-500/25 dark:text-amber-300"
-        >
-          <Monitor className="h-3 w-3" />
-          <span className="hidden sm:inline">{t("fleet.connect")}</span>
-        </button>
+      {onConnectBrowser && (
+        <div className="flex w-10 shrink-0 justify-end sm:w-20">
+          {canConnectBrowser && (
+            <button
+              type="button"
+              onClick={() => onConnectBrowser(device.peer_id)}
+              aria-label={t("fleet.connectInBrowserTo", {
+                peerId: device.peer_id,
+              })}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-600 hover:bg-amber-500/25 dark:text-amber-300"
+            >
+              <Monitor className="h-3 w-3" />
+              <span className="hidden sm:inline">{t("fleet.connect")}</span>
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

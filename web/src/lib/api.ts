@@ -199,11 +199,18 @@ export interface ResetPasswordResponse {
   temporary_password: string | null;
 }
 
+export type ClientHealthStatus =
+  | "healthy"
+  | "incomplete_config"
+  | "unsupported_version"
+  | "key_or_protocol_error";
+
 export interface AdminDevice {
   id: string;
   peer_id: string;
   binding_version: number;
   alias: string | null;
+  ab_alias?: string | null;
   hostname: string | null;
   os_username: string | null;
   platform: string | null;
@@ -211,6 +218,11 @@ export interface AdminDevice {
   cpu: string | null;
   memory: string | null;
   client_version: string | null;
+  observed_client_version?: string | null;
+  client_health?: ClientHealthStatus;
+  client_health_code?: string | null;
+  client_health_min_version?: string | null;
+  last_diagnostic_error_at?: string | null;
   last_ip: string | null;
   http_last_ip: string | null;
   status: "approved" | "pending" | "blocked";
@@ -353,6 +365,13 @@ export interface AbPeerItem {
   note: string;
   tags: string[];
   same_server: boolean;
+  device_status?: "approved" | "pending" | "blocked" | null;
+  client_health?: ClientHealthStatus | null;
+  client_health_min_version?: string | null;
+  observed_client_version?: string | null;
+  device_hostname?: string | null;
+  device_platform?: string | null;
+  can_connect_browser?: boolean;
 }
 
 export interface AbTagItem {

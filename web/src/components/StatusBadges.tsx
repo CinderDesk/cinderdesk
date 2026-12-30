@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   Clock,
   HelpCircle,
@@ -9,6 +10,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useI18n } from "../i18n";
+import type { ClientHealthStatus } from "../lib/api";
 import type { ConnectivityState, StreamFreshness } from "../store/presence";
 
 export function ConnectivityBadge({
@@ -105,6 +107,53 @@ export function AdmissionBadge({
     >
       <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
       <span>{t("badge.blocked")}</span>
+    </span>
+  );
+}
+
+export function ClientHealthBadge({
+  health,
+  compact = false,
+  title,
+}: {
+  health?: ClientHealthStatus;
+  compact?: boolean;
+  title?: string;
+}) {
+  const { t } = useI18n();
+  if (!health || health === "healthy") {
+    return null;
+  }
+  const pad = compact ? "px-1.5 py-0.5 text-[11px]" : "px-2 py-0.5 text-xs";
+  if (health === "unsupported_version") {
+    return (
+      <span
+        className={`inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 font-medium text-rose-700 dark:text-rose-300 ${pad}`}
+        title={title ?? t("badge.unsupportedVersion")}
+      >
+        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span>{t("badge.unsupportedVersion")}</span>
+      </span>
+    );
+  }
+  if (health === "key_or_protocol_error") {
+    return (
+      <span
+        className={`inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 font-medium text-rose-700 dark:text-rose-300 ${pad}`}
+        title={title ?? t("badge.keyOrProtocolError")}
+      >
+        <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span>{t("badge.keyOrProtocolError")}</span>
+      </span>
+    );
+  }
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 font-medium text-amber-700 dark:text-amber-300 ${pad}`}
+      title={title ?? t("badge.incompleteConfig")}
+    >
+      <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+      <span>{t("badge.incompleteConfig")}</span>
     </span>
   );
 }

@@ -5016,3 +5016,186 @@ async fn admin_session_cookie_policy_defaults_persistence_and_absolute_cap() {
 
     store.close().await;
 }
+
+#[tokio::test]
+async fn admin_devices_surface_client_health_for_incomplete_legacy_and_key_error_peers() {
+    let (_tmp, store, hub, router) = setup_admin_env().await;
+
+    // 1. Peer registered only via :21116 (no HTTP sysinfo/heartbeat) -> incomplete_config
+    let now = time::OffsetDateTime::now_utc();
+    for (peer_id, seed) in [
+        ("300000001", 0x11u8),
+        ("300000002", 0x22u8),
+        ("300000003", 0x33u8),
+        ("300000004", 0x44u8),
+    ] {
+        store
+            .register_peer_pk_atomic(cinder_core::PeerRecord {
+                peer_id: peer_id.to_owned(),
+                binding: None,
+                hw_uuid: vec![seed; 16],
+                pk: vec![seed; 32],
+                last_ip: "198.51.100.10".to_owned(),
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+
+    // 2. Peer 300000002: observed legacy 1.2.3 version -> unsupported_version (min 1.4.1)
+    hub.record_peer_observed_version("300000002", "1.2.3");
+
+    // 3. Peer 300000003: has healthy sysinfo, then hit a relay key_mismatch -> key_or_protocol_error
+    store
+        .update_sysinfo_telemetry(SysinfoTelemetry {
+            peer_id: "300000003".to_owned(),
+            hostname: Some("relay-key-box".to_owned()),
+            os_username: Some("ops".to_owned()),
+            platform: Some("Linux".to_owned()),
+            os: Some("Linux / Ubuntu".to_owned()),
+            cpu: None,
+            memory: None,
+            client_version: Some("1.5.3".to_owned()),
+            mac_address: None,
+            http_last_ip: Some("198.51.100.10".to_owned()),
+            info_json: None,
+        })
+        .await
+        .unwrap();
+    hub.record_peer_diagnostic_error(
+        "300000003",
+        "key_mismatch",
+        Some("Relay key mismatch".to_owned()),
+    );
+
+    // 4. Peer 300000004: complete 1.5.3 telemetry -> healthy
+    store
+        .update_sysinfo_telemetry(SysinfoTelemetry {
+            peer_id: "300000004".to_owned(),
+            hostname: Some("healthy-box".to_owned()),
+            os_username: Some("alice".to_owned()),
+            platform: Some("Windows".to_owned()),
+            os: Some("Windows 11".to_owned()),
+            cpu: None,
+            memory: None,
+            client_version: Some("1.5.3".to_owned()),
+            mac_address: None,
+            http_last_ip: Some("198.51.100.10".to_owned()),
+            info_json: None,
+        })
+        .await
+        .unwrap();
+
+    let (st, _, login_body) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/auth/login",
+        None,
+        &[
+            ("host", "localhost:21114"),
+            ("content-type", "application/json"),
+        ],
+        json!({"username": "admin", "password": "Pass!123456"}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_jwt = serde_json::from_str::<Value>(&login_body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st, _, list_body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/devices?current=1&pageSize=50",
+        Some(&admin_jwt),
+        &[("host", "localhost:21114")],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&list_body).unwrap();
+    let rows = parsed["data"].as_array().unwrap();
+    let find_row = |pid: &str| {
+        rows.iter()
+            .find(|r| r["peer_id"].as_str() == Some(pid))
+            .unwrap_or_else(|| panic!("missing device {pid}"))
+    };
+
+    let r1 = find_row("300000001");
+    assert_eq!(r1["client_health"], "incomplete_config");
+    assert_eq!(r1["client_health_code"], "missing_telemetry");
+
+    let r2 = find_row("300000002");
+    assert_eq!(r2["client_health"], "unsupported_version");
+    assert_eq!(r2["client_health_code"], "version_below_baseline");
+    assert_eq!(r2["client_health_min_version"], "1.4.1");
+    assert_eq!(r2["observed_client_version"], "1.2.3");
+
+    let r3 = find_row("300000003");
+    assert_eq!(r3["client_health"], "key_or_protocol_error");
+    assert_eq!(r3["client_health_code"], "key_mismatch");
+    assert!(r3["last_diagnostic_error_at"].as_str().is_some());
+
+    let r4 = find_row("300000004");
+    assert_eq!(r4["client_health"], "healthy");
+    assert!(r4.get("client_health_code").is_none());
+
+    // 5. Adding an alias in admin's personal address book surfaces `ab_alias` on fleet list/search
+    //    AND personal AB returns live device status + `can_connect_browser` for accessible devices.
+    let (st, _, _) = req_full(
+        &router,
+        Method::POST,
+        "/admin/api/ab/personal/peers",
+        Some(&admin_jwt),
+        &[
+            ("host", "localhost:21114"),
+            ("content-type", "application/json"),
+        ],
+        json!({
+            "peer_id": "300000004",
+            "alias": "Office MacBook",
+            "tags": ["work"]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, search_body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/devices?search=Office&current=1&pageSize=20",
+        Some(&admin_jwt),
+        &[("host", "localhost:21114")],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let search_parsed: Value = serde_json::from_str(&search_body).unwrap();
+    let search_rows = search_parsed["data"].as_array().unwrap();
+    assert_eq!(search_rows.len(), 1);
+    assert_eq!(search_rows[0]["peer_id"], "300000004");
+    assert_eq!(search_rows[0]["ab_alias"], "Office MacBook");
+
+    let (st, _, ab_body) = req_full(
+        &router,
+        Method::GET,
+        "/admin/api/ab/personal?current=1&pageSize=20",
+        Some(&admin_jwt),
+        &[("host", "localhost:21114")],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ab_parsed: Value = serde_json::from_str(&ab_body).unwrap();
+    let ab_peers = ab_parsed["peers"].as_array().unwrap();
+    assert_eq!(ab_peers.len(), 1);
+    assert_eq!(ab_peers[0]["peer_id"], "300000004");
+    assert_eq!(ab_peers[0]["device_status"], "approved");
+    assert_eq!(ab_peers[0]["client_health"], "healthy");
+    assert_eq!(ab_peers[0]["can_connect_browser"], true);
+    assert_eq!(ab_peers[0]["device_hostname"], "healthy-box");
+
+    store.close().await;
+}

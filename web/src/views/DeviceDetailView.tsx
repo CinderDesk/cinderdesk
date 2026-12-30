@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Copy, Monitor, Save, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Copy, Monitor, Save, Trash2 } from "lucide-react";
 import UserSearchSelect from "../components/UserSearchSelect";
 import { adminApi } from "../lib/api";
 import {
@@ -11,6 +11,7 @@ import {
 } from "../lib/format";
 import {
   AdmissionBadge,
+  ClientHealthBadge,
   ConnectivityBadge,
 } from "../components/StatusBadges";
 import { useI18n } from "../i18n";
@@ -174,6 +175,8 @@ export default function DeviceDetailView({
   }
 
   const d = deviceQuery.data;
+  const effectiveVersion = d.client_version || d.observed_client_version || null;
+  const clientHealth = d.client_health ?? "healthy";
   const statusLabel =
     d.status === "approved"
       ? t("badge.approved")
@@ -196,7 +199,8 @@ export default function DeviceDetailView({
         <div className="flex flex-wrap items-center gap-2">
           {onConnectBrowser &&
             d.status === "approved" &&
-            connectivity === "online" && (
+            connectivity === "online" &&
+            clientHealth !== "unsupported_version" && (
               <button
                 type="button"
                 onClick={() => onConnectBrowser(d.peer_id)}
@@ -253,7 +257,7 @@ export default function DeviceDetailView({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h1 className="text-xl font-semibold tracking-tight">
-              {d.alias || d.hostname || d.peer_id}
+              {d.alias || d.ab_alias || d.hostname || d.peer_id}
             </h1>
             <div className="mt-1 flex items-center gap-2">
               <span className="cinder-muted font-mono text-sm">
@@ -276,12 +280,13 @@ export default function DeviceDetailView({
               </button>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {!isOpOrAdmin && d.effective_permission && (
               <span className="cinder-elevated rounded-full px-2.5 py-0.5 font-mono text-[11px] uppercase">
                 ACL: {d.effective_permission}
               </span>
             )}
+            <ClientHealthBadge health={clientHealth} />
             <ConnectivityBadge
               state={connectivity}
               stale={freshness !== "live"}
@@ -290,6 +295,38 @@ export default function DeviceDetailView({
             <AdmissionBadge status={d.status} />
           </div>
         </div>
+
+        {clientHealth !== "healthy" && (
+          <div
+            role="alert"
+            className={`mt-4 flex items-start gap-2.5 rounded-lg border px-3.5 py-3 text-xs ${
+              clientHealth === "incomplete_config"
+                ? "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+                : "border-rose-500/35 bg-rose-500/10 text-rose-800 dark:text-rose-200"
+            }`}
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <div className="space-y-1">
+              <div className="font-semibold">
+                {clientHealth === "unsupported_version"
+                  ? t("device.healthBannerTitleUnsupported")
+                  : clientHealth === "key_or_protocol_error"
+                    ? t("device.healthBannerTitleKeyError")
+                    : t("device.healthBannerTitleIncomplete")}
+              </div>
+              <p className="leading-relaxed opacity-90">
+                {clientHealth === "unsupported_version"
+                  ? t("device.healthBannerDescUnsupported", {
+                      version: effectiveVersion ?? "?",
+                      min: d.client_health_min_version ?? "1.4.1",
+                    })
+                  : clientHealth === "key_or_protocol_error"
+                    ? t("device.healthBannerDescKeyError")
+                    : t("device.healthBannerDescIncomplete")}
+              </p>
+            </div>
+          </div>
+        )}
 
         <dl className="cinder-border mt-5 grid grid-cols-2 gap-4 border-t pt-4 text-xs sm:grid-cols-3">
           <div>
@@ -308,7 +345,15 @@ export default function DeviceDetailView({
           </div>
           <div>
             <dt className="cinder-muted">{t("device.clientVersion")}</dt>
-            <dd className="mt-0.5 font-mono">{d.client_version || "—"}</dd>
+            <dd
+              className={`mt-0.5 font-mono ${
+                clientHealth === "unsupported_version"
+                  ? "font-semibold text-rose-600 dark:text-rose-400"
+                  : ""
+              }`}
+            >
+              {effectiveVersion || "—"}
+            </dd>
           </div>
           <div>
             <dt className="cinder-muted">{t("device.cpuMemory")}</dt>
@@ -374,7 +419,7 @@ export default function DeviceDetailView({
                 type="text"
                 value={alias}
                 onChange={(e) => setAlias(e.target.value)}
-                placeholder={t("device.aliasPlaceholder")}
+                placeholder={d.ab_alias || t("device.aliasPlaceholder")}
                 className="cinder-elevated w-full rounded-lg px-3 py-2 text-sm outline-none focus:border-amber-500"
               />
             </div>

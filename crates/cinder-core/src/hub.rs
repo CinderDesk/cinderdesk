@@ -26,6 +26,32 @@ pub const DEFAULT_OFFLINE_PEER_RETENTION: Duration = Duration::from_secs(24 * 60
 pub const MAX_OFFLINE_PEERS: usize = 50_000;
 const TRANSPORT_HINT_TTL: Duration = Duration::from_secs(45);
 const MAX_TRANSPORT_HINTS: usize = 4096;
+const PEER_DIAGNOSTIC_ERROR_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_PEER_DIAGNOSTICS: usize = 50_000;
+
+/// High-level client health classification surfaced in Admin API / Web Console so operators
+/// can immediately spot legacy (`< 1.4.1`), misconfigured (ID-only / missing API or Key), or
+/// key/protocol-failing clients instead of seeing a misleading green "Online" badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientHealthStatus {
+    Healthy,
+    IncompleteConfig,
+    UnsupportedVersion,
+    KeyOrProtocolError,
+}
+
+/// Bounded in-memory diagnostic snapshot observed for a peer across `:21116` / `:21117` / HTTP.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeerClientDiagnostic {
+    pub observed_version: Option<String>,
+    pub last_error_code: Option<String>,
+    pub last_error_detail: Option<String>,
+    #[serde(skip)]
+    pub last_error_mono: Option<Instant>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_error_at: Option<OffsetDateTime>,
+}
 
 /// Observed host-side signaling hint for a target peer (A07: explicitly prefixed
 /// `observed_*` because signaling attempts do not prove the winning data-plane transport).
@@ -966,6 +992,7 @@ pub struct RuntimeHub {
     relay_tickets: DashMap<String, RelayTicketEntry>,
     ticket_waiters: DashMap<String, Arc<Notify>>,
     recent_transport_hints: DashMap<(String, Option<IpAddr>), RecentTransportHint>,
+    peer_diagnostics: DashMap<String, PeerClientDiagnostic>,
     webclient_issued_sessions: DashMap<(String, u64), WebClientIssuedSession>,
     active_sessions: DashMap<SessionId, ActiveSession>,
     completed_sessions: RwLock<VecDeque<CompletedSession>>,
@@ -1015,6 +1042,7 @@ impl RuntimeHub {
             relay_tickets: DashMap::new(),
             ticket_waiters: DashMap::new(),
             recent_transport_hints: DashMap::new(),
+            peer_diagnostics: DashMap::new(),
             webclient_issued_sessions: DashMap::new(),
             active_sessions: DashMap::new(),
             completed_sessions: RwLock::new(VecDeque::new()),
@@ -3658,6 +3686,141 @@ impl RuntimeHub {
     #[must_use]
     pub fn try_claim_relay_ticket(&self, relay_uuid: &str) -> Option<RelayTicket> {
         self.try_claim_relay_ticket_for(relay_uuid, RelayLegClaimer::Native)
+    }
+
+    /// Non-consuming lookup of a live `RelayTicket`'s `target_peer_id` for diagnostic attribution
+    /// (for example, attributing `:21117` `KeyMismatch` failures to the target device).
+    #[must_use]
+    pub fn peek_relay_ticket_target(&self, relay_uuid: &str) -> Option<String> {
+        let now = Instant::now();
+        self.relay_tickets.get(relay_uuid).and_then(|entry| {
+            (now < entry.ticket.expires_at && !entry.ticket.cancel.is_cancelled())
+                .then(|| entry.ticket.target_peer_id.clone())
+        })
+    }
+
+    fn prune_peer_diagnostics_if_needed(&self, now: Instant) {
+        if self.peer_diagnostics.len() < MAX_PEER_DIAGNOSTICS {
+            return;
+        }
+        self.peer_diagnostics.retain(|_, diag| {
+            let has_fresh_err = diag
+                .last_error_mono
+                .is_some_and(|t| now.saturating_duration_since(t) < PEER_DIAGNOSTIC_ERROR_TTL);
+            has_fresh_err || diag.observed_version.is_some()
+        });
+        if self.peer_diagnostics.len() >= MAX_PEER_DIAGNOSTICS {
+            let to_drop: Vec<String> = self
+                .peer_diagnostics
+                .iter()
+                .take(MAX_PEER_DIAGNOSTICS / 4)
+                .map(|e| e.key().clone())
+                .collect();
+            for key in to_drop {
+                self.peer_diagnostics.remove(&key);
+            }
+        }
+    }
+
+    /// Records a valid RustDesk client version string observed for `peer_id` (from `/api/sysinfo`,
+    /// reverse signaling replies, or exact-endpoint UDP `SoftwareUpdate` probes).
+    pub fn record_peer_observed_version(&self, peer_id: &str, version: &str) {
+        let trimmed = version.trim();
+        if peer_id.is_empty() || crate::config::parse_client_version(trimmed).is_none() {
+            return;
+        }
+        let canonical = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        let now = Instant::now();
+        self.prune_peer_diagnostics_if_needed(now);
+        let mut entry = self.peer_diagnostics.entry(peer_id.to_owned()).or_default();
+        if entry.observed_version.as_deref() != Some(canonical) {
+            entry.observed_version = Some(canonical.to_owned());
+        }
+    }
+
+    /// Associates a UDP `SoftwareUpdate` version probe with a peer ONLY when exactly one currently
+    /// online UDP peer matches the exact `(ip, port)` socket address within `presence_ttl`.
+    pub fn record_peer_observed_version_by_udp_addr(
+        &self,
+        addr: SocketAddr,
+        presence_ttl: Duration,
+        version: &str,
+    ) -> Option<String> {
+        let trimmed = version.trim();
+        crate::config::parse_client_version(trimmed)?;
+        let norm = normalize_socket_addr(addr);
+        let matched_peer = {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut found: Option<String> = None;
+            for p in guard.peers.values() {
+                if p.online
+                    && !p.via_tcp
+                    && p.socket_addr == norm
+                    && p.last_seen_mono.elapsed() < presence_ttl
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(p.peer_id.clone());
+                }
+            }
+            found
+        }?;
+        self.record_peer_observed_version(&matched_peer, trimmed);
+        Some(matched_peer)
+    }
+
+    /// Records a bounded-TTL diagnostic error (e.g. `key_mismatch`, `unsupported_version`,
+    /// `protocol_error`) observed for `peer_id`.
+    pub fn record_peer_diagnostic_error(&self, peer_id: &str, code: &str, detail: Option<String>) {
+        if peer_id.is_empty() || code.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.prune_peer_diagnostics_if_needed(now);
+        let mut entry = self.peer_diagnostics.entry(peer_id.to_owned()).or_default();
+        entry.last_error_code = Some(code.to_owned());
+        entry.last_error_detail = detail;
+        entry.last_error_mono = Some(now);
+        entry.last_error_at = Some(OffsetDateTime::now_utc());
+    }
+
+    /// Clears transient diagnostic errors for `peer_id` after a healthy interaction succeeds.
+    pub fn clear_peer_diagnostic_error(&self, peer_id: &str) {
+        if let Some(mut entry) = self.peer_diagnostics.get_mut(peer_id) {
+            entry.last_error_code = None;
+            entry.last_error_detail = None;
+            entry.last_error_mono = None;
+            entry.last_error_at = None;
+        }
+    }
+
+    /// Returns the live diagnostic snapshot for `peer_id`, pruning any expired error entry.
+    #[must_use]
+    pub fn get_peer_diagnostic(&self, peer_id: &str) -> Option<PeerClientDiagnostic> {
+        let now = Instant::now();
+        let entry = self.peer_diagnostics.get(peer_id)?;
+        let mut snap = entry.value().clone();
+        if snap
+            .last_error_mono
+            .is_none_or(|t| now.saturating_duration_since(t) >= PEER_DIAGNOSTIC_ERROR_TTL)
+        {
+            snap.last_error_code = None;
+            snap.last_error_detail = None;
+            snap.last_error_mono = None;
+            snap.last_error_at = None;
+        }
+        if snap.observed_version.is_none() && snap.last_error_code.is_none() {
+            None
+        } else {
+            Some(snap)
+        }
     }
 
     /// Waits up to `grace` for a `RelayTicket` to be minted for `relay_uuid`, absorbing

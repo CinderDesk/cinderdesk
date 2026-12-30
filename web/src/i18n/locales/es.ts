@@ -1019,6 +1019,18 @@ const dict: TranslationDict = {
   "overview.quickLinkSessionsDesc": "Supervisar túneles relay activos y cerrar sesiones",
   "overview.quickLinkAuditsDesc": "Buscar registros de conexión, archivos y seguridad",
   "overview.quickLinkGroupsDesc": "Gestionar grupos de usuarios, dispositivos y reglas ACL",
+  "badge.incompleteConfig": "Configuración incompleta",
+  "badge.unsupportedVersion": "Versión no compatible",
+  "badge.keyOrProtocolError": "Error de clave / protocolo",
+  "fleet.healthIncompleteHint": "Solo registro de ID — falta servidor API, clave o versión < 1.4.1",
+  "fleet.healthUnsupportedHint": "Cliente v{version} no compatible (requiere v{min}+)",
+  "fleet.healthKeyErrorHint": "Error reciente por clave incorrecta o fallo de protocolo",
+  "device.healthBannerTitleIncomplete": "Configuración de cliente incompleta",
+  "device.healthBannerDescIncomplete": "Este dispositivo se registró en el servicio ID (:21116) pero nunca envió telemetría HTTP API (nombre de host, SO, versión). Verifique el servidor de retransmisión, servidor API, clave pública y que el cliente RustDesk sea v1.4.1 o superior.",
+  "device.healthBannerTitleUnsupported": "Versión de cliente no compatible",
+  "device.healthBannerDescUnsupported": "Se detectó RustDesk v{version}, por debajo del mínimo requerido v{min}. Las conexiones remotas fallarán hasta actualizar el cliente.",
+  "device.healthBannerTitleKeyError": "Clave incorrecta o error de protocolo",
+  "device.healthBannerDescKeyError": "Una conexión reciente falló por discrepancia en la clave pública del servidor o error de negociación. Verifique el campo Key en los ajustes de servidor ID/Relé y confirme que el cliente sea v1.4.1 o superior.",
 };
 
 export default dict;

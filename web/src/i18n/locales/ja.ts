@@ -1019,6 +1019,18 @@ const dict: TranslationDict = {
   "overview.quickLinkSessionsDesc": "アクティブなリレーを監視して強制切断",
   "overview.quickLinkAuditsDesc": "接続・ファイル転送・セキュリティログを検索",
   "overview.quickLinkGroupsDesc": "ユーザーグループ、デバイスグループ、ACL を管理",
+  "badge.incompleteConfig": "設定不完全",
+  "badge.unsupportedVersion": "非対応バージョン",
+  "badge.keyOrProtocolError": "鍵・プロトコル異常",
+  "fleet.healthIncompleteHint": "ID 登録のみ — API サーバー・公開鍵の未設定、または v1.4.1 未満の可能性",
+  "fleet.healthUnsupportedHint": "クライアント v{version} は非対応です（v{min} 以上が必要）",
+  "fleet.healthKeyErrorHint": "鍵の不一致またはプロトコルエラーにより接続に失敗しました",
+  "device.healthBannerTitleIncomplete": "クライアント設定が不完全です",
+  "device.healthBannerDescIncomplete": "このデバイスは ID サービス（:21116）に登録されていますが、HTTP API のシステム情報（ホスト名・OS・バージョン）が未送信です。中継サーバー、API サーバー、公開鍵の設定、および RustDesk v1.4.1 以上であることを確認してください。",
+  "device.healthBannerTitleUnsupported": "非対応のクライアントバージョン",
+  "device.healthBannerDescUnsupported": "検出された RustDesk クライアント v{version} は最低要件 v{min} を下回っています。アップグレードするまでリモート接続は確立できません。",
+  "device.healthBannerTitleKeyError": "鍵の不一致またはプロトコルエラー",
+  "device.healthBannerDescKeyError": "最近の接続でサーバー公開鍵の不一致またはハンドシェイクエラーが発生しました。クライアントの ID/中継サーバー設定の Key とバージョン（v1.4.1 以上）を確認してください。",
 };
 
 export default dict;

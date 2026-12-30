@@ -129,7 +129,14 @@ export function App() {
             }
           />
         ) : path === "/address-book" ? (
-          <AddressBookView />
+          <AddressBookView
+            onSelectDevice={(peerId) =>
+              navigate(`/devices/${encodeURIComponent(peerId)}`)
+            }
+            onConnectBrowser={(peerId) =>
+              navigate(`/webclient/${encodeURIComponent(peerId)}`)
+            }
+          />
         ) : path === "/groups" ? (
           <GroupsView />
         ) : path === "/users" ? (

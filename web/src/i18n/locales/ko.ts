@@ -1019,6 +1019,18 @@ const dict: TranslationDict = {
   "overview.quickLinkSessionsDesc": "활성 릴레이 터널 모니터링 및 강제 종료",
   "overview.quickLinkAuditsDesc": "연결, 파일 전송 및 보안 로그 검색",
   "overview.quickLinkGroupsDesc": "사용자 그룹, 장치 그룹 및 ACL 규칙 관리",
+  "badge.incompleteConfig": "설정 불완전",
+  "badge.unsupportedVersion": "미지원 버전",
+  "badge.keyOrProtocolError": "키 / 프로토콜 오류",
+  "fleet.healthIncompleteHint": "ID 등록만 완료됨 — API 서버/키 누락 또는 v1.4.1 미만 가능성",
+  "fleet.healthUnsupportedHint": "클라이언트 v{version} 미지원 (v{min} 이상 필요)",
+  "fleet.healthKeyErrorHint": "키 불일치 또는 프로토콜 오류로 최근 연결 실패",
+  "device.healthBannerTitleIncomplete": "클라이언트 설정 불완전",
+  "device.healthBannerDescIncomplete": "이 장치는 ID 서비스(:21116)에만 등록되었고 HTTP API 시스템 정보(호스트명, OS, 버전)를 보고하지 않았습니다. 릴레이 서버, API 서버, 공개 키 설정 및 RustDesk v1.4.1 이상 여부를 확인하세요.",
+  "device.healthBannerTitleUnsupported": "지원되지 않는 클라이언트 버전",
+  "device.healthBannerDescUnsupported": "감지된 RustDesk 클라이언트 v{version}은 최소 요구 버전 v{min}보다 낮습니다. 업그레이드하기 전까지 원격 연결이 실패합니다.",
+  "device.healthBannerTitleKeyError": "키 불일치 또는 프로토콜 오류",
+  "device.healthBannerDescKeyError": "최근 연결이 서버 공개 키 불일치 또는 핸드셰이크 오류로 실패했습니다. 클라이언트의 ID/릴레이 서버 설정에서 Key와 버전(v1.4.1 이상)을 확인하세요.",
 };
 
 export default dict;

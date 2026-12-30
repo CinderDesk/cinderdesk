@@ -1923,7 +1923,10 @@ function QuickConnectList({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <span className="truncate text-xs font-semibold">
-                  {device.alias || device.hostname || device.peer_id}
+                  {device.alias ||
+                    device.ab_alias ||
+                    device.hostname ||
+                    device.peer_id}
                 </span>
                 <span className="cinder-muted hidden font-mono text-[11px] sm:inline">
                   {device.peer_id}

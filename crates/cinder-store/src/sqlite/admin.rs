@@ -1564,11 +1564,38 @@ impl SqliteStore {
             "1 = 1"
         };
         let search_clause = if search_pat.is_some() {
-            "(LOWER(d.peer_id) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.alias, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.hostname, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.os_username, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.last_ip, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.http_last_ip, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.os, '')) LIKE ? ESCAPE '\\')"
+            "(LOWER(d.peer_id) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.alias, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.hostname, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.os_username, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.last_ip, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.http_last_ip, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(d.os, '')) LIKE ? ESCAPE '\\' OR EXISTS (
+                SELECT 1 FROM address_book_peers ap
+                JOIN address_books ab ON ab.id = ap.ab_id
+                WHERE ap.peer_id = d.peer_id
+                  AND LOWER(COALESCE(ap.alias, '')) LIKE ? ESCAPE '\\'
+                  AND (
+                      (ab.kind = 'personal' AND ab.owner_user_id = ?)
+                      OR (
+                          ab.kind = 'shared'
+                          AND (
+                              ? = 1
+                              OR ab.owner_user_id = ?
+                              OR EXISTS (
+                                  SELECT 1 FROM address_book_rules r
+                                  WHERE r.ab_id = ab.id
+                                    AND (
+                                        r.principal_type = 'everyone'
+                                        OR (r.principal_type = 'user' AND r.principal_id = ?)
+                                        OR (r.principal_type = 'user_group' AND r.principal_id IN (
+                                            SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
+                                        ))
+                                    )
+                              )
+                          )
+                      )
+                  )
+            ))"
         } else {
             "1 = 1"
         };
 
+        let is_admin_flag: i64 = i64::from(principal.is_admin());
         let count_sql = format!(
             "SELECT COUNT(*) FROM devices d WHERE ({owner_clause}) AND ({status_clause}) AND ({search_clause})"
         );
@@ -1583,9 +1610,15 @@ impl SqliteStore {
             count_q = count_q.bind(st);
         }
         if let Some(pat) = &search_pat {
-            for _ in 0..7 {
+            for _ in 0..8 {
                 count_q = count_q.bind(pat);
             }
+            count_q = count_q
+                .bind(&principal.user_id)
+                .bind(is_admin_flag)
+                .bind(&principal.user_id)
+                .bind(&principal.user_id)
+                .bind(&principal.user_id);
         }
         let (total,) = count_q.fetch_one(&self.read_pool).await?;
         let Some(offset) = pagination.offset else {
@@ -1620,9 +1653,15 @@ impl SqliteStore {
             list_q = list_q.bind(st);
         }
         if let Some(pat) = &search_pat {
-            for _ in 0..7 {
+            for _ in 0..8 {
                 list_q = list_q.bind(pat);
             }
+            list_q = list_q
+                .bind(&principal.user_id)
+                .bind(is_admin_flag)
+                .bind(&principal.user_id)
+                .bind(&principal.user_id)
+                .bind(&principal.user_id);
         }
         list_q = list_q.bind(pagination.limit).bind(offset);
         let rows = list_q.fetch_all(&self.read_pool).await?;
@@ -1634,6 +1673,127 @@ impl SqliteStore {
                 .map(TryInto::try_into)
                 .collect::<Result<Vec<_>, _>>()?,
         })
+    }
+
+    /// Resolves non-empty aliases for `peer_ids` from address books visible to `principal`
+    /// (personal address book takes precedence over shared address books).
+    pub async fn resolve_visible_ab_aliases(
+        &self,
+        principal: &Principal,
+        peer_ids: &[String],
+    ) -> Result<HashMap<String, String>, StoreError> {
+        let mut out = HashMap::new();
+        if peer_ids.is_empty() {
+            return Ok(out);
+        }
+        let is_admin_flag: i64 = i64::from(principal.is_admin());
+        for chunk in peer_ids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT ap.peer_id, ap.alias
+                 FROM address_book_peers ap
+                 JOIN address_books ab ON ab.id = ap.ab_id
+                 WHERE ap.peer_id IN ({placeholders})
+                   AND TRIM(COALESCE(ap.alias, '')) <> ''
+                   AND (
+                       (ab.kind = 'personal' AND ab.owner_user_id = ?)
+                       OR (
+                           ab.kind = 'shared'
+                           AND (
+                               ? = 1
+                               OR ab.owner_user_id = ?
+                               OR EXISTS (
+                                   SELECT 1 FROM address_book_rules r
+                                   WHERE r.ab_id = ab.id
+                                     AND (
+                                         r.principal_type = 'everyone'
+                                         OR (r.principal_type = 'user' AND r.principal_id = ?)
+                                         OR (r.principal_type = 'user_group' AND r.principal_id IN (
+                                             SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
+                                         ))
+                                     )
+                               )
+                           )
+                       )
+                   )
+                 ORDER BY CASE WHEN ab.kind = 'personal' THEN 0 ELSE 1 END ASC,
+                          ap.updated_at DESC,
+                          ap.id ASC"
+            );
+            let mut q = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+            for pid in chunk {
+                q = q.bind(pid);
+            }
+            q = q
+                .bind(&principal.user_id)
+                .bind(is_admin_flag)
+                .bind(&principal.user_id)
+                .bind(&principal.user_id)
+                .bind(&principal.user_id);
+            let rows = q.fetch_all(&self.read_pool).await?;
+            for (pid, alias) in rows {
+                let trimmed = alias.trim();
+                if !trimmed.is_empty() {
+                    out.entry(pid).or_insert_with(|| trimmed.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads managed devices matching `peer_ids` that `principal` is authorized to view,
+    /// enforcing the exact same ownership/group ACL boundary as `list_devices_admin`.
+    pub async fn list_accessible_devices_by_peer_ids(
+        &self,
+        principal: &Principal,
+        peer_ids: &[String],
+    ) -> Result<HashMap<String, Device>, StoreError> {
+        let mut out = HashMap::new();
+        if peer_ids.is_empty() {
+            return Ok(out);
+        }
+        let owner_clause = if principal.is_operator_or_admin() {
+            "1 = 1"
+        } else {
+            "(d.owner_user_id = ? OR d.device_group_id IN (
+                SELECT a.device_group_id FROM device_group_acls a
+                WHERE (a.principal_type = 'user' AND a.principal_id = ?)
+                   OR (a.principal_type = 'user_group' AND a.principal_id IN (
+                       SELECT m.user_group_id FROM user_group_members m WHERE m.user_id = ?
+                   ))
+            ))"
+        };
+        for chunk in peer_ids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT d.id, d.legacy_guid, d.peer_id, d.peer_id_binding_version, d.hw_uuid, d.pk,
+                        d.owner_user_id, u.username AS owner_username,
+                        d.device_group_id, dg.name AS device_group_name,
+                        d.alias, d.hostname, d.os_username, d.platform, d.os, d.cpu, d.memory,
+                        d.client_version, d.last_ip, d.http_last_ip, d.mac_address, d.info_json,
+                        d.status, d.note, d.last_seen_at, d.http_last_seen_at, d.created_at, d.updated_at
+                 FROM devices d
+                 LEFT JOIN users u ON u.id = d.owner_user_id
+                 LEFT JOIN device_groups dg ON dg.id = d.device_group_id
+                 WHERE d.peer_id IN ({placeholders}) AND ({owner_clause})"
+            );
+            let mut q = sqlx::query_as::<_, AdminDeviceRow>(sqlx::AssertSqlSafe(sql));
+            for pid in chunk {
+                q = q.bind(pid);
+            }
+            if !principal.is_operator_or_admin() {
+                q = q
+                    .bind(&principal.user_id)
+                    .bind(&principal.user_id)
+                    .bind(&principal.user_id);
+            }
+            let rows = q.fetch_all(&self.read_pool).await?;
+            for row in rows {
+                let dev: Device = row.try_into()?;
+                out.insert(dev.peer_id.clone(), dev);
+            }
+        }
+        Ok(out)
     }
 
     /// Verifies either an Admin JWT `ActorAuthGuard` or a live native RustDesk Client API
